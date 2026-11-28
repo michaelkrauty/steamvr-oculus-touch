@@ -314,18 +314,6 @@ static void dump_controller_calibration(rift_touch_controller_t *touch)
 	}
 }
 
-static inline void touch_calib_lock(rift_touch_controller_t *touch)
-{
-	while (__atomic_exchange_n(&touch->cv1touch_calibration_spinlock, 1u, __ATOMIC_ACQUIRE)) {
-		/* spin: only contended during a rare live controller swap */
-	}
-}
-
-static inline void touch_calib_unlock(rift_touch_controller_t *touch)
-{
-	__atomic_store_n(&touch->cv1touch_calibration_spinlock, 0u, __ATOMIC_RELEASE);
-}
-
 /* Called only by the engine thread, from reports and from the no-report update path. */
 static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *touch)
 {
@@ -418,27 +406,27 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 		imu_calibration.gyro_matrix[i] = target->gyro_matrix[i/3][i%3];
 	}
 
-	touch->tracked_dev = rift_tracker_add_device (hmd->tracker_ctx, touch->base.id, &imu_pose, &model_pose, &target->leds, &imu_calibration);
+	rift_tracked_device *tracked_dev = rift_tracker_add_device (hmd->tracker_ctx, touch->base.id, &imu_pose, &model_pose, &target->leds, &imu_calibration);
+	if (tracked_dev == NULL) {
+		if (is_recheck) {
+			rift_leds_clear(&touch->cv1touch_staging_calibration.leds);
+			memset(&touch->cv1touch_staging_calibration, 0, sizeof touch->cv1touch_staging_calibration);
+			touch->cv1touch_recheck_pending = false;
+		}
+		return false;
+	}
+	touch->tracked_dev = tracked_dev;
 	if (is_recheck) {
-		rift_leds old_leds = touch->calibration.leds;
-		touch_calib_lock(touch);
-		touch->calibration = touch->cv1touch_staging_calibration;
+		rift_leds old_leds = {0};
+		touch_publish_calibration(touch, &touch->cv1touch_staging_calibration, hmd->radio.calibration_hash, &old_leds);
 		memset(&touch->cv1touch_staging_calibration, 0, sizeof touch->cv1touch_staging_calibration);
-		memcpy(touch->cv1touch_calibration_hash, hmd->radio.calibration_hash, 16);
-		__atomic_fetch_add(&touch->cv1touch_calibration_gen, 1, __ATOMIC_RELEASE);
-		touch_calib_unlock(touch);
 		touch->time_valid = false;
 		touch->last_timestamp = 0;
 		touch->cv1touch_clock_ns = 0;
 		touch->cv1touch_clock_ts = 0;
 		rift_leds_clear(&old_leds);
 	} else {
-		touch_calib_lock(touch);
-		memcpy(touch->cv1touch_calibration_hash, hmd->radio.calibration_hash, 16);
-		/* release: the radio thread's decoder copies the calibration once it sees the flag/gen */
-		__atomic_store_n(&touch->have_calibration, true, __ATOMIC_RELEASE);
-		__atomic_fetch_add(&touch->cv1touch_calibration_gen, 1, __ATOMIC_RELEASE);
-		touch_calib_unlock(touch);
+		touch_publish_calibration(touch, NULL, hmd->radio.calibration_hash, NULL);
 	}
 	touch->cv1touch_recheck_pending = false;
 	dump_controller_calibration(touch);
@@ -1368,6 +1356,12 @@ static rift_hmd_t *open_hmd(ohmd_driver* driver, ohmd_device_desc* desc)
 		/* And initialise state trackers for the 2 touch controllers */
 		init_touch_device (&priv->touch_dev[0], 1, RIFT_TOUCH_CONTROLLER_RIGHT);
 		init_touch_device (&priv->touch_dev[1], 2, RIFT_TOUCH_CONTROLLER_LEFT);
+			priv->touch_dev[0].cv1touch_calibration_lock = ohmd_create_mutex(driver->ctx);
+			priv->touch_dev[1].cv1touch_calibration_lock = ohmd_create_mutex(driver->ctx);
+			if (!priv->touch_dev[0].cv1touch_calibration_lock || !priv->touch_dev[1].cv1touch_calibration_lock) {
+				ohmd_set_error(driver->ctx, "Failed to allocate Touch calibration locks");
+				goto cleanup;
+			}
 	}
 
 	//setup generic distortion coeffs, from hand-calibration
@@ -1472,6 +1466,10 @@ static void close_hmd(rift_hmd_t *hmd)
 	rift_touch_clear_calibration (&hmd->touch_dev[1].calibration);
 	rift_leds_clear (&hmd->touch_dev[0].cv1touch_staging_calibration.leds);
 	rift_leds_clear (&hmd->touch_dev[1].cv1touch_staging_calibration.leds);
+	if (hmd->touch_dev[0].cv1touch_calibration_lock)
+		ohmd_destroy_mutex (hmd->touch_dev[0].cv1touch_calibration_lock);
+	if (hmd->touch_dev[1].cv1touch_calibration_lock)
+		ohmd_destroy_mutex (hmd->touch_dev[1].cv1touch_calibration_lock);
 	rift_leds_clear (&hmd->leds);
 	free(hmd);
 }
@@ -1770,25 +1768,8 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_radio_decode(ohmd_cv1touch_radi
 		if (touch_empty_activity(dec->hmd->ctx, 1, touch, msg, received_ns))
 			continue;
 		rift_touch_controller_t *engine = &dec->hmd->touch_dev[t];
-		if (!__atomic_load_n(&engine->have_calibration, __ATOMIC_ACQUIRE))
+		if (!touch_sync_decoder_calibration(touch, engine))
 			continue;
-		uint32_t gen = __atomic_load_n(&engine->cv1touch_calibration_gen, __ATOMIC_ACQUIRE);
-		if (!touch->have_calibration || gen != touch->cv1touch_calibration_gen) {
-			touch_calib_lock(engine);
-			touch->calibration = engine->calibration;
-			touch->calibration.leds.points = NULL;
-			touch->calibration.leds.num_points = 0;
-			gen = __atomic_load_n(&engine->cv1touch_calibration_gen, __ATOMIC_ACQUIRE);
-			touch_calib_unlock(engine);
-			if (touch->have_calibration) {
-				touch->time_valid = false;
-				touch->last_timestamp = 0;
-				touch->cv1touch_clock_ns = 0;
-				touch->cv1touch_clock_ts = 0;
-			}
-			touch->have_calibration = true;
-			touch->cv1touch_calibration_gen = gen;
-		}
 		if (touch_decode_sample(dec->hmd->ctx, touch, msg, received_ns, &out[n]))
 			n++;
 	}
@@ -1817,6 +1798,32 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_controller_identity(ohmd_de
 	}
 	out[32] = '\0';
 	return 0;
+}
+
+OHMD_APIENTRYDLL uint32_t OHMD_APIENTRY ohmd_cv1touch_get_controller_calibration_gen(ohmd_device *device)
+{
+	if (device == NULL || device->getf != getf)
+		return 0u;
+	rift_device_priv *priv = rift_device_priv_get(device);
+	if (priv->id != 1 && priv->id != 2)
+		return 0u;
+	rift_touch_controller_t *touch = (rift_touch_controller_t *)priv;
+	return __atomic_load_n(&touch->cv1touch_calibration_gen, __ATOMIC_ACQUIRE);
+}
+
+OHMD_APIENTRYDLL uint32_t OHMD_APIENTRY ohmd_cv1touch_radio_decoder_calibration_gen(
+	const ohmd_cv1touch_radio_decoder *dec, int device_id)
+{
+	if (dec == NULL)
+		return 0u;
+	int t;
+	if (device_id == 1)
+		t = 0;
+	else if (device_id == 2)
+		t = 1;
+	else
+		return 0u;
+	return dec->touch[t].cv1touch_calibration_gen;
 }
 
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_controller(ohmd_device *device, ohmd_cv1touch_controller *out)

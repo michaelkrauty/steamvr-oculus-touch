@@ -117,17 +117,6 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
     let registration = artifact(&align::registration_path(), || {
         align::load_registration(&align::registration_path()).map(|_| ())
     });
-    let render = artifact(&align::render_path(), || {
-        let value = align::load_render(&align::render_path())?;
-        if ["left", "right"]
-            .iter()
-            .all(|hand| value.hands.iter().any(|h| h.hand == *hand))
-        {
-            Ok(())
-        } else {
-            Err("render offsets must contain both hands".into())
-        }
-    });
     let raw = raw_inputs();
     let identities = raw
         .as_ref()
@@ -138,6 +127,24 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
         .ok()
         .zip(identities.as_ref())
         .is_some_and(|(r, ids)| ids[0] != ids[1] && input_identities_match(r, ids).is_ok());
+    let render = artifact(&align::render_path(), || {
+        let value = align::load_render(&align::render_path())?;
+        if !["left", "right"]
+            .iter()
+            .all(|hand| value.hands.iter().any(|h| h.hand == *hand))
+        {
+            return Err("render offsets must contain both hands".into());
+        }
+        if known_identities {
+            let ids = identities.as_ref().unwrap();
+            for (h, hand) in ["left", "right"].iter().enumerate() {
+                if value.lookup(hand, Some(&ids[h])).is_none() {
+                    return Err("render offsets do not include the active controller pair".into());
+                }
+            }
+        }
+        Ok(())
+    });
     let fresh = raw
         .as_ref()
         .ok()
@@ -164,19 +171,6 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
     let source_result = (|| -> Result<(), String> {
         if !known_identities {
             return Err("wake both controllers to verify render geometry".into());
-        }
-        let ids = identities.as_ref().unwrap();
-        let render_file = align::load_render(&align::render_path()).ok();
-        let both_covered = render_file.as_ref().is_some_and(|r| {
-            ["left", "right"]
-                .iter()
-                .enumerate()
-                .all(|(h, name)| r.has_identity(name, &ids[h]))
-        });
-        if !both_covered {
-            for identity in ids {
-                source_hash.update(identity.as_bytes());
-            }
         }
         for left in [true, false] {
             let mesh = rendermodel::steamvr_body_obj(left);
@@ -3463,5 +3457,53 @@ mod tests {
         after = saved();
         after.generation = Some(2);
         assert!(verify_fitted_dependencies(Stage::Registration, &before, &after).is_err());
+    }
+
+    #[test]
+    fn legacy_render_upgrade_keeps_source_hash_stable_and_validates_mixed_entries() {
+        let before = saved();
+        let mut after = saved();
+        // Updating render-offsets.json from legacy to identity-tagged changes the render artifact
+        // hash while leaving render_sources (mesh-only) and controller identities unchanged.
+        after.snapshot.render = Artifact::Valid("9".repeat(64));
+        assert!(verify_fitted_dependencies(Stage::Render, &before, &after).is_ok());
+
+        let id_a = "a".repeat(32);
+        let id_b = "b".repeat(32);
+        let entry = |hand: &str, identity: Option<String>| align::RenderOffset {
+            hand: hand.into(),
+            identity,
+            model_from_render: align::PoseEntry {
+                orient_xyzw: [0.0, 0.0, 0.0, 1.0],
+                pos: [0.0, 0.0, 0.0],
+            },
+            rms_mm: 0.5,
+            leds: 20,
+        };
+        // Mixed legacy + tagged file still serves the original controller (id_a) via legacy fallback.
+        let mixed = align::RenderOffsets {
+            format: align::RENDER_FORMAT.into(),
+            version: align::VERSION,
+            created_unix_s: 0,
+            source: String::new(),
+            hands: vec![
+                entry("left", None),
+                entry("right", None),
+                entry("left", Some(id_b.clone())),
+                entry("right", Some(id_b.clone())),
+            ],
+        };
+        assert!(mixed.lookup("left", Some(&id_a)).is_some());
+        assert!(mixed.lookup("left", Some(&id_b)).is_some());
+        // Tagged-only file rejects an unknown controller pair.
+        let tagged_only = align::RenderOffsets {
+            hands: vec![
+                entry("left", Some(id_a.clone())),
+                entry("right", Some(id_a.clone())),
+            ],
+            ..mixed
+        };
+        assert!(tagged_only.lookup("left", Some(&id_a)).is_some());
+        assert!(tagged_only.lookup("left", Some(&id_b)).is_none());
     }
 }

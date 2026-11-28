@@ -105,16 +105,29 @@ pub fn from_records(records: impl IntoIterator<Item = Record>) -> Result<Capture
             }
             recorder::LED_MODEL => {
                 if let Some((device, model)) = recorder::decode_led_model(&rec.payload) {
-                    leds.insert(
-                        device,
-                        model
-                            .iter()
-                            .map(|l| Led {
-                                pos: vec3(l.pos),
-                                dir: vec3(l.dir),
-                            })
-                            .collect(),
-                    );
+                    let parsed: Vec<Led> = model
+                        .iter()
+                        .map(|l| Led {
+                            pos: vec3(l.pos),
+                            dir: vec3(l.dir),
+                        })
+                        .collect();
+                    if let Some(existing) = leds.get(&device) {
+                        if *existing != parsed {
+                            let name = if device == DEVICE_LEFT {
+                                "left"
+                            } else if device == DEVICE_RIGHT {
+                                "right"
+                            } else {
+                                "unknown"
+                            };
+                            return Err(format!(
+                                "recording contains more than one LED model for the {name} controller; re-record without swapping controllers"
+                            ));
+                        }
+                    } else {
+                        leds.insert(device, parsed);
+                    }
                 }
             }
             recorder::FRAME_OBS => {
@@ -446,5 +459,25 @@ mod tests {
     fn a_recording_without_sensor_info_is_an_error() {
         let err = from_records(vec![leds(1)]).unwrap_err();
         assert!(err.contains("sensor info"), "{err}");
+    }
+
+    #[test]
+    fn capture_accepts_duplicate_led_model_and_rejects_mid_recording_swap() {
+        assert!(from_records(vec![sensor("A"), leds(DEVICE_LEFT), leds(DEVICE_LEFT)]).is_ok());
+        let other = [LedEntry {
+            pos: [0.02, 0.0, 0.0],
+            dir: [1.0, 0.0, 0.0],
+        }; 6];
+        let swapped = Record {
+            rtype: recorder::LED_MODEL,
+            host_ns: 2,
+            payload: [
+                &led_model_prefix(DEVICE_LEFT, other.len())[..],
+                as_bytes(&other),
+            ]
+            .concat(),
+        };
+        let err = from_records(vec![sensor("A"), leds(DEVICE_LEFT), swapped]).unwrap_err();
+        assert!(err.contains("more than one LED model"), "{err}");
     }
 }

@@ -11,6 +11,10 @@
 
 double ohmd_get_tick(void) { return 0; }
 uint64_t ohmd_monotonic_get(ohmd_context *ctx) { (void)ctx; return 0; }
+ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx) { (void)ctx; return (ohmd_mutex *)(uintptr_t)1; }
+void ohmd_destroy_mutex(ohmd_mutex *mutex) { (void)mutex; }
+void ohmd_lock_mutex(ohmd_mutex *mutex) { (void)mutex; }
+void ohmd_unlock_mutex(ohmd_mutex *mutex) { (void)mutex; }
 rift_tracked_device *rift_tracker_add_device(rift_tracker_ctx *tracker, int id,
     posef *imu, posef *model, rift_leds *leds, rift_tracked_device_imu_calibration *calibration)
 {
@@ -75,11 +79,12 @@ static void report(unsigned char out[RIFT_RADIO_REPORT_SIZE], int device_type, b
 
 static void calibrate(rift_touch_controller_t *t)
 {
-	t->have_calibration = true;
 	for (int i = 0; i < 3; i++) {
 		t->calibration.accel_matrix[i][i] = 1.0f;
 		t->calibration.gyro_matrix[i][i] = 1.0f;
 	}
+	uint8_t hash[16] = {1};
+	touch_publish_calibration(t, NULL, hash, NULL);
 }
 
 static void engine_reader_reports_beacons_and_samples(void)

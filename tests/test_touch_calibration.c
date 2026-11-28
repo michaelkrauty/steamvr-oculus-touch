@@ -148,6 +148,10 @@ static uint64_t fake_time;
 static int tracker_creations, imu_updates;
 uint64_t ohmd_monotonic_get(ohmd_context *ctx) { (void)ctx; return fake_time; }
 uint64_t ohmd_monotonic_per_sec(ohmd_context *ctx) { (void)ctx; return 1000000000; }
+ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx) { (void)ctx; return (ohmd_mutex *)(uintptr_t)1; }
+void ohmd_destroy_mutex(ohmd_mutex *mutex) { (void)mutex; }
+void ohmd_lock_mutex(ohmd_mutex *mutex) { (void)mutex; }
+void ohmd_unlock_mutex(ohmd_mutex *mutex) { (void)mutex; }
 rift_tracked_device *rift_tracker_add_device(rift_tracker_ctx *ctx, int id,
     posef *imu, posef *model, rift_leds *leds, rift_tracked_device_imu_calibration *calibration)
 {

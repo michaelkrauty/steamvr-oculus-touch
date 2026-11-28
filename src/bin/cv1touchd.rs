@@ -242,7 +242,7 @@ struct Daemon {
     universe_shift: Mutex<Option<(u64, nalgebra::Isometry3<f64>)>>,
     active_identities: Mutex<[Option<String>; 2]>,
     auto_render_offsets: Mutex<Vec<align::RenderOffset>>,
-    pending_render_fits: Mutex<Vec<(usize, String, Vec<calib::capture::Led>)>>,
+    pending_render_fits: Mutex<Vec<PendingRenderFit>>,
     /// Asks `universe_watch` to measure now rather than at its next check.
     universe_recheck: AtomicBool,
     /// The base stations' raw poses as the SteamVR driver last reported them (`stations`), with
@@ -1123,21 +1123,54 @@ fn sensor_status(s: &engine::Sensor) -> SensorStatus {
 /// described once it is open. A controller's LED model is written here when the recording started
 /// after its tracker got the body (`record_led_model`), or when no tracker takes the body (no
 /// radio thread, or no factory IMU position). `sensors`: the engine's sensors, as just read.
-fn write_session_info(d: &Daemon, e: &Engine, sensors: &[engine::Sensor]) {
+fn led_entries_hash(model: &[engine::LedEntry]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for l in model {
+        for v in [l.pos[0], l.pos[1], l.pos[2], l.dir[0], l.dir[1], l.dir[2]] {
+            h ^= u64::from(v.to_bits());
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+struct PendingRenderFit {
+    hand: usize,
+    identity: String,
+    leds: Vec<calib::capture::Led>,
+    swapped: bool,
+}
+
+fn write_session_info(
+    d: &Daemon,
+    e: &Engine,
+    sensors: &[engine::Sensor],
+    radio_handles: [bool; 2],
+) {
     let serials: Vec<String> = sensors.iter().map(engine::sensor_serial).collect();
+    let models: Vec<(usize, i32, Vec<engine::LedEntry>)> = [HAND_LEFT, HAND_RIGHT]
+        .iter()
+        .filter_map(|&h| Some((h, e.controller(h)?.device_id, e.led_model(h))))
+        .collect();
     let mut session = d.session.lock().unwrap();
-    if session.complete(&serials, 2) {
+    let known: Vec<(i32, Option<u64>)> = models
+        .iter()
+        .map(|(h, dev, m)| {
+            // For hands owned by the radio tracker pipeline, only backfill an initial model
+            // here; replacement models on a live swap are emitted at the deliver_new_bodies
+            // boundary so they line up with the tracker swap.
+            let hash = if m.is_empty() || (radio_handles[*h] && session.has_model(*dev)) {
+                None
+            } else {
+                Some(led_entries_hash(m))
+            };
+            (*dev, hash)
+        })
+        .collect();
+    let (write_sensors, devices) = session.plan_models(&serials, &known);
+    if write_sensors.is_empty() && devices.is_empty() {
         return;
     }
-    let models: Vec<(i32, Vec<engine::LedEntry>)> = [HAND_LEFT, HAND_RIGHT]
-        .iter()
-        .filter_map(|&h| Some((e.controller(h)?.device_id, e.led_model(h))))
-        .collect();
-    let known: Vec<(i32, bool)> = models
-        .iter()
-        .map(|(dev, m)| (*dev, !m.is_empty()))
-        .collect();
-    let (write_sensors, devices) = session.plan(&serials, &known);
     let now = shm::now_ns();
     for &i in &write_sensors {
         d.rec.write(
@@ -1146,7 +1179,7 @@ fn write_session_info(d: &Daemon, e: &Engine, sensors: &[engine::Sensor]) {
             &[recorder::as_bytes(&sensors[i])],
         );
     }
-    for (device, model) in models.iter().filter(|(dev, _)| devices.contains(dev)) {
+    for (_, device, model) in models.iter().filter(|(_, dev, _)| devices.contains(dev)) {
         write_led_model(d, now, *device, model);
     }
 }
@@ -1156,7 +1189,11 @@ fn write_session_info(d: &Daemon, e: &Engine, sensors: &[engine::Sensor]) {
 /// info can still write it first, when its check falls in the engine pass that handed the body
 /// over, before the install; the record is then early by at most that gap.
 fn record_led_model(d: &Daemon, device: i32, model: &[engine::LedEntry]) {
-    if d.rec.active() && d.session.lock().unwrap().model_written(device) {
+    if !d.rec.active() || model.is_empty() {
+        return;
+    }
+    let mut session = d.session.lock().unwrap();
+    if session.model_written(device, led_entries_hash(model)) {
         write_led_model(d, shm::now_ns(), device, model);
     }
 }
@@ -1437,62 +1474,90 @@ fn publish_current_alignment(d: &Daemon) -> Vec<String> {
 
 fn process_pending_render_fits(d: &Daemon) {
     let jobs = mem::take(&mut *d.pending_render_fits.lock().unwrap());
-    for (hand, identity, leds) in jobs {
+    for PendingRenderFit {
+        hand,
+        identity,
+        leds,
+        swapped,
+    } in jobs
+    {
+        if d.active_identities.lock().unwrap()[hand].as_deref() != Some(identity.as_str()) {
+            continue;
+        }
         let hand_name = ["left", "right"][hand];
-        let obj_path = cv1touch::rendermodel::steamvr_body_obj(hand == HAND_LEFT);
-        let Ok(text) = std::fs::read_to_string(&obj_path) else {
-            continue;
-        };
-        let Ok(mesh) = cv1touch::rendermodel::parse_obj(&text) else {
-            continue;
-        };
-        let fit = cv1touch::rendermodel::fit(&leds, &mesh);
-        if fit.used < 6 {
-            continue;
-        }
-        let now_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let entry = align::RenderOffset {
-            hand: hand_name.into(),
-            identity: Some(identity.clone()),
-            model_from_render: align::PoseEntry::from_iso(&fit.render_from_model.inverse()),
-            rms_mm: fit.rms_m * 1e3,
-            leds: fit.used,
-        };
-        {
-            let mut mem_offsets = d.auto_render_offsets.lock().unwrap();
-            if let Some(slot) = mem_offsets
-                .iter_mut()
-                .find(|h| h.hand == entry.hand && h.identity == entry.identity)
-            {
-                *slot = entry.clone();
-            } else {
-                mem_offsets.push(entry.clone());
+        let manual = align::load_render(&align::render_path()).ok();
+        let manual_has_exact = manual
+            .as_ref()
+            .is_some_and(|r| r.has_identity(hand_name, &identity));
+        let auto_has_exact = d
+            .auto_render_offsets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.hand == hand_name && h.identity.as_deref() == Some(identity.as_str()));
+        let keep_legacy = !swapped
+            && manual.as_ref().is_some_and(|r| {
+                r.hands
+                    .iter()
+                    .any(|h| h.hand == hand_name && h.identity.is_none())
+                    && !r
+                        .hands
+                        .iter()
+                        .any(|h| h.hand == hand_name && h.identity.is_some())
+            });
+        if !manual_has_exact && !auto_has_exact && !keep_legacy && !leds.is_empty() {
+            let obj_path = cv1touch::rendermodel::steamvr_body_obj(hand == HAND_LEFT);
+            if let Ok(text) = std::fs::read_to_string(&obj_path) {
+                if let Ok(mesh) = cv1touch::rendermodel::parse_obj(&text) {
+                    let fit = cv1touch::rendermodel::fit(&leds, &mesh);
+                    if fit.used >= 6 {
+                        let now_s = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        let entry = align::RenderOffset {
+                            hand: hand_name.into(),
+                            identity: Some(identity.clone()),
+                            model_from_render: align::PoseEntry::from_iso(
+                                &fit.render_from_model.inverse(),
+                            ),
+                            rms_mm: fit.rms_m * 1e3,
+                            leds: fit.used,
+                        };
+                        let snapshot = {
+                            let mut mem_offsets = d.auto_render_offsets.lock().unwrap();
+                            if let Some(slot) = mem_offsets
+                                .iter_mut()
+                                .find(|h| h.hand == entry.hand && h.identity == entry.identity)
+                            {
+                                *slot = entry;
+                            } else {
+                                mem_offsets.push(entry);
+                            }
+                            align::RenderOffsets {
+                                format: align::RENDER_FORMAT.into(),
+                                version: align::VERSION,
+                                created_unix_s: now_s,
+                                source: "auto-fit".into(),
+                                hands: mem_offsets.clone(),
+                            }
+                        };
+                        let auto_path = align::auto_render_path();
+                        if let Err(err) = align::save_auto_render(&auto_path, &snapshot) {
+                            log!("{hand_name}: could not save auto-fitted render offset: {err}");
+                        } else {
+                            log!(
+                                "{hand_name}: auto-fitted render offset ({} LEDs, rms {:.2} mm)",
+                                fit.used,
+                                fit.rms_m * 1e3
+                            );
+                        }
+                    }
+                }
             }
         }
-        let path = align::render_path();
-        let mut render = align::load_render(&path).unwrap_or_else(|_| align::RenderOffsets {
-            format: align::RENDER_FORMAT.into(),
-            version: align::VERSION,
-            created_unix_s: now_s,
-            source: "auto-fit".into(),
-            hands: Vec::new(),
-        });
-        if !render.has_identity(hand_name, &identity) {
-            render.created_unix_s = now_s;
-            render.upsert(entry);
-            if let Err(err) = align::save(&path, &render) {
-                log!("{hand_name}: could not save auto-fitted render offset: {err}");
-            } else {
-                log!(
-                    "{hand_name}: auto-fitted render offset ({} LEDs, rms {:.2} mm)",
-                    fit.used,
-                    fit.rms_m * 1e3
-                );
-            }
+        if d.active_identities.lock().unwrap()[hand].as_deref() == Some(identity.as_str()) {
+            publish_current_alignment(d);
         }
-        publish_current_alignment(d);
     }
 }
 
@@ -3899,7 +3964,7 @@ fn thin_own_backups(own: &mut Vec<PathBuf>, backup: PathBuf) {
 struct NewBody {
     hand: usize,
     device_id: i32,
-    identity: Option<String>,
+    calibration_gen: u32,
     /// The engine's LED model, for the recording.
     model: Vec<engine::LedEntry>,
     leds: Vec<calib::capture::Led>,
@@ -4015,39 +4080,34 @@ fn deliver_engine_queues(
 /// model first (`record_led_model`). The engine thread pushes the next body on that lock. A `for`
 /// keeps its iterator temporaries until the loop ends, in every edition, so a `for` over the
 /// locked queue would keep it through tracker setup and the log line.
-fn schedule_render_offset_for_body(d: &Daemon, body: &NewBody, swapped: bool) {
-    let Some(identity) = body.identity.as_deref().filter(|s| !s.is_empty()) else {
+fn schedule_render_offset_for_hand(
+    d: &Daemon,
+    hand: usize,
+    identity: &str,
+    leds: &[calib::capture::Led],
+) {
+    if identity.is_empty() {
         return;
+    }
+    let swapped = {
+        let mut active = d.active_identities.lock().unwrap();
+        if active[hand].as_deref() == Some(identity) {
+            return;
+        }
+        let was_some = active[hand].is_some();
+        active[hand] = Some(identity.to_string());
+        was_some
     };
-    d.active_identities.lock().unwrap()[body.hand] = Some(identity.to_string());
-    if body.leds.is_empty() {
-        return;
+    {
+        let mut pending = d.pending_render_fits.lock().unwrap();
+        pending.retain(|job| job.hand != hand);
+        pending.push(PendingRenderFit {
+            hand,
+            identity: identity.to_string(),
+            leds: leds.to_vec(),
+            swapped,
+        });
     }
-    let hand_name = ["left", "right"][body.hand];
-    let render = align::load_render(&align::render_path()).ok();
-    if let Some(r) = &render {
-        if r.has_identity(hand_name, identity) {
-            publish_current_alignment(d);
-            return;
-        }
-        let has_legacy = r
-            .hands
-            .iter()
-            .any(|h| h.hand == hand_name && h.identity.is_none());
-        let has_other_ids = r
-            .hands
-            .iter()
-            .any(|h| h.hand == hand_name && h.identity.is_some());
-        if !swapped && has_legacy && !has_other_ids {
-            publish_current_alignment(d);
-            return;
-        }
-    }
-    d.pending_render_fits.lock().unwrap().push((
-        body.hand,
-        identity.to_string(),
-        body.leds.clone(),
-    ));
     d.wake_sleepers();
 }
 
@@ -4100,7 +4160,21 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool) {
             let read_from = shm::now_ns();
             let Some(c) = e.controller(h) else { continue };
             if let Some(identity) = e.controller_identity(h) {
-                d.inputs.lock().unwrap().set_identity(h, identity.as_str());
+                let id_str = identity.as_str();
+                d.inputs.lock().unwrap().set_identity(h, id_str);
+                let needs_render =
+                    d.active_identities.lock().unwrap()[h].as_deref() != Some(id_str);
+                if needs_render {
+                    let leds: Vec<calib::capture::Led> = e
+                        .led_model(h)
+                        .iter()
+                        .map(|l| calib::capture::Led {
+                            pos: calib::vec3(l.pos),
+                            dir: calib::vec3(l.dir),
+                        })
+                        .collect();
+                    schedule_render_offset_for_hand(d, h, id_str, &leds);
+                }
             }
             link.engine_view.lock().unwrap()[h] = Some(c);
             if !engine_publishes_hand_persistent(d, &link.hands, h, &c, shm::now_ns) {
@@ -4185,7 +4259,11 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool) {
             );
             next_sensors = now + SENSOR_PUBLISH_NS;
             if d.rec.active() {
-                write_session_info(d, e, &native);
+                let radio_handles = [
+                    radio && link.hands.radio_publishes(HAND_LEFT),
+                    radio && link.hands.radio_publishes(HAND_RIGHT),
+                ];
+                write_session_info(d, e, &native, radio_handles);
             }
         }
         engine_updated(d, updated, &mut opening);
@@ -4234,7 +4312,7 @@ fn led_model_hash(leds: &[calib::capture::Led]) -> u64 {
 
 #[derive(Default)]
 struct BodyFinder {
-    last_sent: [Option<(Option<String>, u64)>; 2],
+    last_sent: [Option<(Option<String>, u64, u32)>; 2],
     warned: [bool; 2],
     next_try: [u64; 2],
 }
@@ -4263,7 +4341,8 @@ impl BodyFinder {
                 })
                 .collect();
             let identity = e.controller_identity(h).map(|id| id.as_str().to_string());
-            let key = (identity.clone(), led_model_hash(&leds));
+            let calibration_gen = e.controller_calibration_gen(h);
+            let key = (identity.clone(), led_model_hash(&leds), calibration_gen);
             if self.last_sent[h].as_ref() == Some(&key) {
                 continue;
             }
@@ -4272,7 +4351,7 @@ impl BodyFinder {
                     link.bodies.lock().unwrap().push(NewBody {
                         hand: h,
                         device_id: c.device_id,
-                        identity,
+                        calibration_gen,
                         model,
                         leds,
                         imu,
@@ -4656,6 +4735,7 @@ fn radio_main(
     let mut biases = BiasMemory::load();
     let mut holds = HoldStats::default();
     let mut own = RadioHands::default();
+    let mut installed_gen = [0u32; 2];
     let mut search_skip = SearchSkip::default();
     let mut image_demand = None;
     let mut next_stats = 0u64;
@@ -4684,6 +4764,33 @@ fn radio_main(
             &mut image_demand,
             started,
             |dec, sensors| {
+                deliver_new_bodies(d, &link.bodies, |b| {
+                    let swapped = pipe.has_body(b.hand);
+                    pipe.body(b.device_id, b.leds.clone(), b.imu.position);
+                    pipe.gyro_range(b.device_id, b.imu.gyro);
+                    installed_gen[b.hand] = b.calibration_gen;
+                    if swapped {
+                        log!(
+                            "{}: controller swapped, tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
+                            ["left", "right"][b.hand],
+                            b.leds.len(),
+                            b.imu.position.x * 1e3,
+                            b.imu.position.y * 1e3,
+                            b.imu.position.z * 1e3
+                        );
+                    } else {
+                        log!(
+                            "{}: tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
+                            ["left", "right"][b.hand],
+                            b.leds.len(),
+                            b.imu.position.x * 1e3,
+                            b.imu.position.y * 1e3,
+                            b.imu.position.z * 1e3
+                        );
+                    }
+                    biases.seed(pipe, b.hand, &b.leds);
+                    link.hands.request(b.hand);
+                });
                 // every report that is in
                 let mut arrived = [None; 2];
                 let mut published = false;
@@ -4697,6 +4804,11 @@ fn radio_main(
                                 continue;
                             };
                             if !link.hands.radio_publishes(h) || !pipe.has_body(h) {
+                                continue;
+                            }
+                            let dec_gen = dec.calibration_gen(h);
+                            if installed_gen[h] != 0 && dec_gen != 0 && dec_gen != installed_gen[h]
+                            {
                                 continue;
                             }
                             let Some(view) = link.engine_view.lock().unwrap()[h] else {
@@ -4723,33 +4835,6 @@ fn radio_main(
                     d.shm.signal();
                     holds.note(arrived, shm::now_ns());
                 }
-                deliver_new_bodies(d, &link.bodies, |b| {
-                    let swapped = pipe.has_body(b.hand);
-                    pipe.body(b.device_id, b.leds.clone(), b.imu.position);
-                    pipe.gyro_range(b.device_id, b.imu.gyro);
-                    schedule_render_offset_for_body(d, &b, swapped);
-                    if swapped {
-                        log!(
-                            "{}: controller swapped, tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
-                            ["left", "right"][b.hand],
-                            b.leds.len(),
-                            b.imu.position.x * 1e3,
-                            b.imu.position.y * 1e3,
-                            b.imu.position.z * 1e3
-                        );
-                    } else {
-                        log!(
-                            "{}: tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
-                            ["left", "right"][b.hand],
-                            b.leds.len(),
-                            b.imu.position.x * 1e3,
-                            b.imu.position.y * 1e3,
-                            b.imu.position.z * 1e3
-                        );
-                    }
-                    biases.seed(pipe, b.hand, &b.leds);
-                    link.hands.request(b.hand);
-                });
                 with_radio_sensors(
                     d,
                     &mut sensors.revision,
@@ -7410,7 +7495,9 @@ fn main() {
         own_backups: Mutex::new(Vec::new()),
         universe_shift: Mutex::new(None),
         active_identities: Mutex::new([None, None]),
-        auto_render_offsets: Mutex::new(Vec::new()),
+        auto_render_offsets: Mutex::new(
+            align::load_render(&align::auto_render_path()).map_or_else(|_| Vec::new(), |r| r.hands),
+        ),
         pending_render_fits: Mutex::new(Vec::new()),
         universe_recheck: AtomicBool::new(false),
         driver_stations: Mutex::new(None),
@@ -10692,7 +10779,7 @@ mod tests {
         link.bodies.lock().unwrap().push(NewBody {
             hand: HAND_LEFT,
             device_id: 1,
-            identity: None,
+            calibration_gen: 1,
             model: Vec::new(),
             leds: Vec::new(),
             imu: nalgebra::Vector3::zeros().into(),
@@ -10877,7 +10964,7 @@ mod tests {
         let body = |hand, device_id| NewBody {
             hand,
             device_id,
-            identity: None,
+            calibration_gen: 1,
             model: model.clone(),
             leds: Vec::new(),
             imu: nalgebra::Vector3::zeros().into(),

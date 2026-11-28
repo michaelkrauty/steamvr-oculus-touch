@@ -16,6 +16,60 @@
 #define OHMD_GRAVITY_EARTH 9.80665 // m/s²
 #endif
 
+/* Publish a calibrated Touch configuration from the engine thread to the radio decoder.
+ * When `staged` is non-NULL, replaces `touch->calibration` in place and returns its previous
+ * LED buffer in `*old_leds_out` so the caller frees it outside the lock. */
+static void touch_publish_calibration(rift_touch_controller_t *touch,
+        const rift_touch_calibration *staged, const uint8_t hash[16], rift_leds *old_leds_out)
+{
+	if (old_leds_out)
+		memset(old_leds_out, 0, sizeof *old_leds_out);
+	if (touch->cv1touch_calibration_lock)
+		ohmd_lock_mutex(touch->cv1touch_calibration_lock);
+	if (staged) {
+		if (old_leds_out)
+			*old_leds_out = touch->calibration.leds;
+		touch->calibration = *staged;
+	}
+	memcpy(touch->cv1touch_calibration_hash, hash, 16);
+	__atomic_store_n(&touch->have_calibration, true, __ATOMIC_RELEASE);
+	uint32_t next_gen = touch->cv1touch_calibration_gen + 1u;
+	if (next_gen == 0u)
+		next_gen = 1u;
+	__atomic_store_n(&touch->cv1touch_calibration_gen, next_gen, __ATOMIC_RELEASE);
+	if (touch->cv1touch_calibration_lock)
+		ohmd_unlock_mutex(touch->cv1touch_calibration_lock);
+}
+
+/* Synchronize the radio decoder's private Touch calibration copy with the engine's.
+ * Lock-free on steady state; acquires the blocking mutex only on initial load or live swap. */
+static bool touch_sync_decoder_calibration(rift_touch_controller_t *dec_touch,
+        rift_touch_controller_t *engine_touch)
+{
+	uint32_t gen = __atomic_load_n(&engine_touch->cv1touch_calibration_gen, __ATOMIC_ACQUIRE);
+	if (gen == 0u)
+		return false;
+	if (dec_touch->have_calibration && gen == dec_touch->cv1touch_calibration_gen)
+		return true;
+	if (engine_touch->cv1touch_calibration_lock)
+		ohmd_lock_mutex(engine_touch->cv1touch_calibration_lock);
+	dec_touch->calibration = engine_touch->calibration;
+	dec_touch->calibration.leds.points = NULL;
+	dec_touch->calibration.leds.num_points = 0;
+	gen = __atomic_load_n(&engine_touch->cv1touch_calibration_gen, __ATOMIC_ACQUIRE);
+	if (engine_touch->cv1touch_calibration_lock)
+		ohmd_unlock_mutex(engine_touch->cv1touch_calibration_lock);
+	if (dec_touch->have_calibration) {
+		dec_touch->time_valid = false;
+		dec_touch->last_timestamp = 0;
+		dec_touch->cv1touch_clock_ns = 0;
+		dec_touch->cv1touch_clock_ts = 0;
+	}
+	dec_touch->have_calibration = true;
+	dec_touch->cv1touch_calibration_gen = gen;
+	return true;
+}
+
 static bool touch_message_empty(const pkt_rift_radio_message *msg)
 {
 	return !(msg->touch.timestamp ||

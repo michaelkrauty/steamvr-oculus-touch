@@ -119,16 +119,30 @@ void led_search_candidate_free (led_search_candidate_t *candidate)
 
 led_search_model_t *led_search_model_new (rift_leds *led_model)
 {
+    if (led_model == NULL)
+        return NULL;
     led_search_model_t *m = calloc(1, sizeof (led_search_model_t));
     int i;
+    if (m == NULL)
+        return NULL;
 
     m->leds = led_model;
 
-    m->points = calloc(led_model->num_points, sizeof (led_search_candidate_t *));
-    m->num_points = led_model->num_points;
+    if (led_model->num_points > 0) {
+        m->points = calloc(led_model->num_points, sizeof (led_search_candidate_t *));
+        if (m->points == NULL) {
+            free(m);
+            return NULL;
+        }
+        m->num_points = led_model->num_points;
 
-    for (i = 0; i < led_model->num_points; i++) {
-        m->points[i] = led_search_candidate_new (led_model->points + i, led_model);
+        for (i = 0; i < led_model->num_points; i++) {
+            m->points[i] = led_search_candidate_new (led_model->points + i, led_model);
+            if (m->points[i] == NULL) {
+                led_search_model_free(m);
+                return NULL;
+            }
+        }
     }
 
     return m;

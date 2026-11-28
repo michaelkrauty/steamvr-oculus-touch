@@ -191,6 +191,7 @@ struct sensor_hotplug {
 	rift_sensor_ctx *adopting;
 	rift_sensor_ctx **frees;
 	size_t n_frees, free_capacity;
+	bool freeing;                      /* the worker is currently calling rift_sensor_free */
 };
 
 struct rift_tracker_ctx_s
@@ -235,18 +236,38 @@ static void rift_tracked_device_on_new_exposure (rift_tracked_device_priv *dev, 
 static int rift_tracked_device_exposure_claim(rift_tracked_device_priv *dev, rift_tracked_device_exposure_info *dev_info);
 static void rift_tracked_device_exposure_release_locked(rift_tracked_device_priv *dev, rift_tracked_device_exposure_info *dev_info);
 
+/* Engine thread: wait until every retired sensor queued for background teardown has joined its
+ * analysis threads, so freeing old tracked-device LED models cannot race a dying sensor. */
+static void wait_for_pending_sensor_frees(rift_tracker_ctx *ctx)
+{
+	struct sensor_hotplug *h = &ctx->hotplug;
+	if (!h->thread || !h->lock)
+		return;
+	ohmd_lock_mutex(h->lock);
+	while ((h->n_frees > 0 || h->freeing) && !h->quit)
+		ohmd_cond_wait(h->cond, h->lock);
+	ohmd_unlock_mutex(h->lock);
+}
+
 static rift_leds *
 rift_leds_dup(const rift_leds *src)
 {
+	if (!src || (src->num_points > 0 && src->points == NULL))
+		return NULL;
 	rift_leds *dst = calloc(1, sizeof *dst);
 	if (!dst)
 		return NULL;
-	if (src && src->num_points > 0 && src->points != NULL) {
+	*dst = *src;
+	dst->points = NULL;
+	dst->num_points = 0;
+	if (src->num_points > 0 && src->points != NULL) {
 		dst->points = calloc(src->num_points, sizeof *dst->points);
-		if (dst->points != NULL) {
-			dst->num_points = src->num_points;
-			memcpy(dst->points, src->points, src->num_points * sizeof *dst->points);
+		if (dst->points == NULL) {
+			free(dst);
+			return NULL;
 		}
+		dst->num_points = src->num_points;
+		memcpy(dst->points, src->points, src->num_points * sizeof *dst->points);
 	}
 	return dst;
 }
@@ -272,10 +293,19 @@ rift_tracker_add_device (rift_tracker_ctx *ctx, int device_id, posef *imu_pose, 
 	/* Rotate our initial pose 180 deg to point along the -Z axis */
 	posef init_pose = { .pos = {{ 0.0, 0.0, 0.0 }}, .orient = {{ 0.0, 1.0, 0.0, 0.0 }}};
 	bool existing = false;
-	rift_leds *new_owned_leds = rift_leds_dup(leds);
+	rift_leds *new_owned_leds = NULL;
+	if (leds != NULL) {
+		new_owned_leds = rift_leds_dup(leds);
+		if (new_owned_leds == NULL)
+			return NULL;
+	}
 	rift_leds *old_owned_leds = NULL;
-	led_search_model_t *new_led_search = led_search_model_new(new_owned_leds ? new_owned_leds : leds);
+	led_search_model_t *new_led_search = led_search_model_new(new_owned_leds);
 	led_search_model_t *old_led_search = NULL;
+	if (new_owned_leds != NULL && new_owned_leds->num_points > 0 && new_led_search == NULL) {
+		rift_leds_free_owned(new_owned_leds);
+		return NULL;
+	}
 
 	snprintf(device_name,64,"openhmd-rift-device-%d", device_id);
 	device_name[63] = 0;
@@ -294,6 +324,7 @@ rift_tracker_add_device (rift_tracker_ctx *ctx, int device_id, posef *imu_pose, 
 		/* Phase 1: park every sensor before mutating dev->base.leds or led_search. */
 		for (i = 0; i < ctx->n_sensors; i++)
 			rift_sensor_pause_for_model_swap(ctx->sensors[i], device_id);
+		wait_for_pending_sensor_frees(ctx);
 		ohmd_lock_mutex (ctx->tracker_lock);
 	}
 	if (!existing) {
@@ -309,7 +340,17 @@ rift_tracker_add_device (rift_tracker_ctx *ctx, int device_id, posef *imu_pose, 
 	if (existing)
 		rift_kalman_6dof_clear(&next_dev->ukf_fusion);
 	rift_kalman_6dof_init(&next_dev->ukf_fusion, &init_pose, next_dev->n_delay_slots);
-	next_dev->last_acquired_pose_lock_ts = next_dev->last_reported_pose = next_dev->last_observed_orient_ts = next_dev->last_observed_pose_ts = next_dev->device_time_ns = 0;
+	next_dev->last_acquired_pose_lock_ts = next_dev->last_reported_pose = next_dev->last_observed_orient_ts = next_dev->last_observed_pose_ts = next_dev->device_time_ns = next_dev->last_device_ts = 0;
+	next_dev->reported_lin_vel = next_dev->reported_lin_accel = next_dev->reported_ang_vel = (vec3f){{0}};
+	next_dev->num_pending_imu_observations = 0;
+	if (existing) {
+		for (i = 0; i < ctx->exposure_history_size; i++) {
+			if (next_dev->index < ctx->exposure_history[i].n_devices) {
+				ctx->exposure_history[i].devices[next_dev->index].fusion_slot = -1;
+				ctx->exposure_history[i].devices[next_dev->index].device_time_ns = 0;
+			}
+		}
+	}
 
 	exp_filter_pose_init(&next_dev->pose_output_filter);
 
@@ -358,7 +399,7 @@ rift_tracker_add_device (rift_tracker_ctx *ctx, int device_id, posef *imu_pose, 
 	old_owned_leds = next_dev->owned_leds;
 	old_led_search = next_dev->base.led_search;
 	next_dev->owned_leds = new_owned_leds;
-	next_dev->base.leds = new_owned_leds ? new_owned_leds : leds;
+	next_dev->base.leds = new_owned_leds;
 	next_dev->base.led_search = new_led_search;
 	if (!existing)
 		ctx->n_devices++;
@@ -873,9 +914,12 @@ static unsigned int sensor_hotplug_thread(void *arg)
 			rift_sensor_ctx *sensor = h->frees[0];
 			h->n_frees--;
 			memmove(h->frees, h->frees + 1, h->n_frees * sizeof *h->frees);
+			h->freeing = true;
 			ohmd_unlock_mutex(h->lock);
 			rift_sensor_free(sensor);
 			ohmd_lock_mutex(h->lock);
+			h->freeing = false;
+			ohmd_cond_broadcast(h->cond);
 		} else if (h->n_requests > 0) {
 			struct sensor_add_request req = h->requests[0];
 			struct sensor_add_result res;

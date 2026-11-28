@@ -475,6 +475,27 @@ impl Pipeline {
         let Some(hand) = device_hand(device_id) else {
             return;
         };
+        let replacing = self.trackers[hand].is_some();
+        if replacing {
+            // Discard clock fit, pending optical exposures, probes, and latest output from the
+            // previous controller so nothing mapped through its clock leaks into the replacement.
+            self.clocks[hand] = LinearClock::default();
+            self.pending[hand].clear();
+            self.inspection_starts[hand].clear();
+            self.probing[hand].clear();
+            self.latest[hand] = None;
+            self.probes.retain(|p| p.hand != hand);
+            for evidence in self.identity_evidence.values_mut() {
+                evidence[hand] = IdentityEvidence::default();
+            }
+            for (&camera, observed) in &mut self.observed_evidence {
+                observed[hand] = self
+                    .identity_lifetimes
+                    .get(&camera)
+                    .map(|l| l[hand].clone())
+                    .unwrap_or_default();
+            }
+        }
         let mut tr = Tracker::new(
             device_id,
             Body { leds, imu_pos },
@@ -482,11 +503,13 @@ impl Pipeline {
             self.camera_slots,
         );
         tr.debug = self.opts.trace;
-        if let Some(g) = self.opts.seed_biases[hand] {
-            seed_gyro_bias(&mut tr, g);
-        }
-        if let Some(a) = self.opts.seed_verified_accel[hand] {
-            tr.seed_verified_accel(a, super::biases::SEED_SD_ACCEL);
+        if !replacing {
+            if let Some(g) = self.opts.seed_biases[hand] {
+                seed_gyro_bias(&mut tr, g);
+            }
+            if let Some(a) = self.opts.seed_verified_accel[hand] {
+                tr.seed_verified_accel(a, super::biases::SEED_SD_ACCEL);
+            }
         }
         self.trackers[hand] = Some(tr);
     }
@@ -3815,5 +3838,53 @@ mod frame_allocation_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn body_replacement_resets_hand_clock_and_pending_work() {
+        let mut p = Pipeline::new(Options::default());
+        let led = |x: f64| Led {
+            pos: Vector3::new(x, 0.0, 0.0),
+            dir: Vector3::new(0.0, 0.0, 1.0),
+        };
+        p.body(DEVICE_LEFT, vec![led(0.01)], Vector3::zeros());
+        p.body(DEVICE_RIGHT, vec![led(0.02)], Vector3::zeros());
+        // Seed left and right clocks with distinct offsets.
+        p.clocks[HAND_LEFT].observe_continuous(1_000_000_000, 1_500_000_000);
+        p.clocks[HAND_RIGHT].observe_continuous(1_000_000_000, 1_600_000_000);
+        assert!(p.clocks[HAND_LEFT].valid());
+        assert!(p.clocks[HAND_RIGHT].valid());
+        p.probing[HAND_LEFT].push(PendingProbe {
+            t_e: 1,
+            camera: 0,
+            blobs: Vec::new(),
+            identity_epoch: 1,
+        });
+        p.identity_evidence.insert(
+            0,
+            [
+                IdentityEvidence {
+                    seen: true,
+                    judgeable: true,
+                },
+                IdentityEvidence {
+                    seen: true,
+                    judgeable: false,
+                },
+            ],
+        );
+        // Replace left controller body; left clock and pending work reset, right stays intact.
+        p.body(DEVICE_LEFT, vec![led(0.03)], Vector3::new(0.0, 0.01, 0.0));
+        assert!(!p.clocks[HAND_LEFT].valid());
+        assert!(p.probing[HAND_LEFT].is_empty());
+        assert!(p.pending[HAND_LEFT].is_empty());
+        assert!(p.inspection_starts[HAND_LEFT].is_empty());
+        assert!(p.latest[HAND_LEFT].is_none());
+        assert_eq!(
+            p.identity_evidence[&0][HAND_LEFT],
+            IdentityEvidence::default()
+        );
+        assert!(p.clocks[HAND_RIGHT].valid());
+        assert!(p.identity_evidence[&0][HAND_RIGHT].seen);
     }
 }

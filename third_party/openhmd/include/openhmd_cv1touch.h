@@ -297,6 +297,12 @@ OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_radio_decoder_set_images_wante
 /* Stable factory-calibration identity, 32 lowercase hex bytes + NUL. Returns -1 until
  * calibrated or on invalid arguments. Engine thread only. Does not change sample ABI. */
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_controller_identity(ohmd_device *device, char *out, int size);
+/* Atomic calibration generation for this controller (0 until calibrated; increments on every
+ * live controller swap). */
+OHMD_APIENTRYDLL uint32_t OHMD_APIENTRY ohmd_cv1touch_get_controller_calibration_gen(ohmd_device *device);
+/* Calibration generation currently loaded in the radio decoder for device_id (1 right, 2 left),
+ * or 0 until decoded with a calibration. */
+OHMD_APIENTRYDLL uint32_t OHMD_APIENTRY ohmd_cv1touch_radio_decoder_calibration_gen(const ohmd_cv1touch_radio_decoder *dec, int device_id);
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_controller(ohmd_device *device, ohmd_cv1touch_controller *out);
 /* The controller's factory LED model: number of LEDs written (0 until read over the radio), -1 on error. */
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_led_model(ohmd_device *device, ohmd_cv1touch_led *out, int max);

@@ -191,11 +191,14 @@ static rift_sensor_analysis_frame *REWIND_QUEUE(rift_sensor_frame_queue *q) {
 	return f;
 }
 
+static void end_inspection_identity(rift_sensor_ctx *sensor, int device_id, uint32_t state);
+
 static void clear_device_sensor_state_locked(rift_sensor_ctx *sensor, int device_id)
 {
 	uint32_t bit = 1u << device_id;
 	if (sensor->bw)
 		blobwatch_clear_labels(sensor->bw, device_id);
+	end_inspection_identity(sensor, device_id, OHMD_CV1TOUCH_IDENTITY_ENDED);
 	sensor->pf.inspection_pose_mask &= ~bit;
 	memset(&sensor->pf.inspection_candidate[device_id], 0, sizeof sensor->pf.inspection_candidate[device_id]);
 	memset(&sensor->pf.inspection_identity[device_id], 0, sizeof sensor->pf.inspection_identity[device_id]);
@@ -557,7 +560,7 @@ static bool sensor_search_should_stop(void *data)
 static void report_inspection_identity(rift_sensor_ctx *sensor, int device_id, uint32_t state)
 {
 	uint64_t epoch = sensor->pf.inspection_identity[device_id].evidence_epoch;
-	if (!epoch || !sensor->ohmd_ctx->cv1touch_identity_cb)
+	if (!epoch || !sensor->ohmd_ctx || !sensor->ohmd_ctx->cv1touch_identity_cb)
 		return;
 	ohmd_cv1touch_inspection_identity event = {0};
 	snprintf(event.serial, sizeof event.serial, "%s", sensor->serial_no);

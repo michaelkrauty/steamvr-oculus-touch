@@ -102,6 +102,7 @@ void ohmd_cond_broadcast(ohmd_cond *c) { CHECK(pthread_cond_broadcast((pthread_c
 void ohmd_destroy_mutex(ohmd_mutex *m) { CHECK(pthread_mutex_destroy((pthread_mutex_t *)m) == 0); free(m); }
 void ohmd_lock_mutex(ohmd_mutex *m) { CHECK(locks_held == 0); CHECK(pthread_mutex_lock((pthread_mutex_t *)m) == 0); locks_held++; }
 void ohmd_unlock_mutex(ohmd_mutex *m) { CHECK(locks_held == 1); locks_held--; CHECK(pthread_mutex_unlock((pthread_mutex_t *)m) == 0); }
+void ohmd_cond_wait(ohmd_cond *c, ohmd_mutex *m) { (void)c; (void)m; }
 uint64_t ohmd_monotonic_get(ohmd_context *ctx) { (void)ctx; return 10000000000ull; }
 led_search_model_t *led_search_model_new(rift_leds *leds) { (void)leds; return NULL; }
 bool rift_sensor_add_device(rift_sensor_ctx *ctx, rift_tracked_device *dev) { (void)ctx; (void)dev; return true; }
@@ -137,9 +138,15 @@ static struct fixture *create_fixture(int slots, uint32_t first_message)
 	f->ctx.sensors = &f->sensor;
 	posef imu_pose = {.pos = {{.01f, .02f, .03f}}, .orient = {.w = 1}};
 	posef model_pose = {.pos = {{.04f, .05f, .06f}}, .orient = {.w = 1}};
+	f->leds.radius_mm = 0.004f;
 	f->dev = (rift_tracked_device_priv *)rift_tracker_add_device(&f->ctx, 2,
 		&imu_pose, &model_pose, &f->leds, &f->calibration);
 	CHECK(f->dev->n_delay_slots == 3 && f->dev->index == 0);
+	CHECK(f->dev->base.leds != NULL && f->dev->base.leds->radius_mm == 0.004f);
+	/* Allocation/input failure during a live swap must preserve the existing model untouched. */
+	rift_leds invalid_leds = {.points = NULL, .num_points = 4, .radius_mm = 0.009f};
+	CHECK(rift_tracker_add_device(&f->ctx, 2, &imu_pose, &model_pose, &invalid_leds, &f->calibration) == NULL);
+	CHECK(f->dev->base.leds != NULL && f->dev->base.leds->radius_mm == 0.004f);
 	f->touch.have_calibration = true;
 	for (int i = 0; i < 3; i++) {
 		f->touch.calibration.accel_matrix[i][i] = 1;
@@ -152,6 +159,7 @@ static struct fixture *create_fixture(int slots, uint32_t first_message)
 static void destroy_fixture(struct fixture *f)
 {
 	rift_kalman_6dof_clear(&f->dev->ukf_fusion);
+	rift_leds_free_owned(f->dev->owned_leds);
 	ohmd_destroy_mutex(f->dev->device_lock);
 	ohmd_destroy_mutex(f->ctx.tracker_lock);
 	free(f);

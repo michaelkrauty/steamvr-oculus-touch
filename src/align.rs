@@ -989,6 +989,31 @@ pub fn render_path() -> PathBuf {
     config_dir().join("render-offsets.json")
 }
 
+/// Daemon-managed auto-fitted render offsets for swapped controllers (state cache; manual entries
+/// in `render-offsets.json` always take precedence).
+pub fn auto_render_path() -> PathBuf {
+    crate::platform::dirs::get()
+        .state
+        .join("auto-render-offsets.json")
+}
+
+/// Writes `value` atomically to `path` with a unique temp file and no backup files.
+pub fn save_auto_render(path: &Path, value: &RenderOffsets) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())? + "\n";
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = path.with_extension(format!("json.tmp-{}-{nanos}", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        std::fs::remove_file(&tmp).ok();
+        format!("{}: {e}", path.display())
+    })
+}
+
 fn read<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
@@ -1062,7 +1087,10 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<Option<PathBuf>, Str
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())? + "\n";
-    let tmp = path.with_extension("json.tmp");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = path.with_extension(format!("json.tmp-{}-{nanos}", std::process::id()));
     std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let backup = if path.exists() {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -1071,12 +1099,18 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<Option<PathBuf>, Str
             .map_or(0, |d| d.as_nanos());
         name.push(format!(".bak-{now}"));
         let b = path.with_file_name(name);
-        std::fs::rename(path, &b).map_err(|e| format!("{}: {e}", b.display()))?;
+        std::fs::rename(path, &b).map_err(|e| {
+            std::fs::remove_file(&tmp).ok();
+            format!("{}: {e}", b.display())
+        })?;
         Some(b)
     } else {
         None
     };
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        std::fs::remove_file(&tmp).ok();
+        format!("{}: {e}", path.display())
+    })?;
     Ok(backup)
 }
 

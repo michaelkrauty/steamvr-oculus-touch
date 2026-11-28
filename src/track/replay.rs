@@ -91,9 +91,6 @@ pub fn replay(
                 let Some(hand) = device_hand(device) else {
                     continue;
                 };
-                if p.has_body(hand) {
-                    continue;
-                }
                 let leds: Vec<Led> = model
                     .iter()
                     .map(|l| Led {
@@ -102,6 +99,11 @@ pub fn replay(
                     })
                     .collect();
                 let imu = imu(&leds).ok_or_else(|| format!("no factory IMU position for device {device} (no cached Touch configuration matches its LED model)"))?;
+                if let Some(tr) = p.tracker(hand) {
+                    if tr.body.leds == leds && tr.body.imu_pos == imu.position {
+                        continue;
+                    }
+                }
                 p.body(device, leds, imu.position);
                 p.gyro_range(device, imu.gyro);
             }
@@ -180,4 +182,119 @@ pub fn replay(
     out.events = std::mem::take(&mut p.events);
     out.probes.append(&mut p.probes);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calib::file::CalibrationFile;
+    use crate::engine::{LedEntry, Sensor};
+    use crate::recorder::{as_bytes, led_model_prefix, Recorder, LED_MODEL, SENSOR_INFO};
+    use crate::shm::{ControllerState, HAND_LEFT};
+
+    #[test]
+    fn replay_keeps_identical_led_model_and_replaces_on_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("swap.rec");
+        let rec = Recorder::new(1 << 20);
+        rec.start(&path, 1).unwrap();
+
+        let mut sensor = Sensor::default();
+        for (dst, &b) in sensor.serial.iter_mut().zip(b"CAM1") {
+            *dst = b as std::ffi::c_char;
+        }
+        sensor.width = 1280;
+        sensor.height = 960;
+        sensor.fx = 715.0;
+        sensor.fy = 715.0;
+        sensor.cx = 640.0;
+        sensor.cy = 480.0;
+        rec.write(SENSOR_INFO, 10, &[as_bytes(&sensor)]);
+
+        let model_a = [LedEntry {
+            pos: [0.01, 0.0, 0.0],
+            dir: [0.0, 0.0, 1.0],
+        }];
+        let model_b = [LedEntry {
+            pos: [0.03, 0.01, 0.0],
+            dir: [0.0, 0.0, 1.0],
+        }];
+        let write_model = |t: u64, m: &[LedEntry]| {
+            let p = led_model_prefix(crate::calib::DEVICE_LEFT, m.len());
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + m.len());
+            parts.push(&p);
+            for l in m {
+                parts.push(as_bytes(l));
+            }
+            rec.write(LED_MODEL, t, &parts);
+        };
+        let write_imu = |t: u64, dev_ns: u64| {
+            let c = ControllerState {
+                device_time_ns: dev_ns,
+                received_host_ns: t,
+                imu_accel: [0.0, 9.81, 0.0],
+                ..Default::default()
+            };
+            let mut hand = [0u8; 8];
+            hand[..4].copy_from_slice(&(HAND_LEFT as u32).to_le_bytes());
+            rec.write(recorder::CONTROLLER_STATE, t, &[&hand, as_bytes(&c)]);
+        };
+
+        let cal = CalibrationFile {
+            format: crate::calib::file::FORMAT.into(),
+            version: crate::calib::file::VERSION,
+            created_unix_s: 0,
+            world: String::new(),
+            source: String::new(),
+            sensors: vec![],
+            stats: crate::calib::file::Stats {
+                reference: String::new(),
+                gravity_mps2: 9.81,
+                gravity_spread_deg: None,
+                motion_segments: 0,
+                samples: 0,
+                rejected_views: 0,
+            },
+        };
+
+        // Recording 1: initial model A + duplicate identical model A (e.g., engine reopen).
+        // Tracker must NOT reset, so both IMU samples accumulate.
+        write_model(20, &model_a);
+        write_imu(1_000_000, 10_000_000);
+        write_model(1_500_000, &model_a);
+        write_imu(2_000_000, 12_000_000);
+        rec.stop();
+        let dup = replay(
+            &path,
+            &cal,
+            &|leds| Some(Imu::from(Vector3::new(leds[0].pos.x, 0.0, 0.0))),
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(dup.stats[HAND_LEFT].imu_samples, 2);
+
+        // Recording 2: same start, then live swap to model B.
+        // Tracker MUST replace and reset, so only the post-swap IMU sample counts.
+        let swap_path = tmp.path().join("swap2.rec");
+        rec.start(&swap_path, 1).unwrap();
+        rec.write(SENSOR_INFO, 10, &[as_bytes(&sensor)]);
+        write_model(20, &model_a);
+        write_imu(1_000_000, 10_000_000);
+        write_model(1_500_000, &model_a);
+        write_imu(2_000_000, 12_000_000);
+        write_model(3_000_000, &model_b);
+        write_imu(4_000_000, 50_000_000);
+        rec.stop();
+        let result = replay(
+            &swap_path,
+            &cal,
+            &|leds| {
+                let x = leds[0].pos.x;
+                Some(Imu::from(Vector3::new(x, 0.0, 0.0)))
+            },
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(result.stats[HAND_LEFT].imu_samples, 1);
+    }
 }

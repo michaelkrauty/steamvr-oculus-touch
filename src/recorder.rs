@@ -109,7 +109,9 @@ pub fn led_model_prefix(device_id: i32, n: usize) -> [u8; 8] {
 pub struct SessionInfo {
     /// Sensor serials (`status::sensor_identity`) whose intrinsics are written.
     sensors_written: std::collections::BTreeSet<String>,
-    models_written: Vec<i32>,
+    /// Per controller device id: the hash of the most recently written LED model (`None` when
+    /// recorded via legacy `plan` without a hash).
+    models_written: std::collections::BTreeMap<i32, Option<u64>>,
 }
 
 impl SessionInfo {
@@ -133,20 +135,55 @@ impl SessionInfo {
             .collect();
         let new: Vec<i32> = models
             .iter()
-            .filter(|(d, known)| *known && !self.models_written.contains(d))
+            .filter(|(d, known)| *known && !self.models_written.contains_key(d))
             .map(|(d, _)| *d)
             .collect();
-        self.models_written.extend(&new);
+        for &d in &new {
+            self.models_written.insert(d, None);
+        }
         (sensors, new)
     }
 
-    /// Marks controller `device`'s LED model written; true if it was not yet.
-    pub fn model_written(&mut self, device: i32) -> bool {
-        let new = !self.models_written.contains(&device);
-        if new {
-            self.models_written.push(device);
+    /// Like `plan`, but keys each controller's LED model by its content hash so a live controller
+    /// swap during an active recording writes a new `LED_MODEL` record.
+    pub fn plan_models(
+        &mut self,
+        sensors: &[String],
+        models: &[(i32, Option<u64>)],
+    ) -> (Vec<usize>, Vec<i32>) {
+        let sensors: Vec<usize> = sensors
+            .iter()
+            .enumerate()
+            .filter(|(_, serial)| {
+                self.sensors_written
+                    .insert(crate::status::sensor_identity(serial))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let mut new = Vec::new();
+        for &(device, hash) in models {
+            let Some(hash) = hash else { continue };
+            if self.models_written.get(&device) != Some(&Some(hash)) {
+                self.models_written.insert(device, Some(hash));
+                new.push(device);
+            }
         }
-        new
+        (sensors, new)
+    }
+
+    /// Marks controller `device`'s LED model (`model_hash`) written; true if this device had no
+    /// model yet or its model changed since the last record.
+    pub fn model_written(&mut self, device: i32, model_hash: u64) -> bool {
+        if self.models_written.get(&device) == Some(&Some(model_hash)) {
+            return false;
+        }
+        self.models_written.insert(device, Some(model_hash));
+        true
+    }
+
+    /// True when any LED model has already been recorded for `device` in this session.
+    pub fn has_model(&self, device: i32) -> bool {
+        self.models_written.contains_key(&device)
     }
 
     /// True once `sensors` (the open serials) and `controllers` LED models are written.
@@ -2528,5 +2565,26 @@ mod tests {
             "replugged"
         );
         assert!(s.plan(&more, &models).0.is_empty());
+    }
+
+    #[test]
+    fn session_info_records_replacement_led_model_on_swap() {
+        let mut s = SessionInfo::default();
+        let sensors = vec!["CAMERA1".to_string()];
+        assert_eq!(
+            s.plan_models(&sensors, &[(1, Some(100))]),
+            (vec![0], vec![1])
+        );
+        assert_eq!(s.plan_models(&sensors, &[(1, Some(100))]), (vec![], vec![]));
+        assert!(!s.model_written(1, 100));
+        // Swapping to a replacement controller with a different LED model hash must emit again.
+        assert!(s.model_written(1, 200));
+        assert!(!s.model_written(1, 200));
+        assert_eq!(s.plan_models(&sensors, &[(1, Some(200))]), (vec![], vec![]));
+        assert_eq!(
+            s.plan_models(&sensors, &[(1, Some(300))]),
+            (vec![], vec![1])
+        );
+        assert!(!s.model_written(1, 300));
     }
 }

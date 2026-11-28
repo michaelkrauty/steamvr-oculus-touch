@@ -286,7 +286,9 @@ struct rift_touch_controller_s {
 	rift_touch_calibration cv1touch_staging_calibration;
 	/* Atomic generation incremented on every calibration install/swap; 0 while uncalibrated. */
 	uint32_t cv1touch_calibration_gen;
-	uint32_t cv1touch_calibration_spinlock;
+	/* Blocking lock protecting calibration publication/copy on initial load and rare swaps
+	 * (steady-state radio decoding checks cv1touch_calibration_gen lock-free). */
+	ohmd_mutex *cv1touch_calibration_lock;
 	bool cv1touch_was_asleep;
 	bool cv1touch_recheck_pending;
 	uint64_t cv1touch_last_active_ns;

@@ -6,10 +6,49 @@
  * the previous message's timestamp, the first with its own less 2 ms), empty messages, the factory
  * calibration, and state kept apart from the engine's. */
 #include <string.h>
+#include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 #include "omath.c"
 #include "rift-cv1touch-touch.h"
 #include "test_util.h"
+
+#ifdef _WIN32
+ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx)
+{
+	(void)ctx;
+	CRITICAL_SECTION *m = calloc(1, sizeof *m);
+	CHECK(m != NULL);
+	InitializeCriticalSection(m);
+	return (ohmd_mutex *)m;
+}
+void ohmd_destroy_mutex(ohmd_mutex *m)
+{
+	DeleteCriticalSection((CRITICAL_SECTION *)m);
+	free(m);
+}
+void ohmd_lock_mutex(ohmd_mutex *m) { EnterCriticalSection((CRITICAL_SECTION *)m); }
+void ohmd_unlock_mutex(ohmd_mutex *m) { LeaveCriticalSection((CRITICAL_SECTION *)m); }
+#else
+ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx)
+{
+	(void)ctx;
+	pthread_mutex_t *m = calloc(1, sizeof *m);
+	CHECK(m != NULL && pthread_mutex_init(m, NULL) == 0);
+	return (ohmd_mutex *)m;
+}
+void ohmd_destroy_mutex(ohmd_mutex *m)
+{
+	CHECK(pthread_mutex_destroy((pthread_mutex_t *)m) == 0);
+	free(m);
+}
+void ohmd_lock_mutex(ohmd_mutex *m) { CHECK(pthread_mutex_lock((pthread_mutex_t *)m) == 0); }
+void ohmd_unlock_mutex(ohmd_mutex *m) { CHECK(pthread_mutex_unlock((pthread_mutex_t *)m) == 0); }
+#endif
 
 static pkt_rift_radio_message touch_msg(uint32_t timestamp, int16_t accel_x, int16_t gyro_z, uint8_t buttons)
 {
@@ -195,23 +234,28 @@ static void decoded_report_gap_keeps_elapsed_time_and_sample_lag(void)
 
 static void decoder_generation_swap_resets_timestamp_and_clears_leds(void)
 {
+	ohmd_context *ctx = ohmd_ctx_create();
+	CHECK(ctx != NULL);
 	rift_touch_controller_t engine, dec;
 	calibrated(&engine);
+	engine.have_calibration = false;
+	engine.cv1touch_calibration_lock = ohmd_create_mutex(ctx);
+	CHECK(engine.cv1touch_calibration_lock != NULL);
 	memset(&dec, 0, sizeof dec);
 	dec.base.id = engine.base.id;
-	engine.cv1touch_calibration_gen = 1;
 	rift_led dummy_led = {0};
 	engine.calibration.leds.points = &dummy_led;
 	engine.calibration.leds.num_points = 1;
 
-	/* First controller sample at timestamp 1000000 */
-	uint32_t gen = __atomic_load_n(&engine.cv1touch_calibration_gen, __ATOMIC_ACQUIRE);
-	CHECK(gen == 1 && gen != dec.cv1touch_calibration_gen);
-	dec.calibration = engine.calibration;
-	dec.calibration.leds.points = NULL;
-	dec.calibration.leds.num_points = 0;
-	dec.have_calibration = true;
-	dec.cv1touch_calibration_gen = gen;
+	/* Uncalibrated engine produces no decoder calibration yet. */
+	CHECK(!touch_sync_decoder_calibration(&dec, &engine));
+
+	/* Initial publication via the production helper. */
+	uint8_t hash1[16] = {1};
+	touch_publish_calibration(&engine, NULL, hash1, NULL);
+	CHECK(engine.cv1touch_calibration_gen == 1);
+	CHECK(touch_sync_decoder_calibration(&dec, &engine));
+	CHECK(dec.have_calibration && dec.cv1touch_calibration_gen == 1);
 	CHECK(dec.calibration.leds.points == NULL && dec.calibration.leds.num_points == 0);
 
 	ohmd_cv1touch_controller out;
@@ -219,25 +263,28 @@ static void decoder_generation_swap_resets_timestamp_and_clears_leds(void)
 	CHECK(touch_decode_sample(NULL, &dec, &a, 100, &out));
 	CHECK(dec.time_valid && out.device_time_ns == rift_device_time_next(0, 0, 998000));
 
-	/* Swap controller on engine: new accel offset and bumped generation */
-	engine.calibration.accel_offset.x = 1.5f;
-	__atomic_fetch_add(&engine.cv1touch_calibration_gen, 1, __ATOMIC_RELEASE);
-	gen = __atomic_load_n(&engine.cv1touch_calibration_gen, __ATOMIC_ACQUIRE);
-	CHECK(gen == 2 && gen != dec.cv1touch_calibration_gen);
-	dec.calibration = engine.calibration;
-	dec.calibration.leds.points = NULL;
-	dec.calibration.leds.num_points = 0;
-	dec.time_valid = false;
-	dec.last_timestamp = 0;
-	dec.cv1touch_clock_ns = 0;
-	dec.cv1touch_clock_ts = 0;
-	dec.cv1touch_calibration_gen = gen;
+	/* Swap controller on engine: staged calibration replaces active under mutex. */
+	rift_touch_calibration staged = engine.calibration;
+	staged.accel_offset.x = 1.5f;
+	rift_led dummy_led2 = {0};
+	staged.leds.points = &dummy_led2;
+	staged.leds.num_points = 1;
+	rift_leds old_leds = {0};
+	uint8_t hash2[16] = {2};
+	touch_publish_calibration(&engine, &staged, hash2, &old_leds);
+	CHECK(old_leds.points == &dummy_led && old_leds.num_points == 1);
+	CHECK(engine.cv1touch_calibration_gen == 2);
+	CHECK(touch_sync_decoder_calibration(&dec, &engine));
+	CHECK(dec.cv1touch_calibration_gen == 2 && !dec.time_valid);
+	CHECK(dec.calibration.leds.points == NULL && dec.calibration.leds.num_points == 0);
 
 	/* New controller has an unrelated timestamp; reset avoids a bogus dt jump */
 	pkt_rift_radio_message b = touch_msg(50000, 0, 0, 0);
 	CHECK(touch_decode_sample(NULL, &dec, &b, 200, &out));
 	CHECK(out.device_time_ns == rift_device_time_next(0, 0, 48000));
 	CHECK_NEAR(out.imu_accel[0], -1.5f, 1e-4);
+	ohmd_destroy_mutex(engine.cv1touch_calibration_lock);
+	ohmd_ctx_destroy(ctx);
 }
 
 int main(void)
