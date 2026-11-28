@@ -2392,6 +2392,27 @@ fn input_identities_match(inputs: &RawInputs, identities: &[String; 2]) -> Resul
     Ok(())
 }
 
+fn input_identity_matches(inputs: &RawInputs, hand: usize, expected: &str) -> Result<(), String> {
+    let sample = &inputs.hands[hand];
+    if sample.identity.len() != 32
+        || !sample
+            .identity
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(format!(
+            "{} controller identity is unavailable; wake it and retry",
+            ["left", "right"][hand]
+        ));
+    }
+    if sample.identity != expected {
+        return Err(
+            "a physical controller changed during calibration; no calibration was saved".into(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct InputPhase {
     last_ns: u64,
@@ -2399,15 +2420,12 @@ struct InputPhase {
 }
 
 impl InputPhase {
-    fn observe(
+    fn observe_sample(
         &mut self,
-        inputs: &RawInputs,
-        identities: &[String; 2],
+        sample: &RawInput,
         hand: usize,
         now_ns: u64,
     ) -> Result<bool, String> {
-        input_identities_match(inputs, identities)?;
-        let sample = &inputs.hands[hand];
         if !sample.connected {
             return Err(format!(
                 "{} controller disconnected; wake it and retry",
@@ -2446,6 +2464,28 @@ impl InputPhase {
         self.last_ns = sample.received_host_ns;
         self.samples.push(sample.clone());
         Ok(true)
+    }
+
+    fn observe(
+        &mut self,
+        inputs: &RawInputs,
+        identities: &[String; 2],
+        hand: usize,
+        now_ns: u64,
+    ) -> Result<bool, String> {
+        input_identities_match(inputs, identities)?;
+        self.observe_sample(&inputs.hands[hand], hand, now_ns)
+    }
+
+    fn observe_single(
+        &mut self,
+        inputs: &RawInputs,
+        hand: usize,
+        identity: &str,
+        now_ns: u64,
+    ) -> Result<bool, String> {
+        input_identity_matches(inputs, hand, identity)?;
+        self.observe_sample(&inputs.hands[hand], hand, now_ns)
     }
 
     fn finish(self, minimum: usize) -> Result<Vec<RawInput>, String> {
@@ -2926,7 +2966,7 @@ fn reload_inputs() -> Result<(), String> {
 fn collect_inputs_single(
     step: CalStep,
     hand: usize,
-    identities: &[String; 2],
+    identity: &str,
     last_ns: &mut [u64; 2],
     quiet: bool,
 ) -> Result<Vec<RawInput>, String> {
@@ -2948,7 +2988,7 @@ fn collect_inputs_single(
         }
         let tick = Instant::now();
         let raw = raw_inputs()?;
-        phase.observe(&raw, identities, hand, shm::now_ns())?;
+        phase.observe_single(&raw, hand, identity, shm::now_ns())?;
         if events::on() && ticker.due() {
             let elapsed = start.elapsed().as_secs_f64();
             let total = Some(seconds as f64);
@@ -3033,8 +3073,12 @@ fn calibrate_inputs_result_for_hand(
             Some(h) => vec![h],
             None => vec![0, 1],
         };
-        for &hand in &hands_to_cal {
-            InputPhase::default().observe(&first, &identities, hand, shm::now_ns())?;
+        if let Some(h) = single_hand {
+            InputPhase::default().observe_single(&first, h, &identities[h], shm::now_ns())?;
+        } else {
+            for hand in 0..2 {
+                InputPhase::default().observe(&first, &identities, hand, shm::now_ns())?;
+            }
         }
         let mut last_ns = std::array::from_fn(|hand| first.hands[hand].received_host_ns);
         let mut phases: [[Vec<RawInput>; 4]; 2] =
@@ -3049,7 +3093,7 @@ fn calibrate_inputs_result_for_hand(
             }
             if let Some(h) = single_hand {
                 phases[h][phase] =
-                    collect_inputs_single(step, h, &identities, &mut last_ns, guided)?;
+                    collect_inputs_single(step, h, &identities[h], &mut last_ns, guided)?;
             } else {
                 let samples = collect_inputs(step, &identities, &mut last_ns, guided)?;
                 for (hand, samples) in samples.into_iter().enumerate() {
@@ -3094,8 +3138,17 @@ fn calibrate_inputs_result_for_hand(
             }
         }
         let final_inputs = raw_inputs()?;
-        for &hand in &hands_to_cal {
-            InputPhase::default().observe(&final_inputs, &identities, hand, shm::now_ns())?;
+        if let Some(h) = single_hand {
+            InputPhase::default().observe_single(
+                &final_inputs,
+                h,
+                &identities[h],
+                shm::now_ns(),
+            )?;
+        } else {
+            for hand in 0..2 {
+                InputPhase::default().observe(&final_inputs, &identities, hand, shm::now_ns())?;
+            }
         }
         if interrupted() {
             return Err("input calibration cancelled; no calibration saved".into());
@@ -9364,6 +9417,35 @@ mod tests {
         bad.hands[0].identity.clear();
         assert!(InputPhase::default()
             .observe(&bad, &identities, 0, 101)
+            .is_err());
+    }
+
+    #[test]
+    fn single_hand_input_phase_ignores_unselected_hand_identity() {
+        let mut readings = raw_input_snapshot(1_000_000_000);
+        let left_id = readings.hands[0].identity.clone();
+        // Unselected right hand asleep/uncalibrated with empty identity must not block left.
+        readings.hands[1].connected = false;
+        readings.hands[1].identity.clear();
+        let mut phase = InputPhase::default();
+        assert!(phase
+            .observe_single(&readings, 0, &left_id, 1_000_000_001)
+            .unwrap());
+        // Unselected hand swapping mid-calibration must not fail single-hand mode either.
+        readings.hands[0].received_host_ns += 10_000_000;
+        readings.hands[1].identity = "f".repeat(32);
+        assert!(phase
+            .observe_single(&readings, 0, &left_id, 1_010_000_001)
+            .unwrap());
+        // Selected hand swapping or losing identity still fails.
+        readings.hands[0].received_host_ns += 10_000_000;
+        readings.hands[0].identity = "e".repeat(32);
+        assert!(phase
+            .observe_single(&readings, 0, &left_id, 1_020_000_001)
+            .is_err());
+        readings.hands[0].identity.clear();
+        assert!(phase
+            .observe_single(&readings, 0, &left_id, 1_020_000_001)
             .is_err());
     }
 

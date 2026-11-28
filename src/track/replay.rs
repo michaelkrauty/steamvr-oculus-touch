@@ -104,6 +104,11 @@ pub fn replay(
                         continue;
                     }
                 }
+                if p.has_body(hand) {
+                    // Preserve already-finalized probes (each carries its own LED model) before
+                    // `body` resets this hand's pipeline state for the replacement controller.
+                    out.probes.append(&mut p.probes);
+                }
                 p.body(device, leds, imu.position);
                 p.gyro_range(device, imu.gyro);
             }

@@ -157,6 +157,8 @@ pub struct Probe {
     pub blobs: Vec<Vector2<f64>>,
     /// The engine's label of each blob, (device id << 8) | LED index, or -1.
     pub labels: Vec<i32>,
+    /// Controller LED geometry active when this probe was captured, if known.
+    pub leds: Option<std::sync::Arc<[Led]>>,
 }
 
 /// A tracker output stamped with its IMU sample's host time.
@@ -264,6 +266,7 @@ pub struct Pipeline {
     hmd_stamps: Unwrap32,
     clocks: [LinearClock; 2],
     trackers: [Option<Tracker>; 2],
+    body_leds: [Option<std::sync::Arc<[Led]>>; 2],
     cams: BTreeMap<String, RegisteredCamera>,
     camera_slots: usize,
     /// Registration ids of the sensors whose frames are probed, not tracked with.
@@ -305,6 +308,7 @@ impl Pipeline {
             hmd_stamps: Unwrap32::default(),
             clocks: [LinearClock::default(), LinearClock::default()],
             trackers: [None, None],
+            body_leds: [None, None],
             cams: BTreeMap::new(),
             camera_slots: 0,
             probed: Default::default(),
@@ -477,24 +481,7 @@ impl Pipeline {
         };
         let replacing = self.trackers[hand].is_some();
         if replacing {
-            // Discard clock fit, pending optical exposures, probes, and latest output from the
-            // previous controller so nothing mapped through its clock leaks into the replacement.
-            self.clocks[hand] = LinearClock::default();
-            self.pending[hand].clear();
-            self.inspection_starts[hand].clear();
-            self.probing[hand].clear();
-            self.latest[hand] = None;
-            self.probes.retain(|p| p.hand != hand);
-            for evidence in self.identity_evidence.values_mut() {
-                evidence[hand] = IdentityEvidence::default();
-            }
-            for (&camera, observed) in &mut self.observed_evidence {
-                observed[hand] = self
-                    .identity_lifetimes
-                    .get(&camera)
-                    .map(|l| l[hand].clone())
-                    .unwrap_or_default();
-            }
+            self.clear_hand_state(hand);
         }
         let mut tr = Tracker::new(
             device_id,
@@ -511,7 +498,40 @@ impl Pipeline {
                 tr.seed_verified_accel(a, super::biases::SEED_SD_ACCEL);
             }
         }
+        self.body_leds[hand] = Some(std::sync::Arc::from(tr.body.leds.as_slice()));
         self.trackers[hand] = Some(tr);
+    }
+
+    /// Removes a hand's tracker and discards its in-flight state (for example when a swapped
+    /// replacement controller has no cached factory IMU and falls back to OpenHMD).
+    pub fn remove_body(&mut self, hand: usize) {
+        if hand >= 2 {
+            return;
+        }
+        self.trackers[hand] = None;
+        self.body_leds[hand] = None;
+        self.clear_hand_state(hand);
+    }
+
+    /// Discards clock fit, pending optical exposures, probes, and latest output for one hand so
+    /// nothing mapped through a previous controller's clock leaks across a swap or removal.
+    fn clear_hand_state(&mut self, hand: usize) {
+        self.clocks[hand] = LinearClock::default();
+        self.pending[hand].clear();
+        self.inspection_starts[hand].clear();
+        self.probing[hand].clear();
+        self.latest[hand] = None;
+        self.probes.retain(|p| p.hand != hand);
+        for evidence in self.identity_evidence.values_mut() {
+            evidence[hand] = IdentityEvidence::default();
+        }
+        for (&camera, observed) in &mut self.observed_evidence {
+            observed[hand] = self
+                .identity_lifetimes
+                .get(&camera)
+                .map(|l| l[hand].clone())
+                .unwrap_or_default();
+        }
     }
 
     /// Starts a hand's gyro bias from an earlier run's (see `track::biases`).
@@ -716,6 +736,7 @@ impl Pipeline {
                     pos_sd,
                     blobs: blobs.iter().map(|b| b.xy).collect(),
                     labels: blobs.iter().map(|b| b.led_id).collect(),
+                    leds: self.body_leds[hand].clone(),
                 });
             }
         }
@@ -1076,6 +1097,7 @@ impl Pipeline {
                             pos_sd,
                             blobs: list.iter().map(|b| b.xy).collect(),
                             labels: list.iter().map(|b| b.led_id).collect(),
+                            leds: self.body_leds[hand].clone(),
                         });
                     }
                     continue;
@@ -3540,6 +3562,7 @@ mod tests {
             pos_sd: 0.0,
             blobs: Vec::new(),
             labels: Vec::new(),
+            leds: None,
         });
         assert!(p.remove_sensor("SENSORALPHA").is_some());
         assert!(p.pending[0].is_empty());
@@ -3886,5 +3909,11 @@ mod frame_allocation_tests {
         );
         assert!(p.clocks[HAND_RIGHT].valid());
         assert!(p.identity_evidence[&0][HAND_RIGHT].seen);
+        // Removing left drops its tracker and cached LEDs without touching right.
+        p.remove_body(HAND_LEFT);
+        assert!(!p.has_body(HAND_LEFT));
+        assert!(p.body_leds[HAND_LEFT].is_none());
+        assert!(p.has_body(HAND_RIGHT));
+        assert!(p.body_leds[HAND_RIGHT].is_some());
     }
 }

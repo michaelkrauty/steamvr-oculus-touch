@@ -2934,6 +2934,7 @@ mod tests {
                     pos_sd: 5e-4,
                     blobs,
                     labels,
+                    leds: None,
                 }
             })
             .collect()
@@ -3379,6 +3380,7 @@ mod tests {
                         pos_sd: 5e-4,
                         blobs,
                         labels,
+                        leds: None,
                     });
                     contaminated += usize::from(swapped && r.gathered(7) > before);
                     let Some(job) = r.batch() else { continue };
@@ -3499,6 +3501,7 @@ mod tests {
             pos_sd: 5e-4,
             blobs: vec![Vector2::new(1.0, 1.0)],
             labels: vec![1 << 8],
+            leds: None,
         };
         r.add(p.clone());
         r.watch(2);
@@ -3532,6 +3535,7 @@ mod tests {
             pos_sd: 5e-4,
             blobs: vec![Vector2::new(1.0, 1.0)],
             labels: vec![1 << 8],
+            leds: None,
         };
         for _ in 0..50 {
             r.add(at(Isometry3::translation(0.0, 1.0, 0.0)));

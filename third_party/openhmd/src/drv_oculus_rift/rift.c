@@ -363,6 +363,7 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 		state->retry_delay = 0;
 		state->error = 0;
 		touch->cv1touch_recheck_pending = false;
+		touch->cv1touch_last_verified_ns = completed;
 		rift_leds_clear(&touch->cv1touch_staging_calibration.leds);
 		return true;
 	}
@@ -429,6 +430,7 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 		touch_publish_calibration(touch, NULL, hmd->radio.calibration_hash, NULL);
 	}
 	touch->cv1touch_recheck_pending = false;
+	touch->cv1touch_last_verified_ns = completed;
 	dump_controller_calibration(touch);
 	return true;
 }
@@ -478,7 +480,8 @@ static void handle_touch_controller_message(rift_hmd_t *hmd, uint64_t local_ts,
 		/* Ignore sleep beacons interleaved with an actively streaming controller (for
 		 * example from an asleep spare paired to the same headset). Only a genuine pause
 		 * triggers an immediate wake recheck; an overlap swap without a pause is caught
-		 * via rate-limited MCU timestamp discontinuity checks plus one trailing settle check. */
+		 * via rate-limited MCU-vs-host clock skew checks (plus a trailing settle check)
+		 * and a low-rate periodic identity check. */
 		const bool genuine_wake = active_gap >= second ||
 				(touch->cv1touch_was_asleep && active_gap >= second / 4);
 		if (genuine_wake) {
@@ -488,15 +491,21 @@ static void handle_touch_controller_message(rift_hmd_t *hmd, uint64_t local_ts,
 		} else {
 			if (touch->time_valid) {
 				int32_t ts_dt = (int32_t)(msg->touch.timestamp - touch->last_timestamp);
-				if (ts_dt < 0 || ts_dt > 1000000)
+				int64_t host_us = second ? (int64_t)ohmd_monotonic_conv(active_gap, second, 1000000) : 0;
+				int64_t skew_us = (int64_t)ts_dt - host_us;
+				if (ts_dt < 0 || ts_dt > 1000000 || skew_us > 20000 || skew_us < -20000)
 					touch->cv1touch_overlap_checks = 2;
 			}
-			if (!touch->cv1touch_recheck_pending && touch->cv1touch_overlap_checks > 0 &&
+			const bool periodic_due = touch->cv1touch_last_verified_ns != 0 &&
+					cv1touch_received_ns >= touch->cv1touch_last_verified_ns &&
+					cv1touch_received_ns - touch->cv1touch_last_verified_ns >= 30 * second;
+			if (!touch->cv1touch_recheck_pending && (touch->cv1touch_overlap_checks > 0 || periodic_due) &&
 			    (touch->cv1touch_last_recheck_ns == 0 ||
 			     cv1touch_received_ns < touch->cv1touch_last_recheck_ns ||
 			     cv1touch_received_ns - touch->cv1touch_last_recheck_ns >= 5 * second)) {
 				touch->cv1touch_recheck_pending = true;
-				touch->cv1touch_overlap_checks--;
+				if (touch->cv1touch_overlap_checks > 0)
+					touch->cv1touch_overlap_checks--;
 				touch->cv1touch_last_recheck_ns = cv1touch_received_ns;
 			}
 		}

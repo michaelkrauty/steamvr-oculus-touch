@@ -294,6 +294,7 @@ struct rift_touch_controller_s {
 	uint8_t cv1touch_overlap_checks;
 	uint64_t cv1touch_last_active_ns;
 	uint64_t cv1touch_last_recheck_ns;
+	uint64_t cv1touch_last_verified_ns;
 
 	bool time_valid;
 	uint32_t last_timestamp;

@@ -375,9 +375,8 @@ int ohmd_set_config(ohmd_context *ctx, const char *key, char *buf, unsigned long
  * data. These callbacks are outside this fixture and must never execute. */
 uint64_t ohmd_monotonic_conv(uint64_t ticks, uint64_t source, uint64_t destination)
 {
-	(void)ticks; (void)source; (void)destination;
-	CHECK(update_fixture);
-	return ticks * destination / source;
+	CHECK(source > 0);
+	return (ticks / source) * destination + (ticks % source) * destination / source;
 }
 double ohmd_get_tick(void) { CHECK(update_fixture); return (double)fake_time / 1000000000; }
 void rift_tracker_retry_video(rift_tracker_ctx *ctx, uint64_t now_ns)
@@ -1858,6 +1857,77 @@ static void overlap_swap_clock_jump_rechecks_rate_limited_and_swaps(void)
 	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x83);
 	clear_retry_fixture(&hmd);
 }
+static void overlap_swap_small_forward_clock_jump_rechecks_and_swaps(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	flash_hash[0] = 0x84;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 10000000000ull);
+	CHECK(hmd.touch_dev[0].have_calibration && hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hash_reads == 1);
+
+	/* Small forward MCU clock jump (+30 ms over a 2 ms host interval) triggers recheck and swap. */
+	flash_hash[0] = 0x85;
+	pkt_rift_radio_message other = {0};
+	other.valid = true;
+	other.device_type = RIFT_TOUCH_CONTROLLER_RIGHT;
+	other.touch.timestamp = hmd.touch_dev[0].last_timestamp + 30000u;
+	fake_time = 10002000000ull;
+	handle_touch_controller_message(&hmd, 10002000000ull, &hmd.touch_dev[0], &other);
+	CHECK(hash_reads == 2);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x85);
+	clear_retry_fixture(&hmd);
+}
+static void overlap_swap_zero_skew_is_caught_by_periodic_recheck(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	flash_hash[0] = 0x86;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 10000000000ull);
+	CHECK(hmd.touch_dev[0].have_calibration && hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hash_reads == 1);
+
+	/* Replacement controller takes over with zero MCU-vs-host skew. */
+	flash_hash[0] = 0x87;
+	pkt_rift_radio_message other = {0};
+	other.valid = true;
+	other.device_type = RIFT_TOUCH_CONTROLLER_RIGHT;
+	other.touch.timestamp = hmd.touch_dev[0].last_timestamp;
+	for (uint64_t t = 10500000000ull; t < 40000000000ull; t += 500000000ull) {
+		other.touch.timestamp += 500000u;
+		fake_time = t;
+		handle_touch_controller_message(&hmd, t, &hmd.touch_dev[0], &other);
+		CHECK(hash_reads == 1);
+		CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	}
+	/* 30 s after last verification, periodic check catches the replacement and swaps. */
+	other.touch.timestamp += 500000u;
+	fake_time = 40000000000ull;
+	handle_touch_controller_message(&hmd, 40000000000ull, &hmd.touch_dev[0], &other);
+	CHECK(hash_reads == 2);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x87);
+
+	/* Quiet for another < 30 s, then verifies unchanged at +30 s without resetting generation. */
+	for (uint64_t t = 40500000000ull; t < 70000000000ull; t += 500000000ull) {
+		other.touch.timestamp += 500000u;
+		fake_time = t;
+		handle_touch_controller_message(&hmd, t, &hmd.touch_dev[0], &other);
+		CHECK(hash_reads == 2);
+		CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
+	}
+	other.touch.timestamp += 500000u;
+	fake_time = 70000000000ull;
+	handle_touch_controller_message(&hmd, 70000000000ull, &hmd.touch_dev[0], &other);
+	CHECK(hash_reads == 3);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
+	clear_retry_fixture(&hmd);
+}
 static void wake_recheck_different_hash_swaps_calibration_and_resets_time(void)
 {
 	ohmd_context ctx = {0};
@@ -1929,6 +1999,8 @@ int main(int argc, char **argv)
 		wake_recheck_different_hash_swaps_calibration_and_resets_time();
 		wake_recheck_failure_preserves_active_calibration_and_backs_off();
 		overlap_swap_clock_jump_rechecks_rate_limited_and_swaps();
+		overlap_swap_small_forward_clock_jump_rechecks_and_swaps();
+		overlap_swap_zero_skew_is_caught_by_periodic_recheck();
 	}
 	if (argc == 1 || strcmp(argv[1], "parser") == 0)
 		parser_failures_release_the_copy();

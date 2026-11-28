@@ -3094,8 +3094,8 @@ struct RadioLink {
     engine_view: Mutex<[Option<engine::Controller>; 2]>,
     /// Which thread publishes each hand.
     hands: HandOwnership,
-    /// Bodies the engine found for the radio thread to add.
-    bodies: Mutex<Vec<NewBody>>,
+    /// Body additions and releases the engine queued for the radio thread.
+    bodies: Mutex<Vec<BodyChange>>,
     /// Queued bias updates from the radio thread, for the engine thread to merge on disk.
     biases: Mutex<Option<BiasUpdates>>,
     /// Sensor pose changes from the radio thread, for the engine thread to give the engine (and
@@ -3970,26 +3970,54 @@ struct NewBody {
     imu: track::factory::Imu,
 }
 
+enum BodyChange {
+    Install(Box<NewBody>),
+    /// The engine swapped to a replacement controller without a cached factory IMU; drop the old
+    /// tracker body and hand publication back to the engine.
+    Release {
+        hand: usize,
+    },
+}
+
+const OWNER_ENGINE: u8 = 0;
+const OWNER_REQUESTED: u8 = 1;
+const OWNER_RADIO: u8 = 2;
+
 /// Which thread writes a hand's shm slot, which takes one writer at a time: the engine (OpenHMD's
 /// pose) until the radio thread has the hand's tracker body and the engine, between two of its own
 /// publishes, lets go; the radio thread from then on; the engine again once the radio thread has
-/// exited, after its last publish.
+/// released the hand or exited, after its last publish.
 #[derive(Default)]
 struct HandOwnership {
-    wanted: [AtomicBool; 2],
-    radio: [AtomicBool; 2],
+    state: [std::sync::atomic::AtomicU8; 2],
     radio_gone: AtomicBool,
 }
 
 impl HandOwnership {
     /// Radio thread: it has the hand's body and asks for the hand.
     fn request(&self, hand: usize) {
-        self.wanted[hand].store(true, Ordering::Release);
+        let _ = self.state[hand].compare_exchange(
+            OWNER_ENGINE,
+            OWNER_REQUESTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Radio thread, after its last publish for `hand`: give the hand back to the engine (or
+    /// cancel a pending request before the engine hands off).
+    fn release(&self, hand: usize) {
+        self.state[hand].store(OWNER_ENGINE, Ordering::Release);
     }
 
     /// Radio thread: whether it may publish the hand.
     fn radio_publishes(&self, hand: usize) -> bool {
-        self.radio[hand].load(Ordering::Acquire)
+        self.state[hand].load(Ordering::Acquire) == OWNER_RADIO
+    }
+
+    /// Radio thread: whether it has asked for the hand and is waiting for the engine to let go.
+    fn radio_waiting(&self, hand: usize) -> bool {
+        self.state[hand].load(Ordering::Acquire) == OWNER_REQUESTED
     }
 
     /// Radio thread, after its last publish: every hand goes back to the engine.
@@ -4003,14 +4031,19 @@ impl HandOwnership {
         if self.radio_gone.load(Ordering::Acquire) {
             return true;
         }
-        if self.radio[hand].load(Ordering::Relaxed) {
-            return false;
+        match self.state[hand].load(Ordering::Acquire) {
+            OWNER_ENGINE => true,
+            OWNER_RADIO => false,
+            OWNER_REQUESTED => self.state[hand]
+                .compare_exchange(
+                    OWNER_REQUESTED,
+                    OWNER_RADIO,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err(),
+            _ => unreachable!(),
         }
-        if self.wanted[hand].load(Ordering::Acquire) {
-            self.radio[hand].store(true, Ordering::Release);
-            return false;
-        }
-        true
     }
 }
 
@@ -4110,11 +4143,17 @@ fn schedule_render_offset_for_hand(
     d.wake_sleepers();
 }
 
-fn deliver_new_bodies(d: &Daemon, queued: &Mutex<Vec<NewBody>>, mut install: impl FnMut(NewBody)) {
+fn deliver_new_bodies(
+    d: &Daemon,
+    queued: &Mutex<Vec<BodyChange>>,
+    mut handle: impl FnMut(BodyChange),
+) {
     let queued = mem::take(&mut *queued.lock().unwrap());
-    for body in queued {
-        record_led_model(d, body.device_id, &body.model);
-        install(body);
+    for change in queued {
+        if let BodyChange::Install(ref body) = change {
+            record_led_model(d, body.device_id, &body.model);
+        }
+        handle(change);
     }
 }
 
@@ -4347,19 +4386,29 @@ impl BodyFinder {
             }
             match track::factory::imu(&track::factory::openhmd_config_dir(), &leds) {
                 Some(imu) => {
-                    link.bodies.lock().unwrap().push(NewBody {
-                        hand: h,
-                        device_id: c.device_id,
-                        calibration_gen,
-                        model,
-                        leds,
-                        imu,
-                    });
+                    link.bodies
+                        .lock()
+                        .unwrap()
+                        .push(BodyChange::Install(Box::new(NewBody {
+                            hand: h,
+                            device_id: c.device_id,
+                            calibration_gen,
+                            model,
+                            leds,
+                            imu,
+                        })));
                     self.last_sent[h] = Some(key);
                     self.warned[h] = false;
                     found = true;
                 }
                 None => {
+                    if self.last_sent[h].take().is_some() {
+                        link.bodies
+                            .lock()
+                            .unwrap()
+                            .push(BodyChange::Release { hand: h });
+                        found = true;
+                    }
                     self.next_try[h] = now + 5_000_000_000;
                     if !self.warned[h] {
                         self.warned[h] = true;
@@ -4771,33 +4820,44 @@ fn radio_main(
             &mut image_demand,
             started,
             |dec, sensors| {
-                deliver_new_bodies(d, &link.bodies, |b| {
-                    let swapped = pipe.has_body(b.hand);
-                    pipe.body(b.device_id, b.leds.clone(), b.imu.position);
-                    pipe.gyro_range(b.device_id, b.imu.gyro);
-                    installed_gen[b.hand] = b.calibration_gen;
-                    if swapped {
-                        d.hands[b.hand].lock().unwrap().memory.wrong_locks = 0;
-                        log!(
-                            "{}: controller swapped, tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
-                            ["left", "right"][b.hand],
-                            b.leds.len(),
-                            b.imu.position.x * 1e3,
-                            b.imu.position.y * 1e3,
-                            b.imu.position.z * 1e3
-                        );
-                    } else {
-                        log!(
-                            "{}: tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
-                            ["left", "right"][b.hand],
-                            b.leds.len(),
-                            b.imu.position.x * 1e3,
-                            b.imu.position.y * 1e3,
-                            b.imu.position.z * 1e3
-                        );
+                deliver_new_bodies(d, &link.bodies, |change| match change {
+                    BodyChange::Install(b) => {
+                        let swapped = pipe.has_body(b.hand);
+                        pipe.body(b.device_id, b.leds.clone(), b.imu.position);
+                        pipe.gyro_range(b.device_id, b.imu.gyro);
+                        installed_gen[b.hand] = b.calibration_gen;
+                        if swapped {
+                            d.hands[b.hand].lock().unwrap().memory.wrong_locks = 0;
+                            log!(
+                                "{}: controller swapped, tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
+                                ["left", "right"][b.hand],
+                                b.leds.len(),
+                                b.imu.position.x * 1e3,
+                                b.imu.position.y * 1e3,
+                                b.imu.position.z * 1e3
+                            );
+                        } else {
+                            log!(
+                                "{}: tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
+                                ["left", "right"][b.hand],
+                                b.leds.len(),
+                                b.imu.position.x * 1e3,
+                                b.imu.position.y * 1e3,
+                                b.imu.position.z * 1e3
+                            );
+                        }
+                        biases.seed(pipe, b.hand, &b.leds);
+                        link.hands.request(b.hand);
                     }
-                    biases.seed(pipe, b.hand, &b.leds);
-                    link.hands.request(b.hand);
+                    BodyChange::Release { hand } => {
+                        pipe.remove_body(hand);
+                        installed_gen[hand] = 0;
+                        own.newest[hand] = None;
+                        own.last_publish[hand] = 0;
+                        d.hands[hand].lock().unwrap().memory.wrong_locks = 0;
+                        d.radio_activity[engine::RadioReader::Radio as usize][hand].discard();
+                        link.hands.release(hand);
+                    }
                 });
                 // every report that is in
                 let mut arrived = [None; 2];
@@ -4958,9 +5018,7 @@ fn radio_deadline(
             if hands.radio_publishes(h) {
                 Some(own.last_publish[h] + RADIO_REFRESH_NS)
             } else {
-                hands.wanted[h]
-                    .load(Ordering::Acquire)
-                    .then_some(now + RADIO_REFRESH_NS)
+                hands.radio_waiting(h).then_some(now + RADIO_REFRESH_NS)
             }
         })
         .chain(timers)
@@ -9736,6 +9794,7 @@ mod tests {
                             calib::DEVICE_RIGHT
                         }) << 8,
                     ],
+                    leds: None,
                 })
             };
             let fit = repose::Fit {
@@ -10784,24 +10843,44 @@ mod tests {
 
         let d = status_daemon();
         deliver_new_bodies(&d, &link.bodies, |_| panic!("no body was queued"));
-        link.bodies.lock().unwrap().push(NewBody {
-            hand: HAND_LEFT,
-            device_id: 1,
-            calibration_gen: 1,
-            model: Vec::new(),
-            leds: Vec::new(),
-            imu: nalgebra::Vector3::zeros().into(),
-        });
+        link.bodies
+            .lock()
+            .unwrap()
+            .push(BodyChange::Install(Box::new(NewBody {
+                hand: HAND_LEFT,
+                device_id: 1,
+                calibration_gen: 1,
+                model: Vec::new(),
+                leds: Vec::new(),
+                imu: nalgebra::Vector3::zeros().into(),
+            })));
         let mut installed = 0;
-        deliver_new_bodies(&d, &link.bodies, |body| {
+        deliver_new_bodies(&d, &link.bodies, |change| {
             assert!(
                 link.bodies.try_lock().is_ok(),
                 "bodies stays locked while a controller body is installed"
             );
+            let BodyChange::Install(body) = change else {
+                panic!("expected Install");
+            };
             assert_eq!(body.hand, HAND_LEFT);
             installed += 1;
         });
         assert_eq!(installed, 1);
+        assert!(link.bodies.lock().unwrap().is_empty());
+
+        link.bodies
+            .lock()
+            .unwrap()
+            .push(BodyChange::Release { hand: HAND_RIGHT });
+        let mut released = None;
+        deliver_new_bodies(&d, &link.bodies, |change| {
+            assert!(link.bodies.try_lock().is_ok());
+            if let BodyChange::Release { hand } = change {
+                released = Some(hand);
+            }
+        });
+        assert_eq!(released, Some(HAND_RIGHT));
         assert!(link.bodies.lock().unwrap().is_empty());
     }
 
@@ -10981,7 +11060,10 @@ mod tests {
         link.bodies
             .lock()
             .unwrap()
-            .push(body(HAND_RIGHT, calib::DEVICE_RIGHT));
+            .push(BodyChange::Install(Box::new(body(
+                HAND_RIGHT,
+                calib::DEVICE_RIGHT,
+            ))));
         deliver_new_bodies(&d, &link.bodies, |_| ());
         let dir = socket_dir::SocketDir::new();
         let path = dir.path().join("bodies.rec");
@@ -10989,10 +11071,16 @@ mod tests {
         link.bodies
             .lock()
             .unwrap()
-            .push(body(HAND_LEFT, calib::DEVICE_LEFT));
+            .push(BodyChange::Install(Box::new(body(
+                HAND_LEFT,
+                calib::DEVICE_LEFT,
+            ))));
         let (before, records) = (shm::now_ns(), d.rec.stats().records);
         let mut written = None;
-        deliver_new_bodies(&d, &link.bodies, |b| {
+        deliver_new_bodies(&d, &link.bodies, |change| {
+            let BodyChange::Install(b) = change else {
+                panic!("expected Install");
+            };
             assert_eq!(b.hand, HAND_LEFT);
             written = Some(d.rec.stats().records - records);
         });
@@ -11268,6 +11356,7 @@ mod tests {
             pos_sd: 0.001,
             blobs: vec![nalgebra::Vector2::zeros()],
             labels: vec![calib::DEVICE_RIGHT << 8],
+            leds: None,
         });
         assert_eq!(reposing.reposer.gathered(camera), 1);
         let now = start + repose::PATIENCE_NS;
@@ -21698,6 +21787,18 @@ mod tests {
             o.engine_publishes(HAND_RIGHT),
             "the other hand stays the engine's"
         );
+        // releasing a hand returns ownership to the engine without affecting the other hand
+        o.release(HAND_LEFT);
+        assert!(!o.radio_publishes(HAND_LEFT) && !o.radio_waiting(HAND_LEFT));
+        assert!(o.engine_publishes(HAND_LEFT));
+        // cancelling a pending request before the engine lets go leaves it with the engine
+        o.request(HAND_LEFT);
+        assert!(o.radio_waiting(HAND_LEFT));
+        o.release(HAND_LEFT);
+        assert!(!o.radio_waiting(HAND_LEFT) && o.engine_publishes(HAND_LEFT));
+        // a hand released back to the engine can be requested and handed off again later
+        o.request(HAND_LEFT);
+        assert!(!o.engine_publishes(HAND_LEFT) && o.radio_publishes(HAND_LEFT));
         // once the radio thread is gone (after its last publish) the engine has every hand again
         o.radio_exit();
         assert!(o.engine_publishes(HAND_LEFT) && o.engine_publishes(HAND_RIGHT));
