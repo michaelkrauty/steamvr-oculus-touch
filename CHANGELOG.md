@@ -10,7 +10,7 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ### Fixed
 
-- `cv1touch-gui` now enables the OS clipboard backend so selected text can be copied with Ctrl+C across all windows, and adds a **Copy** button to the Overview's "What to do" banner.
+- `cv1touch-gui` now enables the OS clipboard backend so selected text can be copied with Ctrl+C across all windows.
 
 ## [0.7.0](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.7.0) - 2026-11-26
 
