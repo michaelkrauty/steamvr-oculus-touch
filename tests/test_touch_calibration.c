@@ -1751,24 +1751,111 @@ static void wake_recheck_same_hash_skips_download_and_preserves_tracking(void)
 	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
 	CHECK(hash_reads == 1 && cache_reads == 1 && flash_headers == 0 && tracker_creations == 1);
 
-	/* Empty report (sleep), then wake with same hash: re-checks hash only, no download or reset. */
+	/* An asleep spare's sleep beacon interleaved 2 ms between active packets must neither
+	 * overwrite active buttons nor trigger a spurious hash recheck. */
+	hmd.touch_dev[0].buttons = 0x5;
 	pkt_rift_radio_message empty = {0};
 	empty.valid = true;
 	empty.device_type = RIFT_TOUCH_CONTROLLER_RIGHT;
 	handle_touch_controller_message(&hmd, 1002000000, &hmd.touch_dev[0], &empty);
 	CHECK(hmd.touch_dev[0].cv1touch_was_asleep);
+	CHECK(hmd.touch_dev[0].buttons == 0x5);
 	report_frame(&hmd, 0, 1004000000);
+	CHECK(hmd.touch_dev[0].have_calibration);
+	CHECK(!hmd.touch_dev[0].cv1touch_recheck_pending);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hash_reads == 1 && cache_reads == 1 && flash_headers == 0 && tracker_creations == 1);
+
+	/* Genuine sleep pause (>= 250 ms) with beacon, then wake with same hash: re-checks hash
+	 * only, no download or reset. */
+	handle_touch_controller_message(&hmd, 1006000000, &hmd.touch_dev[0], &empty);
+	CHECK(hmd.touch_dev[0].cv1touch_was_asleep);
+	report_frame(&hmd, 0, 1306000000);
 	CHECK(hmd.touch_dev[0].have_calibration);
 	CHECK(!hmd.touch_dev[0].cv1touch_recheck_pending);
 	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
 	CHECK(hash_reads == 2 && cache_reads == 1 && flash_headers == 0 && tracker_creations == 1);
 
 	/* Inactivity gap >= 1 s with same hash: re-checks hash only. */
-	report_frame(&hmd, 0, 2100000000);
+	report_frame(&hmd, 0, 2406000000);
 	CHECK(hmd.touch_dev[0].have_calibration);
 	CHECK(!hmd.touch_dev[0].cv1touch_recheck_pending);
 	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
 	CHECK(hash_reads == 3 && cache_reads == 1 && flash_headers == 0 && tracker_creations == 1);
+	clear_retry_fixture(&hmd);
+}
+static void overlap_swap_clock_jump_rechecks_rate_limited_and_swaps(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	flash_hash[0] = 0x81;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 10000000000ull);
+	CHECK(hmd.touch_dev[0].have_calibration && hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hash_reads == 1);
+
+	/* Overlap swap: a different controller's clock arrives 2 ms later without a silence gap. */
+	pkt_rift_radio_message other = {0};
+	other.valid = true;
+	other.device_type = RIFT_TOUCH_CONTROLLER_RIGHT;
+	other.touch.timestamp = 12000000u;
+	fake_time = 10002000000ull;
+	handle_touch_controller_message(&hmd, 10002000000ull, &hmd.touch_dev[0], &other);
+	CHECK(hash_reads == 2 && hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+
+	/* Even with ZERO further clock jumps (e.g. the previous controller answered the first
+	 * check and then fell asleep silently while the replacement kept streaming smoothly),
+	 * the single trailing settle check must wait out the 5 s cooldown and swap to 0x82. */
+	flash_hash[0] = 0x82;
+	for (uint64_t t = 10502000000ull; t < 15002000000ull; t += 500000000ull) {
+		other.touch.timestamp += 500000u;
+		fake_time = t;
+		handle_touch_controller_message(&hmd, t, &hmd.touch_dev[0], &other);
+		CHECK(hash_reads == 2);
+		CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	}
+	other.touch.timestamp += 500000u;
+	fake_time = 15002000000ull;
+	handle_touch_controller_message(&hmd, 15002000000ull, &hmd.touch_dev[0], &other);
+	CHECK(hash_reads == 3);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x82);
+
+	/* Continued smooth streaming after the trailing settle check performs no further reads. */
+	for (uint64_t t = 15502000000ull; t <= 26002000000ull; t += 500000000ull) {
+		other.touch.timestamp += 500000u;
+		fake_time = t;
+		handle_touch_controller_message(&hmd, t, &hmd.touch_dev[0], &other);
+		CHECK(hash_reads == 3);
+		CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
+	}
+
+	/* Repeated jumps within the 5 s cooldown stay rate-limited and re-arm both checks. */
+	other.touch.timestamp = 90000000u;
+	fake_time = 26004000000ull;
+	handle_touch_controller_message(&hmd, 26004000000ull, &hmd.touch_dev[0], &other);
+	CHECK(hash_reads == 4);
+	other.touch.timestamp = 92000000u;
+	fake_time = 26006000000ull;
+	handle_touch_controller_message(&hmd, 26006000000ull, &hmd.touch_dev[0], &other);
+	other.touch.timestamp = 94000000u;
+	fake_time = 26008000000ull;
+	handle_touch_controller_message(&hmd, 26008000000ull, &hmd.touch_dev[0], &other);
+	CHECK(hash_reads == 4);
+	flash_hash[0] = 0x83;
+	for (uint64_t t = 26508000000ull; t < 31004000000ull; t += 500000000ull) {
+		other.touch.timestamp += 500000u;
+		fake_time = t;
+		handle_touch_controller_message(&hmd, t, &hmd.touch_dev[0], &other);
+		CHECK(hash_reads == 4);
+	}
+	other.touch.timestamp += 496000u;
+	fake_time = 31004000000ull;
+	handle_touch_controller_message(&hmd, 31004000000ull, &hmd.touch_dev[0], &other);
+	CHECK(hash_reads == 5);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 3);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x83);
 	clear_retry_fixture(&hmd);
 }
 static void wake_recheck_different_hash_swaps_calibration_and_resets_time(void)
@@ -1841,6 +1928,7 @@ int main(int argc, char **argv)
 		wake_recheck_same_hash_skips_download_and_preserves_tracking();
 		wake_recheck_different_hash_swaps_calibration_and_resets_time();
 		wake_recheck_failure_preserves_active_calibration_and_backs_off();
+		overlap_swap_clock_jump_rechecks_rate_limited_and_swaps();
 	}
 	if (argc == 1 || strcmp(argv[1], "parser") == 0)
 		parser_failures_release_the_copy();

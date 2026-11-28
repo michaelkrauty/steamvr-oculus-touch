@@ -755,9 +755,8 @@ impl EngineSink for Daemon {
             let activity = &self.radio_activity[reader as usize][h];
             let engine_wake = reader as usize == engine::RadioReader::Engine as usize
                 && !asleep
-                && activity.latest_activity().is_none_or(|(at, was_asleep)| {
-                    was_asleep
-                        || host_ns.saturating_sub(at) >= HandConfig::default().connect_timeout_ns
+                && activity.latest_awake().is_none_or(|at| {
+                    host_ns.saturating_sub(at) >= HandConfig::default().connect_timeout_ns
                 });
             activity.push(cv1touch::hand::RadioActivity {
                 device_time_ns: device_ns,
@@ -4429,14 +4428,22 @@ fn all_sensor_images_wanted(d: &Daemon, started: u64, now: u64) -> bool {
         || d.preview.active(now)
         || *d.mode.lock().unwrap() != "calibrated"
         || (0..2).any(|h| {
-            d.radio_activity
+            let newest_awake = d
+                .radio_activity
                 .iter()
-                .filter_map(|reader| reader[h].latest_activity())
-                // Ties are conservatively awake.
-                .max_by_key(|&(at, asleep)| (at, !asleep))
-                .map_or(now.saturating_sub(started) < timeout, |(at, asleep)| {
-                    !asleep && now.saturating_sub(at) < timeout
-                })
+                .filter_map(|reader| reader[h].latest_awake())
+                .max();
+            if let Some(at) = newest_awake {
+                now.saturating_sub(at) < timeout
+            } else if d
+                .radio_activity
+                .iter()
+                .any(|reader| reader[h].latest_activity().is_some())
+            {
+                false
+            } else {
+                now.saturating_sub(started) < timeout
+            }
         })
 }
 
@@ -4770,6 +4777,7 @@ fn radio_main(
                     pipe.gyro_range(b.device_id, b.imu.gyro);
                     installed_gen[b.hand] = b.calibration_gen;
                     if swapped {
+                        d.hands[b.hand].lock().unwrap().memory.wrong_locks = 0;
                         log!(
                             "{}: controller swapped, tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
                             ["left", "right"][b.hand],
@@ -5960,10 +5968,10 @@ fn publish_hand_state_for_reader(
         state.battery_percent = d.battery[h].load(Ordering::Relaxed);
     }
     if let Some((wl, wl_ba, latest)) = tracked.filter(|_| !stale) {
-        if wl != memory.wrong_locks {
-            memory.wrong_locks = wl;
+        if wl > memory.wrong_locks {
             notices.messages.push(wrong_lock_note(h, wl_ba));
         }
+        memory.wrong_locks = wl;
         apply_tracker(&mut state, latest.as_ref(), memory, apply_tracked);
         let connected = state.flags & ffi::CV1T_FLAG_CONNECTED != 0;
         let tracking = latest.is_some_and(|s| s.output.tracking);
@@ -11958,14 +11966,20 @@ mod tests {
         assert!(all_sensor_images_wanted(&d, start, awake));
         assert!(all_sensor_images_wanted(&d, start, awake + timeout - 1));
         assert!(!all_sensor_images_wanted(&d, start, awake + timeout));
+        // An interleaved sleep beacon (e.g. from an asleep spare paired to the same headset)
+        // must not cut sensor capture while active samples are fresh; capture ends once no awake
+        // sample arrives for `timeout`.
         report(Radio, 1, awake + 1, true);
-        assert!(!all_sensor_images_wanted(&d, start, awake + 1));
+        assert!(all_sensor_images_wanted(&d, start, awake + 1));
+        assert!(all_sensor_images_wanted(&d, start, awake + timeout - 1));
+        assert!(!all_sensor_images_wanted(&d, start, awake + timeout));
         *d.mode.lock().unwrap() = "capture".into();
         assert!(all_sensor_images_wanted(&d, start, awake + 1));
+        assert!(all_sensor_images_wanted(&d, start, awake + timeout));
         *d.mode.lock().unwrap() = "calibrated".into();
         let dir = socket_dir::SocketDir::new();
         d.rec.start(&dir.path().join("demand.rec"), awake).unwrap();
-        assert!(all_sensor_images_wanted(&d, start, awake + 1));
+        assert!(all_sensor_images_wanted(&d, start, awake + timeout));
     }
 
     #[test]
@@ -14324,6 +14338,7 @@ mod tests {
                         let m = &mut data[3 + 28 * i..3 + 28 * (i + 1)];
                         m[0] = 0x1c;
                         m[2] = device;
+                        m[3] = 1;
                         m[25] = 0x21;
                         m[26..28].copy_from_slice(&percent.to_le_bytes());
                     }
@@ -14367,6 +14382,33 @@ mod tests {
                     "right Touch battery 98% (was 99%)",
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn battery_reports_ignore_sleep_beacons() {
+        for radio_on in [false, true] {
+            let d = status_daemon();
+            d.radio_on.store(radio_on, Ordering::Release);
+            let lines = daemon_log::capture(|| {
+                let mut active = [0; 64];
+                active[0] = 0x0c;
+                active[3] = 0x1c;
+                active[3 + 2] = 3;
+                active[3 + 3] = 1;
+                active[3 + 25] = 0x21;
+                active[3 + 26] = 100;
+                d.report(1, 1, &active);
+                let mut beacon = [0; 64];
+                beacon[0] = 0x0c;
+                beacon[3] = 0x1c;
+                beacon[3 + 2] = 3;
+                beacon[3 + 25] = 0x21;
+                beacon[3 + 26] = 16;
+                d.report(1, 2, &beacon);
+                assert_eq!(d.battery[HAND_RIGHT].load(Ordering::Relaxed), 100);
+            });
+            assert_eq!(lines, ["right Touch battery 100%"]);
         }
     }
 
@@ -21852,6 +21894,50 @@ mod tests {
         );
         assert!(status["hands"][1]["tracker"]["accel_bias"].is_null());
         assert!(status["hands"][1]["tracker"]["verified_accel_bias"].is_null());
+    }
+
+    #[test]
+    fn wrong_lock_count_reset_on_swap_does_not_emit_phantom_drop_notice() {
+        let d = status_daemon();
+        let c = engine::Controller {
+            calibrated: true,
+            received_host_ns: 1_000_000_000,
+            device_time_ns: 1_000_000_000,
+            ..Default::default()
+        };
+        d.hands[HAND_RIGHT].lock().unwrap().memory.wrong_locks = 2;
+
+        let mut notes = Vec::new();
+        publish_hand_state_for_reader(
+            &d,
+            HAND_RIGHT,
+            engine::RadioReader::Radio,
+            &c,
+            || 1_000_000_000,
+            || Some((0, None, None)),
+            |s| notes.push(s),
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("wrong lock")),
+            "tracker reset from 2 -> 0 should not log a phantom wrong lock: {notes:?}"
+        );
+        assert_eq!(d.hands[HAND_RIGHT].lock().unwrap().memory.wrong_locks, 0);
+
+        notes.clear();
+        publish_hand_state_for_reader(
+            &d,
+            HAND_RIGHT,
+            engine::RadioReader::Radio,
+            &c,
+            || 1_002_000_000,
+            || Some((1, Some(nalgebra::Vector3::new(0.1, -0.2, 0.3)), None)),
+            |s| notes.push(s),
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("dropped a wrong lock")),
+            "a real wrong lock after reset must still log: {notes:?}"
+        );
+        assert_eq!(d.hands[HAND_RIGHT].lock().unwrap().memory.wrong_locks, 1);
     }
 
     #[test]

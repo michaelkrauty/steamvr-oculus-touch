@@ -56,12 +56,13 @@ fn collected(d: &[u8]) -> Vec<(usize, i32)> {
     (0..2)
         .filter_map(|i| {
             let m = &d[3 + 28 * i..3 + 28 * (i + 1)];
+            let active = m[3..19].iter().any(|&b| b != 0);
             let hand = match m[2] {
                 2 => 0,
                 3 => 1,
                 _ => return None,
             };
-            (u16::from_le_bytes([m[0], m[1]]) == 0x1c && m[25] == 0x21)
+            (active && u16::from_le_bytes([m[0], m[1]]) == 0x1c && m[25] == 0x21)
                 .then(|| (hand, u16::from_le_bytes([m[26], m[27]]).min(100) as i32))
         })
         .collect()
@@ -74,6 +75,7 @@ fn report(messages: [(u16, u8, u8, u16); 2]) -> [u8; 64] {
         let m = &mut d[3 + 28 * i..3 + 28 * (i + 1)];
         m[..2].copy_from_slice(&id.to_le_bytes());
         m[2] = device;
+        m[3] = u8::from(id != 0);
         m[25] = channel;
         m[26..28].copy_from_slice(&pct.to_le_bytes());
     }
@@ -123,6 +125,23 @@ fn battery_reports_preserve_guards_clamping_and_both_message_positions() {
             "report id {id}"
         );
     }
+}
+
+#[test]
+fn battery_reports_ignore_empty_activity_sleep_beacons() {
+    let mut d = report([(0x1c, 3, 0x21, 100), (0x1c, 3, 0x21, 16)]);
+    // Turn message 1 into an empty-activity sleep beacon (zero timestamp and IMU).
+    d[31 + 3..31 + 19].fill(0);
+    assert_eq!(ordered(battery_from_radio(&d)), [(1, 100)]);
+    assert_eq!(ordered(battery_from_radio(&d)), collected(&d));
+    // Non-zero accel or gyro alone also marks an active sample.
+    for offset in [3usize, 7, 13, 18] {
+        let mut active = d;
+        active[31 + offset] = 1;
+        assert_eq!(ordered(battery_from_radio(&active)), [(1, 100), (1, 16)]);
+    }
+    d[3 + 3..3 + 19].fill(0);
+    assert!(ordered(battery_from_radio(&d)).is_empty());
 }
 
 // Same atomic swap and change condition as Daemon::report. Timing deliberately

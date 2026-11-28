@@ -291,7 +291,9 @@ struct rift_touch_controller_s {
 	ohmd_mutex *cv1touch_calibration_lock;
 	bool cv1touch_was_asleep;
 	bool cv1touch_recheck_pending;
+	uint8_t cv1touch_overlap_checks;
 	uint64_t cv1touch_last_active_ns;
+	uint64_t cv1touch_last_recheck_ns;
 
 	bool time_valid;
 	uint32_t last_timestamp;
