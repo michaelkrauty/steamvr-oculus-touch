@@ -932,6 +932,16 @@ fn footer(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
     });
 }
 
+const COPIED_FEEDBACK: Duration = Duration::from_secs(2);
+
+fn alert_copy_text(alerts: &[(Level, String)]) -> String {
+    alerts
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn overview_tab(
     ui: &mut Ui,
     view: &View,
@@ -974,6 +984,38 @@ fn overview_tab(
                             {
                                 *action = Some(fix.action());
                             }
+                        }
+                        let copy_text = alert_copy_text(&alerts);
+                        let copied_id = ui.make_persistent_id("what-to-do-copied");
+                        let now = Instant::now();
+                        let copied_until = ui
+                            .data(|d| d.get_temp::<(Instant, String)>(copied_id))
+                            .filter(|(until, prev)| now < *until && *prev == copy_text)
+                            .map(|(until, _)| until);
+                        if let Some(until) = copied_until {
+                            ui.ctx()
+                                .request_repaint_after(until.saturating_duration_since(now));
+                        }
+                        let copy_label = if copied_until.is_some() {
+                            "Copied"
+                        } else {
+                            "Copy"
+                        };
+                        let copy_tip = if alerts.len() > 1 {
+                            "Copy these messages to the clipboard."
+                        } else {
+                            "Copy this message to the clipboard."
+                        };
+                        if ui
+                            .add(egui::Button::new(copy_label).small())
+                            .on_hover_text(copy_tip)
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(copy_text.clone());
+                            ui.data_mut(|d| {
+                                d.insert_temp(copied_id, (now + COPIED_FEEDBACK, copy_text))
+                            });
+                            ui.ctx().request_repaint_after(COPIED_FEEDBACK);
                         }
                         if alerts.len() > 1 {
                             let label = if more {
@@ -1523,5 +1565,132 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(finish_notice(&reboot_and_failed).0, Level::Bad);
+    }
+
+    #[test]
+    fn alert_copy_text_joins_all_alerts_and_copy_button_writes_clipboard_command() {
+        assert_eq!(
+            alert_copy_text(&[
+                (Level::Bad, "First problem".into()),
+                (Level::Warning, "Second problem".into()),
+            ]),
+            "First problem\nSecond problem"
+        );
+        let mut snap = Snapshot::default();
+        snap.doctor = Some(json!({
+            "checks": [
+                {"name": "sensor_streams", "ok": false, "detail": "Sensor 1 has no video"},
+                {"name": "headset", "ok": true, "detail": "warning: Other headset active"}
+            ]
+        }));
+        let config = ConfigStats::default();
+        let local = Local::default();
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let icons = Icons::load(&ctx);
+        let view = View {
+            snap: &snap,
+            config: &config,
+            daemon: Daemon::from(&snap, None),
+            notice: None,
+            icons: &icons,
+            report: None,
+            local: &local,
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SIZE[0], SIZE[1]));
+        let run_frame = |events: Vec<egui::Event>| {
+            let mut tab = Tab::Overview;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    draw(ui, &view, &mut tab);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let mut copy_pos = None;
+        let mut alert_rect = None;
+        for _ in 0..2 {
+            let out = run_frame(Vec::new());
+            copy_pos = out.shapes.iter().find_map(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    (text.galley.text() == "Copy")
+                        .then_some(clipped.shape.visual_bounding_rect().center())
+                } else {
+                    None
+                }
+            });
+            alert_rect = out.shapes.iter().find_map(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    (text.galley.text() == "Sensor 1 has no video")
+                        .then_some(clipped.shape.visual_bounding_rect())
+                } else {
+                    None
+                }
+            });
+        }
+        let pos = copy_pos.expect("Copy button on What to do card");
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_frame(vec![egui::Event::PointerMoved(pos), click(true)]);
+        let out = run_frame(vec![egui::Event::PointerMoved(pos), click(false)]);
+        let copied = out
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            });
+        assert_eq!(copied, Some("Sensor 1 has no video\nOther headset active"));
+        let after = run_frame(Vec::new());
+        assert!(after.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "Copied")
+        }));
+
+        // Selecting the alert label and pressing Ctrl+C also emits CopyText.
+        let rect = alert_rect.expect("alert text on What to do card");
+        let start = egui::pos2(rect.left() + 1.0, rect.center().y);
+        let end = egui::pos2(rect.right() - 1.0, rect.center().y);
+        let _ = run_frame(vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = run_frame(vec![
+            egui::Event::PointerMoved(end),
+            egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let out = run_frame(vec![egui::Event::Copy]);
+        let selected = out
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            });
+        assert!(
+            selected.is_some_and(|text| text.contains("Sensor 1")),
+            "expected selected alert text on Copy event, got {selected:?}"
+        );
     }
 }
