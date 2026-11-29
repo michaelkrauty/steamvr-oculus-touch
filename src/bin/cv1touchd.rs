@@ -4500,6 +4500,7 @@ struct RadioSensors<'a> {
 
 fn all_sensor_images_wanted(d: &Daemon, started: u64, now: u64) -> bool {
     let timeout = HandConfig::default().connect_timeout_ns;
+    let bridge_window = cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS;
     d.rec.active()
         || d.preview.active(now)
         || *d.mode.lock().unwrap() != "calibrated"
@@ -4510,7 +4511,9 @@ fn all_sensor_images_wanted(d: &Daemon, started: u64, now: u64) -> bool {
                 .filter_map(|reader| reader[h].latest_awake())
                 .max();
             if let Some(at) = newest_awake {
-                now.saturating_sub(at) < timeout
+                let quiet = now.saturating_sub(at);
+                quiet < timeout
+                    || (d.stream_overlap[h].load(Ordering::Acquire) && quiet <= bridge_window)
             } else if d
                 .radio_activity
                 .iter()
@@ -12357,6 +12360,44 @@ mod tests {
         let dir = socket_dir::SocketDir::new();
         d.rec.start(&dir.path().join("demand.rec"), awake).unwrap();
         assert!(all_sensor_images_wanted(&d, start, awake + timeout));
+    }
+
+    #[test]
+    fn overlap_keeps_image_demand_through_bridge_window() {
+        let d = status_daemon();
+        let timeout = HandConfig::default().connect_timeout_ns;
+        let bridge_window = cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS;
+        let start = 100;
+        let report = |reader, device, at, asleep| d.activity(reader, device, at, at, asleep, 0.0);
+        use engine::RadioReader::{Engine, Radio};
+        // Right hand asleep (device 1), left hand (device 2) awake then radio-silent during overlap.
+        report(Engine, 1, start, true);
+        let awake = start + 2 * timeout;
+        report(Radio, 2, awake, false);
+        assert!(!all_sensor_images_wanted(&d, start, awake + timeout));
+
+        d.stream_overlap[HAND_LEFT].store(true, Ordering::Release);
+        assert!(all_sensor_images_wanted(&d, start, awake + timeout));
+        assert!(all_sensor_images_wanted(&d, start, awake + bridge_window));
+        // Interleaved sleep beacons must not cut capture during the overlap bridge window.
+        report(Radio, 2, awake + timeout + 1, true);
+        assert!(all_sensor_images_wanted(&d, start, awake + bridge_window));
+        // Demand drops once the bridge quiet window expires.
+        assert!(!all_sensor_images_wanted(
+            &d,
+            start,
+            awake + bridge_window + 1
+        ));
+        // Clearing overlap immediately restores the normal connect timeout.
+        d.stream_overlap[HAND_LEFT].store(false, Ordering::Release);
+        assert!(!all_sensor_images_wanted(&d, start, awake + timeout));
+
+        // Overlap alone on a hand that has never produced an awake sample must not force capture.
+        let d_asleep = status_daemon();
+        d_asleep.activity(Engine, 1, start, start, true, 0.0);
+        d_asleep.activity(Engine, 2, start, start, true, 0.0);
+        d_asleep.stream_overlap[HAND_LEFT].store(true, Ordering::Release);
+        assert!(!all_sensor_images_wanted(&d_asleep, start, start + timeout));
     }
 
     #[test]
