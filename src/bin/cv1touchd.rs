@@ -22678,4 +22678,134 @@ mod tests {
             Some(1_000_000_000)
         );
     }
+
+    /// During a 40–100 ms radio gap in same-hand overlap, refreshing the cached non-stale radio
+    /// sample repeats the same `Pipeline::latest` timestamp; it must preserve the accepted optical
+    /// bridge pose instead of clearing it before publication.
+    #[test]
+    fn overlap_radio_refresh_preserves_bridge_pose_during_short_gap() {
+        let d = status_daemon();
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let leds: Vec<_> = (0..12)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 12.0;
+                let out = nalgebra::Vector3::new(a.cos(), 0.2, a.sin()).normalize();
+                calib::capture::Led {
+                    pos: out * 0.05,
+                    dir: out,
+                }
+            })
+            .collect();
+        pipe.body(calib::DEVICE_LEFT, leds, nalgebra::Vector3::zeros());
+
+        let t0 = 10_000_000_000u64;
+        let tracked_t = t0 - pipeline::DEFAULT_EXPOSURE_OFFSET_NS as u64;
+        let live_pose = nalgebra::Isometry3::translation(0.10, 1.00, -0.20);
+        let bridge_pose = nalgebra::Isometry3::translation(0.13, 1.02, -0.18);
+        let make_stamped = |host_ns: u64, pose: nalgebra::Isometry3<f64>| pipeline::Stamped {
+            host_ns,
+            output: cv1touch::track::tracker::Output {
+                t: host_ns,
+                world_from_model: pose,
+                vel: nalgebra::Vector3::zeros(),
+                ang_vel_world: nalgebra::Vector3::zeros(),
+                gyro_bias: nalgebra::Vector3::zeros(),
+                accel_bias: nalgebra::Vector3::zeros(),
+                pos_stddev: nalgebra::Vector3::new(0.01, 0.01, 0.01),
+                rot_stddev: nalgebra::Vector3::new(0.02, 0.02, 0.02),
+                tracking: true,
+                last_fix: host_ns,
+            },
+            gyro: nalgebra::Vector3::zeros(),
+            gyro_bias: nalgebra::Vector3::zeros(),
+            last_fix_host_ns: host_ns,
+        };
+
+        let c = engine::Controller {
+            calibrated: true,
+            device_time_ns: 1_000_000,
+            received_host_ns: t0,
+            ..Default::default()
+        };
+        // Initial live publish seeds the bridge anchor at tracked_t.
+        publish_hand_state_for_reader(
+            &d,
+            HAND_LEFT,
+            engine::RadioReader::Radio,
+            &c,
+            || t0,
+            || Some((0, None, Some(make_stamped(tracked_t, live_pose)))),
+            |_| {},
+        );
+        d.stream_overlap[HAND_LEFT].store(true, Ordering::Release);
+
+        // 60 ms into a radio gap (non-stale < 100 ms), camera frame installs a bridge pose.
+        let exp_ns = t0 + 55_000_000;
+        let refresh_now = t0 + 60_000_000;
+        let outcome = d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .observe_candidate(
+                true,
+                true,
+                cv1touch::track::overlap_bridge::OpticalCandidate {
+                    exposure_host_ns: exp_ns,
+                    world_from_model: bridge_pose,
+                    camera_id: 0,
+                    matched_leds: 8,
+                },
+                None,
+                refresh_now,
+            );
+        assert_eq!(
+            outcome,
+            cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
+        );
+
+        // Refreshing the cached radio sample with the same Pipeline::latest timestamp must
+        // publish the accepted optical bridge pose instead of clearing it.
+        publish_hand_state_for_reader(
+            &d,
+            HAND_LEFT,
+            engine::RadioReader::Radio,
+            &c,
+            || refresh_now,
+            || Some((0, None, Some(make_stamped(tracked_t, live_pose)))),
+            |_| {},
+        );
+        let st = d.shm.hand(HAND_LEFT).unwrap();
+        assert_ne!(st.flags & ffi::CV1T_FLAG_POSITION, 0);
+        assert_eq!(st.sample_host_ns, exp_ns);
+        assert!((st.pos[0] - 0.13).abs() < 1e-5, "got {:?}", st.pos);
+        assert!((st.pos[1] - 1.02).abs() < 1e-5, "got {:?}", st.pos);
+        assert!((st.pos[2] + 0.18).abs() < 1e-5, "got {:?}", st.pos);
+
+        // Once a genuinely newer tracked radio sample arrives, the bridge clears and live IMU
+        // tracking resumes.
+        let t_new = t0 + 90_000_000;
+        let tracked_new = t_new - pipeline::DEFAULT_EXPOSURE_OFFSET_NS as u64;
+        let resumed_pose = nalgebra::Isometry3::translation(0.15, 1.05, -0.15);
+        let c_new = engine::Controller {
+            received_host_ns: t_new,
+            device_time_ns: 91_000_000,
+            ..c
+        };
+        publish_hand_state_for_reader(
+            &d,
+            HAND_LEFT,
+            engine::RadioReader::Radio,
+            &c_new,
+            || t_new,
+            || Some((0, None, Some(make_stamped(tracked_new, resumed_pose)))),
+            |_| {},
+        );
+        let st_new = d.shm.hand(HAND_LEFT).unwrap();
+        assert_eq!(st_new.sample_host_ns, tracked_new);
+        assert!((st_new.pos[0] - 0.15).abs() < 1e-5, "got {:?}", st_new.pos);
+        assert!(d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .current(true, false, t_new, t_new + 5_000_000)
+            .is_none());
+    }
 }

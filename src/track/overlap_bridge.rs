@@ -158,7 +158,13 @@ impl OverlapBridge {
     }
 
     /// Records a live tracked pose from the normal IMU+ESKF path.
+    /// Repeated calls with the same or older `host_ns` (such as periodic refreshes of a cached
+    /// radio sample during a 40–100 ms radio gap) are ignored so they do not discard an accepted
+    /// optical bridge pose or pending jump corroboration.
     pub fn note_live_pose(&mut self, host_ns: u64, world_from_model: Isometry3<f64>) {
+        if self.anchor.is_some_and(|prev| host_ns <= prev.host_ns) {
+            return;
+        }
         if self.last_radio_host_ns == 0 {
             self.last_radio_host_ns = host_ns;
         }
@@ -1018,5 +1024,69 @@ mod tests {
         let err =
             (cand.world_from_model.translation.vector - active_next.translation.vector).norm();
         assert!(err < 0.005, "expected active fit, got err={err}");
+    }
+
+    #[test]
+    fn repeated_live_pose_timestamp_preserves_active_bridge_and_pending_jump() {
+        let mut bridge = OverlapBridge::new();
+        let t0 = 8_000_000_000u64;
+        let p0 = Isometry3::translation(0.0, 0.0, 1.0);
+        bridge.note_radio_sample(t0);
+        bridge.note_live_pose(t0, p0);
+
+        // During a 60 ms radio gap, a continuous optical observation is accepted.
+        let p1 = Isometry3::translation(0.02, 0.01, 1.0);
+        let cand1 = OpticalCandidate {
+            exposure_host_ns: t0 + 55_000_000,
+            world_from_model: p1,
+            camera_id: 0,
+            matched_leds: 8,
+        };
+        assert_eq!(
+            bridge.observe_candidate(true, true, cand1, None, t0 + 60_000_000),
+            ObserveOutcome::Accepted
+        );
+
+        // Refreshing the cached radio sample passes the same live pose timestamp again.
+        bridge.note_live_pose(t0, p0);
+        let active = bridge
+            .current(true, true, t0, t0 + 60_000_000)
+            .expect("repeated live pose timestamp must preserve accepted bridge pose");
+        assert!((active.world_from_model.translation.vector - p1.translation.vector).norm() < 1e-9);
+
+        // A pending jump candidate awaiting second-camera corroboration is also preserved.
+        let jump_pose = Isometry3::translation(0.40, 0.0, 1.0);
+        let jump0 = OpticalCandidate {
+            exposure_host_ns: t0 + 70_000_000,
+            world_from_model: jump_pose,
+            camera_id: 0,
+            matched_leds: 8,
+        };
+        assert_eq!(
+            bridge.observe_candidate(true, true, jump0, None, t0 + 75_000_000),
+            ObserveOutcome::PendingCorroboration
+        );
+        bridge.note_live_pose(t0, p0);
+        let jump1 = OpticalCandidate {
+            exposure_host_ns: t0 + 75_000_000,
+            world_from_model: jump_pose,
+            camera_id: 1,
+            matched_leds: 8,
+        };
+        assert_eq!(
+            bridge.observe_candidate(true, true, jump1, None, t0 + 80_000_000),
+            ObserveOutcome::CorroboratedJumpAccepted
+        );
+
+        // A genuinely newer live tracked pose clears the active bridge state.
+        let t_new = t0 + 90_000_000;
+        bridge.note_radio_sample(t_new);
+        bridge.note_live_pose(t_new, Isometry3::translation(0.41, 0.0, 1.0));
+        assert!(
+            bridge
+                .current(true, false, t_new, t_new + 5_000_000)
+                .is_none(),
+            "newer live tracked pose must clear active optical bridge pose"
+        );
     }
 }

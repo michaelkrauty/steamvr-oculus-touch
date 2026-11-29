@@ -430,6 +430,7 @@ pub(super) fn assert_state(a: &Tracker, b: &Tracker) {
     assert_eq!(a.engine_labels_off, b.engine_labels_off);
     assert_eq!(a.camera_updates, b.camera_updates);
     assert_eq!(a.searched_at, b.searched_at);
+    assert_eq!(a.camera_active, b.camera_active);
     assert_eq!(a.agreement, b.agreement);
     assert_eq!(a.debug, b.debug);
     assert_eq!(a.misses, b.misses);
@@ -492,6 +493,7 @@ fn stillness_through_imu_preserves_camera_expiry_priors_and_gap_cleanup() {
     a.provisional = Some(Provisional {
         t: first.t - 8_000_000,
         needs_peer: false,
+        tilt_peer: false,
     });
     populate_camera_bookkeeping(&mut a, first.t);
     // Exact strict-cutoff boundary, with expired and retained entries on both sides.

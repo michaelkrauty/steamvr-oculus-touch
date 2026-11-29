@@ -336,6 +336,10 @@ impl Pipeline {
         }
     }
 
+    fn is_tracking_camera(&self, id: usize) -> bool {
+        !self.probed.contains(&id) && !self.ignored.contains(&id)
+    }
+
     /// Registers a sensor and its calibrated pose (camera -> world, OpenCV axes).
     /// IDs remain stable across pose updates and later metadata, including replay registration.
     pub fn sensor(&mut self, serial: &str, model: CameraModel, world_from_cam: Isometry3<f64>) {
@@ -359,8 +363,9 @@ impl Pipeline {
         {
             self.probed.insert(id);
         }
+        let active = self.is_tracking_camera(id);
         for tracker in self.trackers.iter_mut().flatten() {
-            tracker.register_camera();
+            tracker.register_camera(active);
         }
     }
 
@@ -416,6 +421,10 @@ impl Pipeline {
                 probing.retain(|p| p.camera != id);
             }
         }
+        let active = self.is_tracking_camera(id);
+        for tracker in self.trackers.iter_mut().flatten() {
+            tracker.set_camera_active(id, active);
+        }
         true
     }
 
@@ -435,6 +444,10 @@ impl Pipeline {
             }
         } else {
             self.ignored.remove(&id);
+        }
+        let active = self.is_tracking_camera(id);
+        for tracker in self.trackers.iter_mut().flatten() {
+            tracker.set_camera_active(id, active);
         }
         true
     }
@@ -547,6 +560,12 @@ impl Pipeline {
             self.opts.params,
             self.camera_slots,
         );
+        for id in 0..self.camera_slots {
+            tr.set_camera_active(id, false);
+        }
+        for cam in self.cams.values() {
+            tr.set_camera_active(cam.id, self.is_tracking_camera(cam.id));
+        }
         tr.set_overlap(self.overlap[hand]);
         tr.parked_pose = parked;
         tr.parked_body = parked_body;
@@ -4001,6 +4020,183 @@ mod tests {
         assert!(p.tracker(HAND_RIGHT).unwrap().parked_pose.is_none());
         p.set_overlap(HAND_RIGHT, false);
         assert!(p.tracker(HAND_RIGHT).unwrap().parked_pose.is_none());
+    }
+
+    /// Overlap peer-confirmation gating must count active tracking cameras, not historical
+    /// `camera_slots`: unplugging a peer, unplugging and reconnecting a single sensor, or probing
+    /// / ignoring a peer must allow single-camera strong acquisition, while restoring a second
+    /// active tracking camera re-enables peer confirmation.
+    #[test]
+    fn overlap_single_remaining_tracking_camera_acquires_without_peer() {
+        let leds = synth::touch_leds();
+        let imu_pos = Vector3::new(0.015, -0.012, 0.008);
+        let target = Vector3::new(0.0, 1.0, 0.0);
+        let cam0 = synth::look_at(Vector3::new(-2.0, 2.3, 1.8), target, true);
+        let cam1 = synth::look_at(Vector3::new(2.0, 2.3, 1.8), target, false);
+        let model = synth::camera_model();
+        let mut rng = Rng::new(19);
+        let motion = Motion::random(&mut rng, target);
+
+        let feed_at = |p: &mut Pipeline,
+                       cam_serial: &str,
+                       cam_pose: &Isometry3<f64>,
+                       base_ns: u64,
+                       shift: Vector3<f64>| {
+            for step in 0..=45u64 {
+                let h = base_ns + step * 2_000_000;
+                let mut d = [0u8; 64];
+                d[0] = HMD_SENSORS_REPORT;
+                d[8..12].copy_from_slice(&hmd_us(h).to_le_bytes());
+                p.hmd_report(h + HMD_DELAY, &d);
+                let t = (h - base_ns) as f64 * 1e-9;
+                let accel = motion.accel(t, &imu_pos, &Vector3::new(0.0, 9.80665, 0.0));
+                p.imu(HAND_RIGHT, h - C0, h + IMU_DELAY, motion.gyro(t), accel);
+            }
+            let e = base_ns + 40_000_000;
+            let t = (e - base_ns) as f64 * 1e-9;
+            let mut pose = motion.pose(t);
+            pose.translation.vector += shift;
+            let cam_from_obj = cam_pose.inverse() * pose;
+            let blobs: Vec<EngineBlob> = leds
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let pc = cam_from_obj * Point3::from(l.pos);
+                    if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm() < 0.3 {
+                        return None;
+                    }
+                    let uv = model.project(&pc.coords)?;
+                    Some(EngineBlob {
+                        x: uv.x as f32,
+                        y: uv.y as f32,
+                        width: 3,
+                        height: 3,
+                        area: 9,
+                        led_id: (1 << 8) | i as i32,
+                    })
+                })
+                .collect();
+            assert!(blobs.len() >= 5, "expected visible LEDs from {cam_serial}");
+            let mut serial_bytes = [0 as std::ffi::c_char; 32];
+            for (dst, b) in serial_bytes.iter_mut().zip(cam_serial.bytes()) {
+                *dst = b as std::ffi::c_char;
+            }
+            let mut info = FrameInfo {
+                serial: serial_bytes,
+                frame_start_host_ns: e,
+                exposure_valid: 1,
+                exposure_count: 1,
+                exposure_hmd_ts: hmd_us(e),
+                n_devices: 1,
+                ..Default::default()
+            };
+            let (o, q) = crate::calib::iso_to_xyzw(&cam_from_obj);
+            info.devices[0].device_id = DEVICE_RIGHT;
+            info.devices[0].match_flags = MATCH_GOOD | MATCH_STRONG;
+            info.devices[0].pose_valid = 1;
+            info.devices[0].cam_orient = o;
+            info.devices[0].cam_pos = q;
+            p.frame(&info, &blobs);
+            let h = base_ns + 92_000_000;
+            let t_after = (h - base_ns) as f64 * 1e-9;
+            let accel = motion.accel(t_after, &imu_pos, &Vector3::new(0.0, 9.80665, 0.0));
+            p.imu(
+                HAND_RIGHT,
+                h - C0,
+                h + IMU_DELAY,
+                motion.gyro(t_after),
+                accel,
+            );
+        };
+
+        let make_pipeline = || {
+            Pipeline::new(Options {
+                exposure_offset_ns: IMU_DELAY as i64 - HMD_DELAY as i64,
+                ..Options::default()
+            })
+        };
+
+        // Scenario A: 2 sensors, unplug one (including across body replacement).
+        let mut p = make_pipeline();
+        p.sensor("SENSOR0", model, cam0);
+        p.sensor("SENSOR1", model, cam1);
+        p.set_overlap(HAND_RIGHT, true);
+        p.body(DEVICE_RIGHT, leds.clone(), imu_pos);
+        assert!(p.remove_sensor("SENSOR1").is_some());
+        feed_at(&mut p, "SENSOR0", &cam0, H0, Vector3::zeros());
+        assert!(
+            p.is_tracking(HAND_RIGHT),
+            "unplugging peer must allow single-camera overlap acquisition"
+        );
+        // Body replacement after removal must also keep the retired slot inactive.
+        p.body(DEVICE_RIGHT, leds.clone(), imu_pos);
+        feed_at(
+            &mut p,
+            "SENSOR0",
+            &cam0,
+            H0 + 200_000_000,
+            Vector3::new(0.35, 0.0, 0.0),
+        );
+        assert!(
+            p.is_tracking(HAND_RIGHT),
+            "body replacement after unplugging peer must keep retired slot inactive"
+        );
+
+        // Scenario B: single sensor unplugged and reconnected in the same session.
+        let mut p = make_pipeline();
+        p.sensor("SENSOR0", model, cam0);
+        p.set_overlap(HAND_RIGHT, true);
+        p.body(DEVICE_RIGHT, leds.clone(), imu_pos);
+        assert!(p.remove_sensor("SENSOR0").is_some());
+        p.sensor("SENSOR0", model, cam0);
+        assert_eq!(p.camera_slots, 2);
+        feed_at(&mut p, "SENSOR0", &cam0, H0, Vector3::zeros());
+        assert!(
+            p.is_tracking(HAND_RIGHT),
+            "reconnecting a single sensor must not require peer confirmation"
+        );
+
+        // Scenario C: second sensor is probing or ignored -> 1 active tracking camera.
+        let mut p = make_pipeline();
+        p.sensor("SENSOR0", model, cam0);
+        p.sensor("SENSOR1", model, cam1);
+        assert!(p.probe("SENSOR1", true));
+        p.set_overlap(HAND_RIGHT, true);
+        p.body(DEVICE_RIGHT, leds.clone(), imu_pos);
+        feed_at(&mut p, "SENSOR0", &cam0, H0, Vector3::zeros());
+        assert!(
+            p.is_tracking(HAND_RIGHT),
+            "probed peer must not block single-camera overlap acquisition"
+        );
+        assert!(p.probe("SENSOR1", false));
+        assert!(p.ignore("SENSOR1", true));
+        p.body(DEVICE_RIGHT, leds.clone(), imu_pos);
+        feed_at(
+            &mut p,
+            "SENSOR0",
+            &cam0,
+            H0 + 200_000_000,
+            Vector3::new(0.35, 0.0, 0.0),
+        );
+        assert!(
+            p.is_tracking(HAND_RIGHT),
+            "ignored peer must not block single-camera overlap acquisition"
+        );
+
+        // Scenario D: restoring the second tracking camera re-enables peer confirmation.
+        assert!(p.ignore("SENSOR1", false));
+        p.body(DEVICE_RIGHT, leds.clone(), imu_pos);
+        feed_at(
+            &mut p,
+            "SENSOR0",
+            &cam0,
+            H0 + 400_000_000,
+            Vector3::new(-0.35, 0.0, 0.0),
+        );
+        assert!(
+            !p.is_tracking(HAND_RIGHT),
+            "two active tracking cameras must keep overlap acquisition provisional until peer confirms"
+        );
     }
 }
 

@@ -47,10 +47,13 @@ const WRONG_LOCK_MAX_REFUSED: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Provisional {
     t: u64,
-    /// Acquired inside the cold accelerometer-bias tilt band (`steady_up_with_raw`): must be
-    /// confirmed by a second sensor (`track_confirmed`), never by a repeated strong engine pose from
-    /// the same camera.
+    /// Acquired inside the cold accelerometer-bias tilt band (`steady_up_with_raw`) or during
+    /// same-hand overlap with multiple active tracking cameras: must be confirmed by a second
+    /// sensor (`track_confirmed`), never by a repeated strong engine pose from the same camera.
     needs_peer: bool,
+    /// Whether `needs_peer` came from the cold accelerometer-bias tilt band (independent of
+    /// active camera count or overlap).
+    tilt_peer: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -635,6 +638,9 @@ pub struct Tracker {
     inspection_frames: VecDeque<InspectionFrame>,
     /// Per registered camera, the exposure of its last frame searched with a kept orientation.
     searched_at: Vec<u64>,
+    /// Whether each registered camera slot is currently an active (non-retired, non-probing,
+    /// non-ignored) tracking camera.
+    camera_active: Vec<bool>,
     pub agreement: Vec<CameraAgreement>,
     pub stats: Stats,
     /// When set, every miss appends (LEDs predicted visible, of them with a blob within 3 px,
@@ -812,6 +818,7 @@ impl Tracker {
             camera_updates: vec![VecDeque::new(); camera_count],
             inspection_frames: VecDeque::new(),
             searched_at: vec![0; camera_count],
+            camera_active: vec![true; camera_count],
             agreement: vec![CameraAgreement::default(); camera_count],
             stats: Stats::default(),
             debug: false,
@@ -821,10 +828,18 @@ impl Tracker {
     }
 
     /// Adds one camera admitted by the owning pipeline; arbitrary frame IDs never grow storage.
-    pub(super) fn register_camera(&mut self) {
+    pub(super) fn register_camera(&mut self, active: bool) {
         self.camera_updates.push(VecDeque::new());
         self.searched_at.push(0);
         self.agreement.push(CameraAgreement::default());
+        self.camera_active.push(active);
+    }
+
+    pub(super) fn set_camera_active(&mut self, id: usize, active: bool) {
+        if let Some(slot) = self.camera_active.get_mut(id) {
+            *slot = active;
+        }
+        self.relax_overlap_peer_requirement();
     }
 
     pub(super) fn forget_camera(&mut self, id: usize) {
@@ -832,8 +847,26 @@ impl Tracker {
         self.cancel_inspection(id);
         self.searched_at[id] = 0;
         self.agreement[id] = CameraAgreement::default();
+        if let Some(slot) = self.camera_active.get_mut(id) {
+            *slot = false;
+        }
         if self.track_camera == Some(id) {
             self.track_camera = None;
+        }
+        self.relax_overlap_peer_requirement();
+    }
+
+    fn active_camera_count(&self) -> usize {
+        self.camera_active.iter().filter(|&&active| active).count()
+    }
+
+    fn relax_overlap_peer_requirement(&mut self) {
+        if !self.overlap || self.active_camera_count() <= 1 {
+            if let Some(prov) = &mut self.provisional {
+                if !prov.tilt_peer {
+                    prov.needs_peer = false;
+                }
+            }
         }
     }
 
@@ -906,6 +939,7 @@ impl Tracker {
             self.parked_pose = None;
             self.parked_body = None;
         }
+        self.relax_overlap_peer_requirement();
     }
 
     pub(crate) fn imu_gap_limit(&self) -> u64 {
@@ -2170,7 +2204,7 @@ impl Tracker {
                 if !e.strong {
                     self.stats.good_acquisitions += 1;
                 }
-                let multi_cam = self.searched_at.len() > 1;
+                let multi_cam = self.active_camera_count() > 1;
                 (chosen, turned, !e.strong || (self.overlap && multi_cam))
             }
             // no pose from the engine, or one refused: the kept orientation may find the
@@ -2197,7 +2231,8 @@ impl Tracker {
         };
         self.ambiguous_since = 0;
         // lying still, the accelerometer knows which way is up
-        let mut needs_peer = self.overlap && self.searched_at.len() > 1;
+        let mut needs_peer = self.overlap && self.active_camera_count() > 1;
+        let mut tilt_peer = false;
         let steady_ba = carried
             .map(|f| f.x.ba)
             .or(self.bias_ref)
@@ -2228,6 +2263,7 @@ impl Tracker {
                 }
                 unconfirmed = true;
                 needs_peer = true;
+                tilt_peer = true;
             }
         }
         // a turned pose can be the orientation of a lock just dropped as wrong
@@ -2247,7 +2283,11 @@ impl Tracker {
         if unconfirmed {
             self.refusing_since = 0;
         }
-        self.provisional = unconfirmed.then_some(Provisional { t: t_e, needs_peer });
+        self.provisional = unconfirmed.then_some(Provisional {
+            t: t_e,
+            needs_peer,
+            tilt_peer,
+        });
         // labels from an engine pose turned from the track's are a flip or a mislabel
         self.engine_labels_off = turned || refused;
         let (prior, fit) = chosen;
@@ -2833,6 +2873,7 @@ mod tests {
         assert!(tr.camera_updates[0].is_empty());
         assert_eq!(tr.camera_updates[1], [10]);
         assert_eq!(tr.searched_at, [0, 10, 0]);
+        assert_eq!(tr.camera_active, [false, true, true]);
         assert_eq!(
             tr.inspection_frames
                 .iter()
@@ -4648,6 +4689,7 @@ mod tests {
         tr.provisional = Some(Provisional {
             t: tr.last_fix,
             needs_peer: false,
+            tilt_peer: false,
         });
         for (_, f) in tr.history.iter_mut() {
             f.x.p += Vector3::new(0.3, 0.0, 0.0);
@@ -7051,6 +7093,94 @@ mod tests {
             - w.motion.pose(0.08).translation.vector)
             .norm();
         assert!(pos_err < 0.02, "unexpected position error: {pos_err:.4} m");
+    }
+
+    /// During same-hand overlap, retiring or deactivating peer cameras down to a single active
+    /// tracking camera must not leave acquisitions stuck provisional waiting for a nonexistent peer.
+    #[test]
+    fn overlap_reacquires_without_peer_when_only_one_camera_remains_active() {
+        let w = world(2);
+        let mut rng = Rng::new(88);
+        let t0 = 1_000_000_000u64;
+        let t_a = 0.04;
+        let t_b = 0.06;
+        let cam_idx = (0..w.cams.len())
+            .find(|&c| {
+                sight(&w, &w.cams[c], t_a, &mut Rng::new(30 + c as u64), 0.0).len()
+                    >= Params::default().acquire_min_leds
+                    && sight(&w, &w.cams[c], t_b, &mut Rng::new(40 + c as u64), 0.0).len()
+                        >= Params::default().acquire_min_leds
+            })
+            .expect("visible camera");
+
+        // Case 1: 2 historical slots, peer already forgotten -> immediate strong acquisition.
+        let mut tr = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        tr.set_overlap(true);
+        for c in 0..w.cams.len() {
+            if c != cam_idx {
+                tr.forget_camera(c);
+            }
+        }
+        assert!(tr.searched_at.len() > 1);
+        assert_eq!(tr.active_camera_count(), 1);
+        for step in 0..=40 {
+            tr.imu(imu(&w, step as f64 * 0.002));
+        }
+        let blobs_a = sight(&w, &w.cams[cam_idx], t_a, &mut rng, 0.2);
+        let out_a = tr.frame(
+            t0 + (t_a * 1e9) as u64,
+            cam_idx,
+            &w.cams[cam_idx],
+            &blobs_a,
+            Some(EnginePose::strong(w.motion.pose(t_a))),
+            &[],
+        );
+        assert!(matches!(out_a, Outcome::Acquired(_)), "got {out_a:?}");
+        assert!(
+            tr.tracking() && tr.provisional.is_none(),
+            "sole active camera must publish strong acquisition during overlap"
+        );
+
+        // Case 2: acquired provisionally with 2 active cameras, then peer disappears -> next
+        // strong pose from the sole remaining camera settles the provisional track.
+        let mut tr2 = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        tr2.set_overlap(true);
+        for step in 0..=40 {
+            tr2.imu(imu(&w, step as f64 * 0.002));
+        }
+        let out0 = tr2.frame(
+            t0 + (t_a * 1e9) as u64,
+            cam_idx,
+            &w.cams[cam_idx],
+            &blobs_a,
+            Some(EnginePose::strong(w.motion.pose(t_a))),
+            &[],
+        );
+        assert!(matches!(out0, Outcome::Acquired(_)), "got {out0:?}");
+        assert!(
+            !tr2.tracking() && tr2.provisional.is_some_and(|p| p.needs_peer),
+            "multi-camera overlap acquisition must start provisional requiring a peer"
+        );
+        for c in 0..w.cams.len() {
+            if c != cam_idx {
+                tr2.set_camera_active(c, false);
+            }
+        }
+        assert_eq!(tr2.active_camera_count(), 1);
+        let blobs_b = sight(&w, &w.cams[cam_idx], t_b, &mut rng, 0.2);
+        let out1 = tr2.frame(
+            t0 + (t_b * 1e9) as u64,
+            cam_idx,
+            &w.cams[cam_idx],
+            &blobs_b,
+            Some(EnginePose::strong(w.motion.pose(t_b))),
+            &[],
+        );
+        assert!(matches!(out1, Outcome::Updated(_)), "got {out1:?}");
+        assert!(
+            tr2.tracking() && tr2.provisional.is_none(),
+            "strong pose from sole remaining camera must clear overlap provisional state"
+        );
     }
 }
 
