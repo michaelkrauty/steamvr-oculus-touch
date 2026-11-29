@@ -185,7 +185,7 @@ static void both_readers_follow_one_selection(void)
 			switched = k;
 		CHECK(dec.touch[0].cv1touch_reader_gen == engine->cv1touch_stream_gen);
 	}
-	CHECK(switched >= 199 && switched <= 202 && engine->cv1touch_unverified);
+	CHECK(switched >= 149 && switched <= 152 && engine->cv1touch_unverified);
 	CHECK(selected == switched + 1 && imu_updates == selected);
 	CHECK(engine->cv1touch_battery == 33);
 	CHECK(!dec.touch[0].time_valid);
@@ -276,9 +276,198 @@ static void trailing_clock_controller_is_never_merged_as_copy(void)
 		if (!switched && engine->cv1touch_stream_gen == 2)
 			switched = k;
 	}
-	CHECK(switched >= 199 && switched <= 202 && engine->cv1touch_unverified);
+	CHECK(switched >= 149 && switched <= 152 && engine->cv1touch_unverified);
 	CHECK(imu_updates == switched + 1);
 	CHECK(engine->cv1touch_battery == 40);
+}
+
+/* Independent MCU clocks with timestamps advancing at host rate. */
+static cv1touch_selection select_sample(rift_touch_controller_t *t, int stream, uint64_t ns,
+        int gyro, int buttons, int reader)
+{
+	pkt_rift_radio_message m = {0};
+	m.touch.timestamp = (uint32_t)(ns / 1000) + (stream ? 10000000u : 1000000u);
+	m.touch.gyro[0] = gyro;
+	m.touch.buttons = buttons;
+	return touch_select(t, reader, &m, ns);
+}
+
+static void selector_takeovers_and_liveness(void)
+{
+	const uint64_t sec = 1000000000ull;
+	rift_touch_controller_t t = {0};
+	select_sample(&t, 0, sec, 0, 0, 0);
+	select_sample(&t, 1, sec + 1000000, 0, 0, 0);
+	CHECK(select_sample(&t, 0, 6 * sec - 1, 0, 0, 0).overlap);
+	CHECK(!select_sample(&t, 0, 6 * sec + 1000000, 0, 0, 0).overlap);
+	CHECK(t.cv1touch_stream_gen == 1);
+
+	/* A new button edge on the parked controller takes over, but a held button does not
+	 * cause a switch back after the other controller moves. */
+	CHECK(select_sample(&t, 1, 7 * sec, 500, 1, 0).accept);
+	CHECK(t.cv1touch_stream_gen == 2 && t.cv1touch_unverified);
+	CHECK(!select_sample(&t, 0, 7 * sec + 1, 0, 0, 0).accept);
+	CHECK(t.cv1touch_stream_gen == 2);
+
+	memset(&t, 0, sizeof t);
+	select_sample(&t, 0, sec, 0, 0, 0);
+	select_sample(&t, 1, sec + 1000000, 0, 0, 0);
+	CHECK(!select_sample(&t, 1, 4 * sec - 1000, 300, 0, 0).accept);
+	CHECK(select_sample(&t, 1, 4 * sec, 300, 0, 0).accept);
+
+	/* A moving selected stream resists bouncing to a still parked stream for 15 s. */
+	memset(&t, 0, sizeof t);
+	select_sample(&t, 0, sec, 300, 0, 0);
+	select_sample(&t, 1, 2 * sec, 0, 0, 0);
+	CHECK(!select_sample(&t, 1, 16 * sec - 1000, 0, 0, 0).accept);
+	CHECK(select_sample(&t, 1, 16 * sec, 0, 0, 0).accept);
+
+	/* A still selected stream that goes to sleep hands off to a still survivor after 3 s. */
+	memset(&t, 0, sizeof t);
+	select_sample(&t, 0, sec, 0, 0, 0);
+	select_sample(&t, 0, 2 * sec, 0, 0, 0);
+	select_sample(&t, 1, 2 * sec + 1000000, 0, 0, 0);
+	CHECK(!select_sample(&t, 1, 5 * sec - 1000, 0, 0, 0).accept);
+	CHECK(select_sample(&t, 1, 5 * sec, 0, 0, 0).accept);
+}
+
+static void selector_rocking_and_button_edges(void)
+{
+	const uint64_t sec = 1000000000ull;
+	rift_touch_controller_t t = {0};
+	select_sample(&t, 0, sec, 300, 0, 0);
+	select_sample(&t, 1, sec + 1000000, 300, 0, 0);
+	/* A reversal can have a full second without above-threshold gyro samples. */
+	select_sample(&t, 1, 2 * sec + 1000000, -300, 0, 0);
+	CHECK(t.cv1touch_stream_gen == 2);
+	CHECK(t.cv1touch_unverified);
+
+	memset(&t, 0, sizeof t);
+	select_sample(&t, 0, sec, 300, 0, 0);
+	select_sample(&t, 1, sec + 1000000, 300, 1, 0);
+	select_sample(&t, 1, 2 * sec + 1001000, 300, 1, 0);
+	CHECK(t.cv1touch_stream_gen == 1); /* gap exceeded; held button is not an edge */
+	select_sample(&t, 1, 2 * sec + 2000000, 0, 0, 0);
+	CHECK(select_sample(&t, 1, 2 * sec + 3000000, 500, 1, 0).accept);
+	CHECK(t.cv1touch_stream_gen == 2);
+	/* The second reader's copy cannot cause another selection. */
+	CHECK(select_sample(&t, 1, 2 * sec + 3000000, 500, 1, 1).accept);
+	CHECK(t.cv1touch_stream_gen == 2);
+}
+
+static void selector_regressions(void)
+{
+	const uint64_t sec = 1000000000ull, ms = 1000000ull;
+	rift_touch_controller_t t = {0};
+	/* Two MCU samples per host timestamp must not add twice without decay. */
+	for (int k = 0; k < 500; k++) {
+		for (int j = 0; j < 2; j++) {
+			pkt_rift_radio_message msg = {0};
+			msg.touch.timestamp = 1000000u + (uint32_t)(2 * k + j) * 2000u;
+			msg.touch.gyro[0] = 1000;
+			touch_select(&t, 0, &msg, sec + (uint64_t)k * 4 * ms);
+		}
+	}
+	CHECK(t.cv1touch_streams[0].gyro_ema > 990.0);
+	CHECK(t.cv1touch_streams[0].gyro_ema < 1001.0);
+
+	/* A selected stream cannot carry an old dominance timer into a later contest. */
+	memset(&t, 0, sizeof t);
+	t.have_calibration = true;
+	memset(t.cv1touch_calibration_hash, 0x42, 16);
+	select_sample(&t, 0, sec, 0, 0, 0);
+	select_sample(&t, 1, sec + ms, 0, 0, 0);
+	t.cv1touch_streams[1].dominant_since_ns = sec;
+	CHECK(select_sample(&t, 1, sec + 400 * ms, 500, 1, 0).accept);
+	CHECK(t.cv1touch_streams[1].dominant_since_ns == 0);
+	CHECK(t.cv1touch_parked_known && t.cv1touch_parked_hash[0] == 0x42);
+	select_sample(&t, 1, sec + 401 * ms, 0, 0, 0);
+	CHECK(select_sample(&t, 0, sec + 402 * ms, 500, 1, 0).accept);
+	CHECK(t.cv1touch_parked_known && t.cv1touch_parked_hash[0] == 0x42);
+	t.cv1touch_streams[1].gyro_ema = 2000;
+	CHECK(!select_sample(&t, 1, sec + 403 * ms, 4000, 0, 0).accept);
+	CHECK(t.cv1touch_stream_gen == 3);
+	CHECK(t.cv1touch_streams[1].dominant_since_ns == sec + 403 * ms);
+}
+
+static void selector_thresholds(void)
+{
+	const uint64_t sec = 1000000000ull, ms = 1000000ull;
+	rift_touch_controller_t t = {0};
+	/* A first held button is not an edge; neither is a subsequent stationary press. */
+	select_sample(&t, 0, sec, 0, 0, 0);
+	select_sample(&t, 1, sec + ms, 400, 1, 0);
+	select_sample(&t, 1, sec + 2 * ms, 0, 0, 0);
+	select_sample(&t, 1, sec + 3 * ms, 470, 1, 0);
+	CHECK(t.cv1touch_stream_gen == 1);
+	select_sample(&t, 1, sec + 4 * ms, 0, 0, 0);
+	select_sample(&t, 0, sec + 5 * ms, 0, 1, 0);
+	select_sample(&t, 1, sec + 6 * ms, 500, 1, 0);
+	CHECK(t.cv1touch_stream_gen == 1);
+	select_sample(&t, 0, sec + 7 * ms, 0, 0, 0);
+	select_sample(&t, 1, sec + 8 * ms, 0, 0, 0);
+	CHECK(select_sample(&t, 1, sec + 9 * ms, 500, 1, 0).accept);
+
+	/* A button click during a momentary wrist pause right after pickup still takes over. */
+	memset(&t, 0, sizeof t);
+	select_sample(&t, 0, sec, 400, 0, 0);
+	select_sample(&t, 1, sec + 10 * ms, 3000, 0, 0);
+	CHECK(select_sample(&t, 1, sec + 100 * ms, 120, 1, 0).accept);
+
+	/* A still packet interrupts classic motion even when the RF gap is short. */
+	memset(&t, 0, sizeof t);
+	select_sample(&t, 0, sec, 0, 0, 0);
+	select_sample(&t, 1, 2 * sec, 300, 0, 0);
+	select_sample(&t, 1, 2 * sec + 200 * ms, 0, 0, 0);
+	select_sample(&t, 1, 2 * sec + 300 * ms, 300, 0, 0);
+	CHECK(!select_sample(&t, 1, 2 * sec + 599 * ms, 300, 0, 0).accept);
+	CHECK(select_sample(&t, 1, 2 * sec + 600 * ms, 300, 0, 0).accept);
+
+	/* Dominance switches even though the selected stream is continually moving. */
+	memset(&t, 0, sizeof t);
+	select_sample(&t, 0, sec, 300, 0, 0);
+	for (int k = 0; k < 200 && t.cv1touch_stream_gen == 1; k++) {
+		uint64_t now = sec + (uint64_t)(k + 1) * 10 * ms;
+		select_sample(&t, 0, now, 300, 0, 0);
+		select_sample(&t, 1, now + ms, 4000, 0, 0);
+		if (t.cv1touch_streams[1].dominant_since_ns &&
+		        now + ms < t.cv1touch_streams[1].dominant_since_ns + 350 * ms)
+			CHECK(t.cv1touch_stream_gen == 1);
+	}
+	CHECK(t.cv1touch_stream_gen == 2);
+
+	/* EMA is evaluated at host time and decays through silence. */
+	rift_cv1touch_stream *m = &t.cv1touch_streams[t.cv1touch_selected];
+	CHECK(m->gyro_ema > 1400.0);
+	CHECK(touch_gyro_at(m, m->host_ns + 3 * sec) < 2.0);
+}
+
+/* Silence cannot distinguish a moving controller behind an RF dropout from one
+ * put down out of range. These fast takeovers are intentional, but the same
+ * packets also describe the false-switch risk in that dropout scenario. */
+static void selector_silence_ambiguity(void)
+{
+	const uint64_t sec = 1000000000ull, ms = 1000000ull;
+	rift_touch_controller_t t = {0};
+	for (int k = 0; k < 100; k++) {
+		uint64_t now = sec + (uint64_t)k * 10 * ms;
+		select_sample(&t, 0, now, 2000, 0, 0);
+		select_sample(&t, 1, now + ms, 0, 0, 0);
+	}
+	CHECK(t.cv1touch_streams[0].gyro_ema > 1900.0);
+	CHECK(select_sample(&t, 1, 2 * sec + 500 * ms, 500, 1, 0).accept);
+	CHECK(t.cv1touch_stream_gen == 2);
+
+	memset(&t, 0, sizeof t);
+	for (int k = 0; k < 100; k++) {
+		uint64_t now = sec + (uint64_t)k * 10 * ms;
+		select_sample(&t, 0, now, 2000, 0, 0);
+		select_sample(&t, 1, now + ms, 0, 0, 0);
+	}
+	for (int k = 0; k < 150 && t.cv1touch_stream_gen == 1; k++)
+		select_sample(&t, 1, 2 * sec + (uint64_t)k * 10 * ms, 4000, 0, 0);
+	CHECK(t.cv1touch_stream_gen == 2);
+	CHECK(t.cv1touch_streams[1].host_ns < t.cv1touch_streams[0].host_ns + CV1TOUCH_SILENT_MOVING_NS);
 }
 
 int main(void)
@@ -288,6 +477,11 @@ int main(void)
 	both_readers_follow_one_selection();
 	a_lagging_reader_sees_one_stream();
 	trailing_clock_controller_is_never_merged_as_copy();
+	selector_takeovers_and_liveness();
+	selector_rocking_and_button_edges();
+	selector_regressions();
+	selector_thresholds();
+	selector_silence_ambiguity();
 	puts("test_radio_activity: ok");
 	return 0;
 }

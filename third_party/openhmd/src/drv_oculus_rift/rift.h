@@ -245,7 +245,10 @@ typedef struct rift_touch_controller_s rift_touch_controller_t;
  * arrived and its recent rotation (rift-cv1touch-touch.h). host_ns 0: none seen. */
 typedef struct {
 	uint32_t ts, sig;
-	uint64_t host_ns, moving_since_ns, moved_ns;
+	uint64_t host_ns, moving_since_ns, moved_ns, still_since_ns, dominant_since_ns;
+	double gyro_ema;
+	uint8_t buttons;
+	bool have_buttons;
 } rift_cv1touch_stream;
 
 /* One classified message in the hand's duplicate-copy ring, so a trailing reader's copy of an

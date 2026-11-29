@@ -290,6 +290,8 @@ pub struct Pipeline {
     /// pass their exposure.
     probing: [Vec<PendingProbe>; 2],
     latest: [Option<Stamped>; 2],
+    last_tracked: [Option<(u64, Isometry3<f64>)>; 2],
+    last_received: [u64; 2],
     /// Frames before the headset clock had a fit, from sensors without a pose, or from sensors
     /// given up on (`ignore`).
     pub frames_skipped: u64,
@@ -310,6 +312,8 @@ impl Pipeline {
             clocks: [LinearClock::default(), LinearClock::default()],
             trackers: [None, None],
             overlap: [false; 2],
+            last_tracked: [None; 2],
+            last_received: [0; 2],
             body_leds: [None, None],
             cams: BTreeMap::new(),
             camera_slots: 0,
@@ -472,6 +476,39 @@ impl Pipeline {
         self.cams.get(serial).map(|c| &c.camera)
     }
 
+    /// Maps a frame's HMD exposure timestamp to host time without mutating pipeline state.
+    pub fn frame_exposure_host_ns(&self, info: &FrameInfo) -> Option<u64> {
+        if info.exposure_valid == 0 {
+            return None;
+        }
+        self.hmd_stamps
+            .relative(info.exposure_hmd_ts)
+            .and_then(|e| self.hmd_clock.to_host(e))
+    }
+
+    /// Read-only access to the hand's parked predecessor pose during overlap.
+    pub fn parked_pose(&self, hand: usize) -> Option<Isometry3<f64>> {
+        self.trackers.get(hand)?.as_ref()?.parked_pose
+    }
+
+    /// Read-only access to the hand's active LED body.
+    pub fn tracker_body(&self, hand: usize) -> Option<&Body> {
+        self.trackers.get(hand)?.as_ref().map(|t| &t.body)
+    }
+
+    /// Whether the hand's tracker currently has a confirmed live tracked pose.
+    pub fn is_tracking(&self, hand: usize) -> bool {
+        self.trackers
+            .get(hand)
+            .and_then(|t| t.as_ref())
+            .is_some_and(|t| t.tracking())
+    }
+
+    /// Read-only access to the hand's parked predecessor LED body during overlap.
+    pub fn parked_body(&self, hand: usize) -> Option<&Body> {
+        self.trackers.get(hand)?.as_ref()?.parked_body.as_ref()
+    }
+
     pub fn has_body(&self, hand: usize) -> bool {
         self.trackers[hand].is_some()
     }
@@ -494,12 +531,13 @@ impl Pipeline {
         };
         let replacing = self.trackers[hand].is_some();
         let parked = if replacing && self.overlap[hand] {
-            self.latest[hand]
-                .filter(|s| s.output.tracking)
-                .map(|s| s.output.world_from_model)
+            self.last_tracked[hand]
+                .filter(|(t, _)| self.last_received[hand].saturating_sub(*t) <= 30_000_000_000)
+                .map(|(_, pose)| pose)
         } else {
             None
         };
+        let parked_body = parked.and_then(|_| self.trackers[hand].as_ref().map(|t| t.body.clone()));
         if replacing {
             self.clear_hand_state(hand);
         }
@@ -511,6 +549,7 @@ impl Pipeline {
         );
         tr.set_overlap(self.overlap[hand]);
         tr.parked_pose = parked;
+        tr.parked_body = parked_body;
         tr.debug = self.opts.trace;
         if !replacing {
             if let Some(g) = self.opts.seed_biases[hand] {
@@ -543,6 +582,8 @@ impl Pipeline {
         self.inspection_starts[hand].clear();
         self.probing[hand].clear();
         self.latest[hand] = None;
+        self.last_tracked[hand] = None;
+        self.last_received[hand] = 0;
         self.probes.retain(|p| p.hand != hand);
         for evidence in self.identity_evidence.values_mut() {
             evidence[hand] = IdentityEvidence::default();
@@ -697,6 +738,7 @@ impl Pipeline {
         if device_ns == 0 || tr.newest_imu().is_some_and(|n| device_ns <= n) {
             return None;
         }
+        self.last_received[hand] = received_host_ns;
         let host_gap = tr
             .newest_imu()
             .and_then(|t| self.clocks[hand].to_host(t))
@@ -790,6 +832,9 @@ impl Pipeline {
             last_fix_host_ns,
         };
         self.latest[hand] = Some(s);
+        if out.tracking {
+            self.last_tracked[hand] = Some((received_host_ns, out.world_from_model));
+        }
         out.tracking.then_some(s)
     }
 
@@ -1032,6 +1077,18 @@ impl Pipeline {
 
     /// One sensor frame from the engine.
     pub fn frame(&mut self, info: &FrameInfo, blobs: &[crate::engine::Blob]) {
+        self.frame_with_overlap_hints(info, blobs, [None, None]);
+    }
+
+    /// One sensor frame from the engine, with optional optical-only overlap bridge poses used as
+    /// unconfirmed (`needs_peer`) re-acquisition seeds when the tracker is unacquired during
+    /// overlap and OpenHMD yielded no non-parked pose.
+    pub fn frame_with_overlap_hints(
+        &mut self,
+        info: &FrameInfo,
+        blobs: &[crate::engine::Blob],
+        overlap_hints: [Option<Isometry3<f64>>; 2],
+    ) {
         let serial = cstr_field(&info.serial);
         let registered = self.cams.get(&serial).copied();
         if let Some(evidence) = registered.and_then(|r| self.identity_evidence.get_mut(&r.id)) {
@@ -1146,6 +1203,15 @@ impl Pipeline {
                     world_from_model: cam.world_from_cam * iso_from_xyzw(d.cam_orient, d.cam_pos),
                     strong: d.match_flags & MATCH_STRONG != 0,
                     identified: d.match_flags & crate::engine::MATCH_INSPECTION_IDENTITY != 0,
+                    from_bridge: false,
+                });
+            let engine = engine
+                .filter(|e| !tr.is_parked(&e.world_from_model))
+                .or_else(|| {
+                    (self.overlap[hand] && !tr.tracking())
+                        .then_some(overlap_hints[hand])
+                        .flatten()
+                        .map(EnginePose::bridge)
                 });
             // Bound each registered camera independently: a fast producer cannot evict another
             // camera's sole pending frame. Drop its oldest exposure, including a late incoming one.
@@ -3851,7 +3917,7 @@ mod tests {
         assert_eq!(p.identity_evidence("SENSOR0"), none);
     }
     #[test]
-    fn overlap_gap_preserves_tracking_and_clock_mapping() {
+    fn overlap_gap_resets_tracking_and_clock_mapping() {
         for gap in [120_000_000, 350_000_000] {
             let (_, _, mut p, _) =
                 run_with_sensors(2.0, None, IMU_DELAY, 3, None, MATCH_GOOD | MATCH_STRONG);
@@ -3867,9 +3933,8 @@ mod tests {
                 Vector3::zeros(),
                 Vector3::y() * 9.8,
             );
-            assert_eq!(p.stats(HAND_RIGHT).imu_gaps, gaps);
-            assert_eq!(p.tracker(HAND_RIGHT).unwrap().last_fix(), fix);
-            assert_eq!(p.clocks[HAND_RIGHT].to_host(device), Some(received));
+            assert_eq!(p.stats(HAND_RIGHT).imu_gaps, gaps + 1);
+            assert_ne!(p.tracker(HAND_RIGHT).unwrap().last_fix(), fix);
         }
     }
 
@@ -3902,8 +3967,25 @@ mod tests {
                 Vector3::y() * 9.8,
             );
             assert!(p.pending[HAND_RIGHT].is_empty());
-            assert_eq!(p.stats(HAND_RIGHT).imu_gaps, gaps + u64::from(!overlap));
-            assert_eq!(p.stats(HAND_RIGHT).frames, frames + u64::from(overlap));
+            assert_eq!(p.stats(HAND_RIGHT).imu_gaps, gaps + 1);
+            assert_eq!(p.stats(HAND_RIGHT).frames, frames);
+        }
+    }
+
+    #[test]
+    fn overlap_replacement_retains_recent_pose_and_outgoing_geometry() {
+        for (age, expected) in [(30_000_000_000, true), (30_000_000_001, false)] {
+            let (_, _, mut p, _) =
+                run_with_sensors(2.0, None, IMU_DELAY, 3, None, MATCH_GOOD | MATCH_STRONG);
+            let (at, pose) = p.last_tracked[HAND_RIGHT].unwrap();
+            let outgoing = p.tracker(HAND_RIGHT).unwrap().body.clone();
+            p.latest[HAND_RIGHT] = None;
+            p.last_received[HAND_RIGHT] = at + age;
+            p.set_overlap(HAND_RIGHT, true);
+            p.body(DEVICE_RIGHT, Vec::new(), Vector3::zeros());
+            let tr = p.tracker(HAND_RIGHT).unwrap();
+            assert_eq!(tr.parked_pose, expected.then_some(pose));
+            assert_eq!(tr.parked_body, expected.then_some(outgoing));
         }
     }
 

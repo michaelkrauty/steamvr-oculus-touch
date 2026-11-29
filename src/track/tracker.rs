@@ -388,6 +388,9 @@ pub struct EnginePose {
     /// Native camera/IMU relative motion identified this hand independently of calibration.
     /// Agreement may use it through a disputed camera pose; fusion still checks its attitude.
     pub identified: bool,
+    /// Optical-only overlap bridge candidate (unlabelled blobs allowed, always requires a second
+    /// distinct camera to confirm before publishing).
+    pub from_bridge: bool,
 }
 
 impl EnginePose {
@@ -396,6 +399,7 @@ impl EnginePose {
             world_from_model,
             strong: true,
             identified: false,
+            from_bridge: false,
         }
     }
 
@@ -404,6 +408,16 @@ impl EnginePose {
             world_from_model,
             strong: false,
             identified: false,
+            from_bridge: false,
+        }
+    }
+
+    pub fn bridge(world_from_model: Isometry3<f64>) -> EnginePose {
+        EnginePose {
+            world_from_model,
+            strong: false,
+            identified: false,
+            from_bridge: true,
         }
     }
 }
@@ -528,6 +542,7 @@ struct Applied {
 pub struct Tracker {
     overlap: bool,
     pub(crate) parked_pose: Option<Isometry3<f64>>,
+    pub(crate) parked_body: Option<Body>,
     pub params: Params,
     pub body: Body,
     /// The OpenHMD device id whose labels this controller's blobs carry.
@@ -758,6 +773,7 @@ impl Tracker {
         Tracker {
             overlap: false,
             parked_pose: None,
+            parked_body: None,
             params,
             body,
             device_id,
@@ -865,36 +881,74 @@ impl Tracker {
         })
     }
 
+    fn lost_after_ns(&self) -> u64 {
+        // During same-hand overlap, sparse IMU holes can diverge rapidly without optical fixes;
+        // cap dead-reckoning at 200 ms so the optical bridge holds position cleanly instead.
+        if self.overlap {
+            200_000_000
+        } else {
+            self.params.lost_after_ns
+        }
+    }
+
     /// A fix holds the position, confirmed or not: the track takes updates.
     fn has_track(&self) -> bool {
         self.last_fix != 0
             && self
                 .history
                 .back()
-                .is_some_and(|&(t, _)| t.saturating_sub(self.last_fix) <= self.params.lost_after_ns)
+                .is_some_and(|&(t, _)| t.saturating_sub(self.last_fix) <= self.lost_after_ns())
     }
 
     pub(crate) fn set_overlap(&mut self, overlap: bool) {
         self.overlap = overlap;
         if !overlap {
             self.parked_pose = None;
+            self.parked_body = None;
         }
     }
 
     pub(crate) fn imu_gap_limit(&self) -> u64 {
-        if self.overlap {
-            350_000_000
-        } else {
-            self.params.max_imu_gap_ns
-        }
+        self.params.max_imu_gap_ns
     }
 
-    fn parked(&self, pose: &Isometry3<f64>) -> bool {
+    pub(crate) fn is_parked(&self, pose: &Isometry3<f64>) -> bool {
         self.overlap
             && self.parked_pose.is_some_and(|p| {
                 (p.translation.vector - pose.translation.vector).norm() <= 0.12
                     && p.rotation.angle_to(&pose.rotation) <= 20f64.to_radians()
             })
+    }
+
+    fn parked_masked_pixels(&self, cam: &Camera, t_e: u64) -> Vec<nalgebra::Vector2<f64>> {
+        self.parked_pose
+            .filter(|parked| {
+                self.overlap
+                    && (!self.tracking()
+                        || self.filter_at(t_e).is_some_and(|f| {
+                            (self.body.world_from_model(&f.x).translation.vector
+                                - parked.translation.vector)
+                                .norm()
+                                > 0.15
+                        }))
+            })
+            .map(|parked| {
+                let cam_from_model = cam.world_from_cam.inverse() * parked;
+                self.parked_body
+                    .as_ref()
+                    .unwrap_or(&self.body)
+                    .leds
+                    .iter()
+                    .filter_map(|led| {
+                        let pc = cam_from_model.transform_point(&nalgebra::Point3::from(led.pos));
+                        let dir = cam_from_model.rotation * led.dir;
+                        (dir.dot(&-pc.coords) > 0.0)
+                            .then(|| cam.model.project(&pc.coords))
+                            .flatten()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn imu(&mut self, s: ImuSample) {
@@ -1537,7 +1591,7 @@ impl Tracker {
 
     /// The filter at controller time `t`, when it is within the history and a fix holds the position.
     pub fn filter_at(&self, t: u64) -> Option<Filter> {
-        (self.tracking() && t.saturating_sub(self.last_fix) <= self.params.lost_after_ns)
+        (self.tracking() && t.saturating_sub(self.last_fix) <= self.lost_after_ns())
             .then(|| self.state_at(t).map(|(_, f)| f))
             .flatten()
     }
@@ -1704,16 +1758,23 @@ impl Tracker {
             self.stats.unconfirmed_acquisitions += 1;
             self.forget_track();
         }
+        // A parked predecessor can retain this device's labels. Mask its projected LEDs
+        // until acquisition, and thereafter only when the confirmed track is well separated.
+        let parked_pixels = self.parked_masked_pixels(cam, t_e);
         // the other controller's blobs: labelled as another device, or on one of its LEDs
         let own: Vec<Blob> = blobs
             .iter()
             .filter(|b| {
                 let ours = b.led_id >= 0 && b.led_id >> 8 == self.device_id;
                 let theirs = b.led_id >= 0 && !ours;
-                ours || (!theirs
-                    && !foreign
-                        .iter()
-                        .any(|f| (f.uv - b.xy).norm() < self.params.foreign_px))
+                !parked_pixels
+                    .iter()
+                    .any(|uv| (uv - b.xy).norm() < self.params.foreign_px)
+                    && (ours
+                        || (!theirs
+                            && !foreign
+                                .iter()
+                                .any(|f| (f.uv - b.xy).norm() < self.params.foreign_px)))
             })
             .copied()
             .collect();
@@ -1947,7 +2008,12 @@ impl Tracker {
             }
         }
         let engine = engine.filter(|e| {
-            !self.parked(&e.world_from_model) && labelled.len() >= self.params.acquire_min_leds
+            !self.is_parked(&e.world_from_model)
+                && if e.from_bridge {
+                    self.overlap && blobs.len() >= self.params.acquire_min_leds
+                } else {
+                    labelled.len() >= self.params.acquire_min_leds
+                }
         });
         // the gyro keeps the orientation for a long while after the position is lost
         let remembered = self.last_confirmed != 0
@@ -2027,11 +2093,16 @@ impl Tracker {
                     }
                 }
                 self.refusing_since = 0;
+                let hints = if e.from_bridge {
+                    Vec::new()
+                } else {
+                    labelled.clone()
+                };
                 let Some(mut chosen) = self.attempt(
                     cam,
                     blobs,
                     &world_from_model,
-                    labelled.clone(),
+                    hints,
                     carried.as_ref(),
                     &fit_params,
                 ) else {
@@ -2091,7 +2162,8 @@ impl Tracker {
                 if !e.strong {
                     self.stats.good_acquisitions += 1;
                 }
-                (chosen, turned, !e.strong)
+                let multi_cam = self.searched_at.len() > 1;
+                (chosen, turned, !e.strong || (self.overlap && multi_cam))
             }
             // no pose from the engine, or one refused: the kept orientation may find the
             // controller in this frame by itself
@@ -2117,7 +2189,7 @@ impl Tracker {
         };
         self.ambiguous_since = 0;
         // lying still, the accelerometer knows which way is up
-        let mut needs_peer = false;
+        let mut needs_peer = self.overlap && self.searched_at.len() > 1;
         let steady_ba = carried
             .map(|f| f.x.ba)
             .or(self.bias_ref)
@@ -2362,7 +2434,7 @@ impl Tracker {
     ) -> bool {
         let Some(e) = engine.filter(|e| {
             e.strong
-                && !self.parked(&e.world_from_model)
+                && !self.is_parked(&e.world_from_model)
                 && labelled.len() >= self.params.acquire_min_leds
                 && e.world_from_model.rotation.angle_to(&prior.x.q)
                     <= self.params.acquire_max_turn_rad
@@ -3140,6 +3212,7 @@ mod tests {
                             || opts.strong_every.is_some_and(|n| {
                                 ((te - 0.01) * 52.0).round() as usize % n == n - 1
                             }),
+                        from_bridge: false,
                     }),
                     &foreign,
                 );
@@ -4460,6 +4533,7 @@ mod tests {
                 world_from_model: w.motion.pose(te),
                 strong,
                 identified: false,
+                from_bridge: false,
             };
             tr.frame(
                 (1e9 + te * 1e9) as u64,
@@ -6848,6 +6922,40 @@ mod tests {
         assert!(!tr_far.tracking());
         assert_eq!(tr_far.stale_ref_windows, 0);
         assert!(tr_far.stats.refused_acquisitions > 100);
+    }
+
+    /// Parked-LED masking during overlap only masks front-facing LEDs of the parked controller
+    /// (not LEDs facing away from the camera, which cannot produce blobs on that sensor).
+    #[test]
+    fn parked_mask_ignores_back_facing_leds() {
+        let w = world(2);
+        let mut tr = Tracker::new(2, w.body.clone(), Params::default(), w.cams.len());
+        tr.set_overlap(true);
+        let cam = &w.cams[0];
+        let cam_from_model = Isometry3::translation(0.0, 0.0, 1.5);
+        let parked = cam.world_from_cam * cam_from_model;
+        tr.parked_pose = Some(parked);
+        let mut front_uv = None;
+        let mut back_uv = None;
+        for led in &w.body.leds {
+            let pc = cam_from_model.transform_point(&nalgebra::Point3::from(led.pos));
+            let dir = cam_from_model.rotation * led.dir;
+            if let Some(uv) = cam.model.project(&pc.coords) {
+                if dir.dot(&-pc.coords) > 0.2 && front_uv.is_none() {
+                    front_uv = Some(uv);
+                } else if dir.dot(&-pc.coords) < -0.2 && back_uv.is_none() {
+                    back_uv = Some(uv);
+                }
+            }
+        }
+        let (front_uv, back_uv) = (front_uv.expect("front LED"), back_uv.expect("back LED"));
+        let masked = tr.parked_masked_pixels(cam, 1_000_000_000);
+        assert!(masked.iter().any(|uv| (uv - front_uv).norm() < 1e-6));
+        assert!(!masked.iter().any(|uv| (uv - back_uv).norm() < 1e-6));
+
+        // Clearing overlap drops the parked mask completely.
+        tr.set_overlap(false);
+        assert!(tr.parked_masked_pixels(cam, 1_000_000_000).is_empty());
     }
 }
 

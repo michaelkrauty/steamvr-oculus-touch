@@ -291,6 +291,7 @@ struct Daemon {
     battery_logged: Mutex<[[i32; 2]; 2]>,
     /// Per hand: another controller of the hand is sending too, so neither's biases are saved.
     stream_overlap: [AtomicBool; 2],
+    overlap_bridges: [Mutex<cv1touch::track::overlap_bridge::OverlapBridge>; 2],
     /// Wakes the radio thread: new camera frames or bodies, or time to stop. It lives as long as
     /// the daemon, so a sensor thread never signals a closed (or reused) handle.
     radio_wake: hid::Waker,
@@ -976,7 +977,7 @@ fn publish_unavailable_with_lock<'a>(
         d.shm.signal();
     }
     for (h, event) in notices.iter().enumerate() {
-        event.emit(h, &mut emit);
+        event.emit(d, h, &mut emit);
     }
 }
 
@@ -1614,6 +1615,26 @@ fn apply_tracked(state: &mut ControllerState, s: &Stamped) {
     } else {
         state.flags &= !ffi::CV1T_FLAG_POSITION;
     }
+}
+
+/// Overlays an optical-only overlap bridge pose onto a published controller state without
+/// faking `received_host_ns` or `device_time_ns`. Velocities are zeroed truthfully (no IMU).
+fn apply_optical_bridge(
+    state: &mut ControllerState,
+    b: &cv1touch::track::overlap_bridge::BridgePose,
+) {
+    let q = b.world_from_model.rotation;
+    let t = b.world_from_model.translation.vector;
+    state.orient = [q.i as f32, q.j as f32, q.k as f32, q.w as f32];
+    state.pos = [t.x as f32, t.y as f32, t.z as f32];
+    state.lin_vel = [0.0; 3];
+    state.ang_vel = state.gyro_bias;
+    state.pos_stddev = [0.01; 3];
+    state.rot_stddev = [0.05; 3];
+    state.sample_host_ns = b.exposure_host_ns;
+    state.last_position_fix_host_ns = b.exposure_host_ns;
+    state.flags &= !ffi::CV1T_FLAG_RADIO_GAP;
+    state.flags |= ffi::CV1T_FLAG_POSITION;
 }
 
 /// Stamps a fresh sample, and its fix, when the controller measured them rather than at the
@@ -4659,10 +4680,147 @@ fn consume_camera_frame(d: &Daemon, sensors: &mut RadioSensors<'_>, pipe: &mut P
             if let Some(w) = watch.as_mut() {
                 w.frame(&info, &blobs);
             }
-            pipe.frame(&info, &blobs);
+            let hints = observe_overlap_bridge_frame(d, pipe, &info, &blobs);
+            pipe.frame_with_overlap_hints(&info, &blobs, hints);
             true
         },
     )
+}
+
+/// Feeds raw camera blobs to the optical-only overlap bridge for any hand currently in overlap.
+/// Runs `vision::fit_frame` without holding the bridge mutex and returns any accepted pose for
+/// unacquired hands so the tracker can re-acquire with peer confirmation.
+fn observe_overlap_bridge_frame(
+    d: &Daemon,
+    pipe: &Pipeline,
+    info: &engine::FrameInfo,
+    blobs: &[engine::Blob],
+) -> [Option<nalgebra::Isometry3<f64>>; 2] {
+    let mut out = [None; 2];
+    let any_overlap = (0..2).any(|h| d.stream_overlap[h].load(Ordering::Acquire));
+    if !any_overlap {
+        return out;
+    }
+    let serial_bytes: Vec<u8> = info
+        .serial
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    let Ok(serial) = std::str::from_utf8(&serial_bytes) else {
+        return out;
+    };
+    let (Some(cam), Some(camera_id), Some(exposure_host_ns)) = (
+        pipe.camera(serial),
+        pipe.camera_id(serial),
+        pipe.frame_exposure_host_ns(info),
+    ) else {
+        return out;
+    };
+    let vblobs: Vec<cv1touch::track::vision::Blob> = blobs
+        .iter()
+        .map(|b| cv1touch::track::vision::Blob {
+            xy: nalgebra::Vector2::new(b.x as f64, b.y as f64),
+            led_id: b.led_id,
+        })
+        .collect();
+    let fit_params = cv1touch::track::vision::FitParams::default();
+    let now_ns = shm::now_ns();
+    for (h, slot) in out.iter_mut().enumerate() {
+        if !d.stream_overlap[h].load(Ordering::Acquire) {
+            continue;
+        }
+        let Some(body) = pipe.tracker_body(h) else {
+            continue;
+        };
+        let tracker_tracking = pipe.is_tracking(h);
+        let mut hints = Vec::new();
+        for (idx, b) in blobs.iter().enumerate() {
+            if b.led_id >= 0 {
+                let dev = b.led_id >> 8;
+                let led = (b.led_id & 0xff) as usize;
+                if pipeline::device_hand(dev) == Some(h) && led < body.leds.len() {
+                    hints.push((led, idx));
+                }
+            }
+        }
+        let engine_seed = info.devices[..(info.n_devices as usize).min(info.devices.len())]
+            .iter()
+            .find(|dev| {
+                dev.pose_valid != 0
+                    && pipeline::device_hand(dev.device_id) == Some(h)
+                    && (dev.match_flags
+                        & (cv1touch::calib::capture::MATCH_GOOD
+                            | cv1touch::calib::capture::MATCH_STRONG))
+                        != 0
+            })
+            .map(|dev| {
+                let q = nalgebra::UnitQuaternion::new_normalize(nalgebra::Quaternion::new(
+                    dev.cam_orient[3] as f64,
+                    dev.cam_orient[0] as f64,
+                    dev.cam_orient[1] as f64,
+                    dev.cam_orient[2] as f64,
+                ));
+                let p = nalgebra::Translation3::new(
+                    dev.cam_pos[0] as f64,
+                    dev.cam_pos[1] as f64,
+                    dev.cam_pos[2] as f64,
+                );
+                cam.world_from_cam * nalgebra::Isometry3::from_parts(p, q)
+            });
+        let plan = {
+            let mut bridge = d.overlap_bridges[h].lock().unwrap();
+            bridge.prepare_frame(
+                true,
+                tracker_tracking,
+                exposure_host_ns,
+                engine_seed.is_some(),
+                now_ns,
+            )
+        };
+        let Ok(plan) = plan else {
+            continue;
+        };
+        let parked_pose = pipe.parked_pose(h);
+        let other_pose = pipe
+            .latest(1 - h)
+            .filter(|s| s.output.tracking)
+            .map(|s| s.output.world_from_model);
+        let other_body = pipe.tracker_body(1 - h);
+        let Some(cand) = cv1touch::track::overlap_bridge::fit_optical_candidate(
+            &plan,
+            cam,
+            camera_id,
+            body,
+            &vblobs,
+            &hints,
+            parked_pose,
+            pipe.parked_body(h),
+            other_pose,
+            other_body,
+            engine_seed,
+            &fit_params,
+        ) else {
+            continue;
+        };
+        let outcome = d.overlap_bridges[h].lock().unwrap().observe_candidate(
+            true,
+            tracker_tracking,
+            cand,
+            parked_pose,
+            now_ns,
+        );
+        if !tracker_tracking
+            && matches!(
+                outcome,
+                cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
+                    | cv1touch::track::overlap_bridge::ObserveOutcome::CorroboratedJumpAccepted
+            )
+        {
+            *slot = Some(cand.world_from_model);
+        }
+    }
+    out
 }
 
 /// Apply sensor removals and additions, in order, before this IMU sample or frame is consumed.
@@ -4935,6 +5093,7 @@ fn radio_main(
                         own.newest[h].map(|s| now.saturating_sub(s.received_host_ns));
                     search_skip.hands[h] = link.hands.radio_publishes(h)
                         && pipe.has_body(h)
+                        && !d.stream_overlap[h].load(Ordering::Acquire)
                         && search_needless(since_fix, since_sample);
                 }
                 if let Some(hands) = search_skip.changed() {
@@ -5112,6 +5271,7 @@ fn apply_body_change(
             let swapped = pipe.has_body(b.hand);
             pipe.body(b.device_id, b.leds.clone(), b.imu.position);
             pipe.gyro_range(b.device_id, b.imu.gyro);
+            d.overlap_bridges[b.hand].lock().unwrap().reset();
             installed_gen[b.hand] = b.calibration_gen;
             own.newest[b.hand] = None;
             own.last_publish[b.hand] = 0;
@@ -5144,6 +5304,7 @@ fn apply_body_change(
         }
         BodyChange::Release { hand } => {
             pipe.remove_body(hand);
+            d.overlap_bridges[hand].lock().unwrap().reset();
             installed_gen[hand] = 0;
             own.newest[hand] = None;
             own.last_publish[hand] = 0;
@@ -5167,8 +5328,9 @@ const SEARCH_SKIP_ASLEEP_NS: u64 = 1_000_000_000;
 /// controller we already fit found little we use (in replays, under 0.5% of the tracker's
 /// updates) at up to a core of CPU in play.
 fn search_needless(since_fix_ns: Option<u64>, since_sample_ns: Option<u64>) -> bool {
-    since_fix_ns.is_some_and(|t| t <= SEARCH_SKIP_FIX_NS)
-        || since_sample_ns.is_none_or(|t| t >= SEARCH_SKIP_ASLEEP_NS)
+    since_sample_ns.is_none_or(|t| t >= SEARCH_SKIP_ASLEEP_NS)
+        || (since_fix_ns.is_some_and(|t| t <= SEARCH_SKIP_FIX_NS)
+            && since_sample_ns.is_some_and(|t| t <= SEARCH_SKIP_FIX_NS))
 }
 
 /// The controllers the engine is told to leave out of its brute-force search (`search_needless`).
@@ -5389,7 +5551,7 @@ impl<F: Fn() -> u64> Drop for ClassificationSession<'_, F> {
             }
         }
         for (h, notice) in notices.iter().enumerate() {
-            notice.emit(h, log);
+            notice.emit(d, h, log);
         }
     }
 }
@@ -5503,6 +5665,17 @@ fn apply_tracker(
 /// Arms in-use gaps, including explicit promotion of an open gap, and the classifier's
 /// recordable returns. A cancellation applies only to its own original anchor.
 fn record_gap(d: &Daemon, h: usize, event: GapEvent, memory: &mut HandMemory) {
+    if d.stream_overlap[h].load(Ordering::Acquire)
+        && !matches!(
+            event,
+            GapEvent::Ended {
+                recordable: false,
+                ..
+            }
+        )
+    {
+        return;
+    }
     match event {
         GapEvent::Began {
             last_sample_host_ns,
@@ -5542,6 +5715,26 @@ fn record_gap(d: &Daemon, h: usize, event: GapEvent, memory: &mut HandMemory) {
 struct GapMessage {
     name: &'static str,
     event: GapEvent,
+}
+
+fn suppress_overlap_notice(d: &Daemon, h: usize, event: GapEvent) -> bool {
+    d.stream_overlap[h].load(Ordering::Acquire)
+        && matches!(
+            event,
+            GapEvent::Began {
+                cause: GapCause::Radio,
+                ..
+            } | GapEvent::Ended {
+                cause: GapCause::Radio,
+                ..
+            } | GapEvent::Expired {
+                cause: GapCause::Radio,
+                ..
+            } | GapEvent::InUse {
+                cause: GapCause::Radio,
+                ..
+            } | GapEvent::StillSilent
+        )
 }
 
 /// A still controller's silence is logged once it has waited `SLEEP_BEACON_WAIT_NS` for a
@@ -5831,8 +6024,11 @@ impl GapNotices {
     fn is_empty(&self) -> bool {
         self.len == 0
     }
-    fn emit(&self, h: usize, mut emit: impl FnMut(String)) {
+    fn emit(&self, d: &Daemon, h: usize, mut emit: impl FnMut(String)) {
         for &event in self.inline.iter().flatten().chain(&self.spill) {
+            if suppress_overlap_notice(d, h, event) {
+                continue;
+            }
             if let Some(message) = gap_message(["left", "right"][h], event) {
                 emit(message.to_string());
             }
@@ -5909,7 +6105,7 @@ fn engine_publishes_hand_persistent(
     if !publishes {
         d.radio_activity[engine::RadioReader::Engine as usize][h].discard();
     }
-    notices.emit(h, log);
+    notices.emit(d, h, log);
     publishes
 }
 
@@ -6071,6 +6267,13 @@ fn publish_hand_state_for_reader(
     if state.flags & ffi::CV1T_FLAG_CONNECTED != 0 {
         state.battery_percent = d.battery[h].load(Ordering::Relaxed);
     }
+    if !stale && state.received_host_ns != 0 {
+        d.overlap_bridges[h]
+            .lock()
+            .unwrap()
+            .note_radio_sample(state.received_host_ns);
+    }
+    let mut tracker_tracking = tracked.is_none() && !stale;
     if let Some((wl, wl_ba, latest)) = tracked.filter(|_| !stale) {
         if wl > memory.wrong_locks {
             notices.messages.push(wrong_lock_note(h, wl_ba));
@@ -6079,6 +6282,13 @@ fn publish_hand_state_for_reader(
         apply_tracker(&mut state, latest.as_ref(), memory, apply_tracked);
         let connected = state.flags & ffi::CV1T_FLAG_CONNECTED != 0;
         let tracking = latest.is_some_and(|s| s.output.tracking);
+        tracker_tracking = tracking;
+        if let Some(s) = latest.as_ref().filter(|s| s.output.tracking) {
+            d.overlap_bridges[h]
+                .lock()
+                .unwrap()
+                .note_live_pose(s.host_ns, s.output.world_from_model);
+        }
         if let Some(change) = memory.observe(connected, tracking, now) {
             notices
                 .messages
@@ -6087,6 +6297,18 @@ fn publish_hand_state_for_reader(
     }
     inputs.apply(h, &mut state);
     drop(inputs);
+    if state.flags & ffi::CV1T_FLAG_CONNECTED != 0 && state.flags & ffi::CV1T_FLAG_RADIO_GAP == 0 {
+        let overlap = d.stream_overlap[h].load(Ordering::Acquire);
+        if let Some(bridge_pose) = d.overlap_bridges[h].lock().unwrap().current(
+            overlap,
+            tracker_tracking,
+            state.received_host_ns,
+            now,
+        ) {
+            apply_optical_bridge(&mut state, &bridge_pose);
+            memory.last_seen = Some(state.pos);
+        }
+    }
     d.inject.apply(h, now, &mut state);
     if let Some(event) = publisher.publish_worker(d, h, state, now) {
         notices.gaps.push(event);
@@ -6104,14 +6326,17 @@ struct HandNotices {
 
 impl HandNotices {
     fn emit(&mut self, d: &Daemon, h: usize, mut emit: impl FnMut(String)) {
-        let gap = self.gap.map(|event| gap_notice(h, event));
+        let gap = self
+            .gap
+            .filter(|&event| !suppress_overlap_notice(d, h, event))
+            .map(|event| gap_notice(h, event));
         if gap.is_some() || !self.gaps.is_empty() || !self.messages.is_empty() {
             d.shm.signal();
         }
         for message in self.messages.drain(..) {
             emit(message);
         }
-        self.gaps.emit(h, &mut emit);
+        self.gaps.emit(d, h, &mut emit);
         if let Some(message) = gap.filter(|m| !m.is_empty()) {
             emit(message);
         }
@@ -6160,6 +6385,19 @@ impl HandPublisher {
                 let asleep = state.flags & ffi::CV1T_FLAG_ASLEEP;
                 state = held_through_gap(last, now);
                 state.flags |= asleep;
+                let overlap = d.stream_overlap[h].load(Ordering::Acquire);
+                if let Some(bridge_pose) = d.overlap_bridges[h].lock().unwrap().current(
+                    overlap,
+                    false,
+                    last.received_host_ns,
+                    now,
+                ) {
+                    apply_optical_bridge(&mut state, &bridge_pose);
+                    let mut held = state;
+                    held.flags &= !ffi::CV1T_FLAG_ASLEEP;
+                    self.memory.last_live = Some(held);
+                    self.memory.last_seen = Some(state.pos);
+                }
             }
         } else {
             self.memory.last_live = (state.flags & ffi::CV1T_FLAG_CONNECTED != 0).then_some(state);
@@ -7636,6 +7874,7 @@ fn main() {
         ],
         battery_logged: Mutex::new([[-1; 2]; 2]),
         stream_overlap: Default::default(),
+        overlap_bridges: Default::default(),
         radio_wake: hid::Waker::new().expect("radio waker"),
         radio_on: AtomicBool::new(false),
         inject: Injection::default(),
@@ -9773,6 +10012,7 @@ mod tests {
             ],
             battery_logged: Mutex::new([[-1; 2]; 2]),
             stream_overlap: Default::default(),
+            overlap_bridges: Default::default(),
             radio_wake: hid::Waker::new().unwrap(),
             radio_on: AtomicBool::new(false),
             inject: Injection::default(),
@@ -19348,6 +19588,8 @@ mod tests {
         let ms = 1_000_000;
         assert!(search_needless(Some(0), Some(0)), "fitted this frame");
         assert!(search_needless(Some(100 * ms), Some(0)));
+        assert!(search_needless(Some(0), Some(100 * ms)));
+        assert!(!search_needless(Some(0), Some(101 * ms)));
         assert!(!search_needless(Some(101 * ms), Some(0)), "fits stopped");
         assert!(!search_needless(None, Some(0)), "never fitted");
         assert!(!search_needless(None, Some(999 * ms)), "a radio dropout");
@@ -19359,6 +19601,41 @@ mod tests {
         assert_eq!(skip.changed(), None, "told only on change");
         skip.hands = [true, false];
         assert_eq!(skip.changed(), Some([true, false]));
+    }
+
+    #[test]
+    fn optical_bridge_preserves_received_host_ns_and_truthful_velocities() {
+        let mut state = ControllerState {
+            received_host_ns: 1_000_000_000,
+            device_time_ns: 555_000_000,
+            gyro_bias: [0.01, -0.02, 0.03],
+            lin_vel: [1.0, 2.0, 3.0],
+            ang_vel: [4.0, 5.0, 6.0],
+            flags: ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP,
+            ..Default::default()
+        };
+
+        let bridge_pose = cv1touch::track::overlap_bridge::BridgePose {
+            exposure_host_ns: 1_200_000_000,
+            world_from_model: nalgebra::Isometry3::translation(0.25, -0.5, 1.25),
+            camera_id: 2,
+            matched_leds: 9,
+            damped_lin_vel: nalgebra::Vector3::new(0.5, 0.0, 0.0),
+            damped_ang_vel: nalgebra::Vector3::zeros(),
+        };
+        apply_optical_bridge(&mut state, &bridge_pose);
+
+        assert_eq!(state.received_host_ns, 1_000_000_000);
+        assert_eq!(state.device_time_ns, 555_000_000);
+        assert_eq!(state.sample_host_ns, 1_200_000_000);
+        assert_eq!(state.last_position_fix_host_ns, 1_200_000_000);
+        assert_eq!(state.lin_vel, [0.0; 3]);
+        assert_eq!(state.ang_vel, state.gyro_bias);
+        assert_ne!(state.flags & ffi::CV1T_FLAG_POSITION, 0);
+        assert_eq!(state.flags & ffi::CV1T_FLAG_RADIO_GAP, 0);
+        assert!((state.pos[0] - 0.25).abs() < 1e-6);
+        assert!((state.pos[1] + 0.5).abs() < 1e-6);
+        assert!((state.pos[2] - 1.25).abs() < 1e-6);
     }
 
     #[test]

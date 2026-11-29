@@ -94,17 +94,27 @@ static bool touch_message_empty(const pkt_rift_radio_message *msg)
  * message's timestamp and payload signature in a small ring; a trailing reader matches only an
  * exact copy from the other reader without advancing stream state, and never merges a distinct
  * controller whose MCU clock trails the selected one. Selection
- * moves to another stream when it turns steadily while the selected one is still, or when the
- * selected one has been silent for CV1TOUCH_STREAM_LIVE_NS; each move is a new generation, whose
+ * moves to another stream on sustained movement or a button press while the selected one is
+ * still, or after selected-stream silence (3 s for a moving candidate, 15 s otherwise).
+ * Each move is a new generation, whose
  * samples wait until its controller confirms the calibration. A clock is not an identity: while
  * both streams are live (overlap), a slot reply can come from either controller, so the only
  * read allowed is a hash unlike the parked controller's, with that hash's cached calibration,
  * and only with exactly two streams heard (update_touch_calibration). Host times are ns. */
-#define CV1TOUCH_STREAM_LIVE_NS 3000000000ull /* longer than an awake controller's radio gaps */
+#define CV1TOUCH_STREAM_LIVE_NS 5000000000ull /* overlap and crowded liveness */
+#define CV1TOUCH_SILENT_MOVING_NS 3000000000ull
+#define CV1TOUCH_SILENT_STILL_NS 15000000000ull
 #define CV1TOUCH_MOVING_GYRO 235              /* raw gyro counts: 0.25 rad/s */
-#define CV1TOUCH_MOTION_GAP_NS 300000000ull   /* a longer pause restarts the motion */
-#define CV1TOUCH_SUSTAINED_NS 400000000ull
+#define CV1TOUCH_MOTION_GAP_NS 1000000000ull  /* a longer pause restarts the motion */
+#define CV1TOUCH_SUSTAINED_NS 300000000ull
 #define CV1TOUCH_STILL_NS 1000000000ull
+#define CV1TOUCH_DOMINANT_NS 350000000ull
+
+/* A silent stream decays toward zero, rather than holding its last rotation indefinitely. */
+static double touch_gyro_at(const rift_cv1touch_stream *s, uint64_t ns)
+{
+	return s->gyro_ema * exp(-(double)(ns > s->host_ns ? ns - s->host_ns : 0) / 350000000.0);
+}
 
 typedef struct {
 	bool accept;   /* the selected stream's ... */
@@ -157,6 +167,7 @@ static cv1touch_selection touch_select(rift_touch_controller_t *engine, int read
 	const int16_t *g = msg->touch.gyro;
 	const bool moving = (int64_t)g[0] * g[0] + (int64_t)g[1] * g[1] + (int64_t)g[2] * g[2] >
 	        (int64_t)CV1TOUCH_MOVING_GYRO * CV1TOUCH_MOVING_GYRO;
+	const double magnitude = sqrt((double)g[0] * g[0] + (double)g[1] * g[1] + (double)g[2] * g[2]);
 	const uint32_t ts = msg->touch.timestamp;
 	const uint32_t sig = touch_msg_sig(msg);
 	const uint8_t rbit = (uint8_t)(1u << (reader & 1));
@@ -185,35 +196,80 @@ static cv1touch_selection touch_select(rift_touch_controller_t *engine, int read
 			if (!touch_stream_continues(&s[i], ts, sig, host_ns)) {
 				if (engine->cv1touch_stream_gen == 0)
 					i = sel;
-				else if (s[i].host_ns != 0 && host_ns < s[i].host_ns + CV1TOUCH_STREAM_LIVE_NS)
+					else if (s[i].host_ns != 0 &&
+					         (host_ns <= s[i].host_ns || host_ns - s[i].host_ns < CV1TOUCH_STREAM_LIVE_NS))
 					engine->cv1touch_crowded_ns = host_ns;
 				memset(&s[i], 0, sizeof s[i]);
 			}
 		}
 		rift_cv1touch_stream *m = &s[i];
 		const bool fresh = m->host_ns == 0 || (int32_t)(ts - m->ts) > 0;
+			const bool motion_gap = m->host_ns && host_ns > m->host_ns &&
+			        host_ns - m->host_ns > CV1TOUCH_MOTION_GAP_NS;
+		bool pressed = false;
 		if (fresh) {
+			pressed = m->have_buttons && (msg->touch.buttons & 0xf & ~m->buttons) != 0;
+			m->buttons = msg->touch.buttons & 0xf;
+			m->have_buttons = true;
+				if (!m->host_ns) {
+					m->gyro_ema = magnitude;
+				} else if (host_ns > m->host_ns) {
+					double decay = exp(-(double)(host_ns - m->host_ns) / 250000000.0);
+					m->gyro_ema = m->gyro_ema * decay + magnitude * (1.0 - decay);
+				}
 			m->ts = ts;
 			m->sig = sig;
-			m->host_ns = host_ns;
+			if (host_ns > m->host_ns)
+				m->host_ns = host_ns;
 			if (moving) {
-				if (host_ns > m->moved_ns + CV1TOUCH_MOTION_GAP_NS)
+					if (m->moving_since_ns == 0 ||
+					    (host_ns > m->moved_ns && host_ns - m->moved_ns > CV1TOUCH_MOTION_GAP_NS))
 					m->moving_since_ns = host_ns;
 				m->moved_ns = host_ns;
-			}
+					m->still_since_ns = 0;
+				} else {
+				m->moving_since_ns = 0;
+					if (m->still_since_ns == 0 || motion_gap)
+						m->still_since_ns = host_ns;
+				}
 		}
 		const rift_cv1touch_stream *cur = &s[sel];
-		const bool takeover = i != sel && (host_ns >= cur->host_ns + CV1TOUCH_STREAM_LIVE_NS ||
-		        (moving && m->moved_ns == host_ns && host_ns >= m->moving_since_ns + CV1TOUCH_SUSTAINED_NS &&
-		         host_ns >= cur->moved_ns + CV1TOUCH_STILL_NS));
+		const double selected_ema = touch_gyro_at(cur, host_ns);
+		const bool dominant = i != sel && fresh && m->gyro_ema >= 1400.0 &&
+		        m->gyro_ema >= 4.0 * selected_ema && selected_ema < 940.0;
+		if (fresh && i != sel) {
+			if (!dominant)
+				m->dominant_since_ns = 0;
+			else if (!m->dominant_since_ns || motion_gap)
+				m->dominant_since_ns = host_ns;
+		}
+		const bool sustained = moving && fresh && m->moving_since_ns != 0 &&
+			        host_ns >= m->moving_since_ns &&
+			        host_ns - m->moving_since_ns >= CV1TOUCH_SUSTAINED_NS;
+			const bool cur_was_still = cur->still_since_ns != 0 &&
+			        cur->host_ns >= cur->still_since_ns &&
+			        cur->host_ns - cur->still_since_ns >= CV1TOUCH_STILL_NS;
+			const bool cand_moving = m->moved_ns && host_ns >= m->moved_ns &&
+			        host_ns - m->moved_ns <= CV1TOUCH_MOTION_GAP_NS;
+			const uint64_t silent_ns =
+			        (cand_moving || cur_was_still) ? CV1TOUCH_SILENT_MOVING_NS : CV1TOUCH_SILENT_STILL_NS;
+		const bool takeover = i != sel && fresh &&
+			        ((host_ns >= cur->host_ns && host_ns - cur->host_ns >= silent_ns) ||
+			         (sustained && host_ns >= cur->moved_ns && host_ns - cur->moved_ns >= CV1TOUCH_STILL_NS) ||
+			         (dominant && host_ns >= m->dominant_since_ns && host_ns - m->dominant_since_ns >= CV1TOUCH_DOMINANT_NS) ||
+			         (pressed && (magnitude > 470.0 || m->gyro_ema > 470.0) && cur->buttons == 0 && selected_ema < 940.0));
 		if (engine->cv1touch_stream_gen == 0 || takeover) {
 			/* The first stream is the controller the slot's calibration will be read from. */
 			if (engine->cv1touch_stream_gen != 0) {
-				engine->cv1touch_parked_known = engine->have_calibration && !engine->cv1touch_unverified;
-				memcpy(engine->cv1touch_parked_hash, engine->cv1touch_calibration_hash, 16);
+				if (!engine->cv1touch_unverified) {
+					engine->cv1touch_parked_known = engine->have_calibration;
+					memcpy(engine->cv1touch_parked_hash, engine->cv1touch_calibration_hash, 16);
+				}
 				__atomic_store_n(&engine->cv1touch_unverified, true, __ATOMIC_RELEASE);
 				__atomic_store_n(&engine->cv1touch_select_seq, engine->cv1touch_select_seq + 1, __ATOMIC_RELEASE);
 			}
+			s[sel].dominant_since_ns = 0;
+			s[i].dominant_since_ns = 0;
 			engine->cv1touch_selected = (uint8_t)i;
 			if (++engine->cv1touch_stream_gen == 0)
 				engine->cv1touch_stream_gen = 1;
@@ -234,9 +290,12 @@ static cv1touch_selection touch_select(rift_touch_controller_t *engine, int read
 	const rift_cv1touch_stream *other = &s[1 - sel];
 	cv1touch_selection out = {
 		.accept = i == sel && (!copy_hit || copy_gen == engine->cv1touch_stream_gen),
-		.overlap = other->host_ns != 0 && ref_ns < other->host_ns + CV1TOUCH_STREAM_LIVE_NS &&
-		        ref_ns < s[sel].host_ns + CV1TOUCH_STREAM_LIVE_NS,
-		.crowded = engine->cv1touch_crowded_ns != 0 && ref_ns < engine->cv1touch_crowded_ns + CV1TOUCH_STREAM_LIVE_NS,
+		.overlap = other->host_ns != 0 &&
+		        (ref_ns <= other->host_ns || ref_ns - other->host_ns < CV1TOUCH_STREAM_LIVE_NS) &&
+		        (ref_ns <= s[sel].host_ns || ref_ns - s[sel].host_ns < CV1TOUCH_SILENT_STILL_NS),
+		.crowded = engine->cv1touch_crowded_ns != 0 &&
+		        (ref_ns <= engine->cv1touch_crowded_ns ||
+		         ref_ns - engine->cv1touch_crowded_ns < CV1TOUCH_STREAM_LIVE_NS),
 		.gen = engine->cv1touch_stream_gen,
 		.calibration_gen = engine->cv1touch_calibration_gen,
 		.parked_known = engine->cv1touch_parked_known,

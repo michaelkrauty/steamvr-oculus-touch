@@ -1813,9 +1813,10 @@ static void a_silent_selected_stream_times_out_to_the_other(void)
 	flash_hash[0] = 0x82;
 	uint32_t other = 12000000u;
 	uint64_t t = 10002000000ull;
-	for (; t < 13000000000ull; t += 500000000ull, other += 500000u) {
+	for (; t < 25000000000ull; t += 500000000ull, other += 500000u) {
 		stream_frame(&hmd, t, other, 0, 40);
-		CHECK(touch->cv1touch_stream_gen == 1 && touch->cv1touch_overlap);
+		CHECK(touch->cv1touch_stream_gen == 1);
+			CHECK(touch->cv1touch_overlap);
 		CHECK(hash_reads == 1 && imu_updates == 1 && touch->cv1touch_calibration_gen == 1);
 	}
 	/* Silent for the stream timeout: the other stream is selected, and confirmed at once since
@@ -1857,8 +1858,8 @@ static uint64_t take_over_while_overlapping(rift_hmd_t *hmd, uint8_t picked, con
 		CHECK(touch->cv1touch_overlap);
 		CHECK(touch->cv1touch_stream_gen != 1 || (touch->cv1touch_battery == 80 && hash_reads == 1));
 	}
-	/* Sustained turning for 400 ms while the selected one is still. */
-	CHECK(t >= 10400000000ull && touch->cv1touch_battery == 30);
+	/* Sustained turning for 300 ms while the selected one is still. */
+	CHECK(t >= 10300000000ull && touch->cv1touch_battery == 30);
 	return t;
 }
 static void a_picked_up_controller_with_another_hash_is_confirmed_during_the_overlap(void)
@@ -1910,7 +1911,7 @@ static void the_parked_controllers_hash_stays_ambiguous_until_it_sleeps(void)
 		/* Once the parked one has been silent for the timeout, the slot answers for one. */
 		radio_json = valid_json;
 		t += 2000000000ull;
-		for (uint64_t end = t + 3100000000ull; t < end; t += 2000000ull)
+		for (uint64_t end = t + 5100000000ull; t < end; t += 2000000ull)
 			stream_frame(&hmd, t, 7000000u + (uint32_t)(t / 1000), 4000, 30);
 		CHECK(!touch->cv1touch_overlap && !touch->cv1touch_unverified);
 		CHECK(touch->cv1touch_calibration_gen == 2 && imu_updates > updates);
@@ -1968,8 +1969,8 @@ static void a_third_stream_keeps_the_overlap_ambiguous(void)
 	}
 	overlap_frames(&hmd, t, t + 1000000000ull);
 	CHECK(touch->cv1touch_unverified && hash_reads == 1 && touch->cv1touch_calibration_gen == 1);
-	/* Three seconds after the third was last heard, the two-stream rule applies again. */
-	overlap_frames(&hmd, t + 1000000000ull, 13200000000ull);
+	/* Five seconds after the third was last heard, the two-stream rule applies again. */
+	overlap_frames(&hmd, t + 1000000000ull, 15200000000ull);
 	CHECK(!touch->cv1touch_unverified && touch->cv1touch_overlap && touch->cv1touch_calibration_hash[0] == 0x89);
 	clear_retry_fixture(&hmd);
 }
