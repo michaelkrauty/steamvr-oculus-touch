@@ -1799,8 +1799,15 @@ OHMD_APIENTRYDLL ohmd_cv1touch_radio_decoder *OHMD_APIENTRY ohmd_cv1touch_radio_
 	if (dec == NULL)
 		return NULL;
 	dec->hmd = rift_device_priv_get(device)->hmd;
-	for (int i = 0; i < 2; i++)
-		dec->touch[i].base.id = dec->hmd->touch_dev[i].base.id;
+	for (int i = 0; i < 2; i++) {
+		rift_touch_controller_t *t = &dec->hmd->touch_dev[i];
+		dec->touch[i].base.id = t->base.id;
+		if (t->cv1touch_calibration_lock)
+			ohmd_lock_mutex(t->cv1touch_calibration_lock);
+		t->cv1touch_decoder_closed = false;
+		if (t->cv1touch_calibration_lock)
+			ohmd_unlock_mutex(t->cv1touch_calibration_lock);
+	}
 	return dec;
 }
 
@@ -1820,6 +1827,16 @@ OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_radio_decoder_set_search_skip(
 
 OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_radio_decoder_free(ohmd_cv1touch_radio_decoder *dec)
 {
+	if (dec != NULL && dec->hmd != NULL) {
+		for (int i = 0; i < 2; i++) {
+			rift_touch_controller_t *t = &dec->hmd->touch_dev[i];
+			if (t->cv1touch_calibration_lock)
+				ohmd_lock_mutex(t->cv1touch_calibration_lock);
+			t->cv1touch_decoder_closed = true;
+			if (t->cv1touch_calibration_lock)
+				ohmd_unlock_mutex(t->cv1touch_calibration_lock);
+		}
+	}
 	ohmd_cv1touch_radio_decoder_set_search_skip(dec, 0);
 	ohmd_cv1touch_radio_decoder_set_images_wanted(dec, NULL, NULL);
 	free(dec);

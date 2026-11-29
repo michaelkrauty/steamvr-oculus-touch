@@ -170,12 +170,15 @@ static cv1touch_selection touch_select(rift_touch_controller_t *engine, int read
 	const double magnitude = sqrt((double)g[0] * g[0] + (double)g[1] * g[1] + (double)g[2] * g[2]);
 	const uint32_t ts = msg->touch.timestamp;
 	const uint32_t sig = touch_msg_sig(msg);
-	const uint8_t rbit = (uint8_t)(1u << (reader & 1));
+	const int r = reader & 1;
+	const int other_r = 1 - r;
+	const uint8_t rbit = (uint8_t)(1u << r);
 	if (engine->cv1touch_calibration_lock)
 		ohmd_lock_mutex(engine->cv1touch_calibration_lock);
 	rift_cv1touch_stream *s = engine->cv1touch_streams;
 	int sel = engine->cv1touch_selected, i = sel;
 	bool copy_hit = false;
+	bool evicted_copy = false;
 	uint32_t copy_gen = 0;
 	for (uint16_t step = 0; step < CV1TOUCH_COPY_RING; step++) {
 		uint16_t idx = (uint16_t)((engine->cv1touch_seen_head - 1u - step) & (CV1TOUCH_COPY_RING - 1u));
@@ -184,6 +187,8 @@ static cv1touch_selection touch_select(rift_touch_controller_t *engine, int read
 			break;
 		if (e->ts == ts && e->sig == sig && (e->readers & rbit) == 0) {
 			e->readers |= rbit;
+			if (e->seq > engine->cv1touch_reader_seq[r])
+				engine->cv1touch_reader_seq[r] = e->seq;
 			i = e->stream;
 			copy_gen = e->gen;
 			copy_hit = true;
@@ -191,6 +196,22 @@ static cv1touch_selection touch_select(rift_touch_controller_t *engine, int read
 		}
 	}
 	if (!copy_hit) {
+		const uint64_t oldest_seq = engine->cv1touch_seen_seq > CV1TOUCH_COPY_RING
+		        ? engine->cv1touch_seen_seq - CV1TOUCH_COPY_RING + 1u : 1u;
+		const bool reader_behind = engine->cv1touch_reader_seq[r] + 1u < oldest_seq;
+		const bool other_closed = r == 0 && engine->cv1touch_decoder_closed &&
+		        engine->cv1touch_reader_host_ns[other_r] != 0 &&
+		        host_ns > engine->cv1touch_reader_host_ns[other_r] &&
+		        host_ns - engine->cv1touch_reader_host_ns[other_r] >= CV1TOUCH_STREAM_LIVE_NS;
+		const bool other_active = engine->cv1touch_reader_host_ns[other_r] != 0 && !other_closed;
+		const bool continues_sel = touch_stream_continues(&s[sel], ts, sig, host_ns);
+		const bool continues_other = !continues_sel && s[1 - sel].host_ns != 0 &&
+		        touch_stream_continues(&s[1 - sel], ts, sig, host_ns);
+		evicted_copy = reader_behind && other_active && !continues_sel && !continues_other;
+	}
+	if (!evicted_copy && host_ns > engine->cv1touch_reader_host_ns[r])
+		engine->cv1touch_reader_host_ns[r] = host_ns;
+	if (!copy_hit && !evicted_copy) {
 		if (!touch_stream_continues(&s[sel], ts, sig, host_ns)) {
 			i = 1 - sel;
 			if (!touch_stream_continues(&s[i], ts, sig, host_ns)) {
@@ -276,8 +297,12 @@ static cv1touch_selection touch_select(rift_touch_controller_t *engine, int read
 			sel = i;
 		}
 		if (fresh) {
+			uint64_t seq = ++engine->cv1touch_seen_seq;
+			if (seq > engine->cv1touch_reader_seq[r])
+				engine->cv1touch_reader_seq[r] = seq;
 			uint16_t slot = engine->cv1touch_seen_head++ & (CV1TOUCH_COPY_RING - 1u);
 			engine->cv1touch_seen[slot] = (rift_cv1touch_seen){
+				.seq = seq,
 				.ts = ts,
 				.sig = sig,
 				.gen = engine->cv1touch_stream_gen,
@@ -289,7 +314,7 @@ static cv1touch_selection touch_select(rift_touch_controller_t *engine, int read
 	const uint64_t ref_ns = host_ns > s[sel].host_ns ? host_ns : s[sel].host_ns;
 	const rift_cv1touch_stream *other = &s[1 - sel];
 	cv1touch_selection out = {
-		.accept = i == sel && (!copy_hit || copy_gen == engine->cv1touch_stream_gen),
+		.accept = !evicted_copy && i == sel && (!copy_hit || copy_gen == engine->cv1touch_stream_gen),
 		.overlap = other->host_ns != 0 &&
 		        (ref_ns <= other->host_ns || ref_ns - other->host_ns < CV1TOUCH_STREAM_LIVE_NS) &&
 		        (ref_ns <= s[sel].host_ns || ref_ns - s[sel].host_ns < CV1TOUCH_SILENT_STILL_NS),

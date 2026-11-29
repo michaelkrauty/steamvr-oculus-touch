@@ -256,6 +256,7 @@ typedef struct {
  * controller whose MCU clock happens to trail the selected one. */
 #define CV1TOUCH_COPY_RING 256
 typedef struct {
+	uint64_t seq;
 	uint32_t ts, sig, gen;
 	uint8_t stream, readers; /* readers bitmask: bit 0 engine, bit 1 fast decoder */
 } rift_cv1touch_seen;
@@ -322,6 +323,9 @@ struct rift_touch_controller_s {
 	bool cv1touch_unverified;
 	rift_cv1touch_seen cv1touch_seen[CV1TOUCH_COPY_RING];
 	uint16_t cv1touch_seen_head;
+	uint64_t cv1touch_seen_seq;
+	uint64_t cv1touch_reader_seq[2], cv1touch_reader_host_ns[2];
+	bool cv1touch_decoder_closed;
 	/* Bumped on every new generation; a calibration read confirms the controller only if this
 	 * did not change while it ran. */
 	uint32_t cv1touch_select_seq, cv1touch_verify_seq;

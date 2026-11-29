@@ -2093,19 +2093,22 @@ impl Tracker {
                     }
                 }
                 self.refusing_since = 0;
-                let hints = if e.from_bridge {
-                    Vec::new()
+                let chosen = if e.from_bridge {
+                    let prior = self.acquisition_prior(&world_from_model, carried.as_ref());
+                    vision::fit_frame(cam, &self.body, &prior, blobs, &[], &fit_params)
+                        .ok()
+                        .map(|fit| (prior, fit))
                 } else {
-                    labelled.clone()
+                    self.attempt(
+                        cam,
+                        blobs,
+                        &world_from_model,
+                        labelled.clone(),
+                        carried.as_ref(),
+                        &fit_params,
+                    )
                 };
-                let Some(mut chosen) = self.attempt(
-                    cam,
-                    blobs,
-                    &world_from_model,
-                    hints,
-                    carried.as_ref(),
-                    &fit_params,
-                ) else {
+                let Some(mut chosen) = chosen else {
                     self.stats.failed_acquisitions += 1;
                     return Outcome::Waiting;
                 };
@@ -2117,8 +2120,13 @@ impl Tracker {
                     let original_cost = self.acquisition_cost(cam, blobs, &chosen.1);
                     let mut costs = [Some(original_cost), None];
                     let mut best: Option<(f64, (Filter, vision::Fit), usize)> = None;
+                    let seed_pairs: &[(usize, usize)] = if e.from_bridge {
+                        &chosen.1.pairs
+                    } else {
+                        &labelled
+                    };
                     for (k, a) in self.aliases.iter().enumerate() {
-                        let pairs: Vec<(usize, usize)> = labelled
+                        let pairs: Vec<(usize, usize)> = seed_pairs
                             .iter()
                             .filter_map(|&(i, b)| a.led_at[i].map(|j| (j, b)))
                             .collect();
@@ -6956,6 +6964,93 @@ mod tests {
         // Clearing overlap drops the parked mask completely.
         tr.set_overlap(false);
         assert!(tr.parked_masked_pixels(cam, 1_000_000_000).is_empty());
+    }
+
+    /// An `EnginePose::bridge` acquisition seed carries unlabelled blobs during overlap;
+    /// `Tracker::frame` must associate blobs from the bridge prior rather than passing an empty
+    /// hint list to `fit_pairs`, acquire provisionally, and confirm once a second camera agrees.
+    #[test]
+    fn bridge_acquisition_associates_unlabelled_blobs_and_confirms_with_peer() {
+        let w = world(2);
+        let mut tr = Tracker::new(2, w.body.clone(), Params::default(), w.cams.len());
+        tr.set_overlap(true);
+        let mut rng = Rng::new(77);
+        let t0 = 1_000_000_000u64;
+        for step in 0..=40 {
+            let t_s = step as f64 * 0.002;
+            tr.imu(imu(&w, t_s));
+        }
+        // Pick two cameras that each see enough unlabelled LEDs at t = 0.04 s.
+        let t_a = 0.04;
+        let t_b = 0.06;
+        let visible_cams: Vec<usize> = (0..w.cams.len())
+            .filter(|&c| {
+                sight(&w, &w.cams[c], t_a, &mut Rng::new(10 + c as u64), 0.0).len()
+                    >= Params::default().acquire_min_leds
+                    && sight(&w, &w.cams[c], t_b, &mut Rng::new(20 + c as u64), 0.0).len()
+                        >= Params::default().acquire_min_leds
+            })
+            .collect();
+        assert!(
+            visible_cams.len() >= 2,
+            "expected at least 2 cameras seeing the controller"
+        );
+        let (cam0, cam1) = (visible_cams[0], visible_cams[1]);
+        let unlabelled = |cam_idx: usize, t_s: f64, rng: &mut Rng| -> Vec<Blob> {
+            sight(&w, &w.cams[cam_idx], t_s, rng, 0.2)
+                .into_iter()
+                .map(|mut b| {
+                    b.led_id = -1;
+                    b
+                })
+                .collect()
+        };
+
+        let truth_a = w.motion.pose(t_a);
+        // Slightly perturbed optical bridge pose (~8 mm, ~1.5 deg) with unlabelled blobs.
+        let bridge_a = truth_a
+            * Isometry3::from_parts(
+                Translation3::new(0.006, -0.005, 0.002),
+                UnitQuaternion::from_scaled_axis(Vector3::new(0.015, -0.01, 0.01)),
+            );
+        let blobs0 = unlabelled(cam0, t_a, &mut rng);
+        let out0 = tr.frame(
+            t0 + (t_a * 1e9) as u64,
+            cam0,
+            &w.cams[cam0],
+            &blobs0,
+            Some(EnginePose::bridge(bridge_a)),
+            &[],
+        );
+        assert!(
+            matches!(out0, Outcome::Acquired(_)),
+            "bridge seed must associate unlabelled blobs and acquire provisionally, got {out0:?}"
+        );
+        assert_eq!(tr.stats.failed_acquisitions, 0);
+        assert!(
+            !tr.tracking(),
+            "overlap bridge acquisition must remain provisional until a peer camera confirms"
+        );
+
+        // A second distinct camera seeing unlabelled blobs confirms the provisional track.
+        let blobs1 = unlabelled(cam1, t_b, &mut rng);
+        let out1 = tr.frame(
+            t0 + (t_b * 1e9) as u64,
+            cam1,
+            &w.cams[cam1],
+            &blobs1,
+            None,
+            &[],
+        );
+        assert!(
+            matches!(out1, Outcome::Updated(_)),
+            "peer camera must confirm bridge acquisition, got {out1:?}"
+        );
+        assert!(tr.tracking(), "peer camera confirmation must publish track");
+        let pos_err = (tr.output().unwrap().world_from_model.translation.vector
+            - w.motion.pose(0.08).translation.vector)
+            .norm();
+        assert!(pos_err < 0.02, "unexpected position error: {pos_err:.4} m");
     }
 }
 

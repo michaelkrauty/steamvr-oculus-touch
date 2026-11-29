@@ -470,6 +470,118 @@ static void selector_silence_ambiguity(void)
 	CHECK(t.cv1touch_streams[1].host_ns < t.cv1touch_streams[0].host_ns + CV1TOUCH_SILENT_MOVING_NS);
 }
 
+/* A reader delayed past CV1TOUCH_COPY_RING (> 512 ms at 500 Hz) sees evicted copies on wake-up:
+ * those historical reports must not create a phantom second stream, trigger button takeovers, or
+ * unverify calibration, and the reader must rejoin cleanly once its backlog reaches the ring. */
+static void evicted_reader_copies_do_not_create_phantom_stream_or_takeover(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd = {0};
+	hmd.ctx = &ctx;
+	hmd.touch_dev[0].base.id = 1;
+	hmd.touch_dev[1].base.id = 2;
+	calibrate(&hmd.touch_dev[0]);
+	struct ohmd_cv1touch_radio_decoder dec = {.hmd = &hmd};
+	dec.touch[0].base.id = 1;
+	dec.touch[1].base.id = 2;
+	rift_touch_controller_t *engine = &hmd.touch_dev[0];
+	unsigned char buf[RIFT_RADIO_REPORT_SIZE];
+	ohmd_cv1touch_controller out[2];
+	imu_updates = 0;
+
+	/* Leading radio reader processes 350 messages (700 ms > 256-slot ring), including a button
+	 * rising edge in the evicted prefix. */
+	for (int k = 0; k < 350; k++) {
+		uint64_t t = 1000000000ull + (uint64_t)k * 2000000ull;
+		stream_report(buf, 1000000u + (uint32_t)k * 2000u, k >= 20 && k <= 40 ? 1200 : 0, 77);
+		if (k >= 25 && k <= 35)
+			buf[6] = 1; /* button A pressed inside evicted prefix */
+		CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, t, out) == 1);
+	}
+	CHECK(engine->cv1touch_stream_gen == 1 && !engine->cv1touch_overlap && !engine->cv1touch_unverified);
+
+	/* Engine reader wakes up after 700 ms stall and drains all 350 queued reports stamped now. */
+	uint64_t wake_ns = 1000000000ull + 350ull * 2000000ull;
+	for (int k = 0; k < 350; k++) {
+		stream_report(buf, 1000000u + (uint32_t)k * 2000u, k >= 20 && k <= 40 ? 1200 : 0, 77);
+		if (k >= 25 && k <= 35)
+			buf[6] = 1;
+		handle_rift_radio_report(&hmd, wake_ns, buf, sizeof buf);
+		CHECK(engine->cv1touch_stream_gen == 1);
+		CHECK(!engine->cv1touch_overlap);
+		CHECK(!engine->cv1touch_unverified);
+		CHECK(engine->cv1touch_crowded_ns == 0);
+	}
+	/* Evicted messages (0..93) were ignored; the 256 ring copies (94..349) were accepted. */
+	CHECK(imu_updates == CV1TOUCH_COPY_RING);
+
+	/* Both readers are caught up: live samples continue normally on both readers, and a second
+	 * mid-stream stall (> 256 messages) also recovers cleanly without false overlap. */
+	for (int k = 350; k < 700; k++) {
+		uint64_t t = 1000000000ull + (uint64_t)k * 2000000ull;
+		stream_report(buf, 1000000u + (uint32_t)k * 2000u, k == 400 ? 1500 : 0, 77);
+		if (k == 400)
+			buf[6] = 2;
+		CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, t, out) == 1);
+	}
+	uint64_t wake2_ns = 1000000000ull + 700ull * 2000000ull;
+	for (int k = 350; k < 700; k++) {
+		stream_report(buf, 1000000u + (uint32_t)k * 2000u, k == 400 ? 1500 : 0, 77);
+		if (k == 400)
+			buf[6] = 2;
+		handle_rift_radio_report(&hmd, wake2_ns, buf, sizeof buf);
+		CHECK(engine->cv1touch_stream_gen == 1 && !engine->cv1touch_overlap && !engine->cv1touch_unverified);
+	}
+	CHECK(imu_updates == 2 * CV1TOUCH_COPY_RING);
+
+	/* After catching up, a live sample ahead of both readers works normally. */
+	stream_report(buf, 1000000u + 700u * 2000u, 0, 77);
+	handle_rift_radio_report(&hmd, wake2_ns + 2000000ull, buf, sizeof buf);
+	CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, wake2_ns + 2000000ull, out) == 1);
+	CHECK(imu_updates == 2 * CV1TOUCH_COPY_RING + 1 && !engine->cv1touch_overlap);
+
+	/* A > 5 s stall (longer than CV1TOUCH_STREAM_LIVE_NS) while the radio decoder stays open
+	 * must still treat evicted engine copies as evicted rather than creating phantom overlap. */
+	for (int k = 701; k < 1051; k++) {
+		uint64_t t = 1000000000ull + (uint64_t)k * 2000000ull;
+		stream_report(buf, 1000000u + (uint32_t)k * 2000u, k == 720 ? 1500 : 0, 77);
+		if (k == 720)
+			buf[6] = 4;
+		CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, t, out) == 1);
+	}
+	uint64_t wake_late_ns = 1000000000ull + 1051ull * 2000000ull + 6000000000ull;
+	/* Simulate kernel hidraw overflow keeping only the oldest 63 evicted reports, then jumping
+	 * straight to a fresh live sample ahead of the radio reader. */
+	for (int k = 701; k < 764; k++) {
+		stream_report(buf, 1000000u + (uint32_t)k * 2000u, k == 720 ? 1500 : 0, 77);
+		if (k == 720)
+			buf[6] = 4;
+		handle_rift_radio_report(&hmd, wake_late_ns, buf, sizeof buf);
+		CHECK(engine->cv1touch_stream_gen == 1 && !engine->cv1touch_overlap && !engine->cv1touch_unverified);
+	}
+	CHECK(imu_updates == 2 * CV1TOUCH_COPY_RING + 1);
+	/* Engine receives live report 1051 ahead of radio reader: continues selected stream and rejoins. */
+	uint32_t live_ts = 1000000u + 1051u * 2000u + 6000000u;
+	stream_report(buf, live_ts, 0, 77);
+	handle_rift_radio_report(&hmd, wake_late_ns, buf, sizeof buf);
+	CHECK(imu_updates == 2 * CV1TOUCH_COPY_RING + 2 && !engine->cv1touch_overlap);
+	CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, wake_late_ns + 50000ull, out) == 1);
+
+	/* If the radio decoder closes after advancing > CV1TOUCH_COPY_RING ahead of the engine,
+	 * once CV1TOUCH_STREAM_LIVE_NS passes the engine alone accepts a fresh controller clock. */
+	for (int k = 0; k < 300; k++) {
+		uint64_t t = wake_late_ns + (uint64_t)(k + 1) * 2000000ull;
+		stream_report(buf, live_ts + (uint32_t)(k + 1) * 2000u, 0, 77);
+		CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, t, out) == 1);
+	}
+	engine->cv1touch_decoder_closed = true;
+	uint64_t solo_ns = wake_late_ns + 300ull * 2000000ull + CV1TOUCH_SILENT_STILL_NS + 1000000000ull;
+	pkt_rift_radio_message fresh_msg = {0};
+	fresh_msg.touch.timestamp = 900000000u;
+	cv1touch_selection solo = touch_select(engine, 0, &fresh_msg, solo_ns);
+	CHECK(solo.accept && engine->cv1touch_stream_gen == 2 && !solo.overlap);
+}
+
 int main(void)
 {
 	engine_reader_reports_beacons_and_samples();
@@ -477,6 +589,7 @@ int main(void)
 	both_readers_follow_one_selection();
 	a_lagging_reader_sees_one_stream();
 	trailing_clock_controller_is_never_merged_as_copy();
+	evicted_reader_copies_do_not_create_phantom_stream_or_takeover();
 	selector_takeovers_and_liveness();
 	selector_rocking_and_button_edges();
 	selector_regressions();
