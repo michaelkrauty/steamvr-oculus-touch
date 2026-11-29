@@ -63,6 +63,8 @@ typedef struct ohmd_cv1touch_controller {
 	int32_t device_id;                 /* OpenHMD device id: 1 right, 2 left */
 	float imu_accel[3];                /* newest IMU sample, factory-calibrated, IMU frame: m/s^2 */
 	float imu_gyro[3];                 /* same sample: rad/s */
+	int32_t battery;                   /* percent, the selected controller's newest report; -1 unknown */
+	bool stream_overlap;               /* another controller of this hand is sending too (rift-cv1touch-touch.h) */
 } ohmd_cv1touch_controller;
 
 #define OHMD_CV1TOUCH_STREAM_ERROR_NONE 0u

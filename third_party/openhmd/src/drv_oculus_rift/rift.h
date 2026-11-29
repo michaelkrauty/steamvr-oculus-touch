@@ -241,6 +241,13 @@ typedef struct rift_hmd_s rift_hmd_t;
 typedef struct rift_device_priv_s rift_device_priv;
 typedef struct rift_touch_controller_s rift_touch_controller_t;
 
+/* cv1touch: one hand's radio messages as one MCU clock: its newest timestamp, the host time it
+ * arrived and its recent rotation (rift-cv1touch-touch.h). host_ns 0: none seen. */
+typedef struct {
+	uint32_t ts;
+	uint64_t host_ns, moving_since_ns, moved_ns;
+} rift_cv1touch_stream;
+
 struct rift_device_priv_s {
 	ohmd_device base;
 	int id;
@@ -291,10 +298,31 @@ struct rift_touch_controller_s {
 	ohmd_mutex *cv1touch_calibration_lock;
 	bool cv1touch_was_asleep;
 	bool cv1touch_recheck_pending;
-	uint8_t cv1touch_overlap_checks;
 	uint64_t cv1touch_last_active_ns;
 	uint64_t cv1touch_last_recheck_ns;
 	uint64_t cv1touch_last_verified_ns;
+	/* The hand's stream selector, shared by both readers under cv1touch_calibration_lock and
+	 * kept in the engine's controller: the selected stream, its generation (0 before the first)
+	 * and whether its controller has yet to confirm the calibration in use. */
+	rift_cv1touch_stream cv1touch_streams[2];
+	uint8_t cv1touch_selected;
+	uint32_t cv1touch_stream_gen;
+	bool cv1touch_unverified;
+	/* Bumped on every new generation; a calibration read confirms the controller only if this
+	 * did not change while it ran. */
+	uint32_t cv1touch_select_seq, cv1touch_verify_seq;
+	/* The previous generation's confirmed hash, if it was confirmed, and when a third stream was
+	 * last heard: until then a hash read during an overlap cannot tell the units apart. */
+	uint8_t cv1touch_parked_hash[16];
+	bool cv1touch_parked_known;
+	uint64_t cv1touch_crowded_ns;
+	/* Engine only: the read in progress is one an overlap allows (update_touch_calibration). */
+	bool cv1touch_overlap_read;
+	/* Per reader: the generation its timing belongs to; the engine's latched overlap and the
+	 * selected stream's battery percentage (-1 unknown). */
+	uint32_t cv1touch_reader_gen;
+	bool cv1touch_overlap;
+	int16_t cv1touch_battery;
 
 	bool time_valid;
 	uint32_t last_timestamp;
@@ -354,6 +382,7 @@ typedef struct {
 #define RIFT_TOUCH_CONTROLLER_ADC_TRIGGER	0x03
 #define RIFT_TOUCH_CONTROLLER_ADC_A_X		0x04
 #define RIFT_TOUCH_CONTROLLER_ADC_REST		0x08
+#define RIFT_TOUCH_CONTROLLER_ADC_BATTERY	0x21
 
 #define RIFT_TOUCH_CONTROLLER_HAPTIC_COUNTER	0x23
 

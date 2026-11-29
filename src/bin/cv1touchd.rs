@@ -289,6 +289,8 @@ struct Daemon {
     /// Per hand: the last two battery percentages logged, newest first, -1 before any. A reading
     /// on a step boundary alternates between two neighbours, so either is old news.
     battery_logged: Mutex<[[i32; 2]; 2]>,
+    /// Per hand: another controller of the hand is sending too, so neither's biases are saved.
+    stream_overlap: [AtomicBool; 2],
     /// Wakes the radio thread: new camera frames or bodies, or time to stop. It lives as long as
     /// the daemon, so a sensor thread never signals a closed (or reused) handle.
     radio_wake: hid::Waker,
@@ -314,6 +316,26 @@ struct Daemon {
 }
 
 impl Daemon {
+    /// The engine's battery reading for a hand: its selected controller's newest, -1 unknown.
+    /// Only a changed reading is logged.
+    fn battery_reading(&self, hand: usize, pct: i32) {
+        self.battery[hand].store(pct, Ordering::Relaxed);
+        let mut logged = self.battery_logged.lock().unwrap();
+        let [was, before] = logged[hand];
+        if pct >= 0 && pct != was && pct != before {
+            logged[hand] = [pct, was];
+            log!(
+                "{} Touch battery {pct}%{}",
+                ["left", "right"][hand],
+                if was >= 0 {
+                    format!(" (was {was}%)")
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+
     /// The report as the radio thread read it, or the fallback engine delivered it, stamped now:
     /// its flight producer registers before that clock read (see `FlightRecorder::stamp`).
     /// Returns the stamp.
@@ -422,7 +444,7 @@ impl BiasMemory {
 
     /// Every 30 s, the tracking controllers' bias updates for `save_biases` (on the engine thread:
     /// no file I/O on the radio thread).
-    fn update(&mut self, p: &Pipeline, now: u64) -> Option<BiasUpdates> {
+    fn update(&mut self, p: &Pipeline, now: u64, overlap: [bool; 2]) -> Option<BiasUpdates> {
         if self.next_save == 0 {
             self.next_save = now + BIAS_SAVE_NS;
             return None;
@@ -431,17 +453,18 @@ impl BiasMemory {
             return None;
         }
         self.next_save = now + BIAS_SAVE_NS;
-        self.record(p);
+        self.record(p, overlap);
         self.take_changed()
     }
 
-    /// Snapshots any tracking hand's current biases (and verified/invalidated accelerometer bias).
-    fn record(&mut self, p: &Pipeline) {
+    /// Snapshots any tracking hand's current biases (and verified/invalidated accelerometer bias),
+    /// except a hand with two controllers sending, whose tracker cannot be told whose they are.
+    fn record(&mut self, p: &Pipeline, overlap: [bool; 2]) {
         let unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         for h in [HAND_LEFT, HAND_RIGHT] {
-            let Some(key) = self.keys[h].as_ref() else {
+            let Some(key) = self.keys[h].as_ref().filter(|_| !overlap[h]) else {
                 continue;
             };
             let verified = p.verified_accel_bias(h).map(|v| [v.x, v.y, v.z]);
@@ -858,25 +881,6 @@ impl EngineSink for Daemon {
                 ts,
                 &[&(source as u32).to_le_bytes(), data],
             );
-        }
-        if source == 1 {
-            for (hand, pct) in cv1touch::hand::battery_from_radio(data) {
-                self.battery[hand].store(pct, Ordering::Relaxed);
-                let mut logged = self.battery_logged.lock().unwrap();
-                let [was, before] = logged[hand];
-                if pct != was && pct != before {
-                    logged[hand] = [pct, was];
-                    log!(
-                        "{} Touch battery {pct}%{}",
-                        ["left", "right"][hand],
-                        if was >= 0 {
-                            format!(" (was {was}%)")
-                        } else {
-                            String::new()
-                        }
-                    );
-                }
-            }
         }
         if self.tracker == TrackerKind::Rust && source == 0 {
             if let Some(us) = pipeline::hmd_report_timestamp(data) {
@@ -4197,6 +4201,8 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool) {
         for h in [HAND_LEFT, HAND_RIGHT] {
             let read_from = shm::now_ns();
             let Some(c) = e.controller(h) else { continue };
+            d.battery_reading(h, c.battery);
+            d.stream_overlap[h].store(c.stream_overlap, Ordering::Release);
             if let Some(identity) = e.controller_identity(h) {
                 let id_str = identity.as_str();
                 d.inputs.lock().unwrap().set_identity(h, id_str);
@@ -4820,6 +4826,9 @@ fn radio_main(
             &mut image_demand,
             started,
             |dec, sensors| {
+                for h in [HAND_LEFT, HAND_RIGHT] {
+                    pipe.set_overlap(h, d.stream_overlap[h].load(Ordering::Acquire));
+                }
                 deliver_new_bodies(d, &link.bodies, |change| match change {
                     BodyChange::Install(b) => {
                         let swapped = pipe.has_body(b.hand);
@@ -4827,7 +4836,10 @@ fn radio_main(
                         pipe.gyro_range(b.device_id, b.imu.gyro);
                         installed_gen[b.hand] = b.calibration_gen;
                         if swapped {
-                            d.hands[b.hand].lock().unwrap().memory.wrong_locks = 0;
+                            let mut publisher = d.hands[b.hand].lock().unwrap();
+                            publisher.hand = Hand::new(b.hand, HandConfig::default());
+                            publisher.memory.wrong_locks = 0;
+                            drop(publisher);
                             log!(
                                 "{}: controller swapped, tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
                                 ["left", "right"][b.hand],
@@ -4959,7 +4971,11 @@ fn radio_main(
                 if let Some(hands) = search_skip.changed() {
                     dec.set_search_skip(hands);
                 }
-                if let Some(u) = biases.update(pipe, now) {
+                let overlap = d
+                    .stream_overlap
+                    .each_ref()
+                    .map(|o| o.load(Ordering::Acquire));
+                if let Some(u) = biases.update(pipe, now, overlap) {
                     queue_bias_updates(link, u);
                 }
                 sensors.reposing.tick(d, link, pipe, sensors.watch, now);
@@ -4993,7 +5009,12 @@ fn radio_main(
             next_stats = now + SENSOR_PUBLISH_NS;
         }
     }
-    biases.record(pipe);
+    biases.record(
+        pipe,
+        d.stream_overlap
+            .each_ref()
+            .map(|o| o.load(Ordering::Acquire)),
+    );
     if let Some(u) = biases.take_changed() {
         queue_bias_updates(link, u);
     }
@@ -7589,6 +7610,7 @@ fn main() {
             std::sync::atomic::AtomicI32::new(-1),
         ],
         battery_logged: Mutex::new([[-1; 2]; 2]),
+        stream_overlap: Default::default(),
         radio_wake: hid::Waker::new().expect("radio waker"),
         radio_on: AtomicBool::new(false),
         inject: Injection::default(),
@@ -9725,6 +9747,7 @@ mod tests {
                 std::sync::atomic::AtomicI32::new(-1),
             ],
             battery_logged: Mutex::new([[-1; 2]; 2]),
+            stream_overlap: Default::default(),
             radio_wake: hid::Waker::new().unwrap(),
             radio_on: AtomicBool::new(false),
             inject: Injection::default(),
@@ -14415,90 +14438,38 @@ mod tests {
     }
 
     #[test]
-    fn battery_reports_keep_atomic_updates_and_change_logs_in_message_order() {
-        for radio_on in [false, true] {
-            let d = status_daemon();
-            d.radio_on.store(radio_on, Ordering::Release);
-            let lines = daemon_log::capture(|| {
-                let send = |messages: [(u8, u16); 2], expected| {
-                    let mut data = [0; 64];
-                    data[0] = 0x0c;
-                    for (i, (device, percent)) in messages.into_iter().enumerate() {
-                        let m = &mut data[3 + 28 * i..3 + 28 * (i + 1)];
-                        m[0] = 0x1c;
-                        m[2] = device;
-                        m[3] = 1;
-                        m[25] = 0x21;
-                        m[26..28].copy_from_slice(&percent.to_le_bytes());
-                    }
-                    d.report(1, 1, &data);
-                    assert_eq!(
-                        d.battery.each_ref().map(|b| b.load(Ordering::Relaxed)),
-                        expected
-                    );
-                    data[0] = 0x0b;
-                    d.report(1, 2, &data);
-                    d.report(1, 3, &data[..63]);
-                    data[0] = 0x0c;
-                    d.report(0, 4, &data);
-                };
-                send([(2, 87), (3, 50)], [87, 50]);
-                send([(2, 87), (3, 50)], [87, 50]);
-                send([(2, 86), (2, 85)], [85, 50]);
-                send([(3, 65535), (2, 0)], [0, 100]);
-                // a reading on a step boundary alternates; only a third value is news
-                send([(2, 1), (2, 0)], [0, 100]);
-                send([(2, 1), (3, 99)], [1, 99]);
-                send([(3, 100), (3, 99)], [1, 99]);
-                send([(2, 2), (3, 98)], [2, 98]);
+    fn battery_readings_keep_atomic_updates_and_log_only_changes() {
+        let d = status_daemon();
+        let lines = daemon_log::capture(|| {
+            for (hand, pct, expected) in [
+                (HAND_LEFT, 87, [87, -1]),
+                (HAND_RIGHT, 50, [87, 50]),
+                (HAND_LEFT, 87, [87, 50]),
+                (HAND_LEFT, 86, [86, 50]),
+                (HAND_LEFT, 87, [87, 50]),
+                (HAND_LEFT, 86, [86, 50]),
+                (HAND_LEFT, 85, [85, 50]),
+                // another controller selected: unknown until its first reading
+                (HAND_LEFT, -1, [-1, 50]),
+                (HAND_LEFT, 30, [30, 50]),
+            ] {
+                d.battery_reading(hand, pct);
                 assert_eq!(
                     d.battery.each_ref().map(|b| b.load(Ordering::Relaxed)),
-                    [2, 98]
+                    expected
                 );
-            });
-            assert_eq!(
-                lines,
-                [
-                    "left Touch battery 87%",
-                    "right Touch battery 50%",
-                    "left Touch battery 86% (was 87%)",
-                    "left Touch battery 85% (was 86%)",
-                    "right Touch battery 100% (was 50%)",
-                    "left Touch battery 0% (was 85%)",
-                    "left Touch battery 1% (was 0%)",
-                    "right Touch battery 99% (was 100%)",
-                    "left Touch battery 2% (was 1%)",
-                    "right Touch battery 98% (was 99%)",
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn battery_reports_ignore_sleep_beacons() {
-        for radio_on in [false, true] {
-            let d = status_daemon();
-            d.radio_on.store(radio_on, Ordering::Release);
-            let lines = daemon_log::capture(|| {
-                let mut active = [0; 64];
-                active[0] = 0x0c;
-                active[3] = 0x1c;
-                active[3 + 2] = 3;
-                active[3 + 3] = 1;
-                active[3 + 25] = 0x21;
-                active[3 + 26] = 100;
-                d.report(1, 1, &active);
-                let mut beacon = [0; 64];
-                beacon[0] = 0x0c;
-                beacon[3] = 0x1c;
-                beacon[3 + 2] = 3;
-                beacon[3 + 25] = 0x21;
-                beacon[3 + 26] = 16;
-                d.report(1, 2, &beacon);
-                assert_eq!(d.battery[HAND_RIGHT].load(Ordering::Relaxed), 100);
-            });
-            assert_eq!(lines, ["right Touch battery 100%"]);
-        }
+            }
+        });
+        assert_eq!(
+            lines,
+            [
+                "left Touch battery 87%",
+                "right Touch battery 50%",
+                "left Touch battery 86% (was 87%)",
+                "left Touch battery 85% (was 86%)",
+                "left Touch battery 30% (was 85%)",
+            ]
+        );
     }
 
     /// The fallback engine read its radio report before the report's flight producer could
@@ -22090,13 +22061,16 @@ mod tests {
             pending: BiasUpdates::new(),
             next_save: 0,
         };
-        mem.record(&pipe);
+        // Nothing is kept while another controller of the hand is sending.
+        mem.record(&pipe, [true, false]);
+        assert!(mem.take_changed().is_none());
+        mem.record(&pipe, [false; 2]);
         let emitted = mem
             .take_changed()
             .expect("newly verified bias must queue once");
         assert_eq!(emitted[&key].verified_accel, Some(Some([0.0, 1.9, 0.0])));
         // Subsequent ticks while asleep must not re-queue unchanged verified bias.
-        mem.record(&pipe);
+        mem.record(&pipe, [false; 2]);
         assert!(mem.take_changed().is_none());
     }
 }

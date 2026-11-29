@@ -1783,102 +1783,218 @@ static void wake_recheck_same_hash_skips_download_and_preserves_tracking(void)
 	CHECK(hash_reads == 3 && cache_reads == 1 && flash_headers == 0 && tracker_creations == 1);
 	clear_retry_fixture(&hmd);
 }
-static void overlap_swap_clock_jump_rechecks_rate_limited_and_swaps(void)
+/* One right-hand message of a stream: its clock, rotation and battery reading at host time `t`. */
+static void stream_frame(rift_hmd_t *hmd, uint64_t t, uint32_t ts, int16_t gyro_z, uint16_t battery)
+{
+	if (fake_time < t) fake_time = t;
+	pkt_rift_radio_message m = {0};
+	m.valid = true;
+	m.device_type = RIFT_TOUCH_CONTROLLER_RIGHT;
+	m.touch.timestamp = ts;
+	m.touch.gyro[2] = gyro_z;
+	m.touch.adc_channel = RIFT_TOUCH_CONTROLLER_ADC_BATTERY;
+	m.touch.adc_value = battery;
+	handle_touch_controller_message(hmd, t, &hmd->touch_dev[0], &m);
+}
+static void a_silent_selected_stream_times_out_to_the_other(void)
 {
 	ohmd_context ctx = {0};
 	rift_hmd_t hmd;
 	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
 	flash_hash[0] = 0x81;
 	cached_json = valid_json;
 	report_frame(&hmd, 0, 10000000000ull);
-	CHECK(hmd.touch_dev[0].have_calibration && hmd.touch_dev[0].cv1touch_calibration_gen == 1);
-	CHECK(hash_reads == 1);
+	CHECK(touch->have_calibration && touch->cv1touch_calibration_gen == 1 && hash_reads == 1);
+	CHECK(touch->cv1touch_stream_gen == 1 && imu_updates == 1);
 
-	/* Overlap swap: a different controller's clock arrives 2 ms later without a silence gap. */
-	pkt_rift_radio_message other = {0};
-	other.valid = true;
-	other.device_type = RIFT_TOUCH_CONTROLLER_RIGHT;
-	other.touch.timestamp = 12000000u;
-	fake_time = 10002000000ull;
-	handle_touch_controller_message(&hmd, 10002000000ull, &hmd.touch_dev[0], &other);
-	CHECK(hash_reads == 2 && hmd.touch_dev[0].cv1touch_calibration_gen == 1);
-
-	/* Even with ZERO further clock jumps (e.g. the previous controller answered the first
-	 * check and then fell asleep silently while the replacement kept streaming smoothly),
-	 * the single trailing settle check must wait out the 5 s cooldown and swap to 0x82. */
+	/* Another clock, still: while the selected one may only be in a radio gap it is ignored,
+	 * and the slot's calibration is not read. */
 	flash_hash[0] = 0x82;
-	for (uint64_t t = 10502000000ull; t < 15002000000ull; t += 500000000ull) {
-		other.touch.timestamp += 500000u;
-		fake_time = t;
-		handle_touch_controller_message(&hmd, t, &hmd.touch_dev[0], &other);
-		CHECK(hash_reads == 2);
-		CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	uint32_t other = 12000000u;
+	uint64_t t = 10002000000ull;
+	for (; t < 13000000000ull; t += 500000000ull, other += 500000u) {
+		stream_frame(&hmd, t, other, 0, 40);
+		CHECK(touch->cv1touch_stream_gen == 1 && touch->cv1touch_overlap);
+		CHECK(hash_reads == 1 && imu_updates == 1 && touch->cv1touch_calibration_gen == 1);
 	}
-	other.touch.timestamp += 500000u;
-	fake_time = 15002000000ull;
-	handle_touch_controller_message(&hmd, 15002000000ull, &hmd.touch_dev[0], &other);
-	CHECK(hash_reads == 3);
-	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
-	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x82);
-
-	/* Continued smooth streaming after the trailing settle check performs no further reads. */
-	for (uint64_t t = 15502000000ull; t <= 26002000000ull; t += 500000000ull) {
-		other.touch.timestamp += 500000u;
-		fake_time = t;
-		handle_touch_controller_message(&hmd, t, &hmd.touch_dev[0], &other);
-		CHECK(hash_reads == 3);
-		CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
-	}
-
-	/* Repeated jumps within the 5 s cooldown stay rate-limited and re-arm both checks. */
-	other.touch.timestamp = 90000000u;
-	fake_time = 26004000000ull;
-	handle_touch_controller_message(&hmd, 26004000000ull, &hmd.touch_dev[0], &other);
-	CHECK(hash_reads == 4);
-	other.touch.timestamp = 92000000u;
-	fake_time = 26006000000ull;
-	handle_touch_controller_message(&hmd, 26006000000ull, &hmd.touch_dev[0], &other);
-	other.touch.timestamp = 94000000u;
-	fake_time = 26008000000ull;
-	handle_touch_controller_message(&hmd, 26008000000ull, &hmd.touch_dev[0], &other);
-	CHECK(hash_reads == 4);
-	flash_hash[0] = 0x83;
-	for (uint64_t t = 26508000000ull; t < 31004000000ull; t += 500000000ull) {
-		other.touch.timestamp += 500000u;
-		fake_time = t;
-		handle_touch_controller_message(&hmd, t, &hmd.touch_dev[0], &other);
-		CHECK(hash_reads == 4);
-	}
-	other.touch.timestamp += 496000u;
-	fake_time = 31004000000ull;
-	handle_touch_controller_message(&hmd, 31004000000ull, &hmd.touch_dev[0], &other);
-	CHECK(hash_reads == 5);
-	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 3);
-	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x83);
+	/* Silent for the stream timeout: the other stream is selected, and confirmed at once since
+	 * the first one no longer sends. */
+	stream_frame(&hmd, t, other, 0, 40);
+	CHECK(touch->cv1touch_stream_gen == 2 && !touch->cv1touch_overlap);
+	CHECK(hash_reads == 2 && touch->cv1touch_calibration_gen == 2 && touch->cv1touch_calibration_hash[0] == 0x82);
+	CHECK(!touch->cv1touch_unverified && imu_updates == 2 && touch->cv1touch_battery == 40);
+	CHECK(touch->time_valid && touch->last_timestamp == other);
 	clear_retry_fixture(&hmd);
 }
-static void overlap_swap_small_forward_clock_jump_rechecks_and_swaps(void)
+/* The set-down controller's (still) and the picked-up one's (turning) messages, interleaved. */
+static void overlap_frames(rift_hmd_t *hmd, uint64_t from, uint64_t to)
+{
+	for (uint64_t t = from; t < to; t += 2000000ull) {
+		stream_frame(hmd, t, (uint32_t)(t / 1000), 0, 80);
+		stream_frame(hmd, t + 1000000ull, 7000000u + (uint32_t)(t / 1000), 4000, 30);
+	}
+}
+/* Confirms the set-down controller (hash `parked`). */
+static void confirm_parked(rift_hmd_t *hmd, uint8_t parked)
+{
+	flash_hash[0] = parked;
+	cached_json = valid_json;
+	report_frame(hmd, 0, 10000000000ull);
+	CHECK(hmd->touch_dev[0].cv1touch_calibration_gen == 1 && hash_reads == 1 && imu_updates == 1);
+}
+/* Interleaves until the picked-up controller (hash `picked`) is selected; returns the next
+ * frame time. */
+static uint64_t take_over_while_overlapping(rift_hmd_t *hmd, uint8_t picked, const char *picked_cache)
+{
+	rift_touch_controller_t *touch = &hmd->touch_dev[0];
+	flash_hash[0] = picked;
+	cached_json = picked_cache;
+	uint64_t t = 10002000000ull;
+	for (; touch->cv1touch_stream_gen == 1; t += 2000000ull) {
+		CHECK(t < 10410000000ull);
+		overlap_frames(hmd, t, t + 1);
+		CHECK(touch->cv1touch_overlap);
+		CHECK(touch->cv1touch_stream_gen != 1 || (touch->cv1touch_battery == 80 && hash_reads == 1));
+	}
+	/* Sustained turning for 400 ms while the selected one is still. */
+	CHECK(t >= 10400000000ull && touch->cv1touch_battery == 30);
+	return t;
+}
+static void a_picked_up_controller_with_another_hash_is_confirmed_during_the_overlap(void)
 {
 	ohmd_context ctx = {0};
 	rift_hmd_t hmd;
 	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	/* A read of the slot in flight when the second controller wakes is abandoned. */
 	flash_hash[0] = 0x84;
 	cached_json = valid_json;
 	report_frame(&hmd, 0, 10000000000ull);
-	CHECK(hmd.touch_dev[0].have_calibration && hmd.touch_dev[0].cv1touch_calibration_gen == 1);
-	CHECK(hash_reads == 1);
+	hmd.radio.cur_read_cmd = RIFT_FW_READ_CMD_CALIBRATION_HASH;
+	hmd.radio.device_in_progress = RIFT_TOUCH_CONTROLLER_RIGHT;
+	stream_frame(&hmd, 10001000000ull, 7000000u + 10001000u, 4000, 30);
+	CHECK(hmd.radio.cur_read_cmd == RIFT_RADIO_CMD_NONE && hmd.radio.discard_reply);
+	clear_retry_fixture(&hmd);
 
-	/* Small forward MCU clock jump (+30 ms over a 2 ms host interval) triggers recheck and swap. */
-	flash_hash[0] = 0x85;
-	pkt_rift_radio_message other = {0};
-	other.valid = true;
-	other.device_type = RIFT_TOUCH_CONTROLLER_RIGHT;
-	other.touch.timestamp = hmd.touch_dev[0].last_timestamp + 30000u;
-	fake_time = 10002000000ull;
-	handle_touch_controller_message(&hmd, 10002000000ull, &hmd.touch_dev[0], &other);
-	CHECK(hash_reads == 2);
-	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
-	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x85);
+	retry_fixture(&hmd, &ctx);
+	confirm_parked(&hmd, 0x84);
+	uint64_t t = take_over_while_overlapping(&hmd, 0x85, valid_json);
+	/* The slot answered with a hash unlike the parked controller's: only the picked-up one has
+	 * it, and its cached calibration is confirmed while the other still sends. */
+	CHECK(hash_reads == 2 && flash_headers == 0 && touch->cv1touch_overlap);
+	CHECK(!touch->cv1touch_unverified && touch->cv1touch_calibration_gen == 2);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x85 && tracker_creations == 2);
+	int updates = imu_updates;
+	overlap_frames(&hmd, t, t + 100000000ull);
+	CHECK(imu_updates == updates + 50 && hash_reads == 2);
+	clear_retry_fixture(&hmd);
+}
+static void the_parked_controllers_hash_stays_ambiguous_until_it_sleeps(void)
+{
+	for (int uncached = 0; uncached < 2; uncached++) {
+		ohmd_context ctx = {0};
+		rift_hmd_t hmd;
+		retry_fixture(&hmd, &ctx);
+		rift_touch_controller_t *touch = &hmd.touch_dev[0];
+		/* The parked controller's own hash, or another without a cached calibration: never a
+		 * flash read that either controller could answer. */
+		confirm_parked(&hmd, 0x86);
+		uint64_t t = take_over_while_overlapping(&hmd, uncached ? 0x87 : 0x86,
+		        uncached ? "{\"bad\":true}" : valid_json);
+		int updates = imu_updates;
+		overlap_frames(&hmd, t, t + 2000000000ull);
+		CHECK(touch->cv1touch_unverified && touch->cv1touch_calibration_gen == 1);
+		CHECK(imu_updates == updates && flash_headers == 0);
+		CHECK(hash_reads >= (uncached ? 3 : 9) && hash_reads <= (uncached ? 5 : 11));
+		/* Once the parked one has been silent for the timeout, the slot answers for one. */
+		radio_json = valid_json;
+		t += 2000000000ull;
+		for (uint64_t end = t + 3100000000ull; t < end; t += 2000000ull)
+			stream_frame(&hmd, t, 7000000u + (uint32_t)(t / 1000), 4000, 30);
+		CHECK(!touch->cv1touch_overlap && !touch->cv1touch_unverified);
+		CHECK(touch->cv1touch_calibration_gen == 2 && imu_updates > updates);
+		clear_retry_fixture(&hmd);
+	}
+}
+static void overlapping_hand_does_not_disturb_other_radio_owner(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *left = &hmd.touch_dev[1];
+	hmd.radio.device_in_progress = hmd.touch_dev[0].device_num;
+	hmd.radio.cur_read_cmd = RIFT_FW_READ_CMD_CALIBRATION_HASH;
+	hmd.radio.cv1touch_cache_only = false;
+	left->cv1touch_overlap_read = true;
+	CHECK(!update_touch_calibration(&hmd, left));
+	CHECK(!hmd.radio.cv1touch_cache_only && hmd.radio.device_in_progress == hmd.touch_dev[0].device_num);
+	clear_retry_fixture(&hmd);
+}
+static void unverified_stream_does_not_update_buttons(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	confirm_parked(&hmd, 0x86);
+	take_over_while_overlapping(&hmd, 0x86, valid_json);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	CHECK(touch->cv1touch_unverified);
+	touch->buttons = 1;
+	pkt_rift_radio_message m = {0};
+	m.valid = true;
+	m.touch.timestamp = (uint32_t)(fake_time / 1000) + 1000 + 7000000u;
+	m.touch.buttons = 2;
+	handle_touch_controller_message(&hmd, fake_time + 1000000, touch, &m);
+	CHECK(touch->buttons == 1);
+	touch->calibration_state.retry_time = 0;
+	clear_retry_fixture(&hmd);
+}
+static void a_third_stream_keeps_the_overlap_ambiguous(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	flash_hash[0] = 0x88;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 10000000000ull);
+	flash_hash[0] = 0x89;
+	/* A third clock interrupts the picked-up one's stream once. */
+	overlap_frames(&hmd, 10002000000ull, 10100000000ull);
+	stream_frame(&hmd, 10100500000ull, 900000000u, 4000, 30);
+	uint64_t t = 10102000000ull;
+	for (; touch->cv1touch_stream_gen == 1; t += 2000000ull) {
+		CHECK(t < 10600000000ull);
+		overlap_frames(&hmd, t, t + 1);
+	}
+	overlap_frames(&hmd, t, t + 1000000000ull);
+	CHECK(touch->cv1touch_unverified && hash_reads == 1 && touch->cv1touch_calibration_gen == 1);
+	/* Three seconds after the third was last heard, the two-stream rule applies again. */
+	overlap_frames(&hmd, t + 1000000000ull, 13200000000ull);
+	CHECK(!touch->cv1touch_unverified && touch->cv1touch_overlap && touch->cv1touch_calibration_hash[0] == 0x89);
+	clear_retry_fixture(&hmd);
+}
+static void a_switch_during_the_read_leaves_it_unconfirmed(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	confirm_parked(&hmd, 0x8a);
+	pending_polls = 1000000;
+	uint64_t t = take_over_while_overlapping(&hmd, 0x8b, valid_json);
+	CHECK(calibration_read_in_progress(&hmd.radio) && hmd.radio.cv1touch_cache_only);
+	/* The other reader selects the set-down controller again while the read is in flight. */
+	for (uint64_t u = t; touch->cv1touch_stream_gen == 2; u += 2000000ull) {
+		CHECK(u < t + 2000000000ull);
+		pkt_rift_radio_message m = {0};
+		m.valid = true;
+		m.touch.timestamp = (uint32_t)(u / 1000);
+		m.touch.gyro[2] = 4000;
+		touch_select(touch, &m, u);
+	}
+	pending_polls = 0;
+	update_pending_calibration(&hmd);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8b && touch->cv1touch_unverified);
 	clear_retry_fixture(&hmd);
 }
 static void overlap_swap_zero_skew_is_caught_by_periodic_recheck(void)
@@ -1998,8 +2114,13 @@ int main(int argc, char **argv)
 		wake_recheck_same_hash_skips_download_and_preserves_tracking();
 		wake_recheck_different_hash_swaps_calibration_and_resets_time();
 		wake_recheck_failure_preserves_active_calibration_and_backs_off();
-		overlap_swap_clock_jump_rechecks_rate_limited_and_swaps();
-		overlap_swap_small_forward_clock_jump_rechecks_and_swaps();
+		a_silent_selected_stream_times_out_to_the_other();
+		a_picked_up_controller_with_another_hash_is_confirmed_during_the_overlap();
+		the_parked_controllers_hash_stays_ambiguous_until_it_sleeps();
+		overlapping_hand_does_not_disturb_other_radio_owner();
+		unverified_stream_does_not_update_buttons();
+		a_third_stream_keeps_the_overlap_ambiguous();
+		a_switch_during_the_read_leaves_it_unconfirmed();
 		overlap_swap_zero_skew_is_caught_by_periodic_recheck();
 	}
 	if (argc == 1 || strcmp(argv[1], "parser") == 0)

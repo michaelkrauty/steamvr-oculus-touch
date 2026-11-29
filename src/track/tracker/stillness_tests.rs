@@ -133,7 +133,7 @@ impl Tracker {
         let gap = self
             .imu
             .back()
-            .is_some_and(|l| s.t - l.t > self.params.max_imu_gap_ns);
+            .is_some_and(|l| s.t - l.t > self.imu_gap_limit());
         self.stats.imu_samples += 1;
         if let Some(l) = self.imu.back().filter(|_| !gap) {
             self.stats.imu_lost += samples_lost_in(s.t - l.t);

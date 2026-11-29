@@ -526,6 +526,8 @@ struct Applied {
 
 #[derive(Debug, Clone)]
 pub struct Tracker {
+    overlap: bool,
+    pub(crate) parked_pose: Option<Isometry3<f64>>,
     pub params: Params,
     pub body: Body,
     /// The OpenHMD device id whose labels this controller's blobs carry.
@@ -754,6 +756,8 @@ impl Tracker {
     pub fn new(device_id: i32, body: Body, params: Params, camera_count: usize) -> Tracker {
         let aliases = vision::ring_aliases(&body.leds);
         Tracker {
+            overlap: false,
+            parked_pose: None,
             params,
             body,
             device_id,
@@ -870,6 +874,29 @@ impl Tracker {
                 .is_some_and(|&(t, _)| t.saturating_sub(self.last_fix) <= self.params.lost_after_ns)
     }
 
+    pub(crate) fn set_overlap(&mut self, overlap: bool) {
+        self.overlap = overlap;
+        if !overlap {
+            self.parked_pose = None;
+        }
+    }
+
+    pub(crate) fn imu_gap_limit(&self) -> u64 {
+        if self.overlap {
+            350_000_000
+        } else {
+            self.params.max_imu_gap_ns
+        }
+    }
+
+    fn parked(&self, pose: &Isometry3<f64>) -> bool {
+        self.overlap
+            && self.parked_pose.is_some_and(|p| {
+                (p.translation.vector - pose.translation.vector).norm() <= 0.12
+                    && p.rotation.angle_to(&pose.rotation) <= 20f64.to_radians()
+            })
+    }
+
     pub fn imu(&mut self, s: ImuSample) {
         if self.imu.back().is_some_and(|l| s.t <= l.t) {
             return;
@@ -877,7 +904,7 @@ impl Tracker {
         let gap = self
             .imu
             .back()
-            .is_some_and(|l| s.t - l.t > self.params.max_imu_gap_ns);
+            .is_some_and(|l| s.t - l.t > self.imu_gap_limit());
         self.stats.imu_samples += 1;
         if let Some(l) = self.imu.back().filter(|_| !gap) {
             self.stats.imu_lost += samples_lost_in(s.t - l.t);
@@ -1919,7 +1946,9 @@ impl Tracker {
                 }
             }
         }
-        let engine = engine.filter(|_| labelled.len() >= self.params.acquire_min_leds);
+        let engine = engine.filter(|e| {
+            !self.parked(&e.world_from_model) && labelled.len() >= self.params.acquire_min_leds
+        });
         // the gyro keeps the orientation for a long while after the position is lost
         let remembered = self.last_confirmed != 0
             && t_e.saturating_sub(self.last_confirmed) <= self.params.orientation_memory_ns;
@@ -2333,6 +2362,7 @@ impl Tracker {
     ) -> bool {
         let Some(e) = engine.filter(|e| {
             e.strong
+                && !self.parked(&e.world_from_model)
                 && labelled.len() >= self.params.acquire_min_leds
                 && e.world_from_model.rotation.angle_to(&prior.x.q)
                     <= self.params.acquire_max_turn_rad
@@ -6193,6 +6223,119 @@ mod tests {
             }
         }
         assert_eq!(ok, Some(true_ba));
+    }
+
+    #[test]
+    fn parked_engine_pose_blocks_acquisition_and_refutation_only_during_overlap() {
+        let w = world(5);
+        let desk =
+            Isometry3::from_parts(Translation3::new(0.0, 1.0, 0.0), UnitQuaternion::identity());
+        let mut moved = desk;
+        moved.translation.vector.x += 0.25;
+        let blobs =
+            |pose: &Isometry3<f64>| sight_posed(&w, &w.cams[0], pose, &mut Rng::new(7), 0.0);
+        let make = || {
+            let mut tr = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+            for tick in 0..=200 {
+                tr.imu(ImuSample {
+                    t: 1_000_000_000 + tick * 2_000_000,
+                    hidden: None,
+                    gyro: Vector3::zeros(),
+                    accel: Vector3::y() * G,
+                });
+            }
+            tr
+        };
+        let mut tr = make();
+        tr.set_overlap(true);
+        tr.parked_pose = Some(desk);
+        let at = 1_400_000_000;
+        assert!(matches!(
+            tr.frame(
+                at,
+                0,
+                &w.cams[0],
+                &blobs(&desk),
+                Some(EnginePose::strong(desk)),
+                &[]
+            ),
+            Outcome::Waiting
+        ));
+        assert!(matches!(
+            tr.frame(
+                at,
+                0,
+                &w.cams[0],
+                &blobs(&moved),
+                Some(EnginePose::strong(moved)),
+                &[]
+            ),
+            Outcome::Acquired(_)
+        ));
+        let (_, mut prior) = tr.state_at(at).unwrap();
+        prior.x.p += Vector3::new(0.5, 0.0, 0.0);
+        let desk_blobs = blobs(&desk);
+        let labels: Vec<_> = desk_blobs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| ((b.led_id & 0xff) as usize, i))
+            .collect();
+        assert!(!tr.refutes(
+            &w.cams[0],
+            &desk_blobs,
+            &prior,
+            Some(EnginePose::strong(desk)),
+            &labels
+        ));
+        let moved_blobs = blobs(&moved);
+        let moved_labels: Vec<_> = moved_blobs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| ((b.led_id & 0xff) as usize, i))
+            .collect();
+        assert!(tr.refutes(
+            &w.cams[0],
+            &moved_blobs,
+            &prior,
+            Some(EnginePose::strong(moved)),
+            &moved_labels
+        ));
+        // A replacement starts with the new outgoing pose, not the earlier parked pose.
+        let mut swapped = make();
+        swapped.set_overlap(true);
+        swapped.parked_pose = Some(moved);
+        assert!(matches!(
+            swapped.frame(
+                at,
+                0,
+                &w.cams[0],
+                &desk_blobs,
+                Some(EnginePose::strong(desk)),
+                &[]
+            ),
+            Outcome::Acquired(_)
+        ));
+        tr.set_overlap(false);
+        assert!(tr.refutes(
+            &w.cams[0],
+            &desk_blobs,
+            &prior,
+            Some(EnginePose::strong(desk)),
+            &labels
+        ));
+        let mut fresh = make();
+        fresh.parked_pose = Some(desk);
+        assert!(matches!(
+            fresh.frame(
+                at,
+                0,
+                &w.cams[0],
+                &desk_blobs,
+                Some(EnginePose::strong(desk)),
+                &[]
+            ),
+            Outcome::Acquired(_)
+        ));
     }
 
     /// A cold resting controller whose large accelerometer bias is perpendicular to gravity tilts

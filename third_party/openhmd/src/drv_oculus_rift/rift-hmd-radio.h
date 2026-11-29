@@ -47,6 +47,7 @@ struct rift_hmd_radio_state {
 
 	enum rift_radio_cmd_state cur_read_cmd; /* Which radio read/write command is in progress */
 	bool discard_reply; /* drain an abandoned command before submitting another */
+	bool cv1touch_cache_only; /* a changed hash loads only from the cache; never a flash read */
 	uint64_t drain_started, drain_next_poll; /* shared by calibration and haptics */
 	bool drain_warned;
 	bool command_result_pending; /* We are waiting for a response to a read/write command */

@@ -266,6 +266,7 @@ pub struct Pipeline {
     hmd_stamps: Unwrap32,
     clocks: [LinearClock; 2],
     trackers: [Option<Tracker>; 2],
+    overlap: [bool; 2],
     body_leds: [Option<std::sync::Arc<[Led]>>; 2],
     cams: BTreeMap<String, RegisteredCamera>,
     camera_slots: usize,
@@ -308,6 +309,7 @@ impl Pipeline {
             hmd_stamps: Unwrap32::default(),
             clocks: [LinearClock::default(), LinearClock::default()],
             trackers: [None, None],
+            overlap: [false; 2],
             body_leds: [None, None],
             cams: BTreeMap::new(),
             camera_slots: 0,
@@ -474,12 +476,30 @@ impl Pipeline {
         self.trackers[hand].is_some()
     }
 
+    /// Whether another controller of this hand is also sending on the same radio slot.
+    pub fn set_overlap(&mut self, hand: usize, overlap: bool) {
+        if hand >= 2 {
+            return;
+        }
+        self.overlap[hand] = overlap;
+        if let Some(tr) = &mut self.trackers[hand] {
+            tr.set_overlap(overlap);
+        }
+    }
+
     /// A controller's LED model and factory IMU position; replaces any existing tracker for that hand.
     pub fn body(&mut self, device_id: i32, leds: Vec<Led>, imu_pos: Vector3<f64>) {
         let Some(hand) = device_hand(device_id) else {
             return;
         };
         let replacing = self.trackers[hand].is_some();
+        let parked = if replacing && self.overlap[hand] {
+            self.latest[hand]
+                .filter(|s| s.output.tracking)
+                .map(|s| s.output.world_from_model)
+        } else {
+            None
+        };
         if replacing {
             self.clear_hand_state(hand);
         }
@@ -489,6 +509,8 @@ impl Pipeline {
             self.opts.params,
             self.camera_slots,
         );
+        tr.set_overlap(self.overlap[hand]);
+        tr.parked_pose = parked;
         tr.debug = self.opts.trace;
         if !replacing {
             if let Some(g) = self.opts.seed_biases[hand] {
@@ -678,7 +700,7 @@ impl Pipeline {
         let host_gap = tr
             .newest_imu()
             .and_then(|t| self.clocks[hand].to_host(t))
-            .is_some_and(|t| received_host_ns.saturating_sub(t) > self.opts.params.max_imu_gap_ns);
+            .is_some_and(|t| received_host_ns.saturating_sub(t) > tr.imu_gap_limit());
         let gaps = tr.stats.imu_gaps;
         // A short FIFO stall is not evidence of a positive clock discontinuity. Outside
         // the existing host continuity bound, retain immediate re-lock/reset so a sleep
@@ -3827,6 +3849,76 @@ mod tests {
         assert_eq!(p.identity_evidence("SENSOR0")[HAND_LEFT], still);
         p.probe("SENSOR0", false);
         assert_eq!(p.identity_evidence("SENSOR0"), none);
+    }
+    #[test]
+    fn overlap_gap_preserves_tracking_and_clock_mapping() {
+        for gap in [120_000_000, 350_000_000] {
+            let (_, _, mut p, _) =
+                run_with_sensors(2.0, None, IMU_DELAY, 3, None, MATCH_GOOD | MATCH_STRONG);
+            p.set_overlap(HAND_RIGHT, true);
+            let device = p.tracker(HAND_RIGHT).unwrap().newest_imu().unwrap();
+            let received = p.clocks[HAND_RIGHT].to_host(device).unwrap();
+            let fix = p.tracker(HAND_RIGHT).unwrap().last_fix();
+            let gaps = p.stats(HAND_RIGHT).imu_gaps;
+            p.imu(
+                HAND_RIGHT,
+                device + gap,
+                received + gap,
+                Vector3::zeros(),
+                Vector3::y() * 9.8,
+            );
+            assert_eq!(p.stats(HAND_RIGHT).imu_gaps, gaps);
+            assert_eq!(p.tracker(HAND_RIGHT).unwrap().last_fix(), fix);
+            assert_eq!(p.clocks[HAND_RIGHT].to_host(device), Some(received));
+        }
+    }
+
+    #[test]
+    fn queued_exposure_crosses_overlap_gap_but_not_normal_gap() {
+        for overlap in [false, true] {
+            let (_, _, mut p, _) =
+                run_with_sensors(2.0, None, IMU_DELAY, 3, None, MATCH_GOOD | MATCH_STRONG);
+            p.set_overlap(HAND_RIGHT, overlap);
+            let device = p.tracker(HAND_RIGHT).unwrap().newest_imu().unwrap();
+            let host = p.clocks[HAND_RIGHT].to_host(device).unwrap();
+            let frames = p.stats(HAND_RIGHT).frames;
+            let gaps = p.stats(HAND_RIGHT).imu_gaps;
+            let cam = p.cams["SENSOR0"].camera;
+            p.pending[HAND_RIGHT].push(Pending {
+                t_e: device + 60_000_000,
+                exposure_host_ns: host + 60_000_000,
+                frame_start_host_ns: host + 60_000_000,
+                camera: 0,
+                cam,
+                blobs: Vec::new(),
+                engine: None,
+                identity_epoch: Some(0),
+            });
+            p.imu(
+                HAND_RIGHT,
+                device + 150_000_000,
+                host + 150_000_000,
+                Vector3::zeros(),
+                Vector3::y() * 9.8,
+            );
+            assert!(p.pending[HAND_RIGHT].is_empty());
+            assert_eq!(p.stats(HAND_RIGHT).imu_gaps, gaps + u64::from(!overlap));
+            assert_eq!(p.stats(HAND_RIGHT).frames, frames + u64::from(overlap));
+        }
+    }
+
+    #[test]
+    fn overlap_replacement_parks_only_the_outgoing_pose() {
+        let (_, _, mut p, _) =
+            run_with_sensors(2.0, None, IMU_DELAY, 3, None, MATCH_GOOD | MATCH_STRONG);
+        let pose = p.latest(HAND_RIGHT).unwrap().output.world_from_model;
+        p.set_overlap(HAND_RIGHT, true);
+        p.body(DEVICE_RIGHT, synth::touch_leds(), Vector3::zeros());
+        assert_eq!(p.tracker(HAND_RIGHT).unwrap().parked_pose, Some(pose));
+        p.body(DEVICE_RIGHT, synth::touch_leds(), Vector3::zeros());
+        assert!(p.tracker(HAND_RIGHT).unwrap().parked_pose.is_none());
+        p.set_overlap(HAND_RIGHT, false);
+        assert!(p.tracker(HAND_RIGHT).unwrap().parked_pose.is_none());
     }
 }
 

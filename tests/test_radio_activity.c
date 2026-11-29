@@ -138,10 +138,110 @@ static void radio_decoder_reports_beacons_before_the_calibration(void)
 	CHECK(out[0].received_host_ns == 204 && out[0].device_id == 2);
 }
 
+/* A right-hand sample on clock `ts` turning at `gyro_z` raw, with a battery reading. */
+static void stream_report(unsigned char out[RIFT_RADIO_REPORT_SIZE], uint32_t ts, int16_t gyro_z, uint8_t battery)
+{
+	report(out, RIFT_TOUCH_CONTROLLER_RIGHT, true);
+	memcpy(out + 6, &ts, 4);
+	memcpy(out + 20, &gyro_z, 2);
+	out[28] = RIFT_TOUCH_CONTROLLER_ADC_BATTERY;
+	out[29] = battery;
+}
+
+/* Both readers see every report of two interleaved controllers in one slot; they take one
+ * selection from the engine's controller, and a new generation restarts the decoder's clock. */
+static void both_readers_follow_one_selection(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd = {0};
+	hmd.ctx = &ctx;
+	hmd.touch_dev[0].base.id = 1;
+	hmd.touch_dev[1].base.id = 2;
+	calibrate(&hmd.touch_dev[0]);
+	struct ohmd_cv1touch_radio_decoder dec = {.hmd = &hmd};
+	dec.touch[0].base.id = 1;
+	dec.touch[1].base.id = 2;
+	rift_touch_controller_t *engine = &hmd.touch_dev[0];
+	unsigned char buf[RIFT_RADIO_REPORT_SIZE];
+	ohmd_cv1touch_controller out[2];
+	imu_updates = 0;
+	int selected = 0, switched = 0;
+	for (int k = 0; k < 300; k++) {
+		uint64_t t = 1000000000ull + (uint64_t)k * 2000000ull;
+		/* the selected controller, still; the decoder's copy lands a little later */
+		stream_report(buf, 1000000u + (uint32_t)k * 2000u, 0, 77);
+		handle_rift_radio_report(&hmd, t, buf, sizeof buf);
+		int n = ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, t + 50000, out);
+		CHECK(n == (switched ? 0 : 1));
+		selected += n;
+		if (n)
+			CHECK(out[0].received_host_ns == t + 50000);
+		/* the other, turning */
+		stream_report(buf, 5000000u + (uint32_t)k * 2000u, 8000, 33);
+		handle_rift_radio_report(&hmd, t + 1000000ull, buf, sizeof buf);
+		CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, t + 1050000, out) == 0);
+		CHECK(engine->cv1touch_overlap);
+		if (!switched && engine->cv1touch_stream_gen == 2)
+			switched = k;
+		CHECK(dec.touch[0].cv1touch_reader_gen == engine->cv1touch_stream_gen);
+	}
+	CHECK(switched >= 199 && switched <= 202 && engine->cv1touch_unverified);
+	CHECK(selected == switched + 1 && imu_updates == selected);
+	CHECK(engine->cv1touch_battery == 33);
+	CHECK(!dec.touch[0].time_valid);
+
+	/* Once the engine confirms the new controller, the decoder's first sample of it starts a
+	 * new clock: no interval across the two controllers' timestamps. */
+	engine->cv1touch_verify_seq = engine->cv1touch_select_seq;
+	calibrate(engine);
+	CHECK(!engine->cv1touch_unverified);
+	uint32_t ts = 5000000u + 300u * 2000u;
+	stream_report(buf, ts, 8000, 33);
+	CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, 1601050000ull, out) == 1);
+	CHECK(out[0].device_time_ns == rift_device_time_next(0, 0, ts - 2000));
+	CHECK(dec.touch[0].last_timestamp == ts);
+}
+
+/* The engine reader trails the radio thread by 50-200 ms: its late copies are the same
+ * stream, never another controller. */
+static void a_lagging_reader_sees_one_stream(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd = {0};
+	hmd.ctx = &ctx;
+	hmd.touch_dev[0].base.id = 1;
+	hmd.touch_dev[1].base.id = 2;
+	calibrate(&hmd.touch_dev[0]);
+	struct ohmd_cv1touch_radio_decoder dec = {.hmd = &hmd};
+	dec.touch[0].base.id = 1;
+	dec.touch[1].base.id = 2;
+	rift_touch_controller_t *engine = &hmd.touch_dev[0];
+	unsigned char buf[RIFT_RADIO_REPORT_SIZE];
+	ohmd_cv1touch_controller out[2];
+	imu_updates = 0;
+	int engine_next = 0;
+	for (int k = 0; k < 1000; k++) {
+		uint64_t t = 1000000000ull + (uint64_t)k * 2000000ull;
+		stream_report(buf, 1000000u + (uint32_t)k * 2000u, k % 50 < 25 ? 8000 : 0, 77);
+		CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, t, out) == 1);
+		/* the engine's copy of a message 25 to 100 messages old, stamped now */
+		int lag = 25 + (k / 100) % 4 * 25;
+		for (; engine_next <= k - lag; engine_next++) {
+			stream_report(buf, 1000000u + (uint32_t)engine_next * 2000u, 0, 77);
+			handle_rift_radio_report(&hmd, t, buf, sizeof buf);
+		}
+		CHECK(engine->cv1touch_stream_gen == 1 && !engine->cv1touch_overlap);
+		CHECK(engine->cv1touch_crowded_ns == 0 && !engine->cv1touch_unverified);
+	}
+	CHECK(imu_updates == engine_next);
+}
+
 int main(void)
 {
 	engine_reader_reports_beacons_and_samples();
 	radio_decoder_reports_beacons_before_the_calibration();
+	both_readers_follow_one_selection();
+	a_lagging_reader_sees_one_stream();
 	puts("test_radio_activity: ok");
 	return 0;
 }

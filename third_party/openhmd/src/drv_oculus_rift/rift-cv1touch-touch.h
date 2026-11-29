@@ -31,14 +31,27 @@ static void touch_publish_calibration(rift_touch_controller_t *touch,
 			*old_leds_out = touch->calibration.leds;
 		touch->calibration = *staged;
 	}
-	memcpy(touch->cv1touch_calibration_hash, hash, 16);
+	memmove(touch->cv1touch_calibration_hash, hash, 16);
 	__atomic_store_n(&touch->have_calibration, true, __ATOMIC_RELEASE);
+	/* Confirmed only by a read that no new generation or overlap interrupted. */
+	__atomic_store_n(&touch->cv1touch_unverified,
+	        __atomic_load_n(&touch->cv1touch_select_seq, __ATOMIC_ACQUIRE) != touch->cv1touch_verify_seq,
+	        __ATOMIC_RELEASE);
 	uint32_t next_gen = touch->cv1touch_calibration_gen + 1u;
 	if (next_gen == 0u)
 		next_gen = 1u;
 	__atomic_store_n(&touch->cv1touch_calibration_gen, next_gen, __ATOMIC_RELEASE);
 	if (touch->cv1touch_calibration_lock)
 		ohmd_unlock_mutex(touch->cv1touch_calibration_lock);
+}
+
+/* Forget a reader's sample timing: the next sample starts a new clock, never a dt across it. */
+static void touch_reset_timing(rift_touch_controller_t *touch)
+{
+	touch->time_valid = false;
+	touch->last_timestamp = 0;
+	touch->cv1touch_clock_ns = 0;
+	touch->cv1touch_clock_ts = 0;
 }
 
 /* Synchronize the radio decoder's private Touch calibration copy with the engine's.
@@ -59,12 +72,8 @@ static bool touch_sync_decoder_calibration(rift_touch_controller_t *dec_touch,
 	gen = __atomic_load_n(&engine_touch->cv1touch_calibration_gen, __ATOMIC_ACQUIRE);
 	if (engine_touch->cv1touch_calibration_lock)
 		ohmd_unlock_mutex(engine_touch->cv1touch_calibration_lock);
-	if (dec_touch->have_calibration) {
-		dec_touch->time_valid = false;
-		dec_touch->last_timestamp = 0;
-		dec_touch->cv1touch_clock_ns = 0;
-		dec_touch->cv1touch_clock_ts = 0;
-	}
+	if (dec_touch->have_calibration)
+		touch_reset_timing(dec_touch);
 	dec_touch->have_calibration = true;
 	dec_touch->cv1touch_calibration_gen = gen;
 	return true;
@@ -75,6 +84,112 @@ static bool touch_message_empty(const pkt_rift_radio_message *msg)
 	return !(msg->touch.timestamp ||
 	      msg->touch.accel[0] || msg->touch.accel[1] || msg->touch.accel[2] ||
 	      msg->touch.gyro[0] || msg->touch.gyro[1] || msg->touch.gyro[2]);
+}
+
+/* A hand's slot can carry two awake controllers at once: one set down, one picked up. Each MCU
+ * clock is a stream, continued by a message whose timestamp advanced as host time did (within
+ * 25 ms or 0.3%). Both readers ask this one selector, kept in the engine's controller, which
+ * stream a non-empty message continues and whether that stream is the selected one. Each reader
+ * stamps its own copy, so a copy the other reader already saw matches on its clock alone, and
+ * does not advance the stream. Selection
+ * moves to another stream when it turns steadily while the selected one is still, or when the
+ * selected one has been silent for CV1TOUCH_STREAM_LIVE_NS; each move is a new generation, whose
+ * samples wait until its controller confirms the calibration. A clock is not an identity: while
+ * both streams are live (overlap), a slot reply can come from either controller, so the only
+ * read allowed is a hash unlike the parked controller's, with that hash's cached calibration,
+ * and only with exactly two streams heard (update_touch_calibration). Host times are ns. */
+#define CV1TOUCH_STREAM_LIVE_NS 3000000000ull /* longer than an awake controller's radio gaps */
+#define CV1TOUCH_MOVING_GYRO 235              /* raw gyro counts: 0.25 rad/s */
+#define CV1TOUCH_MOTION_GAP_NS 300000000ull   /* a longer pause restarts the motion */
+#define CV1TOUCH_SUSTAINED_NS 400000000ull
+#define CV1TOUCH_STILL_NS 1000000000ull
+#define CV1TOUCH_COPY_US 500000 /* how far a reader's copy may trail the stream's newest message */
+
+typedef struct {
+	bool accept;   /* the selected stream's ... */
+	bool usable;   /* ... and its controller confirmed the calibration in use */
+	bool overlap;
+	bool crowded;  /* a third stream heard within CV1TOUCH_STREAM_LIVE_NS */
+	bool parked_known, unverified;
+	uint32_t gen, calibration_gen;
+} cv1touch_selection;
+
+static bool touch_stream_continues(const rift_cv1touch_stream *s, uint32_t ts, uint64_t host_ns)
+{
+	if (s->host_ns == 0)
+		return false;
+	int32_t behind = (int32_t)(s->ts - ts);
+	if (behind >= 0 && behind <= CV1TOUCH_COPY_US)
+		return true;
+	int64_t host_us = host_ns >= s->host_ns ? (int64_t)((host_ns - s->host_ns) / 1000)
+	                                        : -(int64_t)((s->host_ns - host_ns) / 1000);
+	int64_t skew = (int64_t)(int32_t)(ts - s->ts) - host_us;
+	int64_t tolerance = OHMD_MAX(25000, (host_us < 0 ? -host_us : host_us) * 3 / 1000);
+	return skew <= tolerance && skew >= -tolerance;
+}
+
+static cv1touch_selection touch_select(rift_touch_controller_t *engine, const pkt_rift_radio_message *msg, uint64_t host_ns)
+{
+	const int16_t *g = msg->touch.gyro;
+	const bool moving = (int64_t)g[0] * g[0] + (int64_t)g[1] * g[1] + (int64_t)g[2] * g[2] >
+	        (int64_t)CV1TOUCH_MOVING_GYRO * CV1TOUCH_MOVING_GYRO;
+	const uint32_t ts = msg->touch.timestamp;
+	if (engine->cv1touch_calibration_lock)
+		ohmd_lock_mutex(engine->cv1touch_calibration_lock);
+	rift_cv1touch_stream *s = engine->cv1touch_streams;
+	int sel = engine->cv1touch_selected, i = sel;
+	if (!touch_stream_continues(&s[sel], ts, host_ns)) {
+		i = 1 - sel;
+		if (!touch_stream_continues(&s[i], ts, host_ns)) {
+			if (engine->cv1touch_stream_gen == 0)
+				i = sel;
+			else if (s[i].host_ns != 0 && host_ns < s[i].host_ns + CV1TOUCH_STREAM_LIVE_NS)
+				engine->cv1touch_crowded_ns = host_ns;
+			memset(&s[i], 0, sizeof s[i]);
+		}
+	}
+	rift_cv1touch_stream *m = &s[i];
+	if (m->host_ns == 0 || (int32_t)(ts - m->ts) > 0) {
+		m->ts = ts;
+		m->host_ns = host_ns;
+		if (moving) {
+			if (host_ns > m->moved_ns + CV1TOUCH_MOTION_GAP_NS)
+				m->moving_since_ns = host_ns;
+			m->moved_ns = host_ns;
+		}
+	}
+	const rift_cv1touch_stream *cur = &s[sel];
+	const bool takeover = i != sel && (host_ns >= cur->host_ns + CV1TOUCH_STREAM_LIVE_NS ||
+	        (moving && m->moved_ns == host_ns && host_ns >= m->moving_since_ns + CV1TOUCH_SUSTAINED_NS &&
+	         host_ns >= cur->moved_ns + CV1TOUCH_STILL_NS));
+	if (engine->cv1touch_stream_gen == 0 || takeover) {
+		/* The first stream is the controller the slot's calibration will be read from. */
+		if (engine->cv1touch_stream_gen != 0) {
+			engine->cv1touch_parked_known = engine->have_calibration && !engine->cv1touch_unverified;
+			memcpy(engine->cv1touch_parked_hash, engine->cv1touch_calibration_hash, 16);
+			__atomic_store_n(&engine->cv1touch_unverified, true, __ATOMIC_RELEASE);
+			__atomic_store_n(&engine->cv1touch_select_seq, engine->cv1touch_select_seq + 1, __ATOMIC_RELEASE);
+		}
+		engine->cv1touch_selected = (uint8_t)i;
+		if (++engine->cv1touch_stream_gen == 0)
+			engine->cv1touch_stream_gen = 1;
+		sel = i;
+	}
+	const rift_cv1touch_stream *other = &s[1 - sel];
+	cv1touch_selection out = {
+		.accept = i == sel,
+		.overlap = other->host_ns != 0 && host_ns < other->host_ns + CV1TOUCH_STREAM_LIVE_NS &&
+		        host_ns < s[sel].host_ns + CV1TOUCH_STREAM_LIVE_NS,
+		.crowded = engine->cv1touch_crowded_ns != 0 && host_ns < engine->cv1touch_crowded_ns + CV1TOUCH_STREAM_LIVE_NS,
+		.gen = engine->cv1touch_stream_gen,
+		.calibration_gen = engine->cv1touch_calibration_gen,
+		.parked_known = engine->cv1touch_parked_known,
+		.unverified = engine->cv1touch_unverified,
+	};
+	out.usable = out.accept && !engine->cv1touch_unverified;
+	if (engine->cv1touch_calibration_lock)
+		ohmd_unlock_mutex(engine->cv1touch_calibration_lock);
+	return out;
 }
 
 /* Both readers notify in decoded message order, using only that reader's clock. */

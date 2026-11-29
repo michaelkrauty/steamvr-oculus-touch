@@ -623,6 +623,10 @@ int rift_touch_get_calibration_if_changed(ohmd_context* ctx, rift_hmd_radio_stat
 		}
 	}
 
+	if (!had_config_cache && radio->cv1touch_cache_only) {
+		ret = -EAGAIN;
+		goto out;
+	}
 	if (!had_config_cache) {
 		uint16_t short_len;
 		state->source = "radio";

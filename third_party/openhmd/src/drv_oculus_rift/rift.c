@@ -315,6 +315,24 @@ static void dump_controller_calibration(rift_touch_controller_t *touch)
 }
 
 /* Called only by the engine thread, from reports and from the no-report update path. */
+static bool calibration_read_in_progress(const rift_hmd_radio_state *radio)
+{
+	return radio->cur_read_cmd == RIFT_FW_READ_CMD_CALIBRATION_HASH ||
+	       radio->cur_read_cmd == RIFT_FW_READ_CMD_CALIBRATION_HDR ||
+	       radio->cur_read_cmd == RIFT_FW_READ_CMD_CALIBRATION;
+}
+
+/* Abandon a read, including its result. The next operation must send
+ * a new command, never consume this one's completion as its own. */
+static void abandon_calibration_read(rift_hmd_radio_state *radio)
+{
+	radio->device_in_progress = -1;
+	radio->cur_read_cmd = RIFT_RADIO_CMD_NONE;
+	radio->command_result_pending = false;
+	radio->discard_reply = true;
+	radio->calibration_deadline = 0;
+}
+
 static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *touch)
 {
 	rift_touch_calibration_state *state = &touch->calibration_state;
@@ -327,22 +345,34 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 	/* Reports can have waited behind calibration I/O. Gate on fresh host time. */
 	if (now < state->retry_time)
 		return false;
+	if (radio->cur_read_cmd != RIFT_RADIO_CMD_NONE && radio->device_in_progress != touch->device_num)
+		return false;
+
+	uint8_t parked_hash[16];
+	if (touch->cv1touch_calibration_lock)
+		ohmd_lock_mutex(touch->cv1touch_calibration_lock);
+	memcpy(parked_hash, touch->cv1touch_parked_hash, sizeof parked_hash);
+	const uint32_t select_seq = touch->cv1touch_select_seq;
+	if (touch->cv1touch_calibration_lock)
+		ohmd_unlock_mutex(touch->cv1touch_calibration_lock);
 
 	/* Poll first: the engine thread can stall (a blocked USB call, a suspend), and a command that
 	 * finished meanwhile is read, not abandoned for having waited. */
 	const bool is_recheck = touch->have_calibration;
 	rift_touch_calibration *target = is_recheck ? &touch->cv1touch_staging_calibration : &touch->calibration;
-	const uint8_t *current_hash = is_recheck ? touch->cv1touch_calibration_hash : NULL;
+	if (radio->device_in_progress != touch->device_num || !calibration_read_in_progress(radio)) {
+		touch->cv1touch_verify_seq = select_seq;
+		radio->cv1touch_cache_only = touch->cv1touch_overlap_read;
+	}
+	/* During an overlap, a hash unlike the parked controller's can only be the selected one's. */
+	const bool overlap_read = radio->cv1touch_cache_only;
+	const uint8_t *current_hash = overlap_read ? parked_hash :
+	        is_recheck ? touch->cv1touch_calibration_hash : NULL;
 	ret = rift_touch_get_calibration_if_changed(hmd->ctx, radio, touch->device_num,
 			current_hash, target, state);
 	if (ret == -EINPROGRESS && radio->calibration_deadline && now >= radio->calibration_deadline &&
 	    progress == radio->calibration_progress) {
-		/* Abandon this read, including its result. The next operation must send
-		 * a new command, never consume this one's completion as its own. */
-		radio->device_in_progress = -1;
-		radio->cur_read_cmd = RIFT_RADIO_CMD_NONE;
-		radio->command_result_pending = false;
-		radio->discard_reply = true;
+		abandon_calibration_read(radio);
 		state->source = "radio";
 		state->failure = (rift_touch_calibration_info){ .field = "radio command", .reason = "no reply from the controller within 5 s" };
 		ret = -ETIMEDOUT;
@@ -358,10 +388,18 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 	if (ret == -EBUSY)
 		return false;
 	radio->calibration_deadline = 0;
+	if (overlap_read && (ret == RIFT_TOUCH_CALIBRATION_UNCHANGED || ret == -EAGAIN)) {
+		/* The parked controller's hash, or one without a cached calibration: still ambiguous. */
+		state->retry_time = completed + (ret == RIFT_TOUCH_CALIBRATION_UNCHANGED ? second / 4 : second);
+		return false;
+	}
 	if (ret == RIFT_TOUCH_CALIBRATION_UNCHANGED) {
 		state->retry_time = 0;
 		state->retry_delay = 0;
 		state->error = 0;
+		/* The same controller after a new generation: confirm it, and start its tracking anew. */
+		if (__atomic_load_n(&touch->cv1touch_unverified, __ATOMIC_ACQUIRE))
+			touch_publish_calibration(touch, NULL, touch->cv1touch_calibration_hash, NULL);
 		touch->cv1touch_recheck_pending = false;
 		touch->cv1touch_last_verified_ns = completed;
 		rift_leds_clear(&touch->cv1touch_staging_calibration.leds);
@@ -440,9 +478,7 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 static void update_pending_calibration(rift_hmd_t *hmd)
 {
 	rift_hmd_radio_state *radio = &hmd->radio;
-	if (radio->cur_read_cmd != RIFT_FW_READ_CMD_CALIBRATION_HASH &&
-	    radio->cur_read_cmd != RIFT_FW_READ_CMD_CALIBRATION_HDR &&
-	    radio->cur_read_cmd != RIFT_FW_READ_CMD_CALIBRATION)
+	if (!calibration_read_in_progress(radio))
 		return;
 	for (int hand = 0; hand < 2; hand++) {
 		rift_touch_controller_t *touch = &hmd->touch_dev[hand];
@@ -463,6 +499,28 @@ static void handle_touch_controller_message(rift_hmd_t *hmd, uint64_t local_ts,
 		return;
 	}
 
+	/* The slot's reply could come from either controller while both are sending. */
+	cv1touch_selection selection = touch_select(touch, msg, cv1touch_received_ns);
+	touch->cv1touch_overlap_read = selection.overlap && !selection.crowded && touch->have_calibration &&
+	        selection.parked_known && selection.unverified;
+	const bool ambiguous = selection.overlap && !(touch->cv1touch_overlap_read &&
+	        (hmd->radio.cv1touch_cache_only || hmd->radio.device_in_progress != touch->device_num));
+	if ((ambiguous || (touch->cv1touch_reader_gen && selection.gen != touch->cv1touch_reader_gen)) &&
+	    hmd->radio.device_in_progress == touch->device_num && calibration_read_in_progress(&hmd->radio))
+		abandon_calibration_read(&hmd->radio);
+	touch->cv1touch_overlap = selection.overlap;
+	if (!selection.accept)
+		return;
+	if (selection.gen != touch->cv1touch_reader_gen) {
+		touch->cv1touch_reader_gen = selection.gen;
+		touch->cv1touch_battery = -1;
+		touch_reset_timing(touch);
+	}
+	if (selection.overlap || !selection.usable)
+		touch->cv1touch_recheck_pending = true;
+	if (msg->touch.adc_channel == RIFT_TOUCH_CONTROLLER_ADC_BATTERY)
+		touch->cv1touch_battery = (int16_t)OHMD_MIN(msg->touch.adc_value, 100);
+
 	// The top bits are carrying something unknown. Ignore them
 	uint8_t buttons = msg->touch.buttons & 0xf;
 
@@ -470,53 +528,41 @@ static void handle_touch_controller_message(rift_hmd_t *hmd, uint64_t local_ts,
 		LOGV ("touch controller %d buttons now %x",
 				touch->base.id, buttons);
 	}
-	touch->buttons = buttons;
 
 	const uint64_t second = ohmd_monotonic_per_sec(hmd->ctx);
 	if (touch->have_calibration) {
 		const uint64_t active_gap = (touch->cv1touch_last_active_ns != 0 &&
 				cv1touch_received_ns >= touch->cv1touch_last_active_ns)
 				? (cv1touch_received_ns - touch->cv1touch_last_active_ns) : 0;
-		/* Ignore sleep beacons interleaved with an actively streaming controller (for
-		 * example from an asleep spare paired to the same headset). Only a genuine pause
-		 * triggers an immediate wake recheck; an overlap swap without a pause is caught
-		 * via rate-limited MCU-vs-host clock skew checks (plus a trailing settle check)
-		 * and a low-rate periodic identity check. */
+		/* A pause can hide a swap the clocks cannot tell apart; so can a continuous one, which
+		 * a low-rate periodic identity check catches. Another stream's messages (an asleep or
+		 * set-down spare) are not this one's activity. */
 		const bool genuine_wake = active_gap >= second ||
 				(touch->cv1touch_was_asleep && active_gap >= second / 4);
+		const bool periodic_due = touch->cv1touch_last_verified_ns != 0 &&
+				cv1touch_received_ns >= touch->cv1touch_last_verified_ns &&
+				cv1touch_received_ns - touch->cv1touch_last_verified_ns >= 30 * second;
 		if (genuine_wake) {
 			touch->cv1touch_recheck_pending = true;
-			touch->cv1touch_overlap_checks = 0;
 			touch->cv1touch_last_recheck_ns = cv1touch_received_ns;
-		} else {
-			if (touch->time_valid) {
-				int32_t ts_dt = (int32_t)(msg->touch.timestamp - touch->last_timestamp);
-				int64_t host_us = second ? (int64_t)ohmd_monotonic_conv(active_gap, second, 1000000) : 0;
-				int64_t skew_us = (int64_t)ts_dt - host_us;
-				if (ts_dt < 0 || ts_dt > 1000000 || skew_us > 20000 || skew_us < -20000)
-					touch->cv1touch_overlap_checks = 2;
-			}
-			const bool periodic_due = touch->cv1touch_last_verified_ns != 0 &&
-					cv1touch_received_ns >= touch->cv1touch_last_verified_ns &&
-					cv1touch_received_ns - touch->cv1touch_last_verified_ns >= 30 * second;
-			if (!touch->cv1touch_recheck_pending && (touch->cv1touch_overlap_checks > 0 || periodic_due) &&
-			    (touch->cv1touch_last_recheck_ns == 0 ||
-			     cv1touch_received_ns < touch->cv1touch_last_recheck_ns ||
-			     cv1touch_received_ns - touch->cv1touch_last_recheck_ns >= 5 * second)) {
-				touch->cv1touch_recheck_pending = true;
-				if (touch->cv1touch_overlap_checks > 0)
-					touch->cv1touch_overlap_checks--;
-				touch->cv1touch_last_recheck_ns = cv1touch_received_ns;
-			}
+		} else if (!touch->cv1touch_recheck_pending && periodic_due &&
+		    (touch->cv1touch_last_recheck_ns == 0 ||
+		     cv1touch_received_ns < touch->cv1touch_last_recheck_ns ||
+		     cv1touch_received_ns - touch->cv1touch_last_recheck_ns >= 5 * second)) {
+			touch->cv1touch_recheck_pending = true;
+			touch->cv1touch_last_recheck_ns = cv1touch_received_ns;
 		}
 	}
 	touch->cv1touch_was_asleep = false;
 	touch->cv1touch_last_active_ns = cv1touch_received_ns;
 
-	if (!touch->have_calibration && !update_touch_calibration(hmd, touch))
+	if (!touch->have_calibration && (selection.overlap || !update_touch_calibration(hmd, touch)))
 		return;
-	if (touch->have_calibration && touch->cv1touch_recheck_pending)
+	if ((!selection.overlap || touch->cv1touch_overlap_read) && touch->cv1touch_recheck_pending)
 		update_touch_calibration(hmd, touch);
+	if (__atomic_load_n(&touch->cv1touch_unverified, __ATOMIC_ACQUIRE))
+		return;
+	touch->buttons = buttons;
 
 	// time in microseconds
 	vec3f gyro, accel;
@@ -1735,10 +1781,11 @@ static void cv1touch_copy_vec(float *out, const vec3f *v)
 }
 
 /* cv1touch: the radio thread's decoder. It reads the radio through a hidraw handle of its own
- * (each reader gets every report) and decodes on its own copy of each controller's state, so it
- * never waits on the engine or touches its state; only a controller's factory calibration comes
- * from the engine, once the engine has fetched it. Its device clocks are its own: they start at
- * its first sample, not the engine's, and only its samples should be timed against them. */
+ * (each reader gets every report) and decodes on its own copy of each controller's state. It
+ * shares with the engine only each hand's stream selection (touch_select) and a controller's
+ * factory calibration, once the engine has fetched and confirmed it. Its device clocks are its
+ * own: they start at its first sample, not the engine's, and only its samples should be timed
+ * against them. */
 struct ohmd_cv1touch_radio_decoder {
 	rift_hmd_t *hmd;
 	rift_touch_controller_t touch[2]; /* as hmd->touch_dev: [0] right, [1] left */
@@ -1800,7 +1847,15 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_radio_decode(ohmd_cv1touch_radi
 		if (touch_empty_activity(dec->hmd->ctx, 1, touch, msg, received_ns))
 			continue;
 		rift_touch_controller_t *engine = &dec->hmd->touch_dev[t];
-		if (!touch_sync_decoder_calibration(touch, engine))
+		cv1touch_selection selection = touch_select(engine, msg, received_ns);
+		if (!selection.accept)
+			continue;
+		if (selection.gen != touch->cv1touch_reader_gen) {
+			touch->cv1touch_reader_gen = selection.gen;
+			touch_reset_timing(touch);
+		}
+		if (!selection.usable || !touch_sync_decoder_calibration(touch, engine) ||
+		    touch->cv1touch_calibration_gen != selection.calibration_gen)
 			continue;
 		if (touch_decode_sample(dec->hmd->ctx, touch, msg, received_ns, &out[n]))
 			n++;
@@ -1881,6 +1936,8 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_controller(ohmd_device *dev
 	out->received_host_ns = touch->cv1touch_received_ns;
 	out->filter_ns = touch->cv1touch_filter_ns;
 	out->device_id = dev_priv->id;
+	out->battery = touch->cv1touch_reader_gen ? touch->cv1touch_battery : -1;
+	out->stream_overlap = touch->cv1touch_overlap;
 	cv1touch_copy_vec(out->imu_accel, &touch->cv1touch_accel);
 	cv1touch_copy_vec(out->imu_gyro, &touch->cv1touch_gyro);
 	if (touch->tracked_dev == NULL)
