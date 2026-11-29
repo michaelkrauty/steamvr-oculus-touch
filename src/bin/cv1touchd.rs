@@ -4829,47 +4829,16 @@ fn radio_main(
                 for h in [HAND_LEFT, HAND_RIGHT] {
                     pipe.set_overlap(h, d.stream_overlap[h].load(Ordering::Acquire));
                 }
-                deliver_new_bodies(d, &link.bodies, |change| match change {
-                    BodyChange::Install(b) => {
-                        let swapped = pipe.has_body(b.hand);
-                        pipe.body(b.device_id, b.leds.clone(), b.imu.position);
-                        pipe.gyro_range(b.device_id, b.imu.gyro);
-                        installed_gen[b.hand] = b.calibration_gen;
-                        if swapped {
-                            let mut publisher = d.hands[b.hand].lock().unwrap();
-                            publisher.hand = Hand::new(b.hand, HandConfig::default());
-                            publisher.memory.wrong_locks = 0;
-                            drop(publisher);
-                            log!(
-                                "{}: controller swapped, tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
-                                ["left", "right"][b.hand],
-                                b.leds.len(),
-                                b.imu.position.x * 1e3,
-                                b.imu.position.y * 1e3,
-                                b.imu.position.z * 1e3
-                            );
-                        } else {
-                            log!(
-                                "{}: tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
-                                ["left", "right"][b.hand],
-                                b.leds.len(),
-                                b.imu.position.x * 1e3,
-                                b.imu.position.y * 1e3,
-                                b.imu.position.z * 1e3
-                            );
-                        }
-                        biases.seed(pipe, b.hand, &b.leds);
-                        link.hands.request(b.hand);
-                    }
-                    BodyChange::Release { hand } => {
-                        pipe.remove_body(hand);
-                        installed_gen[hand] = 0;
-                        own.newest[hand] = None;
-                        own.last_publish[hand] = 0;
-                        d.hands[hand].lock().unwrap().memory.wrong_locks = 0;
-                        d.radio_activity[engine::RadioReader::Radio as usize][hand].discard();
-                        link.hands.release(hand);
-                    }
+                deliver_new_bodies(d, &link.bodies, |change| {
+                    apply_body_change(
+                        d,
+                        link,
+                        &mut own,
+                        pipe,
+                        &mut biases,
+                        &mut installed_gen,
+                        change,
+                    );
                 });
                 // every report that is in
                 let mut arrived = [None; 2];
@@ -5127,6 +5096,62 @@ fn refresh_radio_hands(
         refreshed = true;
     }
     refreshed
+}
+
+fn apply_body_change(
+    d: &Daemon,
+    link: &RadioLink,
+    own: &mut RadioHands,
+    pipe: &mut Pipeline,
+    biases: &mut BiasMemory,
+    installed_gen: &mut [u32; 2],
+    change: BodyChange,
+) {
+    match change {
+        BodyChange::Install(b) => {
+            let swapped = pipe.has_body(b.hand);
+            pipe.body(b.device_id, b.leds.clone(), b.imu.position);
+            pipe.gyro_range(b.device_id, b.imu.gyro);
+            installed_gen[b.hand] = b.calibration_gen;
+            own.newest[b.hand] = None;
+            own.last_publish[b.hand] = 0;
+            if swapped {
+                let mut publisher = d.hands[b.hand].lock().unwrap();
+                publisher.hand = Hand::new(b.hand, HandConfig::default());
+                publisher.memory.wrong_locks = 0;
+                drop(publisher);
+                d.radio_activity[engine::RadioReader::Radio as usize][b.hand].discard();
+                log!(
+                    "{}: controller swapped, tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
+                    ["left", "right"][b.hand],
+                    b.leds.len(),
+                    b.imu.position.x * 1e3,
+                    b.imu.position.y * 1e3,
+                    b.imu.position.z * 1e3
+                );
+            } else {
+                log!(
+                    "{}: tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
+                    ["left", "right"][b.hand],
+                    b.leds.len(),
+                    b.imu.position.x * 1e3,
+                    b.imu.position.y * 1e3,
+                    b.imu.position.z * 1e3
+                );
+            }
+            biases.seed(pipe, b.hand, &b.leds);
+            link.hands.request(b.hand);
+        }
+        BodyChange::Release { hand } => {
+            pipe.remove_body(hand);
+            installed_gen[hand] = 0;
+            own.newest[hand] = None;
+            own.last_publish[hand] = 0;
+            d.hands[hand].lock().unwrap().memory.wrong_locks = 0;
+            d.radio_activity[engine::RadioReader::Radio as usize][hand].discard();
+            link.hands.release(hand);
+        }
+    }
 }
 
 /// How recent our tracker's last optical fit of a controller must be for OpenHMD's brute-force
@@ -22072,5 +22097,101 @@ mod tests {
         // Subsequent ticks while asleep must not re-queue unchanged verified bias.
         mem.record(&pipe, [false; 2]);
         assert!(mem.take_changed().is_none());
+    }
+
+    #[test]
+    fn replacement_body_install_clears_cached_radio_sample() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let mut own = RadioHands::default();
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let mut biases = BiasMemory {
+            file: track::biases::BiasFile::default(),
+            keys: [None, None],
+            saved_verified: [None, None],
+            logged_verified: [None, None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+        let mut installed_gen = [0u32; 2];
+        let mut watch = None;
+        let mut sensors = RadioSensors {
+            revision: 0,
+            reposing: Reposing::start(),
+            watch: &mut watch,
+        };
+        let leds = vec![calib::capture::Led {
+            pos: nalgebra::Vector3::new(0.03, 0.0, 0.0),
+            dir: nalgebra::Vector3::y(),
+        }];
+        let make_body = |gen| {
+            BodyChange::Install(Box::new(NewBody {
+                hand: HAND_LEFT,
+                device_id: calib::DEVICE_LEFT,
+                leds: leds.clone(),
+                model: Vec::new(),
+                imu: track::factory::Imu::from(nalgebra::Vector3::zeros()),
+                calibration_gen: gen,
+            }))
+        };
+        // Install outgoing controller and cache a high device timestamp.
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(1),
+        );
+        assert!(!link.hands.engine_publishes(HAND_LEFT));
+        let view = engine::Controller {
+            device_id: calib::DEVICE_LEFT,
+            calibrated: true,
+            ..Default::default()
+        };
+        *link.engine_view.lock().unwrap() = [Some(view), None];
+        let mut outgoing = view;
+        outgoing.device_time_ns = 90_000_000_000;
+        outgoing.received_host_ns = 1_000_000_000;
+        outgoing.imu_accel = [0.0, 9.8, 0.0];
+        own.newest[HAND_LEFT] = Some(outgoing);
+        own.last_publish[HAND_LEFT] = 1_000_000_000;
+        // Install replacement controller before any replacement sample arrives.
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(2),
+        );
+        assert!(own.newest[HAND_LEFT].is_none());
+        assert_eq!(own.last_publish[HAND_LEFT], 0);
+        // A refresh pass must not seed the reset pipeline with the outgoing timestamp.
+        refresh_radio_hands(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut sensors,
+            || 1_200_000_000,
+            |_| {},
+        );
+        assert!(pipe.tracker(HAND_LEFT).unwrap().newest_imu().is_none());
+        // A replacement sample with an earlier device timestamp is then accepted.
+        pipe.imu(
+            HAND_LEFT,
+            1_000_000_000,
+            1_210_000_000,
+            nalgebra::Vector3::zeros(),
+            nalgebra::Vector3::y() * 9.8,
+        );
+        assert_eq!(
+            pipe.tracker(HAND_LEFT).unwrap().newest_imu(),
+            Some(1_000_000_000)
+        );
     }
 }

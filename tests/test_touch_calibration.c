@@ -1990,7 +1990,7 @@ static void a_switch_during_the_read_leaves_it_unconfirmed(void)
 		m.valid = true;
 		m.touch.timestamp = (uint32_t)(u / 1000);
 		m.touch.gyro[2] = 4000;
-		touch_select(touch, &m, u);
+		touch_select(touch, 1, &m, u);
 	}
 	pending_polls = 0;
 	update_pending_calibration(&hmd);

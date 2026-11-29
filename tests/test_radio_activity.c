@@ -227,7 +227,8 @@ static void a_lagging_reader_sees_one_stream(void)
 		/* the engine's copy of a message 25 to 100 messages old, stamped now */
 		int lag = 25 + (k / 100) % 4 * 25;
 		for (; engine_next <= k - lag; engine_next++) {
-			stream_report(buf, 1000000u + (uint32_t)engine_next * 2000u, 0, 77);
+			stream_report(buf, 1000000u + (uint32_t)engine_next * 2000u,
+			        engine_next % 50 < 25 ? 8000 : 0, 77);
 			handle_rift_radio_report(&hmd, t, buf, sizeof buf);
 		}
 		CHECK(engine->cv1touch_stream_gen == 1 && !engine->cv1touch_overlap);
@@ -236,12 +237,57 @@ static void a_lagging_reader_sees_one_stream(void)
 	CHECK(imu_updates == engine_next);
 }
 
+/* Two awake same-hand controllers whose MCU clocks are only 100 ms apart must never be merged
+ * as trailing reader copies: the trailing controller splits into a second overlapping stream
+ * with zero negative sample intervals, and takes over cleanly when it turns. */
+static void trailing_clock_controller_is_never_merged_as_copy(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd = {0};
+	hmd.ctx = &ctx;
+	hmd.touch_dev[0].base.id = 1;
+	hmd.touch_dev[1].base.id = 2;
+	calibrate(&hmd.touch_dev[0]);
+	struct ohmd_cv1touch_radio_decoder dec = {.hmd = &hmd};
+	dec.touch[0].base.id = 1;
+	dec.touch[1].base.id = 2;
+	rift_touch_controller_t *engine = &hmd.touch_dev[0];
+	unsigned char buf[RIFT_RADIO_REPORT_SIZE];
+	ohmd_cv1touch_controller out[2];
+	imu_updates = 0;
+	uint64_t prev_dev_ns = 0;
+	int switched = 0;
+	for (int k = 0; k < 300; k++) {
+		uint64_t t = 1000000000ull + (uint64_t)k * 2000000ull;
+		/* Controller A (selected, still) at 10,000,000 us */
+		stream_report(buf, 10000000u + (uint32_t)k * 2000u, 0, 80);
+		int n = ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, t, out);
+		handle_rift_radio_report(&hmd, t + 50000, buf, sizeof buf);
+		CHECK(n == (switched ? 0 : 1));
+		if (n) {
+			CHECK(out[0].device_time_ns > prev_dev_ns);
+			prev_dev_ns = out[0].device_time_ns;
+		}
+		/* Controller B (turning) trailing A by only 100 ms at 9,900,000 us, 1 ms later */
+		stream_report(buf, 9900000u + (uint32_t)k * 2000u, 8000, 40);
+		CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, t + 1000000ull, out) == 0);
+		handle_rift_radio_report(&hmd, t + 1050000ull, buf, sizeof buf);
+		CHECK(engine->cv1touch_overlap);
+		if (!switched && engine->cv1touch_stream_gen == 2)
+			switched = k;
+	}
+	CHECK(switched >= 199 && switched <= 202 && engine->cv1touch_unverified);
+	CHECK(imu_updates == switched + 1);
+	CHECK(engine->cv1touch_battery == 40);
+}
+
 int main(void)
 {
 	engine_reader_reports_beacons_and_samples();
 	radio_decoder_reports_beacons_before_the_calibration();
 	both_readers_follow_one_selection();
 	a_lagging_reader_sees_one_stream();
+	trailing_clock_controller_is_never_merged_as_copy();
 	puts("test_radio_activity: ok");
 	return 0;
 }

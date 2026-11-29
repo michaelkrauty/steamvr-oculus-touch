@@ -500,7 +500,7 @@ static void handle_touch_controller_message(rift_hmd_t *hmd, uint64_t local_ts,
 	}
 
 	/* The slot's reply could come from either controller while both are sending. */
-	cv1touch_selection selection = touch_select(touch, msg, cv1touch_received_ns);
+	cv1touch_selection selection = touch_select(touch, 0, msg, cv1touch_received_ns);
 	touch->cv1touch_overlap_read = selection.overlap && !selection.crowded && touch->have_calibration &&
 	        selection.parked_known && selection.unverified;
 	const bool ambiguous = selection.overlap && !(touch->cv1touch_overlap_read &&
@@ -1847,7 +1847,7 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_radio_decode(ohmd_cv1touch_radi
 		if (touch_empty_activity(dec->hmd->ctx, 1, touch, msg, received_ns))
 			continue;
 		rift_touch_controller_t *engine = &dec->hmd->touch_dev[t];
-		cv1touch_selection selection = touch_select(engine, msg, received_ns);
+		cv1touch_selection selection = touch_select(engine, 1, msg, received_ns);
 		if (!selection.accept)
 			continue;
 		if (selection.gen != touch->cv1touch_reader_gen) {

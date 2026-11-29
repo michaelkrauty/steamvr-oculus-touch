@@ -244,9 +244,18 @@ typedef struct rift_touch_controller_s rift_touch_controller_t;
 /* cv1touch: one hand's radio messages as one MCU clock: its newest timestamp, the host time it
  * arrived and its recent rotation (rift-cv1touch-touch.h). host_ns 0: none seen. */
 typedef struct {
-	uint32_t ts;
+	uint32_t ts, sig;
 	uint64_t host_ns, moving_since_ns, moved_ns;
 } rift_cv1touch_stream;
+
+/* One classified message in the hand's duplicate-copy ring, so a trailing reader's copy of an
+ * identical HID report matches the leading reader's decision without accepting a second
+ * controller whose MCU clock happens to trail the selected one. */
+#define CV1TOUCH_COPY_RING 256
+typedef struct {
+	uint32_t ts, sig, gen;
+	uint8_t stream, readers; /* readers bitmask: bit 0 engine, bit 1 fast decoder */
+} rift_cv1touch_seen;
 
 struct rift_device_priv_s {
 	ohmd_device base;
@@ -308,6 +317,8 @@ struct rift_touch_controller_s {
 	uint8_t cv1touch_selected;
 	uint32_t cv1touch_stream_gen;
 	bool cv1touch_unverified;
+	rift_cv1touch_seen cv1touch_seen[CV1TOUCH_COPY_RING];
+	uint16_t cv1touch_seen_head;
 	/* Bumped on every new generation; a calibration read confirms the controller only if this
 	 * did not change while it ran. */
 	uint32_t cv1touch_select_seq, cv1touch_verify_seq;
