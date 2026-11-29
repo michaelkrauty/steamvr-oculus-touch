@@ -18,6 +18,8 @@
 //! SENSOR_ADDED = a sensor addition was accepted, serial in UTF-8 (additive to v2).
 //! IDENTITIES_RETIRED = the sensor's serial, UTF-8 (its restored pose was acknowledged and its
 //! invalidated identities retired).
+//! TRACKER_RESET = u32 device_id, u32 calibration_gen (a controller tracker body was reinstalled
+//! for a new calibration generation, e.g. power-cycle without changing LED geometry; additive to v2).
 //! Tracking threads only copy into a ring under a mutex (no I/O); a writer thread does the file I/O.
 
 use std::fs::{File, OpenOptions};
@@ -58,6 +60,10 @@ pub const ENGINE_SESSION: u16 = 10;
 pub const IDENTITIES_RETIRED: u16 = 11;
 /// A live sensor addition was accepted; later frames may belong to a new object. Additive to v2.
 pub const SENSOR_ADDED: u16 = 12;
+/// A controller tracker body was reinstalled for a new calibration generation (for example,
+/// when the same controller power-cycles and restarts its device clock without changing LED
+/// geometry). Payload: `u32 device_id`, `u32 calibration_gen`. Additive to v2.
+pub const TRACKER_RESET: u16 = 14;
 
 pub fn decode_inspection_identity(payload: &[u8]) -> Option<crate::engine::InspectionIdentity> {
     (payload.len() == size_of::<crate::engine::InspectionIdentity>())
@@ -101,6 +107,25 @@ pub fn led_model_prefix(device_id: i32, n: usize) -> [u8; 8] {
     p
 }
 
+/// TRACKER_RESET payload: u32 device_id, u32 calibration_gen.
+pub fn tracker_reset_payload(device_id: i32, calibration_gen: u32) -> [u8; 8] {
+    let mut p = [0u8; 8];
+    p[..4].copy_from_slice(&(device_id as u32).to_le_bytes());
+    p[4..].copy_from_slice(&calibration_gen.to_le_bytes());
+    p
+}
+
+/// Recording action returned by `SessionInfo` for a controller body update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelRecord {
+    /// Nothing new to write (same model and generation already recorded).
+    None,
+    /// Write a `LED_MODEL` record (first model in this recording, or geometry changed).
+    Model,
+    /// Write a `TRACKER_RESET` record (same geometry, new calibration generation).
+    Reset,
+}
+
 /// Which session-info records (sensor intrinsics, per-controller LED models) a recording still
 /// needs. Each is written as soon as it is available, so a controller that sleeps through the
 /// recording does not hold back the sensors or the other controller, and a sensor plugged in
@@ -109,9 +134,9 @@ pub fn led_model_prefix(device_id: i32, n: usize) -> [u8; 8] {
 pub struct SessionInfo {
     /// Sensor serials (`status::sensor_identity`) whose intrinsics are written.
     sensors_written: std::collections::BTreeSet<String>,
-    /// Per controller device id: the hash of the most recently written LED model (`None` when
-    /// recorded via legacy `plan` without a hash).
-    models_written: std::collections::BTreeMap<i32, Option<u64>>,
+    /// Per controller device id: the hash and calibration generation of the most recently written
+    /// LED model (`None` when recorded via legacy `plan` without a hash).
+    models_written: std::collections::BTreeMap<i32, Option<(u64, u32)>>,
 }
 
 impl SessionInfo {
@@ -151,6 +176,25 @@ impl SessionInfo {
         sensors: &[String],
         models: &[(i32, Option<u64>)],
     ) -> (Vec<usize>, Vec<i32>) {
+        let keyed: Vec<(i32, Option<(u64, u32)>)> = models
+            .iter()
+            .map(|&(device, hash)| (device, hash.map(|h| (h, 0))))
+            .collect();
+        let (sensors, actions) = self.plan_model_generations(sensors, &keyed);
+        let new = actions
+            .into_iter()
+            .filter_map(|(device, action)| (action == ModelRecord::Model).then_some(device))
+            .collect();
+        (sensors, new)
+    }
+
+    /// Like `plan_models`, but also tracks each controller's calibration generation so a
+    /// same-geometry tracker reset (such as a power-cycled controller) records `TRACKER_RESET`.
+    pub fn plan_model_generations(
+        &mut self,
+        sensors: &[String],
+        models: &[(i32, Option<(u64, u32)>)],
+    ) -> (Vec<usize>, Vec<(i32, ModelRecord)>) {
         let sensors: Vec<usize> = sensors
             .iter()
             .enumerate()
@@ -160,25 +204,56 @@ impl SessionInfo {
             })
             .map(|(i, _)| i)
             .collect();
-        let mut new = Vec::new();
-        for &(device, hash) in models {
-            let Some(hash) = hash else { continue };
-            if self.models_written.get(&device) != Some(&Some(hash)) {
-                self.models_written.insert(device, Some(hash));
-                new.push(device);
+        let mut actions = Vec::new();
+        for &(device, key) in models {
+            let Some((hash, gen)) = key else { continue };
+            let action = self.model_generation_written(device, hash, gen);
+            if action != ModelRecord::None {
+                actions.push((device, action));
             }
         }
-        (sensors, new)
+        (sensors, actions)
     }
 
     /// Marks controller `device`'s LED model (`model_hash`) written; true if this device had no
     /// model yet or its model changed since the last record.
     pub fn model_written(&mut self, device: i32, model_hash: u64) -> bool {
-        if self.models_written.get(&device) == Some(&Some(model_hash)) {
-            return false;
+        self.model_generation_written(device, model_hash, 0) == ModelRecord::Model
+    }
+
+    /// Marks controller `device`'s LED model (`model_hash`, `calibration_gen`) written and
+    /// reports whether to emit `LED_MODEL`, `TRACKER_RESET`, or nothing.
+    pub fn model_generation_written(
+        &mut self,
+        device: i32,
+        model_hash: u64,
+        calibration_gen: u32,
+    ) -> ModelRecord {
+        match self.models_written.get(&device).copied() {
+            None | Some(None) => {
+                self.models_written
+                    .insert(device, Some((model_hash, calibration_gen)));
+                ModelRecord::Model
+            }
+            Some(Some((prev_hash, _))) if prev_hash != model_hash => {
+                self.models_written
+                    .insert(device, Some((model_hash, calibration_gen)));
+                ModelRecord::Model
+            }
+            Some(Some((_, prev_gen))) => {
+                if calibration_gen == 0 || prev_gen == calibration_gen {
+                    ModelRecord::None
+                } else if prev_gen == 0 {
+                    self.models_written
+                        .insert(device, Some((model_hash, calibration_gen)));
+                    ModelRecord::None
+                } else {
+                    self.models_written
+                        .insert(device, Some((model_hash, calibration_gen)));
+                    ModelRecord::Reset
+                }
+            }
         }
-        self.models_written.insert(device, Some(model_hash));
-        true
     }
 
     /// True when any LED model has already been recorded for `device` in this session.
@@ -1321,6 +1396,15 @@ pub fn decode_led_model(payload: &[u8]) -> Option<(i32, Vec<LedEntry>)> {
     let device = u32::from_le_bytes(payload.get(..4)?.try_into().ok()?) as i32;
     let n = u32::from_le_bytes(payload.get(4..8)?.try_into().ok()?) as usize;
     Some((device, read_array(&payload[8..], n)?))
+}
+
+pub fn decode_tracker_reset(payload: &[u8]) -> Option<(i32, u32)> {
+    if payload.len() != 8 {
+        return None;
+    }
+    let device = u32::from_le_bytes(payload[..4].try_into().ok()?) as i32;
+    let gen = u32::from_le_bytes(payload[4..8].try_into().ok()?);
+    Some((device, gen))
 }
 
 #[cfg(test)]
@@ -2586,5 +2670,41 @@ mod tests {
             (vec![], vec![1])
         );
         assert!(!s.model_written(1, 300));
+    }
+
+    #[test]
+    fn tracker_reset_payload_round_trips_and_rejects_bad_lengths() {
+        let p = tracker_reset_payload(2, 7);
+        assert_eq!(decode_tracker_reset(&p), Some((2, 7)));
+        assert_eq!(decode_tracker_reset(&p[..7]), None);
+        assert_eq!(decode_tracker_reset(&[0u8; 9]), None);
+    }
+
+    #[test]
+    fn session_info_records_tracker_reset_on_same_geometry_generation_change() {
+        let mut s = SessionInfo::default();
+        let sensors = vec!["CAMERA1".to_string()];
+        assert_eq!(
+            s.plan_model_generations(&sensors, &[(1, Some((100, 1)))]),
+            (vec![0], vec![(1, ModelRecord::Model)])
+        );
+        // Same model and same generation emits nothing.
+        assert_eq!(s.model_generation_written(1, 100, 1), ModelRecord::None);
+        // Power-cycle of the same controller increments calibration_gen with identical geometry.
+        assert_eq!(s.model_generation_written(1, 100, 2), ModelRecord::Reset);
+        assert_eq!(s.model_generation_written(1, 100, 2), ModelRecord::None);
+        // Another power-cycle emits another reset boundary.
+        assert_eq!(
+            s.plan_model_generations(&sensors, &[(1, Some((100, 3)))]),
+            (vec![], vec![(1, ModelRecord::Reset)])
+        );
+        // Swapping to different geometry emits a new LED_MODEL record.
+        assert_eq!(s.model_generation_written(1, 200, 4), ModelRecord::Model);
+        assert_eq!(s.model_generation_written(1, 200, 4), ModelRecord::None);
+        // Upgrading an unknown (0) generation to the initial nonzero generation does not reset.
+        let mut s0 = SessionInfo::default();
+        assert_eq!(s0.model_generation_written(1, 100, 0), ModelRecord::Model);
+        assert_eq!(s0.model_generation_written(1, 100, 1), ModelRecord::None);
+        assert_eq!(s0.model_generation_written(1, 100, 2), ModelRecord::Reset);
     }
 }

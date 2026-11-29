@@ -1152,27 +1152,34 @@ fn write_session_info(
     radio_handles: [bool; 2],
 ) {
     let serials: Vec<String> = sensors.iter().map(engine::sensor_serial).collect();
-    let models: Vec<(usize, i32, Vec<engine::LedEntry>)> = [HAND_LEFT, HAND_RIGHT]
+    let models: Vec<(usize, i32, u32, Vec<engine::LedEntry>)> = [HAND_LEFT, HAND_RIGHT]
         .iter()
-        .filter_map(|&h| Some((h, e.controller(h)?.device_id, e.led_model(h))))
-        .collect();
-    let mut session = d.session.lock().unwrap();
-    let known: Vec<(i32, Option<u64>)> = models
-        .iter()
-        .map(|(h, dev, m)| {
-            // For hands owned by the radio tracker pipeline, only backfill an initial model
-            // here; replacement models on a live swap are emitted at the deliver_new_bodies
-            // boundary so they line up with the tracker swap.
-            let hash = if m.is_empty() || (radio_handles[*h] && session.has_model(*dev)) {
-                None
-            } else {
-                Some(led_entries_hash(m))
-            };
-            (*dev, hash)
+        .filter_map(|&h| {
+            Some((
+                h,
+                e.controller(h)?.device_id,
+                e.controller_calibration_gen(h),
+                e.led_model(h),
+            ))
         })
         .collect();
-    let (write_sensors, devices) = session.plan_models(&serials, &known);
-    if write_sensors.is_empty() && devices.is_empty() {
+    let mut session = d.session.lock().unwrap();
+    let known: Vec<(i32, Option<(u64, u32)>)> = models
+        .iter()
+        .map(|(h, dev, gen, m)| {
+            // For hands owned by the radio tracker pipeline, only backfill an initial model
+            // here; replacement models and generation resets are emitted at the
+            // deliver_new_bodies boundary so they line up with the tracker swap.
+            let key = if m.is_empty() || (radio_handles[*h] && session.has_model(*dev)) {
+                None
+            } else {
+                Some((led_entries_hash(m), *gen))
+            };
+            (*dev, key)
+        })
+        .collect();
+    let (write_sensors, actions) = session.plan_model_generations(&serials, &known);
+    if write_sensors.is_empty() && actions.is_empty() {
         return;
     }
     let now = shm::now_ns();
@@ -1183,23 +1190,46 @@ fn write_session_info(
             &[recorder::as_bytes(&sensors[i])],
         );
     }
-    for (_, device, model) in models.iter().filter(|(_, dev, _)| devices.contains(dev)) {
-        write_led_model(d, now, *device, model);
+    for (device, action) in actions {
+        let Some((_, _, gen, model)) = models.iter().find(|(_, dev, _, _)| *dev == device) else {
+            continue;
+        };
+        match action {
+            recorder::ModelRecord::Model => write_led_model(d, now, device, model),
+            recorder::ModelRecord::Reset => write_tracker_reset(d, now, device, *gen),
+            recorder::ModelRecord::None => {}
+        }
     }
 }
 
 /// Records controller `device`'s LED model as its tracker gets the body, unless the recording
-/// has it already, so that a replay starts that hand's tracker where the daemon did. The session
-/// info can still write it first, when its check falls in the engine pass that handed the body
-/// over, before the install; the record is then early by at most that gap.
-fn record_led_model(d: &Daemon, device: i32, model: &[engine::LedEntry]) {
+/// has it already, or records `TRACKER_RESET` when the same geometry is reinstalled for a new
+/// calibration generation, so that a replay starts or resets that hand's tracker where the daemon
+/// did. The session info can still write the initial model first, when its check falls in the
+/// engine pass that handed the body over, before the install; the record is then early by at most
+/// that gap.
+fn record_led_model(
+    d: &Daemon,
+    device: i32,
+    calibration_gen: u32,
+    model: &[engine::LedEntry],
+) -> recorder::ModelRecord {
     if !d.rec.active() || model.is_empty() {
-        return;
+        return recorder::ModelRecord::None;
     }
-    let mut session = d.session.lock().unwrap();
-    if session.model_written(device, led_entries_hash(model)) {
-        write_led_model(d, shm::now_ns(), device, model);
+    let action = d.session.lock().unwrap().model_generation_written(
+        device,
+        led_entries_hash(model),
+        calibration_gen,
+    );
+    match action {
+        recorder::ModelRecord::Model => write_led_model(d, shm::now_ns(), device, model),
+        recorder::ModelRecord::Reset => {
+            write_tracker_reset(d, shm::now_ns(), device, calibration_gen)
+        }
+        recorder::ModelRecord::None => {}
     }
+    action
 }
 
 fn write_led_model(d: &Daemon, at: u64, device: i32, model: &[engine::LedEntry]) {
@@ -1210,6 +1240,14 @@ fn write_led_model(d: &Daemon, at: u64, device: i32, model: &[engine::LedEntry])
             &recorder::led_model_prefix(device, model.len()),
             recorder::slice_bytes(model),
         ],
+    );
+}
+
+fn write_tracker_reset(d: &Daemon, at: u64, device: i32, calibration_gen: u32) {
+    d.rec.write(
+        recorder::TRACKER_RESET,
+        at,
+        &[&recorder::tracker_reset_payload(device, calibration_gen)],
     );
 }
 
@@ -4171,14 +4209,17 @@ fn schedule_render_offset_for_hand(
 fn deliver_new_bodies(
     d: &Daemon,
     queued: &Mutex<Vec<BodyChange>>,
-    mut handle: impl FnMut(BodyChange),
+    mut handle: impl FnMut(BodyChange, recorder::ModelRecord),
 ) {
     let queued = mem::take(&mut *queued.lock().unwrap());
     for change in queued {
-        if let BodyChange::Install(ref body) = change {
-            record_led_model(d, body.device_id, &body.model);
-        }
-        handle(change);
+        let recorded = match change {
+            BodyChange::Install(ref body) => {
+                record_led_model(d, body.device_id, body.calibration_gen, &body.model)
+            }
+            BodyChange::Release { .. } => recorder::ModelRecord::None,
+        };
+        handle(change, recorded);
     }
 }
 
@@ -4990,7 +5031,7 @@ fn radio_main(
                 for h in [HAND_LEFT, HAND_RIGHT] {
                     pipe.set_overlap(h, d.stream_overlap[h].load(Ordering::Acquire));
                 }
-                deliver_new_bodies(d, &link.bodies, |change| {
+                deliver_new_bodies(d, &link.bodies, |change, recorded| {
                     apply_body_change(
                         d,
                         link,
@@ -4999,6 +5040,7 @@ fn radio_main(
                         &mut biases,
                         &mut installed_gen,
                         change,
+                        recorded,
                     );
                 });
                 // every report that is in
@@ -5260,6 +5302,7 @@ fn refresh_radio_hands(
     refreshed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_body_change(
     d: &Daemon,
     link: &RadioLink,
@@ -5268,10 +5311,18 @@ fn apply_body_change(
     biases: &mut BiasMemory,
     installed_gen: &mut [u32; 2],
     change: BodyChange,
+    recorded: recorder::ModelRecord,
 ) {
     match change {
         BodyChange::Install(b) => {
             let swapped = pipe.has_body(b.hand);
+            if swapped
+                && recorded == recorder::ModelRecord::None
+                && d.rec.active()
+                && !b.model.is_empty()
+            {
+                write_tracker_reset(d, shm::now_ns(), b.device_id, b.calibration_gen);
+            }
             pipe.body(b.device_id, b.leds.clone(), b.imu.position);
             pipe.gyro_range(b.device_id, b.imu.gyro);
             d.overlap_bridges[b.hand].lock().unwrap().reset();
@@ -11133,7 +11184,7 @@ mod tests {
         assert!(link.biases.lock().unwrap().is_none());
 
         let d = status_daemon();
-        deliver_new_bodies(&d, &link.bodies, |_| panic!("no body was queued"));
+        deliver_new_bodies(&d, &link.bodies, |_, _| panic!("no body was queued"));
         link.bodies
             .lock()
             .unwrap()
@@ -11146,7 +11197,7 @@ mod tests {
                 imu: nalgebra::Vector3::zeros().into(),
             })));
         let mut installed = 0;
-        deliver_new_bodies(&d, &link.bodies, |change| {
+        deliver_new_bodies(&d, &link.bodies, |change, _| {
             assert!(
                 link.bodies.try_lock().is_ok(),
                 "bodies stays locked while a controller body is installed"
@@ -11165,7 +11216,7 @@ mod tests {
             .unwrap()
             .push(BodyChange::Release { hand: HAND_RIGHT });
         let mut released = None;
-        deliver_new_bodies(&d, &link.bodies, |change| {
+        deliver_new_bodies(&d, &link.bodies, |change, _| {
             assert!(link.bodies.try_lock().is_ok());
             if let BodyChange::Release { hand } = change {
                 released = Some(hand);
@@ -11355,7 +11406,7 @@ mod tests {
                 HAND_RIGHT,
                 calib::DEVICE_RIGHT,
             ))));
-        deliver_new_bodies(&d, &link.bodies, |_| ());
+        deliver_new_bodies(&d, &link.bodies, |_, _| ());
         let dir = socket_dir::SocketDir::new();
         let path = dir.path().join("bodies.rec");
         d.rec.start(&path, 1).unwrap();
@@ -11368,7 +11419,7 @@ mod tests {
             ))));
         let (before, records) = (shm::now_ns(), d.rec.stats().records);
         let mut written = None;
-        deliver_new_bodies(&d, &link.bodies, |change| {
+        deliver_new_bodies(&d, &link.bodies, |change, _| {
             let BodyChange::Install(b) = change else {
                 panic!("expected Install");
             };
@@ -11402,6 +11453,119 @@ mod tests {
         assert_eq!(*device, calib::DEVICE_LEFT);
         let entries = |m: &[engine::LedEntry]| m.iter().map(|l| (l.pos, l.dir)).collect::<Vec<_>>();
         assert_eq!(entries(leds), entries(&model));
+    }
+
+    #[test]
+    fn deliver_new_bodies_records_tracker_reset_for_same_geometry_generation_change() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let model = vec![engine::LedEntry {
+            pos: [0.01, 0.02, 0.03],
+            dir: [0.0, 1.0, 0.0],
+        }];
+        let leds = vec![calib::capture::Led {
+            pos: calib::vec3([0.01, 0.02, 0.03]),
+            dir: calib::vec3([0.0, 1.0, 0.0]),
+        }];
+        let make = |gen| {
+            BodyChange::Install(Box::new(NewBody {
+                hand: HAND_LEFT,
+                device_id: calib::DEVICE_LEFT,
+                calibration_gen: gen,
+                model: model.clone(),
+                leds: leds.clone(),
+                imu: nalgebra::Vector3::zeros().into(),
+            }))
+        };
+        let dir = socket_dir::SocketDir::new();
+        let path = dir.path().join("gen_reset.rec");
+        d.rec.start(&path, 1).unwrap();
+        let mut own = RadioHands::default();
+        let mut pipe = Pipeline::new(track::pipeline::Options::default());
+        let mut biases = BiasMemory {
+            file: track::biases::BiasFile::default(),
+            keys: [None, None],
+            saved_verified: [None, None],
+            logged_verified: [None, None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+        let mut installed_gen = [0u32; 2];
+
+        // Initial install writes LED_MODEL.
+        link.bodies.lock().unwrap().push(make(1));
+        deliver_new_bodies(&d, &link.bodies, |change, recorded| {
+            assert_eq!(recorded, recorder::ModelRecord::Model);
+            apply_body_change(
+                &d,
+                &link,
+                &mut own,
+                &mut pipe,
+                &mut biases,
+                &mut installed_gen,
+                change,
+                recorded,
+            );
+        });
+        // Power-cycle of the same controller (unchanged geometry, new calibration_gen) writes TRACKER_RESET.
+        link.bodies.lock().unwrap().push(make(2));
+        deliver_new_bodies(&d, &link.bodies, |change, recorded| {
+            assert_eq!(recorded, recorder::ModelRecord::Reset);
+            apply_body_change(
+                &d,
+                &link,
+                &mut own,
+                &mut pipe,
+                &mut biases,
+                &mut installed_gen,
+                change,
+                recorded,
+            );
+        });
+        // Even if write_session_info raced ahead and already marked (hash, gen 3) written before
+        // deliver_new_bodies ran, replacing an installed tracker still writes TRACKER_RESET.
+        d.session.lock().unwrap().model_generation_written(
+            calib::DEVICE_LEFT,
+            led_entries_hash(&model),
+            3,
+        );
+        link.bodies.lock().unwrap().push(make(3));
+        deliver_new_bodies(&d, &link.bodies, |change, recorded| {
+            assert_eq!(recorded, recorder::ModelRecord::None);
+            apply_body_change(
+                &d,
+                &link,
+                &mut own,
+                &mut pipe,
+                &mut biases,
+                &mut installed_gen,
+                change,
+                recorded,
+            );
+        });
+        d.rec.stop();
+
+        let mut reader = recorder::Reader::open(&path).unwrap();
+        let records: Vec<_> = reader.by_ref().collect();
+        assert_eq!(reader.error(), None);
+        let types: Vec<u16> = records.iter().map(|r| r.rtype).collect();
+        assert_eq!(
+            types,
+            vec![
+                recorder::LED_MODEL,
+                recorder::TRACKER_RESET,
+                recorder::TRACKER_RESET
+            ]
+        );
+        assert_eq!(
+            recorder::decode_tracker_reset(&records[1].payload),
+            Some((calib::DEVICE_LEFT, 2))
+        );
+        assert_eq!(
+            recorder::decode_tracker_reset(&records[2].payload),
+            Some((calib::DEVICE_LEFT, 3))
+        );
     }
 
     /// Each engine open is marked in a recording before the new engine's identity notices,
@@ -22462,6 +22626,7 @@ mod tests {
             &mut biases,
             &mut installed_gen,
             make_body(1),
+            recorder::ModelRecord::None,
         );
         assert!(!link.hands.engine_publishes(HAND_LEFT));
         let view = engine::Controller {
@@ -22485,6 +22650,7 @@ mod tests {
             &mut biases,
             &mut installed_gen,
             make_body(2),
+            recorder::ModelRecord::None,
         );
         assert!(own.newest[HAND_LEFT].is_none());
         assert_eq!(own.last_publish[HAND_LEFT], 0);
