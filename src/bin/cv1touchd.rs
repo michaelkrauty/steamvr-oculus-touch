@@ -461,71 +461,87 @@ impl BiasMemory {
     /// Snapshots any tracking hand's current biases (and verified/invalidated accelerometer bias),
     /// except a hand with two controllers sending, whose tracker cannot be told whose they are.
     fn record(&mut self, p: &Pipeline, overlap: [bool; 2]) {
+        for h in [HAND_LEFT, HAND_RIGHT] {
+            if !overlap[h] {
+                self.record_hand(p, h);
+            }
+        }
+    }
+
+    /// Snapshots one non-overlapping hand's current biases into both the in-memory `file` snapshot
+    /// (used when reseeding a returning controller) and `pending` (for engine-thread disk merge).
+    fn record_hand(&mut self, p: &Pipeline, h: usize) {
+        let Some(key) = self.keys[h].clone() else {
+            return;
+        };
         let unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        for h in [HAND_LEFT, HAND_RIGHT] {
-            let Some(key) = self.keys[h].as_ref().filter(|_| !overlap[h]) else {
-                continue;
-            };
-            let verified = p.verified_accel_bias(h).map(|v| [v.x, v.y, v.z]);
-            let invalidated = p.accel_bias_invalidated(h);
-            if let Some(v) = verified {
-                let changed_log = self.logged_verified[h].is_none_or(|prev| {
-                    (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
-                });
-                if changed_log {
-                    log!(
-                        "{}: verified accelerometer bias ({:+.3} {:+.3} {:+.3} m/s^2)",
-                        ["left", "right"][h],
-                        v[0],
-                        v[1],
-                        v[2]
-                    );
-                    self.logged_verified[h] = Some(v);
-                    self.logged_invalidated[h] = false;
-                }
-            } else if invalidated && !self.logged_invalidated[h] {
-                log!(
-                    "{}: cleared stale verified accelerometer bias",
-                    ["left", "right"][h]
-                );
-                self.logged_invalidated[h] = true;
-                self.logged_verified[h] = None;
-            }
-            let (verified_change, invalidated_from) = match verified {
-                Some(v)
-                    if self.saved_verified[h].is_none_or(|prev| {
-                        (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
-                    }) =>
-                {
-                    self.saved_verified[h] = Some(v);
-                    (Some(Some(v)), None)
-                }
-                None if invalidated && self.saved_verified[h].is_some() => {
-                    (Some(None), self.saved_verified[h].take())
-                }
-                _ => (None, None),
-            };
-            let tracking = p.latest(h).filter(|s| s.output.tracking).map(|s| {
-                let (g, a) = (s.output.gyro_bias, s.output.accel_bias);
-                ([g.x, g.y, g.z], [a.x, a.y, a.z])
+        let verified = p.verified_accel_bias(h).map(|v| [v.x, v.y, v.z]);
+        let invalidated = p.accel_bias_invalidated(h);
+        if let Some(v) = verified {
+            let changed_log = self.logged_verified[h].is_none_or(|prev| {
+                (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
             });
-            if tracking.is_some() || verified_change.is_some() {
-                let update = track::biases::Update {
-                    tracking,
-                    verified_accel: verified_change,
-                    invalidated_from,
-                    updated_unix_s: unix,
-                };
-                match self.pending.get_mut(key) {
-                    Some(dst) => merge_queued_update(dst, update),
-                    None => {
-                        self.pending.insert(key.clone(), update);
-                    }
+            if changed_log {
+                log!(
+                    "{}: verified accelerometer bias ({:+.3} {:+.3} {:+.3} m/s^2)",
+                    ["left", "right"][h],
+                    v[0],
+                    v[1],
+                    v[2]
+                );
+                self.logged_verified[h] = Some(v);
+                self.logged_invalidated[h] = false;
+            }
+        } else if invalidated && !self.logged_invalidated[h] {
+            log!(
+                "{}: cleared stale verified accelerometer bias",
+                ["left", "right"][h]
+            );
+            self.logged_invalidated[h] = true;
+            self.logged_verified[h] = None;
+        }
+        let (verified_change, invalidated_from) = match verified {
+            Some(v)
+                if self.saved_verified[h].is_none_or(|prev| {
+                    (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
+                }) =>
+            {
+                self.saved_verified[h] = Some(v);
+                (Some(Some(v)), None)
+            }
+            None if invalidated && self.saved_verified[h].is_some() => {
+                (Some(None), self.saved_verified[h].take())
+            }
+            _ => (None, None),
+        };
+        let tracking = p.latest(h).filter(|s| s.output.tracking).map(|s| {
+            let (g, a) = (s.output.gyro_bias, s.output.accel_bias);
+            ([g.x, g.y, g.z], [a.x, a.y, a.z])
+        });
+        if tracking.is_some() || verified_change.is_some() {
+            let update = track::biases::Update {
+                tracking,
+                verified_accel: verified_change,
+                invalidated_from,
+                updated_unix_s: unix,
+            };
+            track::biases::apply_update(&mut self.file, &key, &update);
+            match self.pending.get_mut(&key) {
+                Some(dst) => merge_queued_update(dst, update),
+                None => {
+                    self.pending.insert(key, update);
                 }
             }
         }
+    }
+
+    fn forget_hand(&mut self, h: usize) {
+        self.keys[h] = None;
+        self.saved_verified[h] = None;
+        self.logged_verified[h] = None;
+        self.logged_invalidated[h] = false;
     }
 
     /// The updates queued since last taken.
@@ -1164,6 +1180,15 @@ fn write_session_info(
         })
         .collect();
     let mut session = d.session.lock().unwrap();
+    let mut overlaps = Vec::new();
+    for h in [HAND_LEFT, HAND_RIGHT] {
+        if !radio_handles[h] || !session.has_overlap(h) {
+            let overlap = d.stream_overlap[h].load(Ordering::Acquire);
+            if session.stream_overlap_written(h, overlap) {
+                overlaps.push((h, overlap));
+            }
+        }
+    }
     let known: Vec<(i32, Option<(u64, u32)>)> = models
         .iter()
         .map(|(h, dev, gen, m)| {
@@ -1179,7 +1204,7 @@ fn write_session_info(
         })
         .collect();
     let (write_sensors, actions) = session.plan_model_generations(&serials, &known);
-    if write_sensors.is_empty() && actions.is_empty() {
+    if write_sensors.is_empty() && actions.is_empty() && overlaps.is_empty() {
         return;
     }
     let now = shm::now_ns();
@@ -1189,6 +1214,9 @@ fn write_session_info(
             now,
             &[recorder::as_bytes(&sensors[i])],
         );
+    }
+    for (hand, overlap) in overlaps {
+        write_stream_overlap(d, now, hand, overlap);
     }
     for (device, action) in actions {
         let Some((_, _, gen, model)) = models.iter().find(|(_, dev, _, _)| *dev == device) else {
@@ -1213,20 +1241,22 @@ fn record_led_model(
     device: i32,
     calibration_gen: u32,
     model: &[engine::LedEntry],
+    overlap: bool,
 ) -> recorder::ModelRecord {
     if !d.rec.active() || model.is_empty() {
         return recorder::ModelRecord::None;
     }
-    let action = d.session.lock().unwrap().model_generation_written(
-        device,
-        led_entries_hash(model),
-        calibration_gen,
-    );
-    match action {
-        recorder::ModelRecord::Model => write_led_model(d, shm::now_ns(), device, model),
-        recorder::ModelRecord::Reset => {
-            write_tracker_reset(d, shm::now_ns(), device, calibration_gen)
+    let mut session = d.session.lock().unwrap();
+    let now = shm::now_ns();
+    if let Some(hand) = pipeline::device_hand(device) {
+        if session.stream_overlap_written(hand, overlap) {
+            write_stream_overlap(d, now, hand, overlap);
         }
+    }
+    let action = session.model_generation_written(device, led_entries_hash(model), calibration_gen);
+    match action {
+        recorder::ModelRecord::Model => write_led_model(d, now, device, model),
+        recorder::ModelRecord::Reset => write_tracker_reset(d, now, device, calibration_gen),
         recorder::ModelRecord::None => {}
     }
     action
@@ -1249,6 +1279,24 @@ fn write_tracker_reset(d: &Daemon, at: u64, device: i32, calibration_gen: u32) {
         at,
         &[&recorder::tracker_reset_payload(device, calibration_gen)],
     );
+}
+
+fn write_stream_overlap(d: &Daemon, at: u64, hand: usize, overlap: bool) {
+    d.rec.write(
+        recorder::STREAM_OVERLAP,
+        at,
+        &[&recorder::stream_overlap_payload(hand, overlap)],
+    );
+}
+
+fn record_stream_overlap(d: &Daemon, hand: usize, overlap: bool) {
+    if !d.rec.active() {
+        return;
+    }
+    let mut session = d.session.lock().unwrap();
+    if session.stream_overlap_written(hand, overlap) {
+        write_stream_overlap(d, shm::now_ns(), hand, overlap);
+    }
 }
 
 /// The tracking pipeline for an engine just opened: calibrated sensors only (None without any, so
@@ -2772,6 +2820,9 @@ fn begin_engine_session(d: &Daemon) {
     // The engine numbers its identities afresh, and only after an inspection request: frames
     // it delivered before this mark carry none.
     d.rec.write(recorder::ENGINE_SESSION, shm::now_ns(), &[]);
+    for overlap in &d.stream_overlap {
+        overlap.store(false, Ordering::Release);
+    }
     d.session.lock().unwrap().reset(); // sensors may differ after a reopen
     d.sensor_poses.lock().unwrap().clear();
     d.sensor_agreement.lock().unwrap().clear();
@@ -4209,14 +4260,19 @@ fn schedule_render_offset_for_hand(
 fn deliver_new_bodies(
     d: &Daemon,
     queued: &Mutex<Vec<BodyChange>>,
+    overlap: [bool; 2],
     mut handle: impl FnMut(BodyChange, recorder::ModelRecord),
 ) {
     let queued = mem::take(&mut *queued.lock().unwrap());
     for change in queued {
         let recorded = match change {
-            BodyChange::Install(ref body) => {
-                record_led_model(d, body.device_id, body.calibration_gen, &body.model)
-            }
+            BodyChange::Install(ref body) => record_led_model(
+                d,
+                body.device_id,
+                body.calibration_gen,
+                &body.model,
+                overlap[body.hand],
+            ),
             BodyChange::Release { .. } => recorder::ModelRecord::None,
         };
         handle(change, recorded);
@@ -4264,7 +4320,12 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool) {
             let read_from = shm::now_ns();
             let Some(c) = e.controller(h) else { continue };
             d.battery_reading(h, c.battery);
-            d.stream_overlap[h].store(c.stream_overlap, Ordering::Release);
+            let prev_overlap = d.stream_overlap[h].swap(c.stream_overlap, Ordering::AcqRel);
+            if !radio {
+                record_stream_overlap(d, h, c.stream_overlap);
+            } else if prev_overlap != c.stream_overlap {
+                d.wake_radio();
+            }
             if let Some(identity) = e.controller_identity(h) {
                 let id_str = identity.as_str();
                 d.inputs.lock().unwrap().set_identity(h, id_str);
@@ -4754,9 +4815,8 @@ fn observe_overlap_bridge_frame(
     let Ok(serial) = std::str::from_utf8(&serial_bytes) else {
         return out;
     };
-    let (Some(cam), Some(camera_id), Some(exposure_host_ns)) = (
-        pipe.camera(serial),
-        pipe.camera_id(serial),
+    let (Some((camera_id, cam)), Some(exposure_host_ns)) = (
+        pipe.tracking_camera(serial),
         pipe.frame_exposure_host_ns(info),
     ) else {
         return out;
@@ -5028,10 +5088,21 @@ fn radio_main(
             &mut image_demand,
             started,
             |dec, sensors| {
+                let overlap = d
+                    .stream_overlap
+                    .each_ref()
+                    .map(|o| o.load(Ordering::Acquire));
                 for h in [HAND_LEFT, HAND_RIGHT] {
-                    pipe.set_overlap(h, d.stream_overlap[h].load(Ordering::Acquire));
+                    if overlap[h] && !pipe.overlap(h) {
+                        biases.record_hand(pipe, h);
+                    }
+                    record_stream_overlap(d, h, overlap[h]);
+                    pipe.set_overlap(h, overlap[h]);
                 }
-                deliver_new_bodies(d, &link.bodies, |change, recorded| {
+                if let Some(u) = biases.take_changed() {
+                    queue_bias_updates(link, u);
+                }
+                deliver_new_bodies(d, &link.bodies, overlap, |change, recorded| {
                     apply_body_change(
                         d,
                         link,
@@ -5316,12 +5387,24 @@ fn apply_body_change(
     match change {
         BodyChange::Install(b) => {
             let swapped = pipe.has_body(b.hand);
+            if swapped && !pipe.overlap(b.hand) {
+                biases.record_hand(pipe, b.hand);
+                if let Some(u) = biases.take_changed() {
+                    queue_bias_updates(link, u);
+                }
+            }
             if swapped
                 && recorded == recorder::ModelRecord::None
                 && d.rec.active()
                 && !b.model.is_empty()
             {
-                write_tracker_reset(d, shm::now_ns(), b.device_id, b.calibration_gen);
+                let mut session = d.session.lock().unwrap();
+                let now = shm::now_ns();
+                let overlap = pipe.overlap(b.hand);
+                if session.stream_overlap_written(b.hand, overlap) {
+                    write_stream_overlap(d, now, b.hand, overlap);
+                }
+                write_tracker_reset(d, now, b.device_id, b.calibration_gen);
             }
             pipe.body(b.device_id, b.leds.clone(), b.imu.position);
             pipe.gyro_range(b.device_id, b.imu.gyro);
@@ -5357,6 +5440,13 @@ fn apply_body_change(
             link.hands.request(b.hand);
         }
         BodyChange::Release { hand } => {
+            if !pipe.overlap(hand) {
+                biases.record_hand(pipe, hand);
+                if let Some(u) = biases.take_changed() {
+                    queue_bias_updates(link, u);
+                }
+            }
+            biases.forget_hand(hand);
             pipe.remove_body(hand);
             d.overlap_bridges[hand].lock().unwrap().reset();
             installed_gen[hand] = 0;
@@ -6784,8 +6874,8 @@ fn status_json(d: &Daemon) -> String {
 fn recording_started(d: &Daemon, started: Result<(), String>) -> String {
     match started {
         Ok(()) => {
-            d.wake_radio();
             d.session.lock().unwrap().reset();
+            d.wake_radio();
             "ok".into()
         }
         Err(error) => format!("err {error}"),
@@ -11184,7 +11274,9 @@ mod tests {
         assert!(link.biases.lock().unwrap().is_none());
 
         let d = status_daemon();
-        deliver_new_bodies(&d, &link.bodies, |_, _| panic!("no body was queued"));
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |_, _| {
+            panic!("no body was queued")
+        });
         link.bodies
             .lock()
             .unwrap()
@@ -11197,7 +11289,7 @@ mod tests {
                 imu: nalgebra::Vector3::zeros().into(),
             })));
         let mut installed = 0;
-        deliver_new_bodies(&d, &link.bodies, |change, _| {
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, _| {
             assert!(
                 link.bodies.try_lock().is_ok(),
                 "bodies stays locked while a controller body is installed"
@@ -11216,7 +11308,7 @@ mod tests {
             .unwrap()
             .push(BodyChange::Release { hand: HAND_RIGHT });
         let mut released = None;
-        deliver_new_bodies(&d, &link.bodies, |change, _| {
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, _| {
             assert!(link.bodies.try_lock().is_ok());
             if let BodyChange::Release { hand } = change {
                 released = Some(hand);
@@ -11406,7 +11498,7 @@ mod tests {
                 HAND_RIGHT,
                 calib::DEVICE_RIGHT,
             ))));
-        deliver_new_bodies(&d, &link.bodies, |_, _| ());
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |_, _| ());
         let dir = socket_dir::SocketDir::new();
         let path = dir.path().join("bodies.rec");
         d.rec.start(&path, 1).unwrap();
@@ -11419,7 +11511,7 @@ mod tests {
             ))));
         let (before, records) = (shm::now_ns(), d.rec.stats().records);
         let mut written = None;
-        deliver_new_bodies(&d, &link.bodies, |change, _| {
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, _| {
             let BodyChange::Install(b) = change else {
                 panic!("expected Install");
             };
@@ -11495,7 +11587,7 @@ mod tests {
 
         // Initial install writes LED_MODEL.
         link.bodies.lock().unwrap().push(make(1));
-        deliver_new_bodies(&d, &link.bodies, |change, recorded| {
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, recorded| {
             assert_eq!(recorded, recorder::ModelRecord::Model);
             apply_body_change(
                 &d,
@@ -11510,7 +11602,7 @@ mod tests {
         });
         // Power-cycle of the same controller (unchanged geometry, new calibration_gen) writes TRACKER_RESET.
         link.bodies.lock().unwrap().push(make(2));
-        deliver_new_bodies(&d, &link.bodies, |change, recorded| {
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, recorded| {
             assert_eq!(recorded, recorder::ModelRecord::Reset);
             apply_body_change(
                 &d,
@@ -11531,7 +11623,7 @@ mod tests {
             3,
         );
         link.bodies.lock().unwrap().push(make(3));
-        deliver_new_bodies(&d, &link.bodies, |change, recorded| {
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, recorded| {
             assert_eq!(recorded, recorder::ModelRecord::None);
             apply_body_change(
                 &d,
@@ -22807,5 +22899,463 @@ mod tests {
             .unwrap()
             .current(true, false, t_new, t_new + 5_000_000)
             .is_none());
+    }
+
+    fn test_camera_model() -> calib::camera::CameraModel {
+        calib::camera::CameraModel {
+            width: 1280,
+            height: 960,
+            fx: 715.0,
+            fy: 715.0,
+            cx: 640.0,
+            cy: 480.0,
+            k: [0.03, -0.01, 0.002, 0.0],
+        }
+    }
+
+    fn test_look_at(
+        pos: nalgebra::Vector3<f64>,
+        target: nalgebra::Vector3<f64>,
+        upside_down: bool,
+    ) -> nalgebra::Isometry3<f64> {
+        let z = (target - pos).normalize();
+        let y = (-nalgebra::Vector3::y() + z * nalgebra::Vector3::y().dot(&z)).normalize();
+        let x = y.cross(&z);
+        let (x, y) = if upside_down { (-x, -y) } else { (x, y) };
+        let r =
+            nalgebra::Rotation3::from_matrix_unchecked(nalgebra::Matrix3::from_columns(&[x, y, z]));
+        nalgebra::Isometry3::from_parts(
+            nalgebra::Translation3::from(pos),
+            nalgebra::UnitQuaternion::from_rotation_matrix(&r),
+        )
+    }
+
+    fn test_touch_leds() -> Vec<calib::capture::Led> {
+        (0..24)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 24.0;
+                let h = [-0.012, 0.0, 0.012][i % 3];
+                calib::capture::Led {
+                    pos: nalgebra::Vector3::new(0.045 * a.cos(), h, 0.045 * a.sin()),
+                    dir: nalgebra::Vector3::new(a.cos(), 0.35, a.sin()).normalize(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overlap_bridge_ignores_probed_and_ignored_cameras() {
+        use pipeline::HMD_SENSORS_REPORT;
+
+        let d = status_daemon();
+        d.stream_overlap[HAND_LEFT].store(true, Ordering::Release);
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let leds = test_touch_leds();
+        let target = nalgebra::Vector3::new(0.0, 1.0, 0.0);
+        let cam_pose = test_look_at(nalgebra::Vector3::new(-2.0, 2.3, 1.8), target, true);
+        let cam_model = test_camera_model();
+        pipe.sensor("CAM0", cam_model, cam_pose);
+        pipe.body(calib::DEVICE_LEFT, leds.clone(), nalgebra::Vector3::zeros());
+
+        let t0 = shm::now_ns().saturating_sub(200_000_000);
+        for step in 0..=95u64 {
+            let h = t0 + step * 2_000_000;
+            let mut raw = [0u8; 64];
+            raw[0] = HMD_SENSORS_REPORT;
+            raw[8..12].copy_from_slice(&((h / 1000) as u32).to_le_bytes());
+            pipe.hmd_report(h, &raw);
+        }
+        let pose = nalgebra::Isometry3::translation(0.0, 1.0, 0.0);
+        d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .note_live_pose(t0, pose);
+        let cam_from_obj = cam_pose.inverse() * pose;
+        let blobs: Vec<engine::Blob> = leds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                let pc = cam_from_obj * nalgebra::Point3::from(l.pos);
+                if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm() < 0.3 {
+                    return None;
+                }
+                let uv = cam_model.project(&pc.coords)?;
+                Some(engine::Blob {
+                    x: uv.x as f32,
+                    y: uv.y as f32,
+                    width: 3,
+                    height: 3,
+                    area: 9,
+                    led_id: (calib::DEVICE_LEFT << 8) | i as i32,
+                })
+            })
+            .collect();
+        assert!(blobs.len() >= 5);
+        let mut serial_bytes = [0 as std::ffi::c_char; 32];
+        for (dst, b) in serial_bytes.iter_mut().zip(b"CAM0") {
+            *dst = *b as std::ffi::c_char;
+        }
+        let exp_ns = t0 + 185_000_000;
+        let mut info = engine::FrameInfo {
+            serial: serial_bytes,
+            frame_start_host_ns: exp_ns,
+            exposure_valid: 1,
+            exposure_count: 1,
+            exposure_hmd_ts: (exp_ns / 1000) as u32,
+            n_devices: 1,
+            ..Default::default()
+        };
+        let (o, q) = calib::iso_to_xyzw(&cam_from_obj);
+        info.devices[0].device_id = calib::DEVICE_LEFT;
+        info.devices[0].match_flags = calib::capture::MATCH_GOOD | calib::capture::MATCH_STRONG;
+        info.devices[0].pose_valid = 1;
+        info.devices[0].cam_orient = o;
+        info.devices[0].cam_pos = q;
+
+        // Probed camera is quarantined: bridge must not fit or publish from it.
+        assert!(pipe.probe("CAM0", true));
+        assert_eq!(
+            observe_overlap_bridge_frame(&d, &pipe, &info, &blobs),
+            [None, None]
+        );
+        assert!(d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .current(true, false, t0, shm::now_ns())
+            .is_none());
+
+        // Ignored camera is also quarantined.
+        assert!(pipe.probe("CAM0", false));
+        assert!(pipe.ignore("CAM0", true));
+        assert_eq!(
+            observe_overlap_bridge_frame(&d, &pipe, &info, &blobs),
+            [None, None]
+        );
+        assert!(d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .current(true, false, t0, shm::now_ns())
+            .is_none());
+
+        // Restoring eligibility lets the same frame update the bridge.
+        assert!(pipe.ignore("CAM0", false));
+        let hints = observe_overlap_bridge_frame(&d, &pipe, &info, &blobs);
+        assert!(hints[HAND_LEFT].is_some());
+        assert!(d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .current(true, false, t0, shm::now_ns())
+            .is_some());
+    }
+
+    #[test]
+    fn deliver_new_bodies_records_stream_overlap_before_swap() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let mut own = RadioHands::default();
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let mut biases = BiasMemory {
+            file: track::biases::BiasFile::default(),
+            keys: [None, None],
+            saved_verified: [None, None],
+            logged_verified: [None, None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+        let mut installed_gen = [0u32; 2];
+        let dir = socket_dir::SocketDir::new();
+        let path = dir.path().join("overlap-swap.rec");
+        d.rec.start(&path, 1).unwrap();
+        let make = |dx: f32, gen: u32| {
+            let model = vec![engine::LedEntry {
+                pos: [dx, 0.0, 0.0],
+                dir: [0.0, 0.0, 1.0],
+            }];
+            let leds = vec![calib::capture::Led {
+                pos: nalgebra::Vector3::new(dx as f64, 0.0, 0.0),
+                dir: nalgebra::Vector3::z(),
+            }];
+            BodyChange::Install(Box::new(NewBody {
+                hand: HAND_LEFT,
+                device_id: calib::DEVICE_LEFT,
+                calibration_gen: gen,
+                model,
+                leds,
+                imu: track::factory::Imu::from(nalgebra::Vector3::zeros()),
+            }))
+        };
+
+        // Initial install with overlap=false writes only LED_MODEL.
+        link.bodies.lock().unwrap().push(make(0.01, 1));
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, recorded| {
+            apply_body_change(
+                &d,
+                &link,
+                &mut own,
+                &mut pipe,
+                &mut biases,
+                &mut installed_gen,
+                change,
+                recorded,
+            );
+        });
+        // Overlap swap writes STREAM_OVERLAP(left, true) BEFORE the replacement LED_MODEL.
+        pipe.set_overlap(HAND_LEFT, true);
+        link.bodies.lock().unwrap().push(make(0.03, 2));
+        deliver_new_bodies(&d, &link.bodies, [true, false], |change, recorded| {
+            apply_body_change(
+                &d,
+                &link,
+                &mut own,
+                &mut pipe,
+                &mut biases,
+                &mut installed_gen,
+                change,
+                recorded,
+            );
+        });
+        // Overlap clearing emits STREAM_OVERLAP(left, false).
+        record_stream_overlap(&d, HAND_LEFT, false);
+        d.rec.stop();
+
+        let mut reader = recorder::Reader::open(&path).unwrap();
+        let records: Vec<_> = reader.by_ref().collect();
+        assert_eq!(reader.error(), None);
+        let types: Vec<u16> = records.iter().map(|r| r.rtype).collect();
+        assert_eq!(
+            types,
+            vec![
+                recorder::LED_MODEL,
+                recorder::STREAM_OVERLAP,
+                recorder::LED_MODEL,
+                recorder::STREAM_OVERLAP,
+            ]
+        );
+        assert_eq!(
+            recorder::decode_stream_overlap(&records[1].payload),
+            Some((HAND_LEFT, true))
+        );
+        assert_eq!(
+            recorder::decode_stream_overlap(&records[3].payload),
+            Some((HAND_LEFT, false))
+        );
+    }
+
+    #[test]
+    fn returning_controller_seeds_from_updated_in_memory_biases() {
+        use pipeline::HMD_SENSORS_REPORT;
+
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let mut own = RadioHands::default();
+        let mut installed_gen = [0u32; 2];
+        let leds_a = test_touch_leds();
+        let mut leds_b = leds_a.clone();
+        leds_b[0].pos.x += 0.005;
+        let key_a = track::biases::key(HAND_LEFT, &leds_a);
+        let make_body = |leds: &[calib::capture::Led], gen: u32| {
+            BodyChange::Install(Box::new(NewBody {
+                hand: HAND_LEFT,
+                device_id: calib::DEVICE_LEFT,
+                calibration_gen: gen,
+                model: Vec::new(),
+                leds: leds.to_vec(),
+                imu: track::factory::Imu::from(nalgebra::Vector3::zeros()),
+            }))
+        };
+
+        // Part 1: newly verified bias on controller A persists across A -> B -> A without disk reload.
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let mut biases = BiasMemory {
+            file: track::biases::BiasFile::default(),
+            keys: [None, None],
+            saved_verified: [None, None],
+            logged_verified: [None, None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_a, 1),
+            recorder::ModelRecord::None,
+        );
+        let learned = nalgebra::Vector3::new(0.0, 1.85, 0.0);
+        pipe.seed_verified_accel(HAND_LEFT, learned);
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_b, 2),
+            recorder::ModelRecord::None,
+        );
+        assert_eq!(pipe.verified_accel_bias(HAND_LEFT), None);
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_a, 3),
+            recorder::ModelRecord::None,
+        );
+        assert_eq!(pipe.verified_accel_bias(HAND_LEFT), Some(learned));
+
+        // Part 2: an invalidated startup verified bias on A must not be resurrected across A -> B -> A.
+        let stale = [3.0, 0.0, 0.0];
+        let mut file = track::biases::BiasFile::default();
+        file.controllers.insert(
+            key_a.clone(),
+            track::biases::Entry {
+                gyro: [0.0, 0.0, 0.0],
+                accel: stale,
+                verified_accel: Some(stale),
+                updated_unix_s: 100,
+            },
+        );
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let target = nalgebra::Vector3::new(0.0, 1.0, 0.0);
+        let cam0_pose = test_look_at(nalgebra::Vector3::new(-2.0, 2.3, 1.8), target, true);
+        let cam1_pose = test_look_at(nalgebra::Vector3::new(2.0, 2.3, 1.8), target, false);
+        let cam_model = test_camera_model();
+        pipe.sensor("CAM0", cam_model, cam0_pose);
+        pipe.sensor("CAM1", cam_model, cam1_pose);
+        let mut biases = BiasMemory {
+            file,
+            keys: [None, None],
+            saved_verified: [None, None],
+            logged_verified: [None, None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_a, 1),
+            recorder::ModelRecord::None,
+        );
+        assert_eq!(
+            pipe.verified_accel_bias(HAND_LEFT),
+            Some(nalgebra::Vector3::from(stale))
+        );
+
+        let pose = nalgebra::Isometry3::translation(0.0, 1.0, 0.0);
+        let make_frame = |serial: &str, cam_pose: &nalgebra::Isometry3<f64>, exp_ns: u64| {
+            let cam_from_obj = cam_pose.inverse() * pose;
+            let blobs: Vec<engine::Blob> = leds_a
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let pc = cam_from_obj * nalgebra::Point3::from(l.pos);
+                    if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm() < 0.3 {
+                        return None;
+                    }
+                    let uv = cam_model.project(&pc.coords)?;
+                    Some(engine::Blob {
+                        x: uv.x as f32,
+                        y: uv.y as f32,
+                        width: 3,
+                        height: 3,
+                        area: 9,
+                        led_id: (calib::DEVICE_LEFT << 8) | i as i32,
+                    })
+                })
+                .collect();
+            let mut serial_bytes = [0 as std::ffi::c_char; 32];
+            for (dst, b) in serial_bytes.iter_mut().zip(serial.bytes()) {
+                *dst = b as std::ffi::c_char;
+            }
+            let mut info = engine::FrameInfo {
+                serial: serial_bytes,
+                frame_start_host_ns: exp_ns,
+                exposure_valid: 1,
+                exposure_count: 1,
+                exposure_hmd_ts: (exp_ns / 1000) as u32,
+                n_devices: 1,
+                ..Default::default()
+            };
+            let (o, q) = calib::iso_to_xyzw(&cam_from_obj);
+            info.devices[0].device_id = calib::DEVICE_LEFT;
+            info.devices[0].match_flags = calib::capture::MATCH_GOOD | calib::capture::MATCH_STRONG;
+            info.devices[0].pose_valid = 1;
+            info.devices[0].cam_orient = o;
+            info.devices[0].cam_pos = q;
+            (info, blobs)
+        };
+
+        let mut cur_t = 1_000_000_000u64;
+        let mut next_frame = cur_t + 200_000_000;
+        for _ in 0..3000 {
+            cur_t += 2_000_000;
+            let mut raw = [0u8; 64];
+            raw[0] = HMD_SENSORS_REPORT;
+            raw[8..12].copy_from_slice(&((cur_t / 1000) as u32).to_le_bytes());
+            pipe.hmd_report(cur_t, &raw);
+            pipe.imu(
+                HAND_LEFT,
+                cur_t,
+                cur_t,
+                nalgebra::Vector3::zeros(),
+                nalgebra::Vector3::new(0.0, 9.80665, 0.0),
+            );
+            if cur_t >= next_frame {
+                let (info0, blobs0) = make_frame("CAM0", &cam0_pose, cur_t - 4_000_000);
+                let (info1, blobs1) = make_frame("CAM1", &cam1_pose, cur_t - 4_000_000);
+                pipe.frame(&info0, &blobs0);
+                pipe.frame(&info1, &blobs1);
+                next_frame += 20_000_000;
+                if pipe.accel_bias_invalidated(HAND_LEFT) {
+                    break;
+                }
+            }
+        }
+        assert!(pipe.accel_bias_invalidated(HAND_LEFT));
+        assert_eq!(pipe.verified_accel_bias(HAND_LEFT), None);
+
+        // Pre-overlap transition records A's invalidation even if B arrives during overlap.
+        biases.record_hand(&pipe, HAND_LEFT);
+        pipe.set_overlap(HAND_LEFT, true);
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_b, 2),
+            recorder::ModelRecord::None,
+        );
+        pipe.set_overlap(HAND_LEFT, false);
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_a, 3),
+            recorder::ModelRecord::None,
+        );
+        assert_eq!(
+            pipe.verified_accel_bias(HAND_LEFT),
+            None,
+            "invalidated startup verified accel bias must not be resurrected when controller A returns"
+        );
+        assert_eq!(biases.file.controllers[&key_a].verified_accel, None);
     }
 }

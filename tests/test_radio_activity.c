@@ -582,6 +582,55 @@ static void evicted_reader_copies_do_not_create_phantom_stream_or_takeover(void)
 	CHECK(solo.accept && engine->cv1touch_stream_gen == 2 && !solo.overlap);
 }
 
+/* A third live stream on the same hand slot must invalidate an in-flight read token so
+ * touch_publish_calibration cannot mark a crowded slot verified/usable. */
+static void third_stream_during_read_invalidates_publication(void)
+{
+	rift_touch_controller_t engine = {0};
+	engine.base.id = 1;
+	uint8_t parked_hash[16] = {0x11};
+	uint8_t third_hash[16] = {0x33};
+	CHECK(touch_publish_calibration(&engine, NULL, parked_hash, NULL));
+	CHECK(engine.cv1touch_calibration_gen == 1 && !engine.cv1touch_unverified);
+
+	/* Stream A (still) and Stream B (moving) overlap until Stream B takes over. */
+	uint64_t t = 1000000000ull;
+	int k = 0;
+	for (; k < 250 && engine.cv1touch_stream_gen < 2; k++, t += 2000000ull) {
+		pkt_rift_radio_message a = {0}, b = {0};
+		a.touch.timestamp = 1000000u + (uint32_t)k * 2000u;
+		b.touch.timestamp = 8000000u + (uint32_t)k * 2000u;
+		b.touch.gyro[2] = 8000;
+		touch_select(&engine, 0, &a, t);
+		touch_select(&engine, 1, &a, t + 100000ull);
+		touch_select(&engine, 0, &b, t + 500000ull);
+		touch_select(&engine, 1, &b, t + 600000ull);
+	}
+	CHECK(engine.cv1touch_stream_gen == 2 && engine.cv1touch_unverified);
+	/* Overlap read starts and snapshots verify_seq. */
+	engine.cv1touch_verify_seq = engine.cv1touch_select_seq;
+
+	/* Third controller sends while the read is in flight: slot becomes crowded and select_seq advances. */
+	pkt_rift_radio_message c = {0};
+	c.touch.timestamp = 500000000u;
+	c.touch.gyro[2] = 4000;
+	cv1touch_selection s_third = touch_select(&engine, 1, &c, t + 1000000ull);
+	CHECK(s_third.crowded && !s_third.usable);
+	CHECK(engine.cv1touch_select_seq != engine.cv1touch_verify_seq);
+
+	/* Publication from the invalidated read is rejected; calibration and generation stay unchanged. */
+	CHECK(!touch_publish_calibration(&engine, NULL, third_hash, NULL));
+	CHECK(engine.cv1touch_unverified);
+	CHECK(engine.cv1touch_calibration_hash[0] == 0x11 && engine.cv1touch_calibration_gen == 1);
+
+	/* Selected stream B remains crowded and unusable. */
+	pkt_rift_radio_message b_next = {0};
+	b_next.touch.timestamp = 8000000u + (uint32_t)(k + 1) * 2000u;
+	b_next.touch.gyro[2] = 8000;
+	cv1touch_selection s_after = touch_select(&engine, 1, &b_next, t + 2000000ull);
+	CHECK(s_after.accept && s_after.crowded && s_after.unverified && !s_after.usable);
+}
+
 int main(void)
 {
 	engine_reader_reports_beacons_and_samples();
@@ -590,6 +639,7 @@ int main(void)
 	a_lagging_reader_sees_one_stream();
 	trailing_clock_controller_is_never_merged_as_copy();
 	evicted_reader_copies_do_not_create_phantom_stream_or_takeover();
+	third_stream_during_read_invalidates_publication();
 	selector_takeovers_and_liveness();
 	selector_rocking_and_button_edges();
 	selector_regressions();

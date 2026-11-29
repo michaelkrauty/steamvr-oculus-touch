@@ -20,6 +20,8 @@
 //! invalidated identities retired).
 //! TRACKER_RESET = u32 device_id, u32 calibration_gen (a controller tracker body was reinstalled
 //! for a new calibration generation, e.g. power-cycle without changing LED geometry; additive to v2).
+//! STREAM_OVERLAP = u32 hand, u32 active (0 or 1: whether two same-hand controllers are sending on
+//! that hand's radio slot; additive to v2).
 //! Tracking threads only copy into a ring under a mutex (no I/O); a writer thread does the file I/O.
 
 use std::fs::{File, OpenOptions};
@@ -64,6 +66,9 @@ pub const SENSOR_ADDED: u16 = 12;
 /// when the same controller power-cycles and restarts its device clock without changing LED
 /// geometry). Payload: `u32 device_id`, `u32 calibration_gen`. Additive to v2.
 pub const TRACKER_RESET: u16 = 14;
+/// Same-hand stream overlap state changed for a hand. Payload: `u32 hand`, `u32 active` (`0` =
+/// false, `1` = true). Additive to v2.
+pub const STREAM_OVERLAP: u16 = 15;
 
 pub fn decode_inspection_identity(payload: &[u8]) -> Option<crate::engine::InspectionIdentity> {
     (payload.len() == size_of::<crate::engine::InspectionIdentity>())
@@ -115,6 +120,14 @@ pub fn tracker_reset_payload(device_id: i32, calibration_gen: u32) -> [u8; 8] {
     p
 }
 
+/// STREAM_OVERLAP payload: u32 hand, u32 active (`0` or `1`).
+pub fn stream_overlap_payload(hand: usize, overlap: bool) -> [u8; 8] {
+    let mut p = [0u8; 8];
+    p[..4].copy_from_slice(&(hand as u32).to_le_bytes());
+    p[4..].copy_from_slice(&u32::from(overlap).to_le_bytes());
+    p
+}
+
 /// Recording action returned by `SessionInfo` for a controller body update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelRecord {
@@ -137,6 +150,9 @@ pub struct SessionInfo {
     /// Per controller device id: the hash and calibration generation of the most recently written
     /// LED model (`None` when recorded via legacy `plan` without a hash).
     models_written: std::collections::BTreeMap<i32, Option<(u64, u32)>>,
+    /// Per hand: the most recently recorded same-hand stream overlap state (`None` until observed
+    /// in this recording session).
+    overlap_written: [Option<bool>; 2],
 }
 
 impl SessionInfo {
@@ -259,6 +275,31 @@ impl SessionInfo {
     /// True when any LED model has already been recorded for `device` in this session.
     pub fn has_model(&self, device: i32) -> bool {
         self.models_written.contains_key(&device)
+    }
+
+    /// True when `hand`'s overlap state has already been recorded in this session.
+    pub fn has_overlap(&self, hand: usize) -> bool {
+        self.overlap_written.get(hand).is_some_and(Option::is_some)
+    }
+
+    /// Marks `hand`'s overlap state for this recording session, returning `true` when a
+    /// `STREAM_OVERLAP` record should be emitted (an initial `true` when recording starts
+    /// mid-overlap, or any transition from the previously recorded state).
+    pub fn stream_overlap_written(&mut self, hand: usize, overlap: bool) -> bool {
+        let Some(slot) = self.overlap_written.get_mut(hand) else {
+            return false;
+        };
+        match *slot {
+            None if !overlap => {
+                *slot = Some(false);
+                false
+            }
+            Some(prev) if prev == overlap => false,
+            _ => {
+                *slot = Some(overlap);
+                true
+            }
+        }
     }
 
     /// True once `sensors` (the open serials) and `controllers` LED models are written.
@@ -1405,6 +1446,15 @@ pub fn decode_tracker_reset(payload: &[u8]) -> Option<(i32, u32)> {
     let device = u32::from_le_bytes(payload[..4].try_into().ok()?) as i32;
     let gen = u32::from_le_bytes(payload[4..8].try_into().ok()?);
     Some((device, gen))
+}
+
+pub fn decode_stream_overlap(payload: &[u8]) -> Option<(usize, bool)> {
+    if payload.len() != 8 {
+        return None;
+    }
+    let hand = u32::from_le_bytes(payload[..4].try_into().ok()?) as usize;
+    let active = u32::from_le_bytes(payload[4..8].try_into().ok()?);
+    (hand < 2 && active <= 1).then_some((hand, active != 0))
 }
 
 #[cfg(test)]
@@ -2706,5 +2756,47 @@ mod tests {
         assert_eq!(s0.model_generation_written(1, 100, 0), ModelRecord::Model);
         assert_eq!(s0.model_generation_written(1, 100, 1), ModelRecord::None);
         assert_eq!(s0.model_generation_written(1, 100, 2), ModelRecord::Reset);
+    }
+
+    #[test]
+    fn stream_overlap_payload_round_trips_and_rejects_invalid_values() {
+        assert_eq!(
+            decode_stream_overlap(&stream_overlap_payload(0, false)),
+            Some((0, false))
+        );
+        assert_eq!(
+            decode_stream_overlap(&stream_overlap_payload(1, true)),
+            Some((1, true))
+        );
+        assert_eq!(decode_stream_overlap(&[0u8; 7]), None);
+        assert_eq!(decode_stream_overlap(&[0u8; 9]), None);
+        assert_eq!(
+            decode_stream_overlap(&stream_overlap_payload(2, true)),
+            None
+        );
+        let mut bad_flag = [0u8; 8];
+        bad_flag[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(decode_stream_overlap(&bad_flag), None);
+    }
+
+    #[test]
+    fn session_info_tracks_stream_overlap_transitions() {
+        let mut s = SessionInfo::default();
+        assert!(!s.has_overlap(0));
+        // Initial non-overlap stays quiet so normal recordings emit no extra records.
+        assert!(!s.stream_overlap_written(0, false));
+        assert!(s.has_overlap(0));
+        assert!(!s.stream_overlap_written(0, false));
+        // Transitions emit once each.
+        assert!(s.stream_overlap_written(0, true));
+        assert!(!s.stream_overlap_written(0, true));
+        assert!(s.stream_overlap_written(0, false));
+        assert!(!s.stream_overlap_written(0, false));
+        // Recording starting mid-overlap emits immediately.
+        assert!(s.stream_overlap_written(1, true));
+        assert!(!s.stream_overlap_written(1, true));
+        s.reset();
+        assert!(!s.has_overlap(0));
+        assert!(s.stream_overlap_written(0, true));
     }
 }

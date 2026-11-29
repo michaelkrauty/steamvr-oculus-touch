@@ -489,6 +489,14 @@ impl Pipeline {
         self.cams.get(serial).map(|c| &c.camera)
     }
 
+    /// The sensor `serial`'s registration id and camera if it is eligible for live tracking
+    /// (neither probed nor ignored).
+    pub fn tracking_camera(&self, serial: &str) -> Option<(usize, &Camera)> {
+        let reg = self.cams.get(serial)?;
+        self.is_tracking_camera(reg.id)
+            .then_some((reg.id, &reg.camera))
+    }
+
     /// Maps a frame's HMD exposure timestamp to host time without mutating pipeline state.
     pub fn frame_exposure_host_ns(&self, info: &FrameInfo) -> Option<u64> {
         if info.exposure_valid == 0 {
@@ -524,6 +532,11 @@ impl Pipeline {
 
     pub fn has_body(&self, hand: usize) -> bool {
         self.trackers[hand].is_some()
+    }
+
+    /// Whether another controller of this hand is currently marked overlapping on `hand`.
+    pub fn overlap(&self, hand: usize) -> bool {
+        self.overlap.get(hand).copied().unwrap_or(false)
     }
 
     /// Whether another controller of this hand is also sending on the same radio slot.

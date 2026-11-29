@@ -333,6 +333,46 @@ static void abandon_calibration_read(rift_hmd_radio_state *radio)
 	radio->calibration_deadline = 0;
 }
 
+static bool touch_read_invalidated(rift_touch_controller_t *touch, bool overlap_read, uint64_t now)
+{
+	if (touch->cv1touch_calibration_lock)
+		ohmd_lock_mutex(touch->cv1touch_calibration_lock);
+	const uint32_t select_seq = touch->cv1touch_select_seq;
+	const uint64_t sel_host_ns = touch->cv1touch_streams[touch->cv1touch_selected & 1u].host_ns;
+	const uint64_t ref_ns = now > sel_host_ns ? now : sel_host_ns;
+	const bool ambiguous = overlap_read ? touch_slot_crowded(touch, ref_ns)
+	                                    : touch_slot_overlap(touch, ref_ns);
+	const bool invalidated = select_seq != touch->cv1touch_verify_seq || ambiguous;
+	if (touch->cv1touch_calibration_lock)
+		ohmd_unlock_mutex(touch->cv1touch_calibration_lock);
+	return invalidated;
+}
+
+static rift_tracked_device *install_touch_tracker_device(rift_hmd_t *hmd,
+		rift_touch_controller_t *touch, rift_touch_calibration *cal)
+{
+	rift_tracked_device_imu_calibration imu_calibration;
+	quatf imu_orient = {{ 0.0, 0.0, 0.0, 1.0 }};
+	posef imu_pose;
+	oposef_init(&imu_pose, &cal->imu_position, &imu_orient);
+
+	quatf model_orient = {{ 0.0, 0.0, 0.0, 1.0 }};
+	vec3f model_pos = {{ 0.0, 0.0, 0.0 }};
+	posef model_pose;
+	oposef_init(&model_pose, &model_pos, &model_orient);
+
+	/* Copy into imu_calibration array */
+	imu_calibration.accel_offset = cal->accel_offset;
+	imu_calibration.gyro_offset = cal->gyro_offset;
+	for (int i = 0; i < 9; i++) {
+		imu_calibration.accel_matrix[i] = cal->accel_matrix[i/3][i%3];
+		imu_calibration.gyro_matrix[i] = cal->gyro_matrix[i/3][i%3];
+	}
+
+	return rift_tracker_add_device(hmd->tracker_ctx, touch->base.id, &imu_pose, &model_pose,
+			&cal->leds, &imu_calibration);
+}
+
 static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *touch)
 {
 	rift_touch_calibration_state *state = &touch->calibration_state;
@@ -353,6 +393,10 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 		ohmd_lock_mutex(touch->cv1touch_calibration_lock);
 	memcpy(parked_hash, touch->cv1touch_parked_hash, sizeof parked_hash);
 	const uint32_t select_seq = touch->cv1touch_select_seq;
+	const uint64_t sel_host_ns = touch->cv1touch_streams[touch->cv1touch_selected & 1u].host_ns;
+	const uint64_t ref_ns = now > sel_host_ns ? now : sel_host_ns;
+	const bool overlap = touch_slot_overlap(touch, ref_ns);
+	const bool crowded = touch_slot_crowded(touch, ref_ns);
 	if (touch->cv1touch_calibration_lock)
 		ohmd_unlock_mutex(touch->cv1touch_calibration_lock);
 
@@ -361,8 +405,18 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 	const bool is_recheck = touch->have_calibration;
 	rift_touch_calibration *target = is_recheck ? &touch->cv1touch_staging_calibration : &touch->calibration;
 	if (radio->device_in_progress != touch->device_num || !calibration_read_in_progress(radio)) {
+		if (touch->cv1touch_overlap_read ? crowded : overlap)
+			return false;
 		touch->cv1touch_verify_seq = select_seq;
 		radio->cv1touch_cache_only = touch->cv1touch_overlap_read;
+	} else if (select_seq != touch->cv1touch_verify_seq ||
+	           (radio->cv1touch_cache_only ? crowded : overlap)) {
+		abandon_calibration_read(radio);
+		if (is_recheck) {
+			rift_leds_clear(&touch->cv1touch_staging_calibration.leds);
+			memset(&touch->cv1touch_staging_calibration, 0, sizeof touch->cv1touch_staging_calibration);
+		}
+		return false;
 	}
 	/* During an overlap, a hash unlike the parked controller's can only be the selected one's. */
 	const bool overlap_read = radio->cv1touch_cache_only;
@@ -394,12 +448,19 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 		return false;
 	}
 	if (ret == RIFT_TOUCH_CALIBRATION_UNCHANGED) {
+		if (touch_read_invalidated(touch, overlap_read, completed)) {
+			rift_leds_clear(&touch->cv1touch_staging_calibration.leds);
+			return false;
+		}
+		/* The same controller after a new generation: confirm it, and start its tracking anew. */
+		if (__atomic_load_n(&touch->cv1touch_unverified, __ATOMIC_ACQUIRE) &&
+		    !touch_publish_calibration(touch, NULL, touch->cv1touch_calibration_hash, NULL)) {
+			rift_leds_clear(&touch->cv1touch_staging_calibration.leds);
+			return false;
+		}
 		state->retry_time = 0;
 		state->retry_delay = 0;
 		state->error = 0;
-		/* The same controller after a new generation: confirm it, and start its tracking anew. */
-		if (__atomic_load_n(&touch->cv1touch_unverified, __ATOMIC_ACQUIRE))
-			touch_publish_calibration(touch, NULL, touch->cv1touch_calibration_hash, NULL);
 		touch->cv1touch_recheck_pending = false;
 		touch->cv1touch_last_verified_ns = completed;
 		rift_leds_clear(&touch->cv1touch_staging_calibration.leds);
@@ -422,30 +483,20 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 		state->reported_failure = state->failure;
 		return false;
 	}
+	if (touch_read_invalidated(touch, overlap_read, completed)) {
+		if (is_recheck) {
+			rift_leds_clear(&touch->cv1touch_staging_calibration.leds);
+			memset(&touch->cv1touch_staging_calibration, 0, sizeof touch->cv1touch_staging_calibration);
+		} else {
+			rift_leds_clear(&touch->calibration.leds);
+			memset(&touch->calibration, 0, sizeof touch->calibration);
+		}
+		return false;
+	}
 	state->retry_time = 0;
 	state->retry_delay = 0;
 	state->error = 0;
-	rift_tracked_device_imu_calibration imu_calibration;
-	int i;
-
-	quatf imu_orient = {{ 0.0, 0.0, 0.0, 1.0 }};
-	posef imu_pose;
-	oposef_init(&imu_pose, &target->imu_position, &imu_orient);
-
-	quatf model_orient = {{ 0.0, 0.0, 0.0, 1.0 }};
-	vec3f model_pos = {{ 0.0, 0.0, 0.0 }};
-	posef model_pose;
-	oposef_init(&model_pose, &model_pos, &model_orient);
-
-	/* Copy into imu_calibration array */
-	imu_calibration.accel_offset = target->accel_offset;
-	imu_calibration.gyro_offset = target->gyro_offset;
-	for (i = 0; i < 9; i++) {
-		imu_calibration.accel_matrix[i] = target->accel_matrix[i/3][i%3];
-		imu_calibration.gyro_matrix[i] = target->gyro_matrix[i/3][i%3];
-	}
-
-	rift_tracked_device *tracked_dev = rift_tracker_add_device (hmd->tracker_ctx, touch->base.id, &imu_pose, &model_pose, &target->leds, &imu_calibration);
+	rift_tracked_device *tracked_dev = install_touch_tracker_device(hmd, touch, target);
 	if (tracked_dev == NULL) {
 		if (is_recheck) {
 			rift_leds_clear(&touch->cv1touch_staging_calibration.leds);
@@ -454,10 +505,17 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 		}
 		return false;
 	}
-	touch->tracked_dev = tracked_dev;
 	if (is_recheck) {
 		rift_leds old_leds = {0};
-		touch_publish_calibration(touch, &touch->cv1touch_staging_calibration, hmd->radio.calibration_hash, &old_leds);
+		if (!touch_publish_calibration(touch, &touch->cv1touch_staging_calibration, hmd->radio.calibration_hash, &old_leds)) {
+			rift_tracked_device *restored = install_touch_tracker_device(hmd, touch, &touch->calibration);
+			if (restored != NULL)
+				touch->tracked_dev = restored;
+			rift_leds_clear(&touch->cv1touch_staging_calibration.leds);
+			memset(&touch->cv1touch_staging_calibration, 0, sizeof touch->cv1touch_staging_calibration);
+			return false;
+		}
+		touch->tracked_dev = tracked_dev;
 		memset(&touch->cv1touch_staging_calibration, 0, sizeof touch->cv1touch_staging_calibration);
 		touch->time_valid = false;
 		touch->last_timestamp = 0;
@@ -465,7 +523,12 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 		touch->cv1touch_clock_ts = 0;
 		rift_leds_clear(&old_leds);
 	} else {
-		touch_publish_calibration(touch, NULL, hmd->radio.calibration_hash, NULL);
+		if (!touch_publish_calibration(touch, NULL, hmd->radio.calibration_hash, NULL)) {
+			rift_leds_clear(&touch->calibration.leds);
+			memset(&touch->calibration, 0, sizeof touch->calibration);
+			return false;
+		}
+		touch->tracked_dev = tracked_dev;
 	}
 	touch->cv1touch_recheck_pending = false;
 	touch->cv1touch_last_verified_ns = completed;
@@ -1805,6 +1868,7 @@ OHMD_APIENTRYDLL ohmd_cv1touch_radio_decoder *OHMD_APIENTRY ohmd_cv1touch_radio_
 		if (t->cv1touch_calibration_lock)
 			ohmd_lock_mutex(t->cv1touch_calibration_lock);
 		t->cv1touch_decoder_closed = false;
+		t->cv1touch_reader_seq[1] = t->cv1touch_seen_seq;
 		if (t->cv1touch_calibration_lock)
 			ohmd_unlock_mutex(t->cv1touch_calibration_lock);
 	}

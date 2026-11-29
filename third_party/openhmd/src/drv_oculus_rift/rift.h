@@ -326,8 +326,8 @@ struct rift_touch_controller_s {
 	uint64_t cv1touch_seen_seq;
 	uint64_t cv1touch_reader_seq[2], cv1touch_reader_host_ns[2];
 	bool cv1touch_decoder_closed;
-	/* Bumped on every new generation; a calibration read confirms the controller only if this
-	 * did not change while it ran. */
+	/* Bumped on every new generation or slot ambiguity change (another stream appearing);
+	 * a calibration read confirms the controller only if this did not change while it ran. */
 	uint32_t cv1touch_select_seq, cv1touch_verify_seq;
 	/* The previous generation's confirmed hash, if it was confirmed, and when a third stream was
 	 * last heard: until then a hash read during an overlap cannot tell the units apart. */

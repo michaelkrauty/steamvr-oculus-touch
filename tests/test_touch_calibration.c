@@ -1995,7 +1995,50 @@ static void a_switch_during_the_read_leaves_it_unconfirmed(void)
 	}
 	pending_polls = 0;
 	update_pending_calibration(&hmd);
-	CHECK(touch->cv1touch_calibration_hash[0] == 0x8b && touch->cv1touch_unverified);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8a && touch->cv1touch_calibration_gen == 1);
+	CHECK(touch->cv1touch_unverified && touch->cv1touch_recheck_pending);
+	CHECK(!calibration_read_in_progress(&hmd.radio));
+	clear_retry_fixture(&hmd);
+}
+static void a_third_stream_during_the_read_invalidates_and_rejects_it(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	confirm_parked(&hmd, 0x8a);
+	pending_polls = 1000000;
+	/* Third controller's cached hash answers the in-flight overlap read. */
+	uint64_t t = take_over_while_overlapping(&hmd, 0x8c, valid_json);
+	CHECK(calibration_read_in_progress(&hmd.radio) && hmd.radio.cv1touch_cache_only);
+	/* Radio decoder (reader 1) is caught up and hears a third same-hand controller before
+	 * engine reports drain. */
+	touch->cv1touch_reader_seq[1] = touch->cv1touch_seen_seq;
+	pkt_rift_radio_message third = {0};
+	third.valid = true;
+	third.touch.timestamp = 900000000u;
+	third.touch.gyro[2] = 4000;
+	cv1touch_selection sel = touch_select(touch, 1, &third, t + 1000000ull);
+	CHECK(sel.crowded && !sel.usable && touch->cv1touch_unverified);
+	/* Pending calibration poll completes before handle_touch_controller_message sees crowded. */
+	pending_polls = 0;
+	fake_time = t + 2000000ull;
+	update_pending_calibration(&hmd);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8a && touch->cv1touch_calibration_gen == 1);
+	CHECK(touch->cv1touch_unverified && touch->cv1touch_recheck_pending);
+	CHECK(!calibration_read_in_progress(&hmd.radio));
+	/* Selected stream remains unverified/unusable while crowded. */
+	pkt_rift_radio_message sel_msg = {0};
+	sel_msg.valid = true;
+	sel_msg.touch.timestamp = 7000000u + (uint32_t)((t + 2000000ull) / 1000);
+	sel_msg.touch.gyro[2] = 4000;
+	cv1touch_selection after = touch_select(touch, 1, &sel_msg, t + 2000000ull);
+	CHECK(after.accept && after.crowded && after.unverified && !after.usable);
+	/* Five seconds after the third stream was last heard, a clean overlap read verifies 0x8b. */
+	flash_hash[0] = 0x8b;
+	overlap_frames(&hmd, t + 5100000000ull, t + 5200000000ull);
+	CHECK(!touch->cv1touch_unverified && touch->cv1touch_overlap);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8b && touch->cv1touch_calibration_gen == 2);
 	clear_retry_fixture(&hmd);
 }
 static void overlap_swap_zero_skew_is_caught_by_periodic_recheck(void)
@@ -2122,6 +2165,7 @@ int main(int argc, char **argv)
 		unverified_stream_does_not_update_buttons();
 		a_third_stream_keeps_the_overlap_ambiguous();
 		a_switch_during_the_read_leaves_it_unconfirmed();
+		a_third_stream_during_the_read_invalidates_and_rejects_it();
 		overlap_swap_zero_skew_is_caught_by_periodic_recheck();
 	}
 	if (argc == 1 || strcmp(argv[1], "parser") == 0)
