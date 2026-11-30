@@ -1704,7 +1704,8 @@ fn apply_tracked(state: &mut ControllerState, s: &Stamped) {
 }
 
 /// Overlays an optical-only overlap bridge pose onto a published controller state without
-/// faking `received_host_ns` or `device_time_ns`. Velocities are zeroed truthfully (no IMU).
+/// faking `received_host_ns` or `device_time_ns`. Publishes filtered optical linear and body-frame
+/// angular velocity when grounded across observations (zeroed after a cold corroborated jump).
 fn apply_optical_bridge(
     state: &mut ControllerState,
     b: &cv1touch::track::overlap_bridge::BridgePose,
@@ -1713,10 +1714,22 @@ fn apply_optical_bridge(
     let t = b.world_from_model.translation.vector;
     state.orient = [q.i as f32, q.j as f32, q.k as f32, q.w as f32];
     state.pos = [t.x as f32, t.y as f32, t.z as f32];
-    state.lin_vel = [0.0; 3];
-    state.ang_vel = state.gyro_bias;
-    state.pos_stddev = [0.01; 3];
-    state.rot_stddev = [0.05; 3];
+    if b.has_velocity {
+        let v = b.damped_lin_vel;
+        state.lin_vel = [v.x as f32, v.y as f32, v.z as f32];
+        // Driver sends `ang_vel - gyro_bias` as body-frame angular rate (driver/src/pose.cpp).
+        let w_body = q.inverse() * b.damped_ang_vel;
+        state.ang_vel = [
+            w_body.x as f32 + state.gyro_bias[0],
+            w_body.y as f32 + state.gyro_bias[1],
+            w_body.z as f32 + state.gyro_bias[2],
+        ];
+    } else {
+        state.lin_vel = [0.0; 3];
+        state.ang_vel = state.gyro_bias;
+    }
+    state.pos_stddev = b.pos_stddev.cast::<f32>().into();
+    state.rot_stddev = b.rot_stddev.cast::<f32>().into();
     state.sample_host_ns = b.exposure_host_ns;
     state.last_position_fix_host_ns = b.exposure_host_ns;
     state.flags &= !ffi::CV1T_FLAG_RADIO_GAP;
@@ -4591,6 +4604,9 @@ const RADIO_REFRESH_NS: u64 = 20_000_000;
 struct RadioHands {
     newest: [Option<engine::Controller>; 2],
     last_publish: [u64; 2],
+    /// Timestamp when a single-camera bridge exposure arrived and started waiting up to
+    /// `BRIDGE_SINGLE_CAM_COALESCE_NS` for a second camera to fuse before publishing.
+    bridge_pending_since: [u64; 2],
 }
 
 struct RadioSensors<'a> {
@@ -4771,7 +4787,16 @@ fn publish_radio_state(
 /// consumer's queue. The frame is taken after the sensor events are applied, so a frame of an
 /// object replaced meanwhile went with its queue and never reaches its successor's camera. The
 /// ingress lock is released before any tracking work.
+#[cfg(test)]
 fn consume_camera_frame(d: &Daemon, sensors: &mut RadioSensors<'_>, pipe: &mut Pipeline) -> bool {
+    consume_camera_frame_with_bridge(d, sensors, pipe).0
+}
+
+fn consume_camera_frame_with_bridge(
+    d: &Daemon,
+    sensors: &mut RadioSensors<'_>,
+    pipe: &mut Pipeline,
+) -> (bool, [u8; 2]) {
     with_radio_sensors(
         d,
         &mut sensors.revision,
@@ -4780,31 +4805,32 @@ fn consume_camera_frame(d: &Daemon, sensors: &mut RadioSensors<'_>, pipe: &mut P
         sensors.watch,
         |pipe, watch| {
             let Some((info, blobs)) = d.track_in.lock().unwrap().pop_frame() else {
-                return false;
+                return (false, [0; 2]);
             };
             if let Some(w) = watch.as_mut() {
                 w.frame(&info, &blobs);
             }
-            let hints = observe_overlap_bridge_frame(d, pipe, &info, &blobs);
+            let (hints, bridge_updated) = observe_overlap_bridge_frame(d, pipe, &info, &blobs);
             pipe.frame_with_overlap_hints(&info, &blobs, hints);
-            true
+            (true, bridge_updated)
         },
     )
 }
 
 /// Feeds raw camera blobs to the optical-only overlap bridge for any hand currently in overlap.
 /// Runs `vision::fit_frame` without holding the bridge mutex and returns any accepted pose for
-/// unacquired hands so the tracker can re-acquire with peer confirmation.
+/// unacquired hands (plus per-hand fused camera count: 0 = unchanged, 1 = coalesce, 2+ = publish now).
 fn observe_overlap_bridge_frame(
     d: &Daemon,
     pipe: &Pipeline,
     info: &engine::FrameInfo,
     blobs: &[engine::Blob],
-) -> [Option<nalgebra::Isometry3<f64>>; 2] {
+) -> ([Option<pipeline::OverlapHint>; 2], [u8; 2]) {
     let mut out = [None; 2];
+    let mut updated = [0u8; 2];
     let any_overlap = (0..2).any(|h| d.stream_overlap[h].load(Ordering::Acquire));
     if !any_overlap {
-        return out;
+        return (out, updated);
     }
     let serial_bytes: Vec<u8> = info
         .serial
@@ -4813,13 +4839,13 @@ fn observe_overlap_bridge_frame(
         .map(|&c| c as u8)
         .collect();
     let Ok(serial) = std::str::from_utf8(&serial_bytes) else {
-        return out;
+        return (out, updated);
     };
     let (Some((camera_id, cam)), Some(exposure_host_ns)) = (
         pipe.tracking_camera(serial),
         pipe.frame_exposure_host_ns(info),
     ) else {
-        return out;
+        return (out, updated);
     };
     let vblobs: Vec<cv1touch::track::vision::Blob> = blobs
         .iter()
@@ -4828,7 +4854,7 @@ fn observe_overlap_bridge_frame(
             led_id: b.led_id,
         })
         .collect();
-    let fit_params = cv1touch::track::vision::FitParams::default();
+    let fit_params = cv1touch::track::overlap_bridge::bridge_fit_params();
     let now_ns = shm::now_ns();
     for (h, slot) in out.iter_mut().enumerate() {
         if !d.stream_overlap[h].load(Ordering::Acquire) {
@@ -4886,10 +4912,14 @@ fn observe_overlap_bridge_frame(
             continue;
         };
         let parked_pose = pipe.parked_pose(h);
-        let other_pose = pipe
-            .latest(1 - h)
-            .filter(|s| s.output.tracking)
-            .map(|s| s.output.world_from_model);
+        let other_pose = pipe.pose_at_host_ns(1 - h, exposure_host_ns).or_else(|| {
+            d.overlap_bridges[1 - h]
+                .lock()
+                .unwrap()
+                .active_pose()
+                .filter(|b| b.exposure_host_ns.abs_diff(exposure_host_ns) <= 60_000_000)
+                .map(|b| b.world_from_model)
+        });
         let other_body = pipe.tracker_body(1 - h);
         let Some(cand) = cv1touch::track::overlap_bridge::fit_optical_candidate(
             &plan,
@@ -4907,24 +4937,49 @@ fn observe_overlap_bridge_frame(
         ) else {
             continue;
         };
-        let outcome = d.overlap_bridges[h].lock().unwrap().observe_candidate(
-            true,
-            tracker_tracking,
-            cand,
-            parked_pose,
-            now_ns,
-        );
-        if !tracker_tracking
-            && matches!(
+        let (outcome, active_bp) = {
+            let mut bridge = d.overlap_bridges[h].lock().unwrap();
+            let outcome = bridge.observe_candidate_with_other(
+                true,
+                tracker_tracking,
+                cand,
+                parked_pose,
+                other_pose,
+                now_ns,
+            );
+            let bp = if matches!(
                 outcome,
                 cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
                     | cv1touch::track::overlap_bridge::ObserveOutcome::CorroboratedJumpAccepted
-            )
-        {
-            *slot = Some(cand.world_from_model);
+            ) {
+                bridge.active_pose()
+            } else {
+                None
+            };
+            (outcome, bp)
+        };
+        if matches!(
+            outcome,
+            cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
+                | cv1touch::track::overlap_bridge::ObserveOutcome::CorroboratedJumpAccepted
+        ) {
+            updated[h] = active_bp.map_or(1, |bp| bp.camera_count.max(1));
+            if !tracker_tracking {
+                if let Some(bp) = active_bp {
+                    let imu_vel = bp.has_velocity.then(|| {
+                        bp.damped_lin_vel
+                            + bp.damped_ang_vel
+                                .cross(&(bp.world_from_model.rotation * body.imu_pos))
+                    });
+                    *slot = Some(pipeline::OverlapHint {
+                        world_from_model: bp.world_from_model,
+                        imu_vel,
+                    });
+                }
+            }
         }
     }
-    out
+    (out, updated)
 }
 
 /// Apply sensor removals and additions, in order, before this IMU sample or frame is consumed.
@@ -5142,6 +5197,7 @@ fn radio_main(
                             publish_radio_state(d, sensors, pipe, h, &c, shm::now_ns, log);
                             own.newest[h] = Some(*s);
                             own.last_publish[h] = now;
+                            own.bridge_pending_since[h] = 0;
                             arrived[h] = Some(HoldParts {
                                 held_ns: at,
                                 ..Default::default()
@@ -5178,7 +5234,7 @@ fn radio_main(
                 if let Some((info, remaining_ns)) = search {
                     pipe.hold_inspection(&info, remaining_ns);
                 }
-                consume_camera_frame(d, sensors, pipe);
+                let (_, bridge_updated) = consume_camera_frame_with_bridge(d, sensors, pipe);
                 // A handoff can happen after the radio's last report. Persistent publication still
                 // refreshes and expires that hand even before this worker has a sample of its own.
                 let now = shm::now_ns();
@@ -5195,7 +5251,16 @@ fn radio_main(
                         }
                     },
                 );
-                if refresh_radio_hands(d, link, &mut own, pipe, sensors, shm::now_ns, log) {
+                if refresh_radio_hands_with_bridge(
+                    d,
+                    link,
+                    &mut own,
+                    pipe,
+                    sensors,
+                    bridge_updated,
+                    shm::now_ns,
+                    log,
+                ) {
                     d.shm.signal();
                 }
                 for h in [HAND_LEFT, HAND_RIGHT] {
@@ -5281,7 +5346,13 @@ fn radio_deadline(
         .into_iter()
         .filter_map(|h| {
             if hands.radio_publishes(h) {
-                Some(own.last_publish[h] + RADIO_REFRESH_NS)
+                let mut due = own.last_publish[h] + RADIO_REFRESH_NS;
+                if own.bridge_pending_since[h] != 0 {
+                    due = due.min(own.bridge_pending_since[h].saturating_add(
+                        cv1touch::track::overlap_bridge::BRIDGE_SINGLE_CAM_COALESCE_NS,
+                    ));
+                }
+                Some(due)
             } else {
                 hands.radio_waiting(h).then_some(now + RADIO_REFRESH_NS)
             }
@@ -5292,12 +5363,27 @@ fn radio_deadline(
         .unwrap_or(u64::MAX)
 }
 
+#[cfg(test)]
 fn refresh_radio_hands(
     d: &Daemon,
     link: &RadioLink,
     own: &mut RadioHands,
     pipe: &mut Pipeline,
     sensors: &mut RadioSensors<'_>,
+    clock: impl Fn() -> u64,
+    emit: impl FnMut(String),
+) -> bool {
+    refresh_radio_hands_with_bridge(d, link, own, pipe, sensors, [0; 2], clock, emit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_radio_hands_with_bridge(
+    d: &Daemon,
+    link: &RadioLink,
+    own: &mut RadioHands,
+    pipe: &mut Pipeline,
+    sensors: &mut RadioSensors<'_>,
+    bridge_cams: [u8; 2],
     clock: impl Fn() -> u64,
     mut emit: impl FnMut(String),
 ) -> bool {
@@ -5306,10 +5392,18 @@ fn refresh_radio_hands(
     for h in [HAND_LEFT, HAND_RIGHT] {
         if !link.hands.radio_publishes(h) {
             d.radio_activity[engine::RadioReader::Radio as usize][h].discard();
+            own.bridge_pending_since[h] = 0;
+            continue;
         }
-        if !link.hands.radio_publishes(h)
-            || now.saturating_sub(own.last_publish[h]) < RADIO_REFRESH_NS
-        {
+        let stereo_now = bridge_cams[h] >= 2;
+        if bridge_cams[h] == 1 && own.bridge_pending_since[h] == 0 {
+            own.bridge_pending_since[h] = now;
+        }
+        let coalesce_due = own.bridge_pending_since[h] != 0
+            && now.saturating_sub(own.bridge_pending_since[h])
+                >= cv1touch::track::overlap_bridge::BRIDGE_SINGLE_CAM_COALESCE_NS;
+        let periodic_due = now.saturating_sub(own.last_publish[h]) >= RADIO_REFRESH_NS;
+        if !stereo_now && !coalesce_due && !periodic_due {
             continue;
         }
         let view = link.engine_view.lock().unwrap()[h];
@@ -5328,6 +5422,7 @@ fn refresh_radio_hands(
             let mut inputs = d.inputs.lock().unwrap();
             let now = clock();
             if d.quit.load(Ordering::Acquire) || d.engine_offline.load(Ordering::Acquire) {
+                own.bridge_pending_since[h] = 0;
                 continue;
             }
             // The engine can let go of the hand just before this pass ends, its controller still
@@ -5339,6 +5434,7 @@ fn refresh_radio_hands(
             {
                 d.hand_workers[h].store(now, Ordering::Release);
                 own.last_publish[h] = now;
+                own.bridge_pending_since[h] = 0;
                 continue;
             }
             let mut gaps = GapNotices::default();
@@ -5368,6 +5464,7 @@ fn refresh_radio_hands(
             .emit(d, h, &mut emit);
         }
         own.last_publish[h] = now;
+        own.bridge_pending_since[h] = 0;
         refreshed = true;
     }
     refreshed
@@ -5412,6 +5509,7 @@ fn apply_body_change(
             installed_gen[b.hand] = b.calibration_gen;
             own.newest[b.hand] = None;
             own.last_publish[b.hand] = 0;
+            own.bridge_pending_since[b.hand] = 0;
             if swapped {
                 let mut publisher = d.hands[b.hand].lock().unwrap();
                 publisher.hand = Hand::new(b.hand, HandConfig::default());
@@ -5452,6 +5550,7 @@ fn apply_body_change(
             installed_gen[hand] = 0;
             own.newest[hand] = None;
             own.last_publish[hand] = 0;
+            own.bridge_pending_since[hand] = 0;
             d.hands[hand].lock().unwrap().memory.wrong_locks = 0;
             d.radio_activity[engine::RadioReader::Radio as usize][hand].discard();
             link.hands.release(hand);
@@ -6428,10 +6527,12 @@ fn publish_hand_state_for_reader(
         let tracking = latest.is_some_and(|s| s.output.tracking);
         tracker_tracking = tracking;
         if let Some(s) = latest.as_ref().filter(|s| s.output.tracking) {
-            d.overlap_bridges[h]
-                .lock()
-                .unwrap()
-                .note_live_pose(s.host_ns, s.output.world_from_model);
+            d.overlap_bridges[h].lock().unwrap().note_live_state(
+                s.host_ns,
+                s.output.world_from_model,
+                s.output.vel,
+                s.output.ang_vel_world,
+            );
         }
         if let Some(change) = memory.observe(connected, tracking, now) {
             notices
@@ -19917,8 +20018,12 @@ mod tests {
             world_from_model: nalgebra::Isometry3::translation(0.25, -0.5, 1.25),
             camera_id: 2,
             matched_leds: 9,
+            camera_count: 2,
             damped_lin_vel: nalgebra::Vector3::new(0.5, 0.0, 0.0),
-            damped_ang_vel: nalgebra::Vector3::zeros(),
+            damped_ang_vel: nalgebra::Vector3::new(0.0, 1.5, 0.0),
+            has_velocity: true,
+            pos_stddev: nalgebra::Vector3::repeat(0.005),
+            rot_stddev: nalgebra::Vector3::repeat(0.02),
         };
         apply_optical_bridge(&mut state, &bridge_pose);
 
@@ -19926,13 +20031,40 @@ mod tests {
         assert_eq!(state.device_time_ns, 555_000_000);
         assert_eq!(state.sample_host_ns, 1_200_000_000);
         assert_eq!(state.last_position_fix_host_ns, 1_200_000_000);
-        assert_eq!(state.lin_vel, [0.0; 3]);
-        assert_eq!(state.ang_vel, state.gyro_bias);
+        assert!((state.lin_vel[0] - 0.5).abs() < 1e-6);
+        assert!((state.ang_vel[1] - (1.5 + state.gyro_bias[1])).abs() < 1e-6);
         assert_ne!(state.flags & ffi::CV1T_FLAG_POSITION, 0);
         assert_eq!(state.flags & ffi::CV1T_FLAG_RADIO_GAP, 0);
         assert!((state.pos[0] - 0.25).abs() < 1e-6);
         assert!((state.pos[1] + 0.5).abs() < 1e-6);
         assert!((state.pos[2] - 1.25).abs() < 1e-6);
+
+        // Non-identity orientation rotates world angular velocity into the controller body frame
+        // before adding `gyro_bias` (matching `driver/src/pose.cpp`'s subtraction).
+        let rotated_bridge = cv1touch::track::overlap_bridge::BridgePose {
+            world_from_model: nalgebra::Isometry3::from_parts(
+                nalgebra::Translation3::new(0.25, -0.5, 1.25),
+                nalgebra::UnitQuaternion::from_axis_angle(
+                    &nalgebra::Vector3::z_axis(),
+                    std::f64::consts::FRAC_PI_2,
+                ),
+            ),
+            damped_ang_vel: nalgebra::Vector3::new(1.5, 0.0, 0.0),
+            ..bridge_pose
+        };
+        apply_optical_bridge(&mut state, &rotated_bridge);
+        assert!((state.ang_vel[0] - state.gyro_bias[0]).abs() < 1e-6);
+        assert!((state.ang_vel[1] - (-1.5 + state.gyro_bias[1])).abs() < 1e-6);
+        assert!((state.ang_vel[2] - state.gyro_bias[2]).abs() < 1e-6);
+
+        // Cold corroborated jump (`has_velocity == false`) keeps velocities zeroed truthfully.
+        let cold_bridge = cv1touch::track::overlap_bridge::BridgePose {
+            has_velocity: false,
+            ..bridge_pose
+        };
+        apply_optical_bridge(&mut state, &cold_bridge);
+        assert_eq!(state.lin_vel, [0.0; 3]);
+        assert_eq!(state.ang_vel, state.gyro_bias);
     }
 
     #[test]
@@ -22840,12 +22972,12 @@ mod tests {
             .observe_candidate(
                 true,
                 true,
-                cv1touch::track::overlap_bridge::OpticalCandidate {
-                    exposure_host_ns: exp_ns,
-                    world_from_model: bridge_pose,
-                    camera_id: 0,
-                    matched_leds: 8,
-                },
+                cv1touch::track::overlap_bridge::OpticalCandidate::from_pose(
+                    exp_ns,
+                    bridge_pose,
+                    0,
+                    8,
+                ),
                 None,
                 refresh_now,
             );
@@ -23016,7 +23148,7 @@ mod tests {
         assert!(pipe.probe("CAM0", true));
         assert_eq!(
             observe_overlap_bridge_frame(&d, &pipe, &info, &blobs),
-            [None, None]
+            ([None, None], [0, 0])
         );
         assert!(d.overlap_bridges[HAND_LEFT]
             .lock()
@@ -23029,7 +23161,7 @@ mod tests {
         assert!(pipe.ignore("CAM0", true));
         assert_eq!(
             observe_overlap_bridge_frame(&d, &pipe, &info, &blobs),
-            [None, None]
+            ([None, None], [0, 0])
         );
         assert!(d.overlap_bridges[HAND_LEFT]
             .lock()
@@ -23039,8 +23171,9 @@ mod tests {
 
         // Restoring eligibility lets the same frame update the bridge.
         assert!(pipe.ignore("CAM0", false));
-        let hints = observe_overlap_bridge_frame(&d, &pipe, &info, &blobs);
+        let (hints, updated) = observe_overlap_bridge_frame(&d, &pipe, &info, &blobs);
         assert!(hints[HAND_LEFT].is_some());
+        assert_eq!(updated[HAND_LEFT], 1);
         assert!(d.overlap_bridges[HAND_LEFT]
             .lock()
             .unwrap()
@@ -23357,5 +23490,136 @@ mod tests {
             "invalidated startup verified accel bias must not be resurrected when controller A returns"
         );
         assert_eq!(biases.file.controllers[&key_a].verified_accel, None);
+    }
+
+    #[test]
+    fn refresh_radio_hands_coalesces_single_cam_and_publishes_stereo_immediately() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        link.hands.request(HAND_LEFT);
+        assert!(!link.hands.engine_publishes(HAND_LEFT));
+        assert!(link.hands.radio_publishes(HAND_LEFT));
+
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let mut watch = None;
+        let mut sensors = RadioSensors {
+            revision: 0,
+            reposing: Reposing::start(),
+            watch: &mut watch,
+        };
+
+        let t0 = 20_000_000_000u64;
+        let c = engine::Controller {
+            device_id: calib::DEVICE_LEFT,
+            calibrated: true,
+            device_time_ns: 1_000_000,
+            received_host_ns: t0,
+            ..Default::default()
+        };
+        let mut own = RadioHands::default();
+        own.newest[HAND_LEFT] = Some(c);
+        own.last_publish[HAND_LEFT] = t0;
+        *link.engine_view.lock().unwrap() = [Some(c), None];
+
+        d.stream_overlap[HAND_LEFT].store(true, Ordering::Release);
+        d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .note_live_pose(t0, nalgebra::Isometry3::translation(0.0, 1.0, 0.0));
+
+        // Exposure 1: single camera arrives during a quiet gap; publication coalesces for 5 ms.
+        let exp1 = t0 + 45_000_000;
+        let t_cam1 = t0 + 46_000_000;
+        assert_eq!(
+            d.overlap_bridges[HAND_LEFT]
+                .lock()
+                .unwrap()
+                .observe_candidate(
+                    true,
+                    false,
+                    cv1touch::track::overlap_bridge::OpticalCandidate::from_pose(
+                        exp1,
+                        nalgebra::Isometry3::translation(0.02, 1.0, 0.0),
+                        0,
+                        8,
+                    ),
+                    None,
+                    t_cam1,
+                ),
+            cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
+        );
+        own.last_publish[HAND_LEFT] = t0 + 40_000_000;
+        assert!(!refresh_radio_hands_with_bridge(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut sensors,
+            [1, 0],
+            || t_cam1,
+            |_| {},
+        ));
+        assert_eq!(own.bridge_pending_since[HAND_LEFT], t_cam1);
+        let coalesce_at = t_cam1 + cv1touch::track::overlap_bridge::BRIDGE_SINGLE_CAM_COALESCE_NS;
+        assert_eq!(
+            radio_deadline(
+                &link.hands,
+                &own,
+                &PreviewHub::default(),
+                t_cam1,
+                [u64::MAX; 3]
+            ),
+            coalesce_at
+        );
+
+        // Once the 5 ms coalesce window expires, the single-camera bridge pose publishes.
+        assert!(refresh_radio_hands_with_bridge(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut sensors,
+            [0, 0],
+            || coalesce_at,
+            |_| {},
+        ));
+        assert_eq!(own.bridge_pending_since[HAND_LEFT], 0);
+        assert_eq!(d.shm.hand(HAND_LEFT).unwrap().sample_host_ns, exp1);
+
+        // Exposure 2: second camera arrives 1 ms after the first (stereo fused) -> immediate publish.
+        let exp2 = t0 + 62_000_000;
+        let t_stereo = t0 + 64_000_000;
+        for cam in [0usize, 1usize] {
+            assert_eq!(
+                d.overlap_bridges[HAND_LEFT]
+                    .lock()
+                    .unwrap()
+                    .observe_candidate(
+                        true,
+                        false,
+                        cv1touch::track::overlap_bridge::OpticalCandidate::from_pose(
+                            exp2,
+                            nalgebra::Isometry3::translation(0.03, 1.0, 0.0),
+                            cam,
+                            8,
+                        ),
+                        None,
+                        t_stereo,
+                    ),
+                cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
+            );
+        }
+        assert!(refresh_radio_hands_with_bridge(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut sensors,
+            [2, 0],
+            || t_stereo,
+            |_| {},
+        ));
+        assert_eq!(own.bridge_pending_since[HAND_LEFT], 0);
+        assert_eq!(d.shm.hand(HAND_LEFT).unwrap().sample_host_ns, exp2);
     }
 }

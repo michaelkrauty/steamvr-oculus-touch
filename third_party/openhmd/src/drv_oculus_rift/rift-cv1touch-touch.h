@@ -470,16 +470,18 @@ static void touch_decode_inputs(rift_touch_controller_t *touch, const pkt_rift_r
 /* A message's sample time as the engine keeps it. */
 typedef struct {
 	int32_t dt;         /* µs since the previous message (2000 for the first) */
-	uint32_t device_ts; /* the sample's timestamp: the previous message's (the first's own less dt) */
+	uint32_t device_ts; /* the sample's own MCU timestamp */
 	uint64_t device_ns; /* on the controller's device clock (rift-cv1touch-clock.h) */
 } cv1touch_sample_time;
 
-/* Times a non-empty message's sample and advances `touch`'s timing state past it. */
+/* Times a non-empty message's sample and advances `touch`'s timing state past it.
+ * Each Touch radio message carries the IMU sample measured at `msg->touch.timestamp`; stamping
+ * with `timestamp - dt` (the previous report) shifts post-gap samples back by the whole gap. */
 static cv1touch_sample_time touch_sample_time(rift_touch_controller_t *touch, const pkt_rift_radio_message *msg)
 {
 	cv1touch_sample_time t;
 	t.dt = touch->time_valid ? (int32_t)(msg->touch.timestamp - touch->last_timestamp) : 2000; /* 500Hz updates = 2000µS spacing */
-	t.device_ts = msg->touch.timestamp - t.dt;
+	t.device_ts = msg->touch.timestamp;
 	t.device_ns = rift_device_time_next(touch->cv1touch_clock_ns, touch->cv1touch_clock_ts, t.device_ts);
 	touch->cv1touch_clock_ns = t.device_ns;
 	touch->cv1touch_clock_ts = t.device_ts;

@@ -632,7 +632,6 @@ static void handle_touch_controller_message(rift_hmd_t *hmd, uint64_t local_ts,
 	cv1touch_sample_time t = touch_sample_imu(hmd->ctx, 0, touch, msg, cv1touch_received_ns, &gyro, &accel);
 	int32_t dt = t.dt;
 	uint32_t device_ts = t.device_ts;
-	local_ts -= TICK_US_TO_NS(dt);
 
 	const double dt_s = 1e-6 * dt;
 	vec3f mag = {{0.0f, 0.0f, 0.0f}};

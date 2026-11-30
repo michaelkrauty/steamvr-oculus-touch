@@ -163,6 +163,7 @@ impl Tracker {
                         &c.world_from_model,
                         c.pairs,
                         carried,
+                        None,
                         fit_params,
                     )
                 })

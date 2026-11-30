@@ -1477,7 +1477,7 @@ void rift_tracked_device_imu_update(rift_tracked_device *dev_base, uint64_t loca
 
 	/* Handle device_ts wrap by extending to 64-bit and working in nanoseconds */
 	uint64_t next_time_ns = rift_device_time_next(dev->device_time_ns, dev->last_device_ts, device_ts);
-	/* Use sample stamps, not dt: Touch deliberately stamps the previous report. */
+	/* Check elapsed device time between sample stamps to detect IMU gaps. */
 	if (dev->device_time_ns != 0 && next_time_ns - dev->device_time_ns > MAX_IMU_GAP_NS)
 		rift_tracked_device_reset_continuity(dev);
 	dev->device_time_ns = next_time_ns;

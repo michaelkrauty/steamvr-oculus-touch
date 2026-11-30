@@ -238,7 +238,7 @@ static void optical(rift_tracked_device_priv *d)
 /* Compare the owner reset with a separately allocated fresh filter, not another
  * reset call. Different configured noise must survive, while learned biases and
  * all delayed state/cross-covariance must be discarded. */
-static void reset_matches_fresh(struct fixture *f)
+static void reset_matches_fresh(struct fixture *f, uint32_t gap_us)
 {
 	rift_tracked_device_priv *d = f->dev;
 	rift_kalman_6dof_filter *u = &d->ukf_fusion, fresh = {0};
@@ -270,9 +270,8 @@ static void reset_matches_fresh(struct fixture *f)
 	d->reported_lin_vel = d->reported_lin_accel = d->reported_ang_vel = (vec3f){{1, 2, 3}};
 	d->last_no_free_delay_slot = d->device_time_ns;
 	uint64_t previous = d->device_time_ns;
-	uint32_t sample_gap_us = f->message_ts - d->last_device_ts;
-	report(f, 2000, .05f);
-	CHECK(d->device_time_ns - previous == (uint64_t)sample_gap_us * 1000);
+	report(f, gap_us, .05f);
+	CHECK(d->device_time_ns - previous == (uint64_t)gap_us * 1000);
 	CHECK(last_prediction_dt == 0); /* Fresh epoch, not propagation across missing IMUs. */
 	vec3f gyro = {{0, .05f, 0}};
 	rift_kalman_6dof_imu_update(&fresh, d->device_time_ns, &gyro, &accel, &mag);
@@ -323,12 +322,8 @@ static void gap_sequence(int slots, uint32_t gap, uint32_t start)
 	for (int i = 0; i < (slots ? 2500 : 100); i++) report(f, i ? 2000 : 0, .05f);
 	if (slots) optical(d);
 	healthy(d);
-	uint64_t previous = d->device_time_ns;
-	/* This receive gap is deliberately NOT yet a sample gap. */
-	report(f, gap, .05f);
-	CHECK(d->device_time_ns == previous + 2000000);
-	CHECK_NEAR(last_prediction_dt, .002, 1e-12);
-	reset_matches_fresh(f); /* The next received report exposes the sample gap. */
+	/* The post-gap report immediately exposes the sample gap and resets continuity. */
+	reset_matches_fresh(f, gap);
 	for (int i = 0; i < 5000; i++) {
 		double before = MATRIX2D_Y(d->ukf_fusion.ukf.x_prior, STATE_ORIENTATION + 1);
 		report(f, 2000, (i & 1) ? .07f : .09f);
@@ -339,8 +334,7 @@ static void gap_sequence(int slots, uint32_t gap, uint32_t start)
 	healthy(d);
 	CHECK(!prediction_failures && !update_failures);
 	/* A second gap must reset using the same storage and clear reacquired optical evidence. */
-	report(f, gap, .05f);
-	reset_matches_fresh(f);
+	reset_matches_fresh(f, gap);
 	printf("native gap: slots=%d gap_us=%u start_us=%u predictions=%u updates=%u ok\n", slots, gap, start, predictions, updates);
 	destroy_fixture(f);
 }
@@ -366,8 +360,6 @@ static void short_gaps_and_early_epoch(void)
 		CHECK(d->reported_pose.pos.x == 0 && d->model_pose.pos.x == 0);
 		optical(d);
 		uint64_t observed = d->last_observed_pose_ts;
-		report(f, gaps[j], .05f);
-		CHECK(d->last_observed_pose_ts == observed);
 		/* For <=100 ms compare directly with the unchanged UKF continuity path. */
 		rift_kalman_6dof_filter control = {0};
 		posef initial = {.orient = {.y = 1}};
@@ -378,7 +370,7 @@ static void short_gaps_and_early_epoch(void)
 		control.current_ts = d->ukf_fusion.current_ts;
 		control.saw_pose_update = d->ukf_fusion.saw_pose_update;
 		memcpy(control.slot_inuse, d->ukf_fusion.slot_inuse, sizeof control.slot_inuse);
-		report(f, 2000, .05f);
+		report(f, gaps[j], .05f);
 		if (gaps[j] <= 100000) {
 			vec3f gyro = {{0, .05f, 0}};
 			rift_kalman_6dof_imu_update(&control, d->device_time_ns, &gyro, &accel, &mag);

@@ -198,7 +198,7 @@ static void both_readers_follow_one_selection(void)
 	uint32_t ts = 5000000u + 300u * 2000u;
 	stream_report(buf, ts, 8000, 33);
 	CHECK(ohmd_cv1touch_radio_decode(&dec, buf, sizeof buf, 1601050000ull, out) == 1);
-	CHECK(out[0].device_time_ns == rift_device_time_next(0, 0, ts - 2000));
+	CHECK(out[0].device_time_ns == rift_device_time_next(0, 0, ts));
 	CHECK(dec.touch[0].last_timestamp == ts);
 }
 

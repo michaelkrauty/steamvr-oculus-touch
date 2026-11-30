@@ -124,6 +124,14 @@ fn seed_gyro_bias(tr: &mut Tracker, gyro: Vector3<f64>) {
     );
 }
 
+/// Optical-only overlap bridge hint for a hand on one camera frame: the multi-camera pose and
+/// optional world-frame IMU linear velocity (m/s) carried across a same-hand radio gap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlapHint {
+    pub world_from_model: Isometry3<f64>,
+    pub imu_vel: Option<Vector3<f64>>,
+}
+
 /// One frame's outcome for one controller.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameEvent {
@@ -875,6 +883,23 @@ impl Pipeline {
         self.latest[hand]
     }
 
+    /// Tracked world-from-model pose of `hand` at exposure/output host timestamp `host_ns`
+    /// (as returned by `frame_exposure_host_ns` / `Stamped::host_ns`), evaluated from its ESKF
+    /// filter history when available, or falling back to `latest` if tracking and within 60 ms.
+    pub fn pose_at_host_ns(&self, hand: usize, host_ns: u64) -> Option<Isometry3<f64>> {
+        let tr = self.trackers.get(hand)?.as_ref()?;
+        if let Some(t_dev) = self.clocks.get(hand)?.to_device(host_ns) {
+            let t_e = (t_dev as i64 + self.opts.exposure_offset_ns).max(0) as u64;
+            if let Some(f) = tr.filter_at(t_e) {
+                return Some(tr.body.world_from_model(&f.x));
+            }
+        }
+        self.latest
+            .get(hand)?
+            .filter(|s| s.output.tracking && s.host_ns.abs_diff(host_ns) <= 60_000_000)
+            .map(|s| s.output.world_from_model)
+    }
+
     /// A frame's exposure on the controller clock, using the same mapping for early search
     /// notifications and completed frames.
     pub fn exposure_time(&self, info: &FrameInfo, hand: usize) -> Option<u64> {
@@ -1119,7 +1144,7 @@ impl Pipeline {
         &mut self,
         info: &FrameInfo,
         blobs: &[crate::engine::Blob],
-        overlap_hints: [Option<Isometry3<f64>>; 2],
+        overlap_hints: [Option<OverlapHint>; 2],
     ) {
         let serial = cstr_field(&info.serial);
         let registered = self.cams.get(&serial).copied();
@@ -1236,15 +1261,33 @@ impl Pipeline {
                     strong: d.match_flags & MATCH_STRONG != 0,
                     identified: d.match_flags & crate::engine::MATCH_INSPECTION_IDENTITY != 0,
                     from_bridge: false,
+                    initial_vel: None,
                 });
-            let engine = engine
-                .filter(|e| !tr.is_parked(&e.world_from_model))
-                .or_else(|| {
-                    (self.overlap[hand] && !tr.tracking())
-                        .then_some(overlap_hints[hand])
-                        .flatten()
-                        .map(EnginePose::bridge)
-                });
+            let engine = match engine.filter(|e| !tr.is_parked(&e.world_from_model)) {
+                Some(mut e) => {
+                    if self.overlap[hand] && !tr.tracking() {
+                        if let Some(hint) = overlap_hints[hand] {
+                            let pos_ok = (e.world_from_model.translation.vector
+                                - hint.world_from_model.translation.vector)
+                                .norm()
+                                <= 0.15;
+                            let rot_ok = e
+                                .world_from_model
+                                .rotation
+                                .angle_to(&hint.world_from_model.rotation)
+                                <= 30.0_f64.to_radians();
+                            if pos_ok && rot_ok {
+                                e.initial_vel = hint.imu_vel;
+                            }
+                        }
+                    }
+                    Some(e)
+                }
+                None => (self.overlap[hand] && !tr.tracking())
+                    .then_some(overlap_hints[hand])
+                    .flatten()
+                    .map(|h| EnginePose::bridge_with_vel(h.world_from_model, h.imu_vel)),
+            };
             // Bound each registered camera independently: a fast producer cannot evict another
             // camera's sole pending frame. Drop its oldest exposure, including a late incoming one.
             let at = self.pending[hand].partition_point(|p| p.t_e <= t_e);
@@ -4209,6 +4252,108 @@ mod tests {
         assert!(
             !p.is_tracking(HAND_RIGHT),
             "two active tracking cameras must keep overlap acquisition provisional until peer confirms"
+        );
+    }
+
+    #[test]
+    fn pose_at_host_ns_interpolates_tracked_filter_history() {
+        let leds = synth::touch_leds();
+        let imu_pos = Vector3::new(0.015, -0.012, 0.008);
+        let target = Vector3::new(0.0, 1.0, 0.0);
+        let cam0 = synth::look_at(Vector3::new(-2.0, 2.3, 1.8), target, true);
+        let cam1 = synth::look_at(Vector3::new(2.0, 2.3, 1.8), target, false);
+        let model = synth::camera_model();
+        let mut rng = Rng::new(29);
+        let motion = Motion::random(&mut rng, target);
+
+        let mut p = Pipeline::new(Options {
+            exposure_offset_ns: IMU_DELAY as i64 - HMD_DELAY as i64,
+            ..Options::default()
+        });
+        p.sensor("SENSOR0", model, cam0);
+        p.sensor("SENSOR1", model, cam1);
+        p.body(DEVICE_RIGHT, leds.clone(), imu_pos);
+
+        for step in 0..=100u64 {
+            let h = H0 + step * 2_000_000;
+            let mut d = [0u8; 64];
+            d[0] = HMD_SENSORS_REPORT;
+            d[8..12].copy_from_slice(&hmd_us(h).to_le_bytes());
+            p.hmd_report(h + HMD_DELAY, &d);
+            let t = (h - H0) as f64 * 1e-9;
+            let accel = motion.accel(t, &imu_pos, &Vector3::new(0.0, 9.80665, 0.0));
+            p.imu(HAND_RIGHT, h - C0, h + IMU_DELAY, motion.gyro(t), accel);
+
+            if step >= 10 && step % 10 == 0 {
+                let e = h;
+                let pose = motion.pose(t);
+                for (serial, cam) in [("SENSOR0", &cam0), ("SENSOR1", &cam1)] {
+                    let cam_from_obj = cam.inverse() * pose;
+                    let blobs: Vec<EngineBlob> = leds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, l)| {
+                            let pc = cam_from_obj * Point3::from(l.pos);
+                            if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm()
+                                < 0.3
+                            {
+                                return None;
+                            }
+                            let uv = model.project(&pc.coords)?;
+                            Some(EngineBlob {
+                                x: uv.x as f32,
+                                y: uv.y as f32,
+                                width: 3,
+                                height: 3,
+                                area: 9,
+                                led_id: (1 << 8) | i as i32,
+                            })
+                        })
+                        .collect();
+                    let mut serial_bytes = [0 as std::ffi::c_char; 32];
+                    for (dst, b) in serial_bytes.iter_mut().zip(serial.bytes()) {
+                        *dst = b as std::ffi::c_char;
+                    }
+                    let mut info = FrameInfo {
+                        serial: serial_bytes,
+                        frame_start_host_ns: e,
+                        exposure_valid: 1,
+                        exposure_count: step as u32,
+                        exposure_hmd_ts: hmd_us(e),
+                        n_devices: 1,
+                        ..Default::default()
+                    };
+                    let (o, q) = crate::calib::iso_to_xyzw(&cam_from_obj);
+                    info.devices[0].device_id = DEVICE_RIGHT;
+                    info.devices[0].match_flags = MATCH_GOOD | MATCH_STRONG;
+                    info.devices[0].pose_valid = 1;
+                    info.devices[0].cam_orient = o;
+                    info.devices[0].cam_pos = q;
+                    p.frame(&info, &blobs);
+                }
+            }
+        }
+        assert!(p.is_tracking(HAND_RIGHT));
+        // Query 80 ms before latest (> 60 ms fallback window) to verify ESKF history interpolation.
+        let mid_host_ns = H0 + 120_000_000 + HMD_DELAY;
+        assert!(p.pose_at_host_ns(HAND_LEFT, mid_host_ns).is_none());
+
+        let mid_pose = p
+            .pose_at_host_ns(HAND_RIGHT, mid_host_ns)
+            .expect("historical pose at mid_host_ns");
+        let truth_mid = motion.pose(0.12);
+        let latest = p.latest(HAND_RIGHT).expect("latest tracked pose");
+        let err_mid = (mid_pose.translation.vector - truth_mid.translation.vector).norm();
+        let err_latest = (latest.output.world_from_model.translation.vector
+            - truth_mid.translation.vector)
+            .norm();
+        assert!(
+            err_mid < 0.005,
+            "expected close historical pose, got {err_mid:.4} m"
+        );
+        assert!(
+            err_mid < err_latest,
+            "expected pose_at_host_ns ({err_mid:.4} m) to beat latest ({err_latest:.4} m)"
         );
     }
 }

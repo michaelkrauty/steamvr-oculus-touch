@@ -92,17 +92,16 @@ static void times_samples_like_the_engine(void)
 	calibrated(&t);
 	pkt_rift_radio_message a = touch_msg(1000000, 0, 0, 0), b = touch_msg(1002000, 0, 0, 0), c = touch_msg(1004100, 0, 0, 0);
 
-	/* the first sample: its own timestamp less 2 ms */
+	/* each sample keeps its own MCU timestamp so gaps do not shift samples backwards */
 	cv1touch_sample_time ta = touch_sample_time(&t, &a);
-	CHECK(ta.dt == 2000 && ta.device_ts == 998000);
-	CHECK(ta.device_ns == rift_device_time_next(0, 0, 998000));
-	/* then each one is stamped with the previous message's timestamp */
+	CHECK(ta.dt == 2000 && ta.device_ts == 1000000);
+	CHECK(ta.device_ns == rift_device_time_next(0, 0, 1000000));
 	cv1touch_sample_time tb = touch_sample_time(&t, &b);
-	CHECK(tb.dt == 2000 && tb.device_ts == 1000000);
+	CHECK(tb.dt == 2000 && tb.device_ts == 1002000);
 	CHECK(tb.device_ns == ta.device_ns + 2000000);
 	cv1touch_sample_time tc = touch_sample_time(&t, &c);
-	CHECK(tc.dt == 2100 && tc.device_ts == 1002000);
-	CHECK(tc.device_ns == tb.device_ns + 2000000);
+	CHECK(tc.dt == 2100 && tc.device_ts == 1004100);
+	CHECK(tc.device_ns == tb.device_ns + 2100000);
 }
 
 static void an_empty_message_carries_only_the_buttons(void)
@@ -125,7 +124,7 @@ static void decodes_the_imu_sample_and_times(void)
 	pkt_rift_radio_message m = touch_msg(500000, 1024, 16384, 0x1);
 	CHECK(touch_decode_sample(NULL, &t, &m, 777, &out));
 	CHECK(out.calibrated && out.device_id == 2 && out.received_host_ns == 777);
-	CHECK(out.device_time_ns == rift_device_time_next(0, 0, 498000));
+	CHECK(out.device_time_ns == rift_device_time_next(0, 0, 500000));
 	CHECK(out.buttons == 0x1);
 	CHECK_NEAR(out.imu_accel[0], OHMD_GRAVITY_EARTH / 2, 1e-4); /* 1024 of 2048 per g */
 	CHECK_NEAR(out.imu_accel[2], OHMD_GRAVITY_EARTH, 1e-4);
@@ -214,9 +213,9 @@ static void decoded_report_gap_keeps_elapsed_time_and_sample_lag(void)
 	uint64_t filter_ns = 0;
 	uint32_t filter_ts = 0;
 	/* Two normal reports, 2499 missing nominal 2 ms reports, then normal again.
-	 * The previous-message stamp delays the 5 s sample gap until report 3. */
+	 * Report 3 immediately exposes the 5 s sample gap on its own MCU timestamp. */
 	const uint32_t messages[] = {1000000, 1002000, 6002000, 6004000, 6006000};
-	const uint32_t samples[] = {998000, 1000000, 1002000, 6002000, 6004000};
+	const uint32_t samples[] = {1000000, 1002000, 6002000, 6004000, 6006000};
 	for (unsigned i = 0; i < sizeof messages / sizeof messages[0]; i++) {
 		pkt_rift_radio_message m = touch_msg(messages[i], 0, 0, 0);
 		ohmd_cv1touch_controller out;
@@ -261,7 +260,7 @@ static void decoder_generation_swap_resets_timestamp_and_clears_leds(void)
 	ohmd_cv1touch_controller out;
 	pkt_rift_radio_message a = touch_msg(1000000, 0, 0, 0);
 	CHECK(touch_decode_sample(NULL, &dec, &a, 100, &out));
-	CHECK(dec.time_valid && out.device_time_ns == rift_device_time_next(0, 0, 998000));
+	CHECK(dec.time_valid && out.device_time_ns == rift_device_time_next(0, 0, 1000000));
 
 	/* Swap controller on engine: staged calibration replaces active under mutex. */
 	rift_touch_calibration staged = engine.calibration;
@@ -281,7 +280,7 @@ static void decoder_generation_swap_resets_timestamp_and_clears_leds(void)
 	/* New controller has an unrelated timestamp; reset avoids a bogus dt jump */
 	pkt_rift_radio_message b = touch_msg(50000, 0, 0, 0);
 	CHECK(touch_decode_sample(NULL, &dec, &b, 200, &out));
-	CHECK(out.device_time_ns == rift_device_time_next(0, 0, 48000));
+	CHECK(out.device_time_ns == rift_device_time_next(0, 0, 50000));
 	CHECK_NEAR(out.imu_accel[0], -1.5f, 1e-4);
 	ohmd_destroy_mutex(engine.cv1touch_calibration_lock);
 	ohmd_ctx_destroy(ctx);
