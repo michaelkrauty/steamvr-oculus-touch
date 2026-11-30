@@ -310,6 +310,9 @@ static cv1touch_selection touch_select(rift_touch_controller_t *engine, int read
 				if (!engine->cv1touch_unverified) {
 					engine->cv1touch_parked_known = engine->have_calibration;
 					memcpy(engine->cv1touch_parked_hash, engine->cv1touch_calibration_hash, 16);
+				} else {
+					engine->cv1touch_parked_known = false;
+					memset(engine->cv1touch_parked_hash, 0, sizeof engine->cv1touch_parked_hash);
 				}
 				__atomic_store_n(&engine->cv1touch_unverified, true, __ATOMIC_RELEASE);
 				__atomic_store_n(&engine->cv1touch_select_seq, engine->cv1touch_select_seq + 1, __ATOMIC_RELEASE);

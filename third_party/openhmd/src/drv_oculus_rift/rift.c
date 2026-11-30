@@ -340,7 +340,7 @@ static bool touch_read_invalidated(rift_touch_controller_t *touch, bool overlap_
 	const uint32_t select_seq = touch->cv1touch_select_seq;
 	const uint64_t sel_host_ns = touch->cv1touch_streams[touch->cv1touch_selected & 1u].host_ns;
 	const uint64_t ref_ns = now > sel_host_ns ? now : sel_host_ns;
-	const bool ambiguous = overlap_read ? touch_slot_crowded(touch, ref_ns)
+		const bool ambiguous = overlap_read ? (touch_slot_crowded(touch, ref_ns) || !touch->cv1touch_parked_known)
 	                                    : touch_slot_overlap(touch, ref_ns);
 	const bool invalidated = select_seq != touch->cv1touch_verify_seq || ambiguous;
 	if (touch->cv1touch_calibration_lock)
@@ -391,6 +391,8 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 	uint8_t parked_hash[16];
 	if (touch->cv1touch_calibration_lock)
 		ohmd_lock_mutex(touch->cv1touch_calibration_lock);
+	const bool parked_known = touch->cv1touch_parked_known;
+	const bool unverified = touch->cv1touch_unverified;
 	memcpy(parked_hash, touch->cv1touch_parked_hash, sizeof parked_hash);
 	const uint32_t select_seq = touch->cv1touch_select_seq;
 	const uint64_t sel_host_ns = touch->cv1touch_streams[touch->cv1touch_selected & 1u].host_ns;
@@ -405,12 +407,12 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 	const bool is_recheck = touch->have_calibration;
 	rift_touch_calibration *target = is_recheck ? &touch->cv1touch_staging_calibration : &touch->calibration;
 	if (radio->device_in_progress != touch->device_num || !calibration_read_in_progress(radio)) {
-		if (touch->cv1touch_overlap_read ? crowded : overlap)
+		if (touch->cv1touch_overlap_read ? (crowded || !parked_known || !unverified) : overlap)
 			return false;
 		touch->cv1touch_verify_seq = select_seq;
 		radio->cv1touch_cache_only = touch->cv1touch_overlap_read;
 	} else if (select_seq != touch->cv1touch_verify_seq ||
-	           (radio->cv1touch_cache_only ? crowded : overlap)) {
+	           (radio->cv1touch_cache_only ? (crowded || !parked_known || !unverified) : overlap)) {
 		abandon_calibration_read(radio);
 		if (is_recheck) {
 			rift_leds_clear(&touch->cv1touch_staging_calibration.leds);

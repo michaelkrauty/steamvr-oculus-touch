@@ -383,7 +383,7 @@ static void selector_regressions(void)
 	CHECK(t.cv1touch_parked_known && t.cv1touch_parked_hash[0] == 0x42);
 	select_sample(&t, 1, sec + 401 * ms, 0, 0, 0);
 	CHECK(select_sample(&t, 0, sec + 402 * ms, 500, 1, 0).accept);
-	CHECK(t.cv1touch_parked_known && t.cv1touch_parked_hash[0] == 0x42);
+		CHECK(!t.cv1touch_parked_known);
 	t.cv1touch_streams[1].gyro_ema = 2000;
 	CHECK(!select_sample(&t, 1, sec + 403 * ms, 4000, 0, 0).accept);
 	CHECK(t.cv1touch_stream_gen == 3);

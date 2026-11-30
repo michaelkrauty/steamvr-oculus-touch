@@ -2041,6 +2041,51 @@ static void a_third_stream_during_the_read_invalidates_and_rejects_it(void)
 	CHECK(touch->cv1touch_calibration_hash[0] == 0x8b && touch->cv1touch_calibration_gen == 2);
 	clear_retry_fixture(&hmd);
 }
+static void unverified_switch_back_clears_parked_identity(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	confirm_parked(&hmd, 0x8a);
+	/* Switch A -> B while overlapping, but keep B unverified (parked controller A answers). */
+	uint64_t t = take_over_while_overlapping(&hmd, 0x8a, valid_json);
+	CHECK(touch->cv1touch_stream_gen == 2 && touch->cv1touch_unverified);
+	CHECK(touch->cv1touch_parked_known && touch->cv1touch_parked_hash[0] == 0x8a);
+	CHECK(touch->cv1touch_calibration_gen == 1);
+
+	/* Switch back B -> A before B is verified: B is now parked and unverified, so A's hash
+	 * must no longer be treated as the parked controller's identity, and B's cached hash must
+	 * not be accepted for A during the overlap. */
+	cached_json = valid_json;
+	uint64_t u = t;
+	for (; touch->cv1touch_stream_gen == 2; u += 2000000ull) {
+		CHECK(u < t + 1000000000ull);
+		stream_frame(&hmd, u, 7000000u + (uint32_t)(u / 1000), 0, 30);
+		stream_frame(&hmd, u + 1000000ull, (uint32_t)((u + 1000000ull) / 1000), 4000, 80);
+	}
+	CHECK(touch->cv1touch_stream_gen == 3 && touch->cv1touch_overlap);
+	CHECK(!touch->cv1touch_parked_known && !touch->cv1touch_overlap_read);
+	CHECK(touch->cv1touch_unverified);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8a && touch->cv1touch_calibration_gen == 1);
+
+	/* Further overlap frames past the retry interval with B's cached hash cannot mis-verify A. */
+	flash_hash[0] = 0x8b;
+	for (uint64_t v = u; v < u + 400000000ull; v += 2000000ull) {
+		stream_frame(&hmd, v, 7000000u + (uint32_t)(v / 1000), 0, 30);
+		stream_frame(&hmd, v + 1000000ull, (uint32_t)((v + 1000000ull) / 1000), 4000, 80);
+	}
+	CHECK(touch->cv1touch_unverified && touch->cv1touch_calibration_hash[0] == 0x8a);
+	CHECK(touch->cv1touch_calibration_gen == 1);
+
+	/* Once B goes silent for >5 s (overlap ends), A's own hash confirms cleanly. */
+	flash_hash[0] = 0x8a;
+	uint64_t solo = u + 5600000000ull;
+	stream_frame(&hmd, solo, (uint32_t)(solo / 1000), 4000, 80);
+	CHECK(!touch->cv1touch_overlap && !touch->cv1touch_unverified);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8a && touch->cv1touch_calibration_gen == 2);
+	clear_retry_fixture(&hmd);
+}
 static void overlap_swap_zero_skew_is_caught_by_periodic_recheck(void)
 {
 	ohmd_context ctx = {0};
@@ -2166,6 +2211,7 @@ int main(int argc, char **argv)
 		a_third_stream_keeps_the_overlap_ambiguous();
 		a_switch_during_the_read_leaves_it_unconfirmed();
 		a_third_stream_during_the_read_invalidates_and_rejects_it();
+		unverified_switch_back_clears_parked_identity();
 		overlap_swap_zero_skew_is_caught_by_periodic_recheck();
 	}
 	if (argc == 1 || strcmp(argv[1], "parser") == 0)
