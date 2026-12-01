@@ -2734,14 +2734,9 @@ fn check_sensor_stalls(
     quality: &[engine::SensorVideoQuality],
     now: u64,
 ) -> bool {
-    let dropped: std::collections::HashMap<_, _> = quality
+    let quality_by_id: std::collections::HashMap<_, _> = quality
         .iter()
-        .map(|q| {
-            (
-                cv1touch::status::sensor_identity(&q.serial),
-                q.frames_dropped,
-            )
-        })
+        .map(|q| (cv1touch::status::sensor_identity(&q.serial), q))
         .collect();
     let (present, samples) = {
         let watch = d.sensor_watch.lock().unwrap();
@@ -2751,14 +2746,23 @@ fn check_sensor_stalls(
             .filter(|v| watch.in_use(&v.serial) && watch.admitted(&v.serial))
             .map(|v| {
                 let id = cv1touch::status::sensor_identity(&v.serial);
+                let q = quality_by_id.get(&id).copied();
+                // JPEG (USB 2.0) sensors increment `frames_received` before decoding; use the
+                // validated `frames_decoded` counter so corrupt JPEG streams are detected.
+                let usable_frames = match q.and_then(|q| q.video_format) {
+                    Some(engine::VideoFormat::Jpeg) => {
+                        q.and_then(|q| q.frames_decoded).unwrap_or(0)
+                    }
+                    _ => v.frames_received,
+                };
                 sensor_hotplug::StreamSample {
                     serial: v.serial.clone(),
                     attachment: watch
                         .current_attachment(&v.serial)
                         .unwrap_or_default()
                         .to_string(),
-                    frames_received: v.frames_received,
-                    frames_dropped: dropped.get(&id).copied().unwrap_or(0),
+                    frames_received: usable_frames,
+                    frames_dropped: q.map_or(0, |q| q.frames_dropped),
                 }
             })
             .collect();
@@ -21920,5 +21924,50 @@ mod tests {
         fake.finish(&a.serial, &a.attachment, engine::AddOutcome::Started, 0);
         service_sensors(&d, &fake, true, &mut state, now);
         assert!(d.sensor_watch.lock().unwrap().in_use(&a.serial));
+    }
+
+    /// A USB 2.0 JPEG sensor whose capture counter advances while JPEG decoding fails (zero
+    /// `frames_decoded`, rising `frames_dropped`) still triggers stall recovery.
+    #[test]
+    fn jpeg_corrupt_frames_trigger_stall_recovery_via_frames_decoded() {
+        let d = live_daemon(vec![]);
+        let a = live_sensor("SENSORALPHA", 7);
+        let fake = FakeLive::new(&d);
+        let mut state = LiveSensorState::default();
+        poll_sensors(&d, 1, Ok(vec![a.clone()]));
+        poll_sensors(&d, 1 + sensor_hotplug::DEBOUNCE_NS, Ok(vec![a.clone()]));
+        service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.finish(&a.serial, &a.attachment, engine::AddOutcome::Started, 0);
+        service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.released.lock().unwrap().clear();
+
+        let snap = |received: u64, decoded: u64, dropped: u64| {
+            let video = vec![engine::SensorVideo {
+                serial: a.serial.clone(),
+                frames_received: received,
+            }];
+            let quality = vec![engine::SensorVideoQuality {
+                serial: a.serial.clone(),
+                video_format: Some(engine::VideoFormat::Jpeg),
+                frames_decoded: Some(decoded),
+                frames_dropped: dropped,
+            }];
+            (video, quality)
+        };
+        let t0 = 10 * sensor_hotplug::DEBOUNCE_NS;
+        let (v0, q0) = snap(0, 0, 0);
+        assert!(!check_sensor_stalls(&d, &v0, &q0, t0));
+        let (v1, q1) = snap(260, 0, 260);
+        assert!(!check_sensor_stalls(
+            &d,
+            &v1,
+            &q1,
+            t0 + sensor_hotplug::STALL_GRACE_NS
+        ));
+        let trigger_t = t0 + sensor_hotplug::STALL_GRACE_NS + sensor_hotplug::STALL_WINDOW_NS;
+        let (v2, q2) = snap(416, 0, 416);
+        assert!(check_sensor_stalls(&d, &v2, &q2, trigger_t));
+        service_sensors(&d, &fake, true, &mut state, trigger_t);
+        assert_eq!(*fake.released.lock().unwrap(), vec![a.serial]);
     }
 }
