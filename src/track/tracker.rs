@@ -379,6 +379,63 @@ pub struct Stats {
     pub searches: u64,
 }
 
+impl Stats {
+    /// Add every counter from `other` into `self` (used when replay accumulates diagnostics
+    /// across tracker replacements on a controller swap or `TRACKER_RESET`).
+    pub fn accumulate(&mut self, other: &Self) {
+        let Self {
+            frames,
+            updates,
+            leds_used,
+            not_visible,
+            too_few,
+            rejected,
+            acquisitions,
+            failed_acquisitions,
+            refused_acquisitions,
+            out_of_order,
+            dropped_on_rebuild,
+            too_old,
+            imu_gaps,
+            imu_samples,
+            imu_lost,
+            relocks,
+            wrong_locks,
+            refuted,
+            alias_turns,
+            ambiguous_acquisitions,
+            good_acquisitions,
+            searched_acquisitions,
+            unconfirmed_acquisitions,
+            searches,
+        } = *other;
+        self.frames += frames;
+        self.updates += updates;
+        self.leds_used += leds_used;
+        self.not_visible += not_visible;
+        self.too_few += too_few;
+        self.rejected += rejected;
+        self.acquisitions += acquisitions;
+        self.failed_acquisitions += failed_acquisitions;
+        self.refused_acquisitions += refused_acquisitions;
+        self.out_of_order += out_of_order;
+        self.dropped_on_rebuild += dropped_on_rebuild;
+        self.too_old += too_old;
+        self.imu_gaps += imu_gaps;
+        self.imu_samples += imu_samples;
+        self.imu_lost += imu_lost;
+        self.relocks += relocks;
+        self.wrong_locks += wrong_locks;
+        self.refuted += refuted;
+        self.alias_turns += alias_turns;
+        self.ambiguous_acquisitions += ambiguous_acquisitions;
+        self.good_acquisitions += good_acquisitions;
+        self.searched_acquisitions += searched_acquisitions;
+        self.unconfirmed_acquisitions += unconfirmed_acquisitions;
+        self.searches += searches;
+    }
+}
+
 /// The engine's pose for a controller in one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnginePose {
