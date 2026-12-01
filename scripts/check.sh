@@ -4,6 +4,8 @@
 # Build and run hardware-independent Rust and native regressions.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# Keep Python unit tests from writing tests/__pycache__ and invalidating build.rs.
+export PYTHONDONTWRITEBYTECODE=1
 python3 -m unittest discover -s tests -p test_release.py
 python3 -m unittest discover -s tests -p test_windows_bundle.py
 python3 -m unittest discover -s tests -p test_install.py
