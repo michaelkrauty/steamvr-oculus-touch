@@ -271,11 +271,54 @@ static int pulse_response(unsigned char *data, size_t length)
 	}
 	return (int)length;
 }
+/* Idle-timeout model: records every command, answers it with the chosen status and keeps the
+ * controller's value, which a successful write changes only if idle_applies is set. */
+static struct { int write, ok, device; uint32_t value; uint64_t t; } idle_log[512];
+static int idle_model, idle_count, idle_active, idle_fail_next, idle_applies, idle_queue_n, idle_queue_i;
+static uint32_t idle_value, idle_queue[8];
+static unsigned char idle_staged[31];
+static int idle_send(const unsigned char *data, size_t length)
+{
+	CHECK(idle_count < 512 && length >= 6 && (data[3] == 2 || data[3] == 3));
+	int i = idle_count++;
+	idle_log[i].write = data[3] == 2;
+	idle_log[i].ok = idle_fail_next == 0;
+	idle_log[i].device = data[5];
+	idle_log[i].t = fake_time;
+	if (idle_fail_next > 0) idle_fail_next--;
+	uint32_t staged = idle_staged[3] | idle_staged[4] << 8 | idle_staged[5] << 16 | (uint32_t)idle_staged[6] << 24;
+	if (idle_log[i].write) {
+		idle_log[i].value = staged;
+		if (idle_log[i].ok && idle_applies) idle_value = staged;
+	} else {
+		CHECK(staged == 0);
+		idle_log[i].value = idle_queue_i < idle_queue_n ? idle_queue[idle_queue_i++] : idle_value;
+	}
+	idle_active = 1;
+	return (int)length;
+}
+static int idle_response(unsigned char *data, size_t length)
+{
+	if (data[0] == RIFT_CMD_RADIO_CONTROL) {
+		const int i = idle_count - 1;
+		if (!idle_log[i].ok) data[3] = 0x08;
+		idle_active = idle_log[i].ok && !idle_log[i].write ? 2 : 0;
+	} else {
+		CHECK(idle_active == 2);
+		uint32_t v = idle_log[idle_count - 1].value;
+		for (int b = 0; b < 4; b++) data[3 + b] = (v >> (8 * b)) & 0xff;
+		idle_active = 0;
+	}
+	return (int)length;
+}
 int hid_send_feature_report(hid_device *handle, const unsigned char *data, size_t length)
 {
 	CHECK(handle != NULL && data != NULL);
 	fake_time += hid_delay_ns;
 	hid_sends++;
+	if (idle_model && data[0] == RIFT_CMD_RADIO_READ_DATA) memcpy(idle_staged, data, 31);
+	if (idle_model && data[0] == RIFT_CMD_RADIO_CONTROL && data[4] == RIFT_HMD_RADIO_IDLE_TIMEOUT_CONTROL)
+		return idle_send(data, length);
 	if (pulse_model) return pulse_send(data, length);
 	if (independent_radio) {
 		if (data[0] == RIFT_CMD_RADIO_READ_DATA) memcpy(staged_data, data, length);
@@ -309,6 +352,7 @@ int hid_get_feature_report(hid_device *handle, unsigned char *data, size_t lengt
 	if (get_error && data[0] == RIFT_CMD_RADIO_READ_DATA) return -1;
 	/* Each fixture controls the controller identity independently of its JSON. */
 	memset(data + 1, 0, length - 1);
+	if (idle_active) return idle_response(data, length);
 	if (pulse_model) return pulse_response(data, length);
 	/* A status read that fails does not consume the command's completion. */
 	if (data[0] == RIFT_CMD_RADIO_CONTROL && fail_status_reads > 0) { fail_status_reads--; return 1; }
@@ -523,6 +567,8 @@ static void retry_fixture(rift_hmd_t *hmd, ohmd_context *ctx)
 	fail_node_after = -1;
 	CHECK(live_nodes == 0);
 	pulse_model = 0;
+	idle_model = idle_count = idle_active = idle_fail_next = idle_applies = idle_queue_n = idle_queue_i = 0;
+	idle_value = 60;
 	independent_radio = transaction_count = 0;
 	fail_status_reads = set_config_error = hash_timeouts = status_reads = 0;
 	transaction_data = -1;
@@ -2191,6 +2237,242 @@ static void wake_recheck_failure_preserves_active_calibration_and_backs_off(void
 	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x72);
 	clear_retry_fixture(&hmd);
 }
+/* Idle-timeout management: the right hand's selected stream (still) and optionally a second
+ * one, 2 ms apart, with the engine's outputs updated after each. */
+static void idle_fixture(rift_hmd_t *hmd, ohmd_context *ctx, bool on)
+{
+	retry_fixture(hmd, ctx);
+	ctx->cv1touch_config.manage_idle_timeout = on;
+	hmd->radio.device_in_progress = -1;
+	hmd->handle = (hid_device *)(uintptr_t)1;
+	hmd->sensor_config.keep_alive_interval = 60000;
+	update_fixture = 1;
+	flash_hash[0] = 0x81;
+	cached_json = valid_json;
+	idle_model = 1;
+}
+static void idle_run(rift_hmd_t *hmd, uint64_t from, uint64_t to, uint64_t step, bool other)
+{
+	for (uint64_t t = from; t < to; t += step) {
+		stream_frame(hmd, t, (uint32_t)(t / 1000), 0, 80);
+		if (other) stream_frame(hmd, t + 1000000ull, 7000000u + (uint32_t)(t / 1000), 0, 30);
+		update_hmd_outputs(hmd, fake_time);
+		CHECK(hmd->touch_dev[0].cv1touch_stream_gen == 1);
+	}
+}
+/* The commands logged from index `from`: 'r'/'w' and value per entry, as a string like "r60 w1". */
+static const char *idle_trace(int from)
+{
+	static char out[4096];
+	out[0] = 0;
+	for (int i = from; i < idle_count; i++) {
+		size_t used = strlen(out);
+		CHECK(idle_log[i].device == RIFT_TOUCH_CONTROLLER_RIGHT);
+		snprintf(out + used, sizeof out - used, "%s%c%u%s", used ? " " : "", idle_log[i].write ? 'w' : 'r',
+		         (unsigned)idle_log[i].value, idle_log[i].ok ? "" : "!");
+	}
+	return out;
+}
+#define S 1000000000ull
+#define MS 1000000ull
+static void idle_switch_off_sends_nothing(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, false);
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	idle_run(&hmd, 13 * S, 20 * S, 2 * MS, true);
+	idle_run(&hmd, 22 * S, 30 * S, 2 * MS, false);
+	CHECK(idle_count == 0 && hmd.touch_dev[0].idle.seq == 0);
+	clear_retry_fixture(&hmd);
+}
+static void idle_wake_reads_twice_and_remembers_the_normal_value(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_value = 90;
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r90 r90") == 0);
+	CHECK(!hmd.touch_dev[0].idle.verify && hmd.touch_dev[0].idle.normal == 90);
+	clear_retry_fixture(&hmd);
+}
+static void idle_overlap_shortens_twice_every_five_seconds(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r60 r60") == 0);
+	idle_run(&hmd, 11 * S, 15 * S + 900 * MS, 2 * MS, true);
+	/* ... once the second stream has lasted 50 ms */
+	CHECK(strcmp(idle_trace(2), "w1 w1") == 0);
+	CHECK(idle_log[2].t >= 11 * S + 50 * MS && idle_log[2].t < 11 * S + 60 * MS);
+	CHECK(strstr(diagnostics, "Right controller: two are awake at once") != NULL);
+	idle_run(&hmd, 15 * S + 900 * MS, 16 * S + 100 * MS, 2 * MS, true);
+	CHECK(strcmp(idle_trace(2), "w1 w1 w1 w1") == 0 && idle_log[4].t >= idle_log[3].t + 5 * S);
+	clear_retry_fixture(&hmd);
+}
+static void idle_a_lone_message_of_another_controller_changes_nothing(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	stream_frame(&hmd, 11 * S + MS, 7000000u, 0, 30);
+	idle_run(&hmd, 11 * S + 2 * MS, 13 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r60 r60") == 0 && !hmd.touch_dev[0].idle.verify);
+	clear_retry_fixture(&hmd);
+}
+static void idle_short_write_is_repeated_until_it_reaches_the_hand(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	idle_fail_next = 3;
+	idle_run(&hmd, 11 * S, 12 * S, 2 * MS, true);
+	CHECK(strcmp(idle_trace(2), "w1! w1! w1! w1 w1") == 0);
+	CHECK(idle_log[3].t >= idle_log[2].t + 10 * MS);
+	clear_retry_fixture(&hmd);
+}
+/* Overlap from 11 s to 12 s with a controller that applies the short value. */
+static void idle_shorten_then_part(rift_hmd_t *hmd, ohmd_context *ctx)
+{
+	idle_fixture(hmd, ctx, true);
+	idle_applies = 1;
+	idle_run(hmd, 10 * S, 11 * S, 2 * MS, false);
+	idle_run(hmd, 11 * S, 12 * S, 2 * MS, true);
+	CHECK(strcmp(idle_trace(0), "r60 r60 w1 w1") == 0 && idle_value == 1);
+}
+static void idle_restore_waits_for_settle_and_a_clean_window(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_shorten_then_part(&hmd, &ctx);
+	const uint64_t shortened = idle_log[3].t;
+	/* Sparse messages: no clean window, even after the settle time. */
+	idle_run(&hmd, 12 * S, 16 * S, 5 * MS, false);
+	CHECK(idle_count == 4);
+	idle_run(&hmd, 16 * S, 17 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(4), "r1 r1 w60 w60 r60 r60") == 0 && idle_log[4].t >= shortened + 3200 * MS);
+	CHECK(idle_value == 60 && !hmd.touch_dev[0].idle.verify);
+	CHECK(strstr(diagnostics, "Right controller: controllers of this hand again stay awake for 60 s") != NULL);
+	idle_run(&hmd, 17 * S, 30 * S, 2 * MS, false);
+	CHECK(idle_count == 10);
+	clear_retry_fixture(&hmd);
+}
+static void idle_restore_stops_when_the_other_wakes(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_shorten_then_part(&hmd, &ctx);
+	uint64_t t = 12 * S;
+	for (; idle_count == 4; t += 2 * MS) idle_run(&hmd, t, t + 1, 2 * MS, false);
+	CHECK(strcmp(idle_trace(4), "r1") == 0);
+	idle_run(&hmd, t, 17 * S, 2 * MS, true);
+	CHECK(strcmp(idle_trace(4), "r1 w1 w1") == 0 && hmd.touch_dev[0].idle.verify);
+	clear_retry_fixture(&hmd);
+}
+static void idle_commands_wait_for_haptics_and_calibration(void)
+{
+	/* Haptics on the other hand in flight for 20 ms. */
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	pulse_fixture(&hmd, &ctx);
+	ctx.cv1touch_config.manage_idle_timeout = true;
+	idle_model = 1;
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	pulses[0].delay = 20 * MS;
+	pulse_request(&hmd, 1, .1f, 160, .2f);
+	pulse_frame(&hmd, 1000);
+	CHECK(pulse_count == 1 && pulse_active == 0 && idle_count == 0);
+	touch->idle.verify = true;
+	for (unsigned ms = 1002; ms < 1030; ms += 2) {
+		touch->cv1touch_streams[0].host_ns = (uint64_t)ms * MS;
+		pulse_frame(&hmd, ms);
+		CHECK(idle_count == 0 || pulses[0].ack != 0);
+	}
+	CHECK(pulses[0].ack == 1020 * MS && strcmp(idle_trace(0), "r60 r60") == 0);
+	CHECK(!touch->idle.verify);
+
+	/* A calibration read of the same hand waiting for its status. */
+	idle_fixture(&hmd, &ctx, true);
+	radio_json = valid_json;
+	cached_json = "{";
+	touch->idle.verify = true;
+	pending_polls = 3;
+	CHECK(rift_touch_get_calibration(&ctx, &hmd.radio, touch->device_num, &touch->calibration,
+	      &touch->calibration_state) == -EINPROGRESS);
+	touch->cv1touch_streams[0].host_ns = fake_time;
+	check_idle_timeout(&hmd, fake_time, touch);
+	CHECK(idle_count == 0 && hash_reads == 0);
+	int ret;
+	while ((ret = rift_touch_get_calibration(&ctx, &hmd.radio, touch->device_num, &touch->calibration,
+	        &touch->calibration_state)) == -EINPROGRESS) {
+		check_idle_timeout(&hmd, fake_time, touch);
+		CHECK(idle_count == 0);
+	}
+	CHECK(ret == 0 && hash_reads == 1 && flash_headers == 1);
+	for (int i = 0; i < 4; i++) {
+		fake_time += 50 * MS;
+		touch->cv1touch_streams[0].host_ns = fake_time;
+		check_idle_timeout(&hmd, fake_time, touch);
+	}
+	CHECK(strcmp(idle_trace(0), "r60 r60") == 0 && !touch->idle.verify);
+	cached_json = valid_json;
+	clear_retry_fixture(&hmd);
+}
+static void idle_wake_with_the_short_value_restores_it(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_value = 1;
+	idle_applies = 1;
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r1 r1 w60 w60 r60 r60") == 0 && !hmd.touch_dev[0].idle.verify);
+	clear_retry_fixture(&hmd);
+}
+static void idle_implausible_values_are_ignored(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_value = 0;
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	idle_value = 0x00101bf0;
+	idle_run(&hmd, 13 * S, 14 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r0 r0 r1055728 r1055728") == 0);
+	CHECK(hmd.touch_dev[0].idle.normal == 0 && !hmd.touch_dev[0].idle.verify);
+	clear_retry_fixture(&hmd);
+}
+static void idle_without_the_ops_stays_quiet(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	hmd.radio.ops = &fake_radio_ops;
+	uint32_t v;
+	CHECK(rift_touch_get_idle_timeout(&ctx, &hmd.radio, RIFT_TOUCH_CONTROLLER_RIGHT, &v) == -ENOSYS);
+	CHECK(rift_touch_set_idle_timeout(&ctx, &hmd.radio, RIFT_TOUCH_CONTROLLER_RIGHT, 1) == -ENOSYS);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	touch->idle.verify = true;
+	for (int i = 0; i < 10; i++) {
+		fake_time += 10 * MS;
+		touch->cv1touch_streams[0].host_ns = fake_time;
+		touch->cv1touch_streams[1].host_ns = i < 5 ? fake_time : 0;
+		check_idle_timeout(&hmd, fake_time, touch);
+	}
+	CHECK(hid_sends == 0 && ops_drains == 0 && ops_abandons == 0 && hmd.radio.cur_read_cmd == RIFT_RADIO_CMD_NONE);
+	clear_retry_fixture(&hmd);
+}
+static void idle_timeout_management(void)
+{
+	idle_switch_off_sends_nothing();
+	idle_wake_reads_twice_and_remembers_the_normal_value();
+	idle_overlap_shortens_twice_every_five_seconds();
+	idle_a_lone_message_of_another_controller_changes_nothing();
+	idle_short_write_is_repeated_until_it_reaches_the_hand();
+	idle_restore_waits_for_settle_and_a_clean_window();
+	idle_restore_stops_when_the_other_wakes();
+	idle_commands_wait_for_haptics_and_calibration();
+	idle_wake_with_the_short_value_restores_it();
+	idle_implausible_values_are_ignored();
+	idle_without_the_ops_stays_quiet();
+	idle_model = 0;
+}
+#undef S
+#undef MS
 int main(int argc, char **argv)
 {
 	CHECK(argc <= 2);
@@ -2288,9 +2570,10 @@ int main(int argc, char **argv)
 	      strcmp(argv[1], "drain") == 0 || strcmp(argv[1], "drain_slow") == 0 || strcmp(argv[1], "drain_notice") == 0 ||
 	      strcmp(argv[1], "wake") == 0 || strcmp(argv[1], "wake_reason") == 0 ||
 	      strcmp(argv[1], "hotswap") == 0 ||
-	      strcmp(argv[1], "ops") == 0);
+	      strcmp(argv[1], "ops") == 0 || strcmp(argv[1], "idle") == 0);
 	if (argc == 1 || strcmp(argv[1], "haptics") == 0) haptics_confirm_only_the_wanted_state();
 	if (argc == 1 || strcmp(argv[1], "ops") == 0) another_radio_carries_calibration_and_haptics();
+	if (argc == 1 || strcmp(argv[1], "idle") == 0) idle_timeout_management();
 	puts("test_touch_calibration: ok");
 	return 0;
 }

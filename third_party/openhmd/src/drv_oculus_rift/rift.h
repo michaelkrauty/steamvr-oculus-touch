@@ -32,7 +32,8 @@ typedef enum {
 } rift_sensor_feature_cmd;
 
 typedef enum {
-	RIFT_HMD_RADIO_READ_FLASH_CONTROL =	0x0a
+	RIFT_HMD_RADIO_READ_FLASH_CONTROL =	0x0a,
+	RIFT_HMD_RADIO_IDLE_TIMEOUT_CONTROL =	0x18,
 } rift_hmd_radio_read_cmd;
 
 typedef enum {
@@ -242,10 +243,11 @@ typedef struct rift_device_priv_s rift_device_priv;
 typedef struct rift_touch_controller_s rift_touch_controller_t;
 
 /* cv1touch: one hand's radio messages as one MCU clock: its newest timestamp, the host time it
- * arrived and its recent rotation (rift-cv1touch-touch.h). host_ns 0: none seen. */
+ * arrived and its recent rotation (rift-cv1touch-touch.h). host_ns 0: none seen; since_ns:
+ * the host time of its first message. */
 typedef struct {
 	uint32_t ts, sig;
-	uint64_t host_ns, moving_since_ns, moved_ns, still_since_ns, dominant_since_ns;
+	uint64_t host_ns, since_ns, moving_since_ns, moved_ns, still_since_ns, dominant_since_ns;
 	double gyro_ema;
 	uint8_t buttons;
 	bool have_buttons;
@@ -364,6 +366,20 @@ struct rift_touch_controller_s {
 
 	/* Haptics test tracking */
 	rift_haptic_state haptic_state;
+	/* Engine only: the hand's idle-timeout management (rift.c, check_idle_timeout). */
+	struct {
+		bool verify; /* a controller may still hold the short timeout: read it */
+		bool short_outstanding, logged, found_short, warned;
+		uint64_t short_ns; /* when the short value last reached the hand */
+		uint64_t win_start, clean_ns; /* message-rate windows of the selected stream */
+		uint32_t win_count, clean_count;
+		uint32_t normal; /* the timeout the controllers normally use */
+		uint8_t seq, step; /* sequence running and its command kind */
+		bool pending, got_success;
+		uint32_t value, reads[2];
+		int read_idx, fails, rounds;
+		uint64_t next_ns;
+	} idle;
 };
 
 #define RIFT_RADIO_REPORT_ID			0x0c

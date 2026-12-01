@@ -312,6 +312,7 @@ pub fn build_config(opts: &EngineOptions) -> ffi::ohmd_cv1touch_config {
         hmd_tracking: false,
         hmd_leds_off: opts.hmd_leds_off,
         fixed_poses_only: opts.fixed_poses_only,
+        manage_idle_timeout: true,
         ..Default::default()
     }
 }
@@ -1424,6 +1425,7 @@ mod tests {
         };
         let cfg = build_config(&opts);
         assert!(cfg.fixed_poses_only && cfg.hmd_leds_off && cfg.radio_wait_ms == 2);
+        assert!(cfg.manage_idle_timeout);
         let sensors = build_sensor_config(&opts).unwrap();
         assert_eq!(cstr_field(&sensors.ignored[0]), "WMTD000000004");
         assert_eq!(cstr_field(&sensors.poses[0].serial), "WMTD000000001");

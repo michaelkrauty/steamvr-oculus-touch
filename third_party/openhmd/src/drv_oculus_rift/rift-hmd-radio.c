@@ -205,6 +205,43 @@ static int rift_radio_send_haptics(rift_hmd_radio_state *radio, uint8_t device_t
 	return rift_radio_write(radio, 0x02, 0x03, device_type, buf, buf_size);
 }
 
+static int rift_radio_set_idle_timeout(rift_hmd_radio_state *radio, uint8_t device_type, uint32_t seconds)
+{
+	if (radio->command_result_pending)
+		return rift_radio_write_complete(radio);
+
+	unsigned char buf[31];
+	memset(buf, 0, sizeof(buf));
+	buf[0] = RIFT_CMD_RADIO_READ_DATA;
+	for (int i = 0; i < 4; i++)
+		buf[3 + i] = (seconds >> (8 * i)) & 0xff;
+	return rift_radio_write(radio, 0x02, RIFT_HMD_RADIO_IDLE_TIMEOUT_CONTROL, device_type, buf, sizeof(buf));
+}
+
+static int rift_radio_get_idle_timeout(rift_hmd_radio_state *radio, uint8_t device_type, uint32_t *seconds)
+{
+	unsigned char buf[FEATURE_BUFFER_SIZE];
+	int ret;
+
+	if (!radio->command_result_pending) {
+		memset(buf, 0, 31);
+		buf[0] = RIFT_CMD_RADIO_READ_DATA;
+		if ((ret = send_feature_report(radio->handle, buf, 31)) < 0)
+			return ret;
+		if ((ret = rift_hmd_radio_send_cmd(radio->handle, 0x03, RIFT_HMD_RADIO_IDLE_TIMEOUT_CONTROL, device_type)) < 0)
+			return ret;
+	}
+	if ((ret = rift_radio_command_complete(radio)) < 0)
+		return ret;
+	ret = get_feature_report(radio->handle, RIFT_CMD_RADIO_READ_DATA, buf);
+	if (ret < 0)
+		return ret;
+	if (ret < 7)
+		return -EIO;
+	*seconds = buf[3] | (buf[4] << 8) | (buf[5] << 16) | ((uint32_t)buf[6] << 24);
+	return 0;
+}
+
 static int rift_radio_read_report(rift_hmd_radio_state *radio, unsigned char *buf, int size, int wait_ms)
 {
 	return wait_ms > 0 ? hid_read_timeout(radio->handle, buf, size, wait_ms) : hid_read(radio->handle, buf, size);
@@ -216,6 +253,8 @@ const rift_hmd_radio_ops rift_hmd_radio_headset_ops = {
 	.read_report = rift_radio_read_report,
 	.read_flash = rift_radio_read_flash,
 	.send_haptics = rift_radio_send_haptics,
+	.get_idle_timeout = rift_radio_get_idle_timeout,
+	.set_idle_timeout = rift_radio_set_idle_timeout,
 	.drain_abandoned = rift_radio_drain_abandoned,
 	.abandon_command = rift_radio_abandon_command,
 	.get_address = rift_radio_get_address,
@@ -763,6 +802,45 @@ int rift_touch_send_haptics(ohmd_context *ctx, rift_hmd_radio_state *radio, int 
 	radio->cur_read_cmd = RIFT_RADIO_CMD_NONE;
 
 	return 0;
+}
+
+/* One idle-timeout command, arbitrated like haptics. Every outcome but -EINPROGRESS
+ * and -EBUSY frees the radio, leaving an unreadable result to be drained. */
+static int rift_touch_idle_timeout(ohmd_context *ctx, rift_hmd_radio_state *radio, int device_id,
+	enum rift_radio_cmd_state kind, uint32_t *seconds)
+{
+	if (kind == RIFT_RADIO_WRITE_CMD_IDLE_TIMEOUT ? !radio->ops->set_idle_timeout : !radio->ops->get_idle_timeout)
+		return -ENOSYS;
+	if (radio->cur_read_cmd != RIFT_RADIO_CMD_NONE &&
+	    (radio->device_in_progress != device_id || radio->cur_read_cmd != kind))
+		return -EBUSY;
+
+	int ret = radio->ops->drain_abandoned(ctx, radio);
+	if (ret < 0) return ret;
+	radio->device_in_progress = device_id;
+	radio->cur_read_cmd = kind;
+
+	if (kind == RIFT_RADIO_WRITE_CMD_IDLE_TIMEOUT)
+		ret = radio->ops->set_idle_timeout(radio, device_id, *seconds);
+	else
+		ret = radio->ops->get_idle_timeout(radio, device_id, seconds);
+	if (ret == -EINPROGRESS)
+		return ret;
+	if (ret < 0)
+		radio->ops->abandon_command(radio);
+	radio->device_in_progress = -1;
+	radio->cur_read_cmd = RIFT_RADIO_CMD_NONE;
+	return ret < 0 ? ret : 0;
+}
+
+int rift_touch_set_idle_timeout(ohmd_context *ctx, rift_hmd_radio_state *radio, int device_id, uint32_t seconds)
+{
+	return rift_touch_idle_timeout(ctx, radio, device_id, RIFT_RADIO_WRITE_CMD_IDLE_TIMEOUT, &seconds);
+}
+
+int rift_touch_get_idle_timeout(ohmd_context *ctx, rift_hmd_radio_state *radio, int device_id, uint32_t *seconds)
+{
+	return rift_touch_idle_timeout(ctx, radio, device_id, RIFT_RADIO_READ_CMD_IDLE_TIMEOUT, seconds);
 }
 
 void rift_touch_cancel_in_progress(rift_hmd_radio_state *radio, int device_id)

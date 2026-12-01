@@ -35,6 +35,8 @@ typedef struct ohmd_cv1touch_config {
 	 * fixed_poses track with that pose; any other sensor only observes (calibration capture). */
 	bool fixed_poses_only;
 	ohmd_cv1touch_sensor_pose fixed_poses[8];
+	/* Shorten the controllers' idle timeout while two controllers of one hand are awake, and restore it. */
+	bool manage_idle_timeout;
 } ohmd_cv1touch_config;
 
 typedef struct ohmd_cv1touch_controller {

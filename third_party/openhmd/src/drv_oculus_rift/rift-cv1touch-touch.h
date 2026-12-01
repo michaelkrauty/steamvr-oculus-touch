@@ -259,6 +259,7 @@ static cv1touch_selection touch_select(rift_touch_controller_t *engine, int read
 			m->have_buttons = true;
 				if (!m->host_ns) {
 					m->gyro_ema = magnitude;
+					m->since_ns = host_ns;
 				} else if (host_ns > m->host_ns) {
 					double decay = exp(-(double)(host_ns - m->host_ns) / 250000000.0);
 					m->gyro_ema = m->gyro_ema * decay + magnitude * (1.0 - decay);
