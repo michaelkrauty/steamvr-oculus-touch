@@ -4847,10 +4847,30 @@ fn consume_camera_frame_with_bridge(
                 w.frame(&info, &blobs);
             }
             let (hints, bridge_updated) = observe_overlap_bridge_frame(d, pipe, &info, &blobs);
+            record_overlap_hints(d, &info, &hints);
             pipe.frame_with_overlap_hints(&info, &blobs, hints);
             (true, bridge_updated)
         },
     )
+}
+
+/// Records the bridge hints offered with a frame so that replay offers the same ones.
+fn record_overlap_hints(
+    d: &Daemon,
+    info: &engine::FrameInfo,
+    hints: &[Option<pipeline::OverlapHint>; 2],
+) {
+    if hints.iter().all(Option::is_none) || !d.rec.active() {
+        return;
+    }
+    let serial = engine::cstr_field(&info.serial);
+    for (hand, hint) in hints.iter().enumerate() {
+        if let Some(hint) = hint {
+            let p = recorder::overlap_hint_payload(&serial, info.frame_start_host_ns, hand, hint);
+            d.rec
+                .write(recorder::OVERLAP_HINT, info.frame_start_host_ns, &[&p]);
+        }
+    }
 }
 
 /// Feeds raw camera blobs to the optical-only overlap bridge for any hand currently in overlap.
@@ -23329,6 +23349,54 @@ mod tests {
             .unwrap()
             .current(true, false, t0, shm::now_ns())
             .is_some());
+
+        // The offered hint is recorded for its hand and frame, only while recording.
+        let before = d.rec.stats().records;
+        record_overlap_hints(&d, &info, &hints);
+        assert_eq!(d.rec.stats().records, before, "not recording");
+        let dir = socket_dir::SocketDir::new();
+        let path = dir.path().join("hints.rec");
+        d.rec.start(&path, 1).unwrap();
+        record_overlap_hints(&d, &info, &[None, None]);
+        let mut info2 = info;
+        let exp2_ns = exp_ns + 2_000_000;
+        info2.frame_start_host_ns = exp2_ns;
+        info2.exposure_count = 2;
+        info2.exposure_hmd_ts = (exp2_ns / 1000) as u32;
+        d.track_in.lock().unwrap().add("CAM0", 1);
+        enqueue_frame(
+            &d.track_in,
+            "CAM0".into(),
+            1,
+            exp2_ns,
+            (Box::new(info2), blobs.clone()),
+        );
+        let mut watch = None;
+        let mut sensors = radio_sensors(&mut watch);
+        let (consumed, updated2) = consume_camera_frame_with_bridge(&d, &mut sensors, &mut pipe);
+        assert!(consumed);
+        assert_eq!(updated2[HAND_LEFT], 1);
+        let bp = d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .active_pose()
+            .unwrap();
+        d.rec.stop();
+        let mut reader = recorder::Reader::open(&path).unwrap();
+        let recs: Vec<_> = reader
+            .by_ref()
+            .filter(|r| r.rtype == recorder::OVERLAP_HINT)
+            .collect();
+        assert_eq!(reader.error(), None);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].host_ns, exp2_ns);
+        let (serial, ns, hand, hint) = recorder::decode_overlap_hint(&recs[0].payload).unwrap();
+        assert_eq!((serial.as_str(), ns, hand), ("CAM0", exp2_ns, HAND_LEFT));
+        assert_eq!(hint.imu_vel.is_some(), bp.has_velocity);
+        assert!(
+            (hint.world_from_model.to_homogeneous() - bp.world_from_model.to_homogeneous()).norm()
+                < 1e-9
+        );
     }
 
     #[test]

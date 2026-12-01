@@ -22,6 +22,10 @@
 //! for a new calibration generation, e.g. power-cycle without changing LED geometry; additive to v2).
 //! STREAM_OVERLAP = u32 hand, u32 active (0 or 1: whether two same-hand controllers are sending on
 //! that hand's radio slot; additive to v2).
+//! OVERLAP_HINT = u64 frame_start_host_ns, u32 hand, u32 has_vel (0 or 1), 3 x f64 translation,
+//! 4 x f64 rotation (x, y, z, w), 3 x f64 velocity (zero without has_vel), sensor serial in UTF-8
+//! (the optical bridge hint the daemon offered its tracking pipeline for that frame and hand;
+//! written after the frame's FRAME_OBS; additive to v2).
 //! Tracking threads only copy into a ring under a mutex (no I/O); a writer thread does the file I/O.
 
 use std::fs::{File, OpenOptions};
@@ -69,6 +73,9 @@ pub const TRACKER_RESET: u16 = 14;
 /// Same-hand stream overlap state changed for a hand. Payload: `u32 hand`, `u32 active` (`0` =
 /// false, `1` = true). Additive to v2.
 pub const STREAM_OVERLAP: u16 = 15;
+/// Optical bridge hint offered to the pipeline with one frame for one hand. Payload: see the
+/// module comment and `overlap_hint_payload`. Additive to v2.
+pub const OVERLAP_HINT: u16 = 16;
 
 pub fn decode_inspection_identity(payload: &[u8]) -> Option<crate::engine::InspectionIdentity> {
     (payload.len() == size_of::<crate::engine::InspectionIdentity>())
@@ -126,6 +133,67 @@ pub fn stream_overlap_payload(hand: usize, overlap: bool) -> [u8; 8] {
     p[..4].copy_from_slice(&(hand as u32).to_le_bytes());
     p[4..].copy_from_slice(&u32::from(overlap).to_le_bytes());
     p
+}
+
+const OVERLAP_HINT_FIXED_LEN: usize = 16 + 10 * 8;
+
+/// OVERLAP_HINT payload for the frame `(serial, frame_start_host_ns)` and `hand`.
+pub fn overlap_hint_payload(
+    serial: &str,
+    frame_start_host_ns: u64,
+    hand: usize,
+    hint: &crate::track::pipeline::OverlapHint,
+) -> Vec<u8> {
+    let mut p = Vec::with_capacity(OVERLAP_HINT_FIXED_LEN + serial.len());
+    p.extend_from_slice(&frame_start_host_ns.to_le_bytes());
+    p.extend_from_slice(&(hand as u32).to_le_bytes());
+    p.extend_from_slice(&u32::from(hint.imu_vel.is_some()).to_le_bytes());
+    let t = hint.world_from_model.translation.vector;
+    let q = hint.world_from_model.rotation.coords;
+    let v = hint.imu_vel.unwrap_or_else(nalgebra::Vector3::zeros);
+    for x in t.iter().chain(q.iter()).chain(v.iter()) {
+        p.extend_from_slice(&x.to_le_bytes());
+    }
+    p.extend_from_slice(serial.as_bytes());
+    p
+}
+
+/// Decodes an OVERLAP_HINT payload into `(serial, frame_start_host_ns, hand, hint)`.
+pub fn decode_overlap_hint(
+    payload: &[u8],
+) -> Option<(String, u64, usize, crate::track::pipeline::OverlapHint)> {
+    if payload.len() <= OVERLAP_HINT_FIXED_LEN {
+        return None;
+    }
+    let ns = u64::from_le_bytes(payload[..8].try_into().ok()?);
+    let hand = u32::from_le_bytes(payload[8..12].try_into().ok()?) as usize;
+    let has_vel = u32::from_le_bytes(payload[12..16].try_into().ok()?);
+    let mut f = [0f64; 10];
+    for (i, x) in f.iter_mut().enumerate() {
+        let o = 16 + i * 8;
+        *x = f64::from_le_bytes(payload[o..o + 8].try_into().ok()?);
+    }
+    if hand > 1 || has_vel > 1 || !f.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let serial = std::str::from_utf8(&payload[OVERLAP_HINT_FIXED_LEN..]).ok()?;
+    let q = nalgebra::Quaternion::new(f[6], f[3], f[4], f[5]);
+    let norm = q.norm();
+    if !norm.is_finite() || norm == 0.0 {
+        return None;
+    }
+    let rot = nalgebra::UnitQuaternion::from_quaternion(q);
+    if !rot.coords.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let hint = crate::track::pipeline::OverlapHint {
+        world_from_model: nalgebra::Isometry3::from_parts(
+            nalgebra::Translation3::new(f[0], f[1], f[2]),
+            rot,
+        ),
+        imu_vel: (has_vel == 1).then(|| nalgebra::Vector3::new(f[7], f[8], f[9])),
+    };
+    Some((serial.to_owned(), ns, hand, hint))
 }
 
 /// Recording action returned by `SessionInfo` for a controller body update.
@@ -1278,13 +1346,8 @@ impl Reader {
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
-}
 
-impl Iterator for Reader {
-    type Item = Record;
-
-    /// Stops at end of file or at a truncated final record (crash mid-write).
-    fn next(&mut self) -> Option<Record> {
+    fn read_header(&mut self) -> Option<(u16, usize, u64)> {
         if self.error.is_some() {
             return None;
         }
@@ -1304,6 +1367,10 @@ impl Iterator for Reader {
             ));
             return None;
         }
+        Some((rtype, len, host_ns))
+    }
+
+    fn read_payload(&mut self, len: usize) -> Option<Vec<u8>> {
         let mut payload = vec![0u8; len];
         if let Err(e) = self.file.read_exact(&mut payload) {
             if e.kind() != std::io::ErrorKind::UnexpectedEof {
@@ -1311,6 +1378,36 @@ impl Iterator for Reader {
             }
             return None;
         }
+        Some(payload)
+    }
+
+    /// Next record of type `want`, seeking past other payloads without reading or allocating them.
+    pub fn next_of(&mut self, want: u16) -> Option<Record> {
+        while let Some((rtype, len, host_ns)) = self.read_header() {
+            if rtype == want {
+                let payload = self.read_payload(len)?;
+                return Some(Record {
+                    rtype,
+                    host_ns,
+                    payload,
+                });
+            }
+            if let Err(e) = self.file.seek_relative(len as i64) {
+                self.error = Some(e.to_string());
+                return None;
+            }
+        }
+        None
+    }
+}
+
+impl Iterator for Reader {
+    type Item = Record;
+
+    /// Stops at end of file or at a truncated final record (crash mid-write).
+    fn next(&mut self) -> Option<Record> {
+        let (rtype, len, host_ns) = self.read_header()?;
+        let payload = self.read_payload(len)?;
         Some(Record {
             rtype,
             host_ns,
@@ -2777,6 +2874,88 @@ mod tests {
         let mut bad_flag = [0u8; 8];
         bad_flag[4..8].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(decode_stream_overlap(&bad_flag), None);
+    }
+
+    #[test]
+    fn overlap_hint_payload_round_trips_and_rejects_malformed() {
+        use crate::track::pipeline::OverlapHint;
+        let hint = OverlapHint {
+            world_from_model: nalgebra::Isometry3::new(
+                nalgebra::Vector3::new(0.1, -0.2, 1.5),
+                nalgebra::Vector3::new(0.3, 0.1, -0.2),
+            ),
+            imu_vel: Some(nalgebra::Vector3::new(0.5, 0.0, -0.25)),
+        };
+        let p = overlap_hint_payload("CAM1", 42, 1, &hint);
+        let (serial, ns, hand, got) = decode_overlap_hint(&p).unwrap();
+        assert_eq!((serial.as_str(), ns, hand), ("CAM1", 42, 1));
+        assert_eq!(got.imu_vel, hint.imu_vel);
+        assert!(
+            (got.world_from_model.to_homogeneous() - hint.world_from_model.to_homogeneous()).norm()
+                < 1e-12
+        );
+        let no_vel = OverlapHint {
+            imu_vel: None,
+            ..hint
+        };
+        let p0 = overlap_hint_payload("CAM1", 42, 0, &no_vel);
+        assert_eq!(decode_overlap_hint(&p0).unwrap().3.imu_vel, None);
+
+        assert!(
+            decode_overlap_hint(&p[..OVERLAP_HINT_FIXED_LEN]).is_none(),
+            "no serial"
+        );
+        assert!(decode_overlap_hint(&p[..20]).is_none());
+        let mut bad_hand = p.clone();
+        bad_hand[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_overlap_hint(&bad_hand).is_none());
+        let mut bad_flag = p.clone();
+        bad_flag[12..16].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_overlap_hint(&bad_flag).is_none());
+        let mut nan = p.clone();
+        nan[16..24].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(decode_overlap_hint(&nan).is_none());
+        let mut inf = p.clone();
+        inf[16 + 9 * 8..16 + 10 * 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        assert!(decode_overlap_hint(&inf).is_none());
+        let mut zero_q = p.clone();
+        zero_q[16 + 3 * 8..16 + 7 * 8].fill(0);
+        assert!(decode_overlap_hint(&zero_q).is_none());
+        let mut huge_q = p.clone();
+        huge_q[16 + 3 * 8..16 + 4 * 8].copy_from_slice(&1e200f64.to_le_bytes());
+        assert!(decode_overlap_hint(&huge_q).is_none());
+        let mut bad_utf8 = p;
+        bad_utf8.push(0xff);
+        assert!(decode_overlap_hint(&bad_utf8).is_none());
+    }
+
+    #[test]
+    fn reader_next_of_skips_other_records_and_stops_at_truncated_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skip.rec");
+        let r = Recorder::new(1 << 20);
+        r.start(&path, 1).unwrap();
+        r.write(RAW_REPORT, 10, &[&[0xaa; 512]]);
+        r.write(OVERLAP_HINT, 20, &[b"first"]);
+        r.write(FRAME_OBS, 30, &[&[0xbb; 4096]]);
+        r.write(OVERLAP_HINT, 40, &[b"second"]);
+        r.write(RAW_REPORT, 50, &[&[0xcc; 256]]);
+        r.stop();
+        // Truncate inside the final RAW_REPORT payload.
+        let meta = std::fs::metadata(&path).unwrap();
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(meta.len() - 100).unwrap();
+
+        let mut reader = Reader::open(&path).unwrap();
+        let mut found = Vec::new();
+        while let Some(rec) = reader.next_of(OVERLAP_HINT) {
+            found.push((rec.host_ns, rec.payload));
+        }
+        assert_eq!(reader.error(), None);
+        assert_eq!(
+            found,
+            vec![(20, b"first".to_vec()), (40, b"second".to_vec())]
+        );
     }
 
     #[test]

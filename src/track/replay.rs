@@ -5,12 +5,13 @@
 //! wrote the records: a frame's record is written after its image processing, so frames reach the
 //! trackers as late as they reached the engine live.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use nalgebra::{Isometry3, Vector3};
 
 use super::factory::Imu;
-use super::pipeline::{device_hand, FrameEvent, Pipeline, Probe};
+use super::pipeline::{device_hand, FrameEvent, OverlapHint, Pipeline, Probe};
 use super::tracker::Stats;
 use crate::calib::camera::CameraModel;
 use crate::calib::capture::Led;
@@ -57,6 +58,15 @@ pub fn replay(
     let mut out = Replay::default();
     let mut last_body: [Option<(i32, Vec<Led>, Imu)>; 2] = [None, None];
     let o_delayed = o.delayed_ns;
+    // Live, a frame's bridge hints are computed after its FRAME_OBS is written, so their
+    // records follow it; collect them first. The frame is identified by serial and stamp.
+    let mut hints: HashMap<(String, u64), [Option<OverlapHint>; 2]> = HashMap::new();
+    let mut hint_reader = Reader::open(path)?;
+    while let Some(rec) = hint_reader.next_of(recorder::OVERLAP_HINT) {
+        if let Some((serial, ns, hand, hint)) = recorder::decode_overlap_hint(&rec.payload) {
+            hints.entry((serial, ns)).or_default()[hand] = Some(hint);
+        }
+    }
     let reader = Reader::open(path)?;
     let start_host_ns = reader.start_host_ns;
     for rec in reader {
@@ -194,7 +204,12 @@ pub fn replay(
             }
             recorder::FRAME_OBS => {
                 if let Some((info, blobs)) = recorder::decode_frame_obs(&rec.payload) {
-                    p.frame(&info, &blobs);
+                    let h = if hints.is_empty() {
+                        None
+                    } else {
+                        hints.remove(&(cstr_field(&info.serial), info.frame_start_host_ns))
+                    };
+                    p.frame_with_overlap_hints(&info, &blobs, h.unwrap_or_default());
                 }
             }
             _ => {}
@@ -643,5 +658,200 @@ mod tests {
         // With STREAM_OVERLAP restored before the body swap, parked-pose / multi-camera gating
         // rejects the single-camera observation of the outgoing controller.
         assert_eq!(with_overlap.stats[HAND_LEFT].acquisitions, 0);
+    }
+    #[test]
+    fn replay_offers_recorded_overlap_hints_to_their_frames() {
+        use crate::calib::file::SensorEntry;
+        use crate::calib::synth;
+        use crate::engine::{Blob as EngineBlob, FrameInfo};
+        use crate::track::pipeline::HMD_SENSORS_REPORT;
+        use nalgebra::Point3;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let model_a_leds = synth::touch_leds();
+        let to_entries = |leds: &[Led]| -> Vec<LedEntry> {
+            leds.iter()
+                .map(|l| LedEntry {
+                    pos: [l.pos.x as f32, l.pos.y as f32, l.pos.z as f32],
+                    dir: [l.dir.x as f32, l.dir.y as f32, l.dir.z as f32],
+                })
+                .collect()
+        };
+        let model_a = to_entries(&model_a_leds);
+        let imu_pos = Vector3::new(0.015, -0.012, 0.008);
+        let target = Vector3::new(0.0, 1.0, 0.0);
+        let cam0_pose = synth::look_at(Vector3::new(-2.0, 2.3, 1.8), target, true);
+        let cam1_pose = synth::look_at(Vector3::new(2.0, 2.3, 1.8), target, false);
+        let cam_model = synth::camera_model();
+        let pose_a = nalgebra::Isometry3::translation(0.0, 1.0, 0.0);
+
+        let make_sensor = |serial: &str| {
+            let mut sensor = Sensor::default();
+            for (dst, b) in sensor.serial.iter_mut().zip(serial.bytes()) {
+                *dst = b as std::ffi::c_char;
+            }
+            sensor.width = cam_model.width as i32;
+            sensor.height = cam_model.height as i32;
+            sensor.fx = cam_model.fx as f32;
+            sensor.fy = cam_model.fy as f32;
+            sensor.cx = cam_model.cx as f32;
+            sensor.cy = cam_model.cy as f32;
+            sensor
+        };
+        let make_sensor_entry = |serial: &str, iso: &nalgebra::Isometry3<f64>| {
+            let (orient_xyzw, pos) = crate::calib::iso_to_xyzw(iso);
+            SensorEntry {
+                serial: serial.into(),
+                orient_xyzw,
+                pos,
+                rms_px: 0.2,
+                observations: 100,
+            }
+        };
+        let cal = CalibrationFile {
+            format: crate::calib::file::FORMAT.into(),
+            version: crate::calib::file::VERSION,
+            created_unix_s: 0,
+            world: String::new(),
+            source: String::new(),
+            sensors: vec![
+                make_sensor_entry("CAM0", &cam0_pose),
+                make_sensor_entry("CAM1", &cam1_pose),
+            ],
+            stats: crate::calib::file::Stats {
+                reference: "CAM0".into(),
+                gravity_mps2: 9.81,
+                gravity_spread_deg: None,
+                motion_segments: 0,
+                samples: 0,
+                rejected_views: 0,
+            },
+        };
+
+        // Hints: 0 none, 1 matching, 2 matching neither serial nor stamp of any frame.
+        let run_case = |name: &str, hints: u8| {
+            let path = tmp.path().join(name);
+            let rec = Recorder::new(4 << 20);
+            rec.start(&path, 1).unwrap();
+            let s0 = make_sensor("CAM0");
+            let s1 = make_sensor("CAM1");
+            rec.write(SENSOR_INFO, 10, &[as_bytes(&s0)]);
+            rec.write(SENSOR_INFO, 11, &[as_bytes(&s1)]);
+            let p = led_model_prefix(crate::calib::DEVICE_LEFT, model_a.len());
+            let mut parts: Vec<&[u8]> = vec![&p];
+            for l in &model_a {
+                parts.push(as_bytes(l));
+            }
+            rec.write(LED_MODEL, 100, &parts);
+            rec.write(
+                recorder::STREAM_OVERLAP,
+                200,
+                &[&recorder::stream_overlap_payload(HAND_LEFT, true)],
+            );
+            let write_hmd_and_imu = |base_ns: u64, dev_offset_ns: u64, steps: u64| {
+                for step in 0..=steps {
+                    let h = base_ns + step * 2_000_000;
+                    let mut raw = [0u8; 64];
+                    raw[0] = HMD_SENSORS_REPORT;
+                    raw[8..12].copy_from_slice(&((h / 1000) as u32).to_le_bytes());
+                    let src = 0u32.to_le_bytes();
+                    rec.write(recorder::RAW_REPORT, h, &[&src, &raw]);
+                    let c = ControllerState {
+                        device_time_ns: dev_offset_ns + step * 2_000_000,
+                        received_host_ns: h,
+                        imu_accel: [0.0, 9.80665, 0.0],
+                        ..Default::default()
+                    };
+                    let mut hand = [0u8; 8];
+                    hand[..4].copy_from_slice(&(HAND_LEFT as u32).to_le_bytes());
+                    rec.write(recorder::CONTROLLER_STATE, h, &[&hand, as_bytes(&c)]);
+                }
+            };
+            // A frame with blobs but no usable native pose, then its hint record (as live).
+            let write_frame = |serial: &str, cam_pose: &nalgebra::Isometry3<f64>, exp_ns: u64| {
+                let cam_from_obj = cam_pose.inverse() * pose_a;
+                let blobs: Vec<EngineBlob> = model_a_leds
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, l)| {
+                        let pc = cam_from_obj * Point3::from(l.pos);
+                        if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm()
+                            < 0.3
+                        {
+                            return None;
+                        }
+                        let uv = cam_model.project(&pc.coords)?;
+                        Some(EngineBlob {
+                            x: uv.x as f32,
+                            y: uv.y as f32,
+                            width: 3,
+                            height: 3,
+                            area: 9,
+                            led_id: (crate::calib::DEVICE_LEFT << 8) | i as i32,
+                        })
+                    })
+                    .collect();
+                assert!(blobs.len() >= 5);
+                let mut serial_bytes = [0 as std::ffi::c_char; 32];
+                for (dst, b) in serial_bytes.iter_mut().zip(serial.bytes()) {
+                    *dst = b as std::ffi::c_char;
+                }
+                let mut info = FrameInfo {
+                    serial: serial_bytes,
+                    frame_start_host_ns: exp_ns,
+                    exposure_valid: 1,
+                    exposure_count: 1,
+                    exposure_hmd_ts: (exp_ns / 1000) as u32,
+                    n_devices: 1,
+                    ..Default::default()
+                };
+                info.devices[0].device_id = crate::calib::DEVICE_LEFT;
+                let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + blobs.len());
+                parts.push(as_bytes(&info));
+                for b in &blobs {
+                    parts.push(as_bytes(b));
+                }
+                rec.write(recorder::FRAME_OBS, exp_ns, &parts);
+                let hint = OverlapHint {
+                    world_from_model: pose_a,
+                    imu_vel: Some(Vector3::zeros()),
+                };
+                let (hint_serial, hint_ns) = match hints {
+                    1 => (serial, exp_ns),
+                    _ => ("CAM9", exp_ns + 1),
+                };
+                if hints != 0 {
+                    let p = recorder::overlap_hint_payload(hint_serial, hint_ns, HAND_LEFT, &hint);
+                    rec.write(recorder::OVERLAP_HINT, exp_ns, &[&p]);
+                }
+            };
+
+            let t0 = 1_000_000_000u64;
+            write_hmd_and_imu(t0, 10_000_000, 45);
+            write_frame("CAM0", &cam0_pose, t0 + 40_000_000);
+            write_frame("CAM1", &cam1_pose, t0 + 42_000_000);
+            write_hmd_and_imu(t0 + 92_000_000, 102_000_000, 5);
+            rec.stop();
+
+            replay(
+                &path,
+                &cal,
+                &|_| Some(Imu::from(imu_pos)),
+                &Options::default(),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            run_case("hints.rec", 1).stats[HAND_LEFT].acquisitions,
+            1,
+            "the recorded bridge hint reacquires the unacquired hand"
+        );
+        assert_eq!(run_case("no_hints.rec", 0).stats[HAND_LEFT].acquisitions, 0);
+        assert_eq!(
+            run_case("stray_hints.rec", 2).stats[HAND_LEFT].acquisitions,
+            0,
+            "a hint for no recorded frame changes nothing"
+        );
     }
 }
