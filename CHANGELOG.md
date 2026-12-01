@@ -10,7 +10,7 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ### Fixed
 
-- Rift CV1 sensors no longer silently drop radio setup or race camera register configuration during startup: initialization now waits for the sensor's radio chip and image sensor to finish starting, rolls back and retries transient startup failures automatically, detects live cameras that stop delivering usable frames, closes and reopens a stalled camera automatically without disturbing the other cameras, and reports a camera that stays wedged in `cv1touch status` and `cv1touch doctor` with clear replug advice.
+- Rift CV1 sensors no longer silently drop radio setup or race camera register configuration during startup: initialization now waits for the sensor's radio chip and image sensor to finish starting, rolls back and retries transient startup failures automatically, detects live sensors that deliver only damaged images, closes and reopens a wedged sensor automatically, and reports one that stays wedged in `cv1touch status` and `cv1touch doctor` with clear replug advice.
 
 ## [0.7.0](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.7.0) - 2026-11-26
 

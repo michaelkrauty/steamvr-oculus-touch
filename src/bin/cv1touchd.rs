@@ -21766,8 +21766,8 @@ mod tests {
         assert!(mem.take_changed().is_none());
     }
 
-    /// A stalled sensor among streaming peers is released and re-added with its calibrated pose
-    /// without disturbing healthy peers, and `status_json` only emits `stream_health` when set.
+    /// A sensor sending only damaged images is released and re-added with its calibrated pose
+    /// while healthy peers stay untouched, and `status_json` only emits `stream_health` when set.
     #[test]
     fn stalled_sensor_is_released_and_readded_with_calibrated_pose() {
         let d = live_daemon(vec![]);
@@ -21794,7 +21794,7 @@ mod tests {
         fake.asked.lock().unwrap().clear();
         fake.released.lock().unwrap().clear();
 
-        let snap = |a_recv: u64, b_recv: u64| {
+        let snap = |a_recv: u64, a_drop: u64, b_recv: u64| {
             let video = vec![
                 engine::SensorVideo {
                     serial: a.serial.clone(),
@@ -21810,7 +21810,7 @@ mod tests {
                     serial: a.serial.clone(),
                     video_format: Some(engine::VideoFormat::Raw),
                     frames_decoded: None,
-                    frames_dropped: 0,
+                    frames_dropped: a_drop,
                 },
                 engine::SensorVideoQuality {
                     serial: b.serial.clone(),
@@ -21836,11 +21836,11 @@ mod tests {
             .all(|s| s.get("stream_health").is_none()));
 
         let t0 = 10 * sensor_hotplug::DEBOUNCE_NS;
-        let (v0, q0) = snap(0, 0);
+        let (v0, q0) = snap(0, 0, 0);
         assert!(!check_sensor_stalls(&d, &v0, &q0, t0));
-        let (v1, q1) = snap(0, 100);
+        let (v1, q1) = snap(0, 100, 100);
         assert!(!check_sensor_stalls(&d, &v1, &q1, t0 + 2_000_000_000));
-        let (v2, q2) = snap(0, 260);
+        let (v2, q2) = snap(0, 260, 260);
         assert!(!check_sensor_stalls(
             &d,
             &v2,
@@ -21848,7 +21848,7 @@ mod tests {
             t0 + sensor_hotplug::STALL_GRACE_NS
         ));
         let trigger_t = t0 + sensor_hotplug::STALL_GRACE_NS + sensor_hotplug::STALL_WINDOW_NS;
-        let (v3, q3) = snap(0, 416);
+        let (v3, q3) = snap(0, 416, 416);
         assert!(check_sensor_stalls(&d, &v3, &q3, trigger_t));
 
         // Only SENSORALPHA is released; SENSORBRAVO is untouched.
@@ -21883,6 +21883,65 @@ mod tests {
             .unwrap()
             .contains("attempt 1 of 2"));
         assert!(list[1].get("stream_health").is_none());
+    }
+
+    /// A sensor that goes quiet with zero damaged images while peers stream (a temporary 2.4 GHz
+    /// radio exposure-sync dropout) is neither released nor marked wedged.
+    #[test]
+    fn silent_radio_sync_dropout_is_not_reopened_or_marked_wedged() {
+        let d = live_daemon(vec![]);
+        let a = live_sensor("SENSORALPHA", 7);
+        let b = live_sensor("SENSORBRAVO", 8);
+        let fake = FakeLive::new(&d);
+        let mut state = LiveSensorState::default();
+        poll_sensors(&d, 1, Ok(vec![a.clone(), b.clone()]));
+        poll_sensors(
+            &d,
+            1 + sensor_hotplug::DEBOUNCE_NS,
+            Ok(vec![a.clone(), b.clone()]),
+        );
+        service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.finish(&a.serial, &a.attachment, engine::AddOutcome::Started, 0);
+        fake.finish(&b.serial, &b.attachment, engine::AddOutcome::Started, 0);
+        service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.released.lock().unwrap().clear();
+
+        let quality = vec![
+            engine::SensorVideoQuality {
+                serial: a.serial.clone(),
+                video_format: Some(engine::VideoFormat::Raw),
+                frames_decoded: None,
+                frames_dropped: 0,
+            },
+            engine::SensorVideoQuality {
+                serial: b.serial.clone(),
+                video_format: Some(engine::VideoFormat::Raw),
+                frames_decoded: None,
+                frames_dropped: 0,
+            },
+        ];
+        let t0 = 10 * sensor_hotplug::DEBOUNCE_NS;
+        for step in 0..=30u64 {
+            let video = vec![
+                engine::SensorVideo {
+                    serial: a.serial.clone(),
+                    frames_received: 0,
+                },
+                engine::SensorVideo {
+                    serial: b.serial.clone(),
+                    frames_received: step * 52,
+                },
+            ];
+            assert!(!check_sensor_stalls(
+                &d,
+                &video,
+                &quality,
+                t0 + step * 1_000_000_000
+            ));
+        }
+        service_sensors(&d, &fake, true, &mut state, t0 + 30_000_000_000);
+        assert!(fake.released.lock().unwrap().is_empty());
+        assert!(d.sensor_health.lock().unwrap().health(&a.serial).is_none());
     }
 
     /// A `sensor_init` live-add failure is retried with the transient backoff instead of giving up
