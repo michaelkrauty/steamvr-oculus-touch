@@ -134,6 +134,7 @@ if _drivers.contains('rift')
 		'src/drv_oculus_rift/sensor/mt9v034.c',
 		'src/drv_oculus_rift/sensor/esp570.c',
 		'src/drv_oculus_rift/sensor/esp770u.c',
+		'src/drv_oculus_rift/sensor/startup-wait.c',
 		'src/drv_oculus_rift/sensor/uvc.c',
 		'src/drv_oculus_rift/rift-tracker.c',
 		'src/drv_oculus_rift/rift-kalman-6dof.c',
@@ -346,7 +347,9 @@ if get_option('tests')
 		'tests/unittests/quat.c',
 		'tests/unittests/tests.h',
 		'tests/unittests/vec.c',
-		'tests/unittests/pose.c'
+		'tests/unittests/pose.c',
+		'tests/unittests/sensor_startup.c',
+		'src/drv_oculus_rift/sensor/startup-wait.c'
 	]
 
 	unittests = executable(

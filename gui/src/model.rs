@@ -168,6 +168,23 @@ pub fn sensor(
     rate: Option<f64>,
     video_rate: Option<f64>,
 ) -> (&'static str, &'static str, Level) {
+    match value["stream_health"].as_str() {
+        Some("wedged") => {
+            return (
+                "Replug",
+                "Sensor stopped sending usable images; unplug and replug it.",
+                Level::Bad,
+            );
+        }
+        Some("recovering") => {
+            return (
+                "Restarting",
+                "No usable images arrived; restarting this sensor.",
+                Level::Warning,
+            );
+        }
+        _ => {}
+    }
     match value["pose"]["state"].as_str() {
         Some("given_up") => (
             "Left out",

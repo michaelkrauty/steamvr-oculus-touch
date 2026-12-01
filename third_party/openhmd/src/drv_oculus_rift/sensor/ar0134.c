@@ -1,9 +1,12 @@
 #include "../../log-output.h"
+#include <errno.h>
 #include <libusb.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
+#include "../../platform.h"
+#include "startup-wait.h"
 #include "uvc.h"
 
 #define XU_ENTITY	4
@@ -47,6 +50,17 @@ static int ar0134_write_reg(libusb_device_handle *dev, uint16_t reg, uint16_t va
 	return ret;
 }
 
+static int ar0134_read_cb(void *ctx, uint16_t reg, uint16_t *val)
+{
+	return ar0134_read_reg(ctx, reg, val);
+}
+
+static void ar0134_sleep_ms(void *ctx, unsigned ms)
+{
+	(void)ctx;
+	ohmd_sleep(ms / 1000.0);
+}
+
 /* Sensor setup after stream start */
 int rift_sensor_ar0134_init(libusb_device_handle *devh, bool usb2_mode)
 {
@@ -75,8 +89,21 @@ int rift_sensor_ar0134_init(libusb_device_handle *devh, bool usb2_mode)
 		break;
 	}
 	if (ret < 0) return ret;
-	if (val != 0x2406)
+	if (val != 0x2406) {
 		ohmd_log_fprintf(stderr, "This is not an AR0134 sensor: 0x%04x\n", val);
+		return -EIO;
+	}
+
+	/* The eSP770U firmware rewrites the sensor timing and exposure registers
+	 * while it enables streaming after stream start. Wait for that before
+	 * configuring anything, or it overwrites our settings. */
+	ret = rift_sensor_ar0134_wait_streaming(ar0134_read_cb, ar0134_sleep_ms,
+			devh, 2500, 10, &val);
+	if (ret < 0) {
+		ohmd_log_fprintf(stderr, "AR0134 did not start streaming: %d (0x301a = 0x%04x)\n",
+			ret, val);
+		return ret;
+	}
 
 	ret = ar0134_read_reg(devh, 0x300e, &val);
 	if (ret < 0) return ret;

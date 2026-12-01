@@ -18,6 +18,22 @@ pub const DEBOUNCE_NS: u64 = 1_000_000_000;
 pub const ADD_RETRIES: u32 = 3;
 pub const ADD_RETRY_NS: u64 = 1_000_000_000;
 
+/// Grace period after a sensor opens before its video stream is judged stalled: the first frame
+/// after stream start legitimately takes about a second.
+pub const STALL_GRACE_NS: u64 = 5_000_000_000;
+/// Observation window over which zero usable images triggers a stall recovery.
+pub const STALL_WINDOW_NS: u64 = 3_000_000_000;
+/// Damaged frames within one window that prove the camera is clocking exposures without a peer.
+pub const STALL_DAMAGED_MIN: u64 = 30;
+/// Maximum automatic close-and-reopen recoveries per USB attachment before marking it wedged.
+pub const STALL_RECOVERIES: u32 = 2;
+/// Backoffs before each automatic reopen (attempt 1, then attempt 2).
+pub const STALL_BACKOFF_NS: [u64; 2] = [1_000_000_000, 5_000_000_000];
+/// Maximum silence before a peer stops counting as actively streaming.
+const PEER_SILENCE_NS: u64 = 1_500_000_000;
+/// Clean usable frames needed to clear a previously wedged sensor if it recovers on its own.
+const WEDGED_CLEAR_FRAMES: u64 = 5;
+
 /// libusb's error codes a live add can end with.
 pub const LIBUSB_ERROR_ACCESS: i32 = -3;
 pub const LIBUSB_ERROR_NO_DEVICE: i32 = -4;
@@ -31,6 +47,8 @@ pub struct Change {
     pub ready: Vec<String>,
     /// Connected and ready, but the engine that opened did not open them.
     pub unopened: Vec<String>,
+    /// Failed sensor/radio initialization while the engine opened; scheduled for a live retry.
+    pub retry_init: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -160,26 +178,35 @@ fn engine_start_detail() -> &'static str {
 }
 
 /// Why a live add failed for good, in plain words, with what to do.
-pub fn add_failure_detail(outcome: crate::engine::AddOutcome, error_code: i32) -> String {
+pub fn add_failure_detail(
+    outcome: crate::engine::AddOutcome,
+    error_kind: &str,
+    error_code: i32,
+) -> String {
     use crate::engine::AddOutcome;
     let replug = "unplug the sensor and plug it back in";
-    match (outcome, error_code) {
-        (AddOutcome::Rejected, _) => format!(
+    match (outcome, error_kind, error_code) {
+        (AddOutcome::StartFailed, "sensor_init", _) => format!(
+            "Its camera or radio did not respond while starting, even after retrying; {replug}."
+        ),
+        (AddOutcome::Rejected, _, _) => format!(
             "The engine turned this sensor down: it reported another serial, or it is set to be ignored. Check the daemon log, then {replug}."
         ),
-        (AddOutcome::NotFound | AddOutcome::Stale, _) | (_, LIBUSB_ERROR_NOT_FOUND) => format!(
+        (AddOutcome::NotFound | AddOutcome::Stale, _, _) | (_, _, LIBUSB_ERROR_NOT_FOUND) => {
+            format!(
             "Its USB connection kept dropping while the engine opened it. Check its cable, then {replug}."
-        ),
-        (_, LIBUSB_ERROR_BUSY) => format!(
+            )
+        }
+        (_, _, LIBUSB_ERROR_BUSY) => format!(
             "Another program or driver is using this sensor's USB device. Close it, then {replug}."
         ),
-        (_, LIBUSB_ERROR_ACCESS) if cfg!(windows) => format!(
+        (_, _, LIBUSB_ERROR_ACCESS) if cfg!(windows) => format!(
             "Windows didn't let the daemon open this sensor's USB device. Run cv1touch sensors to check its driver, then {replug}."
         ),
-        (_, LIBUSB_ERROR_ACCESS) => format!(
+        (_, _, LIBUSB_ERROR_ACCESS) => format!(
             "The daemon isn't allowed to use this sensor's USB device (permissions). Run cv1touch sensors to check USB access, then {replug}."
         ),
-        (_, code) => format!(
+        (_, _, code) => format!(
             "The engine could not open this sensor (USB error {code}). {}; if that keeps happening, try another USB port.",
             capitalized(replug)
         ),
@@ -698,6 +725,7 @@ impl Monitor {
         serial: &str,
         attachment: &str,
         outcome: crate::engine::AddOutcome,
+        error_kind: &str,
         error_code: i32,
         now: u64,
     ) -> AddVerdict {
@@ -716,7 +744,10 @@ impl Monitor {
                 && matches!(
                     error_code,
                     LIBUSB_ERROR_ACCESS | LIBUSB_ERROR_BUSY | LIBUSB_ERROR_NOT_FOUND
-                ));
+                ))
+            || (outcome == AddOutcome::StartFailed
+                && error_kind == "sensor_init"
+                && error_code != LIBUSB_ERROR_NO_DEVICE);
         match outcome {
             AddOutcome::Started => {
                 self.retry.remove(&serial);
@@ -728,7 +759,7 @@ impl Monitor {
             }
             // Recorded with the engine's start records, where a NO_DEVICE start is retired like
             // any other (`native_gone`); not tried again before the next attachment.
-            AddOutcome::StartFailed => {
+            AddOutcome::StartFailed if !transient => {
                 self.retry.remove(&serial);
                 AddVerdict::Done
             }
@@ -744,7 +775,7 @@ impl Monitor {
                 };
                 if tries > ADD_RETRIES {
                     self.retry.remove(&serial);
-                    let detail = add_failure_detail(outcome, error_code);
+                    let detail = add_failure_detail(outcome, error_kind, error_code);
                     self.add_failed
                         .insert(serial, (attachment.to_string(), detail.clone()));
                     return AddVerdict::Failed(detail);
@@ -758,7 +789,7 @@ impl Monitor {
             }
             _ => {
                 self.retry.remove(&serial);
-                let detail = add_failure_detail(outcome, error_code);
+                let detail = add_failure_detail(outcome, error_kind, error_code);
                 self.add_failed
                     .insert(serial, (attachment.to_string(), detail.clone()));
                 AddVerdict::Failed(detail)
@@ -989,7 +1020,20 @@ impl Monitor {
             if let Some(sensor) = sensor {
                 self.observe(&serial, &sensor, &mut change);
             }
-            self.attempted.insert(serial.clone(), attachment);
+            if start.error_kind == "sensor_init"
+                && start.error_code != LIBUSB_ERROR_NO_DEVICE
+                && !attachment.is_empty()
+                && self
+                    .present
+                    .get(&serial)
+                    .is_some_and(|s| s.attachment == attachment)
+            {
+                self.retry
+                    .insert(serial.clone(), (attachment, 1, now + ADD_RETRY_NS));
+                change.retry_init.push(start.serial.clone());
+            } else {
+                self.attempted.insert(serial.clone(), attachment);
+            }
             self.opening_serials.insert(serial);
         }
         // What `before_open` expected it to try but its roster does not account for (access went
@@ -1001,6 +1045,7 @@ impl Monitor {
                     && s.attachment == attachment
                     && !self.in_use.contains_key(&serial)
                     && !self.attempted.contains_key(&serial)
+                    && !self.retry.contains_key(&serial)
             }) {
                 change.unopened.push(sensor.serial.clone());
             }
@@ -1073,6 +1118,364 @@ impl Monitor {
     pub fn detached(&self) -> &BTreeSet<String> {
         &self.detached
     }
+
+    /// Current attachment identities for all sensors the watcher considers present.
+    pub fn present_attachments(&self) -> BTreeMap<String, String> {
+        self.present
+            .iter()
+            .map(|(id, sensor)| (id.clone(), sensor.attachment.clone()))
+            .collect()
+    }
+
+    /// Best known USB attachment identity for an open sensor.
+    pub fn current_attachment(&self, serial: &str) -> Option<&str> {
+        let id = sensor_identity(serial);
+        self.in_use
+            .get(&id)
+            .and_then(|a| a.as_deref())
+            .or_else(|| self.present.get(&id).map(|s| s.attachment.as_str()))
+            .filter(|a| !a.is_empty())
+    }
+
+    /// Retire an open sensor whose stream stalled and schedule a live re-add after `backoff_ns`.
+    /// Reuses the normal `detached` release and `retry` add machinery without disturbing peers.
+    pub fn recover_stream(&mut self, serial: &str, backoff_ns: u64, now: u64) -> Option<Change> {
+        let id = sensor_identity(serial);
+        if !self.running
+            || !self.in_use.contains_key(&id)
+            || self.detached.contains(&id)
+            || self.adding.contains_key(&id)
+            || self.membership.contains_key(&id)
+            || self.back.contains_key(&id)
+        {
+            return None;
+        }
+        let sensor = self.present.get(&id)?.clone();
+        if !sensor.ready || sensor.attachment.is_empty() {
+            return None;
+        }
+        if self
+            .in_use
+            .get(&id)
+            .and_then(|a| a.as_deref())
+            .is_some_and(|a| a != sensor.attachment)
+        {
+            return None;
+        }
+        self.retire(&id);
+        self.retry
+            .insert(id, (sensor.attachment, 0, now.saturating_add(backoff_ns)));
+        Some(Change {
+            unplugged: vec![sensor.serial],
+            ..Default::default()
+        })
+    }
+}
+
+/// One open sensor's live video counters, sampled for stall detection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamSample {
+    pub serial: String,
+    pub attachment: String,
+    pub frames_received: u64,
+    pub frames_dropped: u64,
+}
+
+/// Non-healthy stream state reported on open sensors in status JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamHealth {
+    Recovering { attempt: u32, detail: String },
+    Wedged { detail: String },
+}
+
+impl StreamHealth {
+    pub fn state(&self) -> &'static str {
+        match self {
+            Self::Recovering { .. } => "recovering",
+            Self::Wedged { .. } => "wedged",
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::Recovering { detail, .. } | Self::Wedged { detail } => detail,
+        }
+    }
+}
+
+/// Action requested by [`StreamWatch::observe`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamVerdict {
+    Recover {
+        serial: String,
+        attempt: u32,
+        backoff_ns: u64,
+        damaged: u64,
+    },
+    Wedged {
+        serial: String,
+        damaged: u64,
+        detail: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct StallWindow {
+    opened_ns: u64,
+    grace_done: bool,
+    window_ns: u64,
+    received0: u64,
+    dropped0: u64,
+    last_received: u64,
+    last_dropped: u64,
+    last_advance_ns: Option<u64>,
+    active_since_ns: Option<u64>,
+    clean_since_wedged: u64,
+}
+
+/// Pure live stream-stall and wedged-bridge detector. Tracks per-attachment recovery budgets
+/// separately from [`Monitor`] so hot-plug state-space invariants stay untouched.
+#[derive(Clone, Debug, Default)]
+pub struct StreamWatch {
+    windows: BTreeMap<String, StallWindow>,
+    /// serial identity -> (attachment, recoveries used on this attachment)
+    budgets: BTreeMap<String, (String, u32)>,
+    health: BTreeMap<String, StreamHealth>,
+}
+
+fn wedged_detail(serial: &str, damaged: u64) -> String {
+    if damaged > 0 {
+        format!(
+            "Its camera stopped sending usable images ({damaged} damaged, 0 good) and restarting it did not help. Unplug this sensor ({serial}) and plug it back in."
+        )
+    } else {
+        format!(
+            "Its camera stopped sending images and restarting it did not help. Unplug this sensor ({serial}) and plug it back in."
+        )
+    }
+}
+
+impl StreamWatch {
+    /// Drop budgets and health records for sensors that were unplugged or replaced.
+    pub fn sync_present(&mut self, present: &BTreeMap<String, String>) {
+        self.windows.retain(|id, _| present.contains_key(id));
+        self.budgets.retain(|id, _| present.contains_key(id));
+        self.health.retain(|id, _| present.contains_key(id));
+        for (id, attachment) in present {
+            self.sync_attachment(id, attachment);
+        }
+    }
+
+    /// Clear live open windows and transient status when the engine closes; keep per-attachment
+    /// recovery budgets so an unchanged wedged device does not thrash across engine restarts.
+    pub fn engine_closed(&mut self) {
+        self.windows.clear();
+        self.health.clear();
+    }
+
+    fn sync_attachment(&mut self, id: &str, attachment: &str) {
+        if attachment.is_empty() {
+            return;
+        }
+        let changed = self
+            .budgets
+            .get(id)
+            .is_some_and(|(old, _)| !old.is_empty() && old != attachment);
+        if changed {
+            self.budgets.remove(id);
+            self.health.remove(id);
+            self.windows.remove(id);
+        } else if let Some((old, _)) = self.budgets.get_mut(id) {
+            if old.is_empty() {
+                *old = attachment.to_string();
+            }
+        }
+    }
+
+    /// Undo a [`StreamVerdict::Recover`] if the monitor declined to retire the sensor.
+    pub fn cancel_recovery(&mut self, serial: &str) {
+        let id = sensor_identity(serial);
+        if let Some((_, count)) = self.budgets.get_mut(&id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.budgets.remove(&id);
+            }
+        }
+        if matches!(self.health.get(&id), Some(StreamHealth::Recovering { .. })) {
+            self.health.remove(&id);
+        }
+    }
+
+    pub fn health(&self, serial: &str) -> Option<&StreamHealth> {
+        self.health.get(&sensor_identity(serial))
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<String, (&'static str, String)> {
+        self.health
+            .iter()
+            .map(|(id, h)| (id.clone(), (h.state(), h.detail().to_string())))
+            .collect()
+    }
+
+    /// Feed live video counters for all currently open sensors and return any stall verdicts.
+    pub fn observe(&mut self, now: u64, samples: &[StreamSample]) -> Vec<StreamVerdict> {
+        let mut active_ids = BTreeSet::new();
+        for sample in samples {
+            let id = sensor_identity(&sample.serial);
+            self.sync_attachment(&id, &sample.attachment);
+            active_ids.insert(id);
+        }
+        self.windows.retain(|id, _| active_ids.contains(id));
+
+        // Pass 1: update windows and peer activity.
+        for sample in samples {
+            let id = sensor_identity(&sample.serial);
+            let reset = self.windows.get(&id).is_none_or(|w| {
+                sample.frames_received < w.last_received || sample.frames_dropped < w.last_dropped
+            });
+            if reset {
+                self.windows.insert(
+                    id,
+                    StallWindow {
+                        opened_ns: now,
+                        grace_done: false,
+                        window_ns: now,
+                        received0: sample.frames_received,
+                        dropped0: sample.frames_dropped,
+                        last_received: sample.frames_received,
+                        last_dropped: sample.frames_dropped,
+                        last_advance_ns: None,
+                        active_since_ns: None,
+                        clean_since_wedged: 0,
+                    },
+                );
+                continue;
+            }
+            let w = self.windows.get_mut(&id).unwrap();
+            let d_recv = sample.frames_received - w.last_received;
+            let d_drop = sample.frames_dropped - w.last_dropped;
+            w.last_received = sample.frames_received;
+            w.last_dropped = sample.frames_dropped;
+            if d_recv > 0 {
+                if now.saturating_sub(w.opened_ns) >= STALL_GRACE_NS {
+                    w.grace_done = true;
+                }
+                w.window_ns = now;
+                w.received0 = sample.frames_received;
+                w.dropped0 = sample.frames_dropped;
+                w.last_advance_ns = Some(now);
+                if w.active_since_ns.is_none() {
+                    w.active_since_ns = Some(now);
+                }
+                match self.health.get(&id) {
+                    Some(StreamHealth::Recovering { .. }) if d_drop == 0 => {
+                        self.health.remove(&id);
+                    }
+                    Some(StreamHealth::Wedged { .. }) => {
+                        if d_drop == 0 {
+                            w.clean_since_wedged = w.clean_since_wedged.saturating_add(d_recv);
+                            if w.clean_since_wedged >= WEDGED_CLEAR_FRAMES {
+                                self.health.remove(&id);
+                                w.clean_since_wedged = 0;
+                            }
+                        } else {
+                            w.clean_since_wedged = 0;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                if w.last_advance_ns
+                    .is_none_or(|last| now.saturating_sub(last) > PEER_SILENCE_NS)
+                {
+                    w.active_since_ns = None;
+                }
+                if !w.grace_done {
+                    if now.saturating_sub(w.opened_ns) >= STALL_GRACE_NS {
+                        w.grace_done = true;
+                    }
+                    w.window_ns = now;
+                    w.received0 = sample.frames_received;
+                    w.dropped0 = sample.frames_dropped;
+                }
+            }
+        }
+
+        // Pass 2: judge stalls once grace and one full window have elapsed.
+        let mut verdicts = Vec::new();
+        for sample in samples {
+            let id = sensor_identity(&sample.serial);
+            let Some(w) = self.windows.get(&id) else {
+                continue;
+            };
+            if !w.grace_done || now.saturating_sub(w.window_ns) < STALL_WINDOW_NS {
+                continue;
+            }
+            let d_recv = sample.frames_received.saturating_sub(w.received0);
+            let d_drop = sample.frames_dropped.saturating_sub(w.dropped0);
+            let window_ns = w.window_ns;
+            let peer_streaming = self.windows.iter().any(|(other_id, other)| {
+                other_id != &id
+                    && other.last_advance_ns.is_some_and(|last| {
+                        last > window_ns && now.saturating_sub(last) <= PEER_SILENCE_NS
+                    })
+                    && other
+                        .active_since_ns
+                        .is_some_and(|since| now.saturating_sub(since) >= STALL_WINDOW_NS)
+            });
+            let stalled = d_recv == 0 && (d_drop >= STALL_DAMAGED_MIN || peer_streaming);
+            if !stalled || matches!(self.health.get(&id), Some(StreamHealth::Wedged { .. })) {
+                if let Some(w) = self.windows.get_mut(&id) {
+                    w.window_ns = now;
+                    w.received0 = sample.frames_received;
+                    w.dropped0 = sample.frames_dropped;
+                }
+                continue;
+            }
+            let used = self.budgets.get(&id).map_or(0, |(_, n)| *n);
+            if used < STALL_RECOVERIES {
+                let attempt = used + 1;
+                let backoff_ns = STALL_BACKOFF_NS[(attempt - 1) as usize];
+                self.budgets
+                    .insert(id.clone(), (sample.attachment.clone(), attempt));
+                self.health.insert(
+                    id.clone(),
+                    StreamHealth::Recovering {
+                        attempt,
+                        detail: format!(
+                            "No usable images arrived; restarting this sensor (attempt {attempt} of {STALL_RECOVERIES})."
+                        ),
+                    },
+                );
+                self.windows.remove(&id);
+                verdicts.push(StreamVerdict::Recover {
+                    serial: sample.serial.clone(),
+                    attempt,
+                    backoff_ns,
+                    damaged: d_drop,
+                });
+            } else {
+                let detail = wedged_detail(&sample.serial, d_drop);
+                self.health.insert(
+                    id.clone(),
+                    StreamHealth::Wedged {
+                        detail: detail.clone(),
+                    },
+                );
+                if let Some(w) = self.windows.get_mut(&id) {
+                    w.window_ns = now;
+                    w.received0 = sample.frames_received;
+                    w.dropped0 = sample.frames_dropped;
+                }
+                verdicts.push(StreamVerdict::Wedged {
+                    serial: sample.serial.clone(),
+                    damaged: d_drop,
+                    detail,
+                });
+            }
+        }
+        verdicts
+    }
 }
 
 #[cfg(test)]
@@ -1144,7 +1547,14 @@ mod tests {
         assert!(m.adding() && m.take_adds(10 + DEBOUNCE_NS).is_empty() && !m.addable());
         assert_eq!(states(&m), ["opening"]);
         assert_eq!(
-            m.add_finished("sensoralpha", &a.attachment, AddOutcome::Started, 0, 0),
+            m.add_finished(
+                "sensoralpha",
+                &a.attachment,
+                AddOutcome::Started,
+                "none",
+                0,
+                0
+            ),
             AddVerdict::Use
         );
         assert!(m.in_use(&a.serial));
@@ -1206,7 +1616,7 @@ mod tests {
         assert!(!m.adding());
         assert_eq!(states(&m), ["waiting_engine_start"]);
         assert_eq!(
-            m.add_finished(&a.serial, &a.attachment, AddOutcome::Started, 0, 0),
+            m.add_finished(&a.serial, &a.attachment, AddOutcome::Started, "none", 0, 0),
             AddVerdict::Release
         );
         assert!(!m.in_use(&a.serial));
@@ -1240,6 +1650,7 @@ mod tests {
                     &a.serial,
                     &a.attachment,
                     AddOutcome::Started,
+                    "none",
                     0,
                     4 * DEBOUNCE_NS
                 ),
@@ -1321,7 +1732,7 @@ mod tests {
                     "{outcome:?} {attempt}"
                 );
                 assert_eq!(
-                    m.add_finished(&a.serial, &a.attachment, outcome, code, now),
+                    m.add_finished(&a.serial, &a.attachment, outcome, "other", code, now),
                     AddVerdict::Retry { attempt }
                 );
                 assert_eq!(states(&m), ["opening"]);
@@ -1331,7 +1742,7 @@ mod tests {
             }
             assert_eq!(m.take_adds(now), std::slice::from_ref(&a));
             let AddVerdict::Failed(detail) =
-                m.add_finished(&a.serial, &a.attachment, outcome, code, now)
+                m.add_finished(&a.serial, &a.attachment, outcome, "other", code, now)
             else {
                 panic!("{outcome:?} {code} was retried a fourth time");
             };
@@ -1369,7 +1780,14 @@ mod tests {
             let mut m = running();
             change(&mut m, 1, vec![a.clone()]).unwrap();
             assert_eq!(m.take_adds(2 * DEBOUNCE_NS), std::slice::from_ref(&a));
-            let verdict = m.add_finished(&a.serial, &a.attachment, outcome, code, 2 * DEBOUNCE_NS);
+            let verdict = m.add_finished(
+                &a.serial,
+                &a.attachment,
+                outcome,
+                "other",
+                code,
+                2 * DEBOUNCE_NS,
+            );
             assert_eq!(
                 states(&m),
                 state.into_iter().collect::<Vec<_>>(),
@@ -1431,6 +1849,7 @@ mod tests {
             &a.serial,
             &a.attachment,
             AddOutcome::OpenFailed,
+            "other",
             LIBUSB_ERROR_NO_DEVICE,
             2 * DEBOUNCE_NS,
         ) else {
@@ -1459,6 +1878,7 @@ mod tests {
                 &a.serial,
                 &a.attachment,
                 AddOutcome::OpenFailed,
+                "other",
                 LIBUSB_ERROR_NO_DEVICE,
                 4 * DEBOUNCE_NS,
             ),
@@ -1478,6 +1898,7 @@ mod tests {
                 &a.serial,
                 &a.attachment,
                 AddOutcome::OpenFailed,
+                "other",
                 LIBUSB_ERROR_NO_DEVICE,
                 0
             ),
@@ -1488,7 +1909,7 @@ mod tests {
         m.update(4 * DEBOUNCE_NS, Ok(vec![a.clone()]), &[]).unwrap();
         assert_eq!(m.take_adds(4 * DEBOUNCE_NS), std::slice::from_ref(&a));
         assert_eq!(
-            m.add_finished(&a.serial, &a.attachment, AddOutcome::Started, 0, 0),
+            m.add_finished(&a.serial, &a.attachment, AddOutcome::Started, "none", 0, 0),
             AddVerdict::Use
         );
         assert_eq!(
@@ -1527,6 +1948,7 @@ mod tests {
                 &a2.serial,
                 &a2.attachment,
                 AddOutcome::StartFailed,
+                "other",
                 LIBUSB_ERROR_NO_DEVICE,
                 0
             ),
@@ -1568,11 +1990,19 @@ mod tests {
                 &a.serial,
                 &a.attachment,
                 AddOutcome::OpenFailed,
+                "other",
                 LIBUSB_ERROR_BUSY,
                 at(2),
             );
             assert_eq!(m.take_adds(at(3)), std::slice::from_ref(&a));
-            m.add_finished(&a.serial, &a.attachment, AddOutcome::Started, 0, at(3));
+            m.add_finished(
+                &a.serial,
+                &a.attachment,
+                AddOutcome::Started,
+                "none",
+                0,
+                at(3),
+            );
             change(&mut m, at(4), vec![]).unwrap();
             m.update(at(6), Ok(vec![]), &[]);
             m.released(&a.serial);
@@ -1591,6 +2021,7 @@ mod tests {
                 &a.serial,
                 &a.attachment,
                 AddOutcome::OpenFailed,
+                "other",
                 LIBUSB_ERROR_BUSY,
                 now
             ),
@@ -1639,6 +2070,7 @@ mod tests {
                     &b.serial,
                     &b.attachment,
                     AddOutcome::Rejected,
+                    "other",
                     0,
                     base + DEBOUNCE_NS,
                 );
@@ -3024,5 +3456,359 @@ mod tests {
             }
             assert!(m.pending().is_empty(), "{seen:?}: {:?}", details(&m));
         }
+    }
+
+    fn stream_init_start(serial: &str, attachment: &str) -> crate::engine::SensorStreamStart {
+        let mut raw = crate::ffi::ohmd_cv1touch_sensor_stream::default();
+        for (out, byte) in raw.serial.iter_mut().zip(serial.bytes()) {
+            *out = byte as std::ffi::c_char;
+        }
+        raw.error_kind = crate::ffi::OHMD_CV1TOUCH_STREAM_ERROR_SENSOR_INIT;
+        raw.error_code = -5;
+        let mut start = crate::engine::SensorStreamStart::from(raw);
+        start.attachment = Some(attachment.into());
+        start
+    }
+
+    #[test]
+    fn start_failed_sensor_init_is_retried_then_reported() {
+        let a = sensor("SENSORALPHA", "port-a-1", true);
+        let mut m = running();
+        change(&mut m, 1, vec![a.clone()]).unwrap();
+        let mut now = 2 * DEBOUNCE_NS;
+        for attempt in 1..=ADD_RETRIES {
+            assert_eq!(m.take_adds(now), std::slice::from_ref(&a));
+            assert_eq!(
+                m.add_finished(
+                    &a.serial,
+                    &a.attachment,
+                    AddOutcome::StartFailed,
+                    "sensor_init",
+                    -5,
+                    now
+                ),
+                AddVerdict::Retry { attempt }
+            );
+            assert_eq!(states(&m), ["opening"]);
+            assert!(m.take_adds(now + ADD_RETRY_NS - 1).is_empty());
+            assert_eq!(m.next_retry(), Some(now + ADD_RETRY_NS));
+            now += ADD_RETRY_NS;
+        }
+        assert_eq!(m.take_adds(now), std::slice::from_ref(&a));
+        let AddVerdict::Failed(detail) = m.add_finished(
+            &a.serial,
+            &a.attachment,
+            AddOutcome::StartFailed,
+            "sensor_init",
+            -5,
+            now,
+        ) else {
+            panic!("sensor_init was retried a fourth time");
+        };
+        assert!(
+            detail.contains("camera or radio did not respond"),
+            "{detail}"
+        );
+        assert!(
+            detail.ends_with("unplug the sensor and plug it back in."),
+            "{detail}"
+        );
+        assert_eq!(states(&m), ["open_failed"]);
+        assert_eq!(m.next_retry(), None);
+        assert!(m.live_add_records_current());
+    }
+
+    #[test]
+    fn engine_open_sensor_init_failure_enqueues_live_retry() {
+        let a = sensor("SENSORALPHA", "port-a-1", true);
+        let mut m = Monitor::new(Ok(vec![a.clone()]), &[]);
+        m.before_open();
+        let ch = m.reconcile_open(
+            10,
+            &[stream_init_start(&a.serial, &a.attachment)],
+            Some(std::slice::from_ref(&a)),
+        );
+        assert_eq!(ch.retry_init, vec![a.serial.clone()]);
+        assert!(ch.unopened.is_empty());
+        assert!(m.live_add_records_current());
+        m.opened();
+        assert!(m.engine_work());
+        assert_eq!(m.next_retry(), Some(10 + ADD_RETRY_NS));
+        assert!(m.take_adds(10 + ADD_RETRY_NS - 1).is_empty());
+        assert_eq!(m.take_adds(10 + ADD_RETRY_NS), std::slice::from_ref(&a));
+        assert_eq!(
+            m.add_finished(
+                &a.serial,
+                &a.attachment,
+                AddOutcome::Started,
+                "none",
+                0,
+                10 + ADD_RETRY_NS
+            ),
+            AddVerdict::Use
+        );
+        assert!(m.in_use(&a.serial));
+    }
+
+    fn sample(serial: &str, attachment: &str, received: u64, dropped: u64) -> StreamSample {
+        StreamSample {
+            serial: serial.into(),
+            attachment: attachment.into(),
+            frames_received: received,
+            frames_dropped: dropped,
+        }
+    }
+
+    #[test]
+    fn idle_sensor_counts_frames_no_recovery() {
+        let mut watch = StreamWatch::default();
+        let s = |r: u64| vec![sample("SENSORALPHA", "port-a-1", r, 0)];
+        for step in 0..12u64 {
+            let t = step * 1_000_000_000;
+            assert!(watch.observe(t, &s(step * 52)).is_empty());
+        }
+        assert!(watch.health("SENSORALPHA").is_none());
+    }
+
+    #[test]
+    fn all_sensors_silent_no_recovery() {
+        let mut watch = StreamWatch::default();
+        for step in 0..15u64 {
+            let t = step * 1_000_000_000;
+            let samples = vec![
+                sample("SENSORALPHA", "port-a-1", 10, 0),
+                sample("SENSORBRAVO", "port-b-1", 20, 0),
+            ];
+            assert!(watch.observe(t, &samples).is_empty());
+        }
+        assert!(watch.health("SENSORALPHA").is_none());
+        assert!(watch.health("SENSORBRAVO").is_none());
+    }
+
+    #[test]
+    fn silent_sensor_among_streaming_peers_recovers_after_grace() {
+        let mut watch = StreamWatch::default();
+        let s = |b_recv: u64| {
+            vec![
+                sample("SENSORALPHA", "port-a-1", 0, 0),
+                sample("SENSORBRAVO", "port-b-1", b_recv, 0),
+            ]
+        };
+        // Inside 5 s grace: never triggers.
+        assert!(watch.observe(0, &s(0)).is_empty());
+        assert!(watch.observe(2_000_000_000, &s(100)).is_empty());
+        assert!(watch.observe(STALL_GRACE_NS, &s(260)).is_empty());
+        // Just before full 3 s post-grace window: still no verdict.
+        assert!(watch
+            .observe(STALL_GRACE_NS + STALL_WINDOW_NS - 1, &s(415))
+            .is_empty());
+        // At grace + window: triggers attempt 1 with 1 s backoff.
+        let verdicts = watch.observe(STALL_GRACE_NS + STALL_WINDOW_NS, &s(416));
+        assert_eq!(
+            verdicts,
+            vec![StreamVerdict::Recover {
+                serial: "SENSORALPHA".into(),
+                attempt: 1,
+                backoff_ns: STALL_BACKOFF_NS[0],
+                damaged: 0,
+            }]
+        );
+        assert_eq!(
+            watch.health("SENSORALPHA").map(StreamHealth::state),
+            Some("recovering")
+        );
+    }
+
+    #[test]
+    fn damaged_only_sensor_recovers_then_wedged_after_budget() {
+        let mut watch = StreamWatch::default();
+        let mut t = 0u64;
+        for attempt in 1..=STALL_RECOVERIES {
+            assert!(watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)])
+                .is_empty());
+            t += STALL_GRACE_NS;
+            assert!(watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 100)])
+                .is_empty());
+            t += STALL_WINDOW_NS;
+            let verdicts = watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 250)]);
+            assert_eq!(
+                verdicts,
+                vec![StreamVerdict::Recover {
+                    serial: "SENSORALPHA".into(),
+                    attempt,
+                    backoff_ns: STALL_BACKOFF_NS[(attempt - 1) as usize],
+                    damaged: 150,
+                }]
+            );
+            // Closed while recovering.
+            t += STALL_BACKOFF_NS[(attempt - 1) as usize];
+            assert!(watch.observe(t, &[]).is_empty());
+        }
+        // Third open still produces damaged frames -> Wedged, no further release.
+        assert!(watch
+            .observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)])
+            .is_empty());
+        t += STALL_GRACE_NS;
+        assert!(watch
+            .observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 100)])
+            .is_empty());
+        t += STALL_WINDOW_NS;
+        let verdicts = watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 250)]);
+        assert_eq!(verdicts.len(), 1);
+        match &verdicts[0] {
+            StreamVerdict::Wedged {
+                serial,
+                damaged,
+                detail,
+            } => {
+                assert_eq!(serial, "SENSORALPHA");
+                assert_eq!(*damaged, 150);
+                assert!(detail.contains("SENSORALPHA"), "{detail}");
+                assert!(detail.to_ascii_lowercase().contains("unplug"), "{detail}");
+            }
+            other => panic!("expected Wedged, got {other:?}"),
+        }
+        assert_eq!(
+            watch.health("SENSORALPHA").map(StreamHealth::state),
+            Some("wedged")
+        );
+        // Subsequent damaged windows do not re-trigger Recover or duplicate Wedged.
+        t += STALL_WINDOW_NS;
+        assert!(watch
+            .observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 400)])
+            .is_empty());
+        assert_eq!(
+            watch.health("SENSORALPHA").map(StreamHealth::state),
+            Some("wedged")
+        );
+
+        // Replug (new attachment) resets recovery budget and wedged state.
+        let mut present = BTreeMap::new();
+        present.insert("SENSORALPHA".into(), "port-a-2".into());
+        watch.sync_present(&present);
+        assert!(watch.health("SENSORALPHA").is_none());
+        assert!(watch
+            .observe(t, &[sample("SENSORALPHA", "port-a-2", 0, 0)])
+            .is_empty());
+        t += STALL_GRACE_NS;
+        assert!(watch
+            .observe(t, &[sample("SENSORALPHA", "port-a-2", 0, 10)])
+            .is_empty());
+        t += STALL_WINDOW_NS;
+        assert!(matches!(
+            watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-2", 0, 80)])
+                .as_slice(),
+            [StreamVerdict::Recover { attempt: 1, .. }]
+        ));
+    }
+
+    #[test]
+    fn recovered_sensor_clears_stall_health_but_keeps_attachment_budget() {
+        let mut watch = StreamWatch::default();
+        let mut t = 0u64;
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        t += STALL_GRACE_NS;
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        t += STALL_WINDOW_NS;
+        assert!(matches!(
+            watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 100)])
+                .as_slice(),
+            [StreamVerdict::Recover { attempt: 1, .. }]
+        ));
+        assert_eq!(
+            watch.health("SENSORALPHA").map(StreamHealth::state),
+            Some("recovering")
+        );
+        // Reopens and delivers clean frames -> Recovering clears.
+        t += STALL_BACKOFF_NS[0];
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        t += 1_000_000_000;
+        assert!(watch
+            .observe(t, &[sample("SENSORALPHA", "port-a-1", 52, 0)])
+            .is_empty());
+        assert!(watch.health("SENSORALPHA").is_none());
+        // Stalling again on the same attachment uses attempt 2, not attempt 1.
+        t += STALL_GRACE_NS;
+        assert!(watch
+            .observe(t, &[sample("SENSORALPHA", "port-a-1", 52, 0)])
+            .is_empty());
+        t += STALL_WINDOW_NS;
+        assert!(matches!(
+            watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", 52, 100)])
+                .as_slice(),
+            [StreamVerdict::Recover { attempt: 2, .. }]
+        ));
+    }
+
+    #[test]
+    fn headset_wake_skew_does_not_false_trigger_silent_recovery() {
+        let mut watch = StreamWatch::default();
+        // Both sensors silent for 10 s (headset off).
+        for step in 0..=10u64 {
+            let t = step * 1_000_000_000;
+            assert!(watch
+                .observe(
+                    t,
+                    &[
+                        sample("SENSORALPHA", "port-a-1", 0, 0),
+                        sample("SENSORBRAVO", "port-b-1", 0, 0),
+                    ]
+                )
+                .is_empty());
+        }
+        // Headset wakes and Bravo gets its first frame 250 ms before Alpha.
+        let wake = 11_000_000_000u64;
+        assert!(watch
+            .observe(
+                wake,
+                &[
+                    sample("SENSORALPHA", "port-a-1", 0, 0),
+                    sample("SENSORBRAVO", "port-b-1", 5, 0),
+                ]
+            )
+            .is_empty());
+        // Alpha catches up on the next tick.
+        assert!(watch
+            .observe(
+                wake + 250_000_000,
+                &[
+                    sample("SENSORALPHA", "port-a-1", 5, 0),
+                    sample("SENSORBRAVO", "port-b-1", 18, 0),
+                ]
+            )
+            .is_empty());
+        assert!(watch.health("SENSORALPHA").is_none());
+    }
+
+    #[test]
+    fn recover_stream_retires_and_schedules_readd_with_backoff() {
+        let a = sensor("SENSORALPHA", "port-a-1", true);
+        let mut m = running();
+        change(&mut m, 1, vec![a.clone()]).unwrap();
+        assert_eq!(m.take_adds(2 * DEBOUNCE_NS), std::slice::from_ref(&a));
+        assert_eq!(
+            m.add_finished(&a.serial, &a.attachment, AddOutcome::Started, "none", 0, 0),
+            AddVerdict::Use
+        );
+        let now = 10 * DEBOUNCE_NS;
+        let ch = m
+            .recover_stream(&a.serial, STALL_BACKOFF_NS[0], now)
+            .expect("should schedule recovery");
+        assert_eq!(ch.unplugged, vec![a.serial.clone()]);
+        assert!(!m.in_use(&a.serial));
+        assert!(!m.admitted(&a.serial));
+        assert!(m.live_add_records_current());
+        assert_eq!(m.next_retry(), Some(now + STALL_BACKOFF_NS[0]));
+        m.released(&a.serial);
+        assert!(m.take_adds(now + STALL_BACKOFF_NS[0] - 1).is_empty());
+        assert_eq!(
+            m.take_adds(now + STALL_BACKOFF_NS[0]),
+            std::slice::from_ref(&a)
+        );
     }
 }

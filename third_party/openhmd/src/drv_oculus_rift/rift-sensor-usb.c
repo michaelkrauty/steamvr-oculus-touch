@@ -7,6 +7,7 @@
 
 #include "../log-output.h"
 #include <libusb.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -297,6 +298,14 @@ static bool rift_sensor_usb_start(rift_sensor_device *base_dev, uint8_t min_fram
 
 	return true;
 fail:
+	if (dev->stream_started) {
+		/* Sensor setup failed on a running stream: roll it back. */
+		rift_sensor_uvc_stream_stop(&dev->uvc_stream);
+		dev->stream_started = 0;
+		if (ret == -EIO || ret == -ETIMEDOUT || ret == LIBUSB_ERROR_TIMEOUT)
+			base_dev->stream_status.error_kind = OHMD_CV1TOUCH_STREAM_ERROR_SENSOR_INIT;
+		base_dev->stream_status.error_code = ret;
+	}
 	if (!base_dev->stream_status.error_code)
 		base_dev->stream_status.error_code = ret;
 	return false;

@@ -154,6 +154,7 @@ impl From<ffi::ohmd_cv1touch_sensor_stream> for SensorStreamStart {
             error_kind: match s.error_kind {
                 ffi::OHMD_CV1TOUCH_STREAM_ERROR_NONE => "none",
                 ffi::OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_BANDWIDTH => "likely_usb_bandwidth",
+                ffi::OHMD_CV1TOUCH_STREAM_ERROR_SENSOR_INIT => "sensor_init",
                 _ => "other",
             },
             error_code: s.error_code,
@@ -1234,6 +1235,14 @@ mod tests {
         );
         assert_eq!(added.start.serial, "SENSORALPHA");
         assert_eq!(added.start.error_kind, "likely_usb_bandwidth");
+        native.stream.error_kind = ffi::OHMD_CV1TOUCH_STREAM_ERROR_SENSOR_INIT;
+        assert_eq!(
+            super::SensorAdded::from_native(&native)
+                .unwrap()
+                .start
+                .error_kind,
+            "sensor_init"
+        );
         assert_eq!(
             added.start.attachment.as_deref(),
             Some("sysfs:1:7@0000000000000009")
