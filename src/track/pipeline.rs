@@ -1199,6 +1199,9 @@ impl Pipeline {
             let Some(t_e) = saved.or_else(|| self.exposure_time(info, hand)) else {
                 continue;
             };
+            let other_pose = self.overlap[hand]
+                .then(|| self.pose_at_host_ns(1 - hand, exposure))
+                .flatten();
             let Some(tr) = self.trackers[hand].as_mut() else {
                 continue;
             };
@@ -1263,7 +1266,14 @@ impl Pipeline {
                     from_bridge: false,
                     initial_vel: None,
                 });
-            let engine = match engine.filter(|e| !tr.is_parked(&e.world_from_model)) {
+            let engine = match engine.filter(|e| {
+                !tr.is_parked(&e.world_from_model)
+                    && (e.identified
+                        || !super::overlap_bridge::OverlapBridge::near_other_hand(
+                            &e.world_from_model,
+                            other_pose,
+                        ))
+            }) {
                 Some(mut e) => {
                     if self.overlap[hand] && !tr.tracking() {
                         if let Some(hint) = overlap_hints[hand] {
@@ -4252,6 +4262,111 @@ mod tests {
         assert!(
             !p.is_tracking(HAND_RIGHT),
             "two active tracking cameras must keep overlap acquisition provisional until peer confirms"
+        );
+    }
+
+    #[test]
+    fn overlap_rejects_unidentified_engine_pose_near_other_hand() {
+        let leds = synth::touch_leds();
+        let imu_pos = Vector3::new(0.015, -0.012, 0.008);
+        let right_target = Vector3::new(0.30, 1.0, 0.0);
+        let cam0 = synth::look_at(Vector3::new(-2.0, 2.3, 1.8), right_target, true);
+        let cam1 = synth::look_at(Vector3::new(2.0, 2.3, 1.8), right_target, false);
+        let model = synth::camera_model();
+        let mut rng = Rng::new(29);
+        let motion = Motion::random(&mut rng, right_target);
+
+        let mut p = Pipeline::new(Options {
+            exposure_offset_ns: IMU_DELAY as i64 - HMD_DELAY as i64,
+            ..Options::default()
+        });
+        p.sensor("S0", model, cam0);
+        p.sensor("S1", model, cam1);
+        p.body(DEVICE_LEFT, leds.clone(), imu_pos);
+        p.body(DEVICE_RIGHT, leds.clone(), imu_pos);
+        p.set_overlap(HAND_LEFT, true);
+
+        let base_ns = H0;
+        for step in 0..=45u64 {
+            let h = base_ns + step * 2_000_000;
+            let mut d = [0u8; 64];
+            d[0] = HMD_SENSORS_REPORT;
+            d[8..12].copy_from_slice(&hmd_us(h).to_le_bytes());
+            p.hmd_report(h + HMD_DELAY, &d);
+            let t = (h - base_ns) as f64 * 1e-9;
+            let accel = motion.accel(t, &imu_pos, &Vector3::new(0.0, 9.80665, 0.0));
+            p.imu(HAND_RIGHT, h - C0, h + IMU_DELAY, motion.gyro(t), accel);
+            p.imu(
+                HAND_LEFT,
+                h - C0,
+                h + IMU_DELAY,
+                Vector3::zeros(),
+                Vector3::new(0.0, 9.80665, 0.0),
+            );
+        }
+        let e = base_ns + 40_000_000;
+        let t = (e - base_ns) as f64 * 1e-9;
+        let right_pose = motion.pose(t);
+
+        let make_frame = |cam_serial: &str, cam_pose: &Isometry3<f64>, dev_id: i32, flags: u32| {
+            let cam_from_obj = cam_pose.inverse() * right_pose;
+            let blobs: Vec<EngineBlob> = leds
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let pc = cam_from_obj * Point3::from(l.pos);
+                    if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm() < 0.3 {
+                        return None;
+                    }
+                    let uv = model.project(&pc.coords)?;
+                    Some(EngineBlob {
+                        x: uv.x as f32,
+                        y: uv.y as f32,
+                        width: 3,
+                        height: 3,
+                        area: 9,
+                        led_id: ((if dev_id == DEVICE_RIGHT { 1 } else { 0 }) << 8) | i as i32,
+                    })
+                })
+                .collect();
+            let mut serial_bytes = [0 as std::ffi::c_char; 32];
+            for (dst, b) in serial_bytes.iter_mut().zip(cam_serial.bytes()) {
+                *dst = b as std::ffi::c_char;
+            }
+            let mut info = FrameInfo {
+                serial: serial_bytes,
+                frame_start_host_ns: e,
+                exposure_valid: 1,
+                exposure_count: 1,
+                exposure_hmd_ts: hmd_us(e),
+                n_devices: 1,
+                ..Default::default()
+            };
+            let (o, q) = crate::calib::iso_to_xyzw(&cam_from_obj);
+            info.devices[0].device_id = dev_id;
+            info.devices[0].match_flags = flags;
+            info.devices[0].pose_valid = 1;
+            info.devices[0].cam_orient = o;
+            info.devices[0].cam_pos = q;
+            (info, blobs)
+        };
+
+        // First acquire the right hand cleanly across both sensors.
+        let (ri0, rb0) = make_frame("S0", &cam0, DEVICE_RIGHT, MATCH_GOOD | MATCH_STRONG);
+        let (ri1, rb1) = make_frame("S1", &cam1, DEVICE_RIGHT, MATCH_GOOD | MATCH_STRONG);
+        p.frame(&ri0, &rb0);
+        p.frame(&ri1, &rb1);
+        assert!(p.is_tracking(HAND_RIGHT), "right hand should be tracked");
+
+        // Now present an un-identified OpenHMD pose for the overlapping left hand sitting right on
+        // top of the tracked right hand; it must be filtered out instead of locking left onto right.
+        let (li0, lb0) = make_frame("S0", &cam0, DEVICE_LEFT, MATCH_GOOD | MATCH_STRONG);
+        let (li1, lb1) = make_frame("S1", &cam1, DEVICE_LEFT, MATCH_GOOD | MATCH_STRONG);
+        p.frame(&li0, &lb0);
+        p.frame(&li1, &lb1);
+        assert!(
+            !p.is_tracking(HAND_LEFT),
+            "unidentified engine pose near opposite tracked hand must be rejected during overlap"
         );
     }
 

@@ -21,6 +21,17 @@ pub const BRIDGE_QUIET_MIN_NS: u64 = 40_000_000;
 pub const BRIDGE_QUIET_MAX_NS: u64 = 10_000_000_000;
 /// Maximum age of an accepted optical observation before it expires (100 ms, matching SteamVR kStaleSampleNs).
 pub const BRIDGE_MAX_AGE_NS: u64 = 100_000_000;
+/// Maximum age of an active optical bridge lock for suppressing OpenHMD's blocking brute-force
+/// correspondence search during overlap (70 ms). Tolerates two consecutive missed 52 Hz frames
+/// across all cameras without false long-analysis stalls while waking full search 30 ms before
+/// `BRIDGE_MAX_AGE_NS` expiry if the bridge genuinely loses sight of the controller.
+pub const BRIDGE_LOCK_SKIP_MAX_AGE_NS: u64 = 70_000_000;
+/// Gentle Ornstein-Uhlenbeck velocity decay time constants (seconds) for published optical bridge
+/// velocities (`v_eff = v * tau/dt * (1 - exp(-dt/tau))`). Preserves >90% of linear/angular
+/// prediction at normal 20 ms latency while smoothly curbing 60–95 ms angular overshoots without
+/// braking real arm swings.
+const PUB_LIN_TAU_S: f64 = 0.200;
+const PUB_ANG_TAU_S: f64 = 0.100;
 /// Maximum wait for a second camera to fuse into a new exposure before publishing a single-camera
 /// bridge pose (5 ms). Multi-camera exposures (2+ sensors) publish immediately.
 pub const BRIDGE_SINGLE_CAM_COALESCE_NS: u64 = 5_000_000;
@@ -70,6 +81,10 @@ const PRED_HARD_POS_M: f64 = 0.14;
 const PRED_BASE_ROT_RAD: f64 = 12.0 * std::f64::consts::PI / 180.0;
 const PRED_MAX_ANG_ERR_RAD_S: f64 = 14.0;
 const PRED_HARD_ROT_RAD: f64 = 32.0 * std::f64::consts::PI / 180.0;
+/// Same-exposure rotation guard when a weak partial view (< 8 LEDs) refines a dense (>= 8 LEDs)
+/// first-camera fit: allows full MAP stereo depth triangulation while blocking large orientation pulls.
+const SAME_EXP_STRONG_LEDS: usize = 8;
+const SAME_EXP_WEAK_PULL_ROT_RAD: f64 = 25.0 * std::f64::consts::PI / 180.0;
 /// Minimum rotation angle considered an in-place ring-alias flip when a fresh track is active.
 const ALIAS_FLIP_ROT_RAD: f64 = 75.0 * std::f64::consts::PI / 180.0;
 const ALIAS_FLIP_POS_M: f64 = 0.15;
@@ -177,6 +192,26 @@ pub struct BridgePose {
     pub has_velocity: bool,
     pub pos_stddev: Vector3<f64>,
     pub rot_stddev: Vector3<f64>,
+}
+
+impl BridgePose {
+    /// Effective (linear, world-angular) velocities to publish at `now_ns`.
+    /// Applies gentle Ornstein-Uhlenbeck attenuation (`tau/age * (1 - exp(-age/tau))`) so normal
+    /// 20 ms frames extrapolate crisply while delayed 60–95 ms exposures curb angular overshoot.
+    pub fn published_velocities(&self, now_ns: u64) -> (Vector3<f64>, Vector3<f64>) {
+        if !self.has_velocity {
+            return (Vector3::zeros(), Vector3::zeros());
+        }
+        let age_s = now_ns.saturating_sub(self.exposure_host_ns) as f64 * 1e-9;
+        if age_s <= 1e-6 {
+            return (self.damped_lin_vel, self.damped_ang_vel);
+        }
+        let ou = |tau: f64| ((tau / age_s) * (1.0 - (-age_s / tau).exp())).clamp(0.0, 1.0);
+        (
+            self.damped_lin_vel * ou(PUB_LIN_TAU_S),
+            self.damped_ang_vel * ou(PUB_ANG_TAU_S),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -486,6 +521,12 @@ impl OverlapBridge {
         if !Self::should_bridge(tracker_tracking, self.last_radio_host_ns, now_ns) {
             return ObserveOutcome::RejectedNotQuiet;
         }
+        if self
+            .active
+            .is_some_and(|a| now_ns.saturating_sub(a.pose.exposure_host_ns) > BRIDGE_MAX_AGE_NS)
+        {
+            self.active = None;
+        }
         if now_ns.saturating_sub(cand.exposure_host_ns) > BRIDGE_MAX_AGE_NS {
             return ObserveOutcome::RejectedStale;
         }
@@ -526,14 +567,27 @@ impl OverlapBridge {
                     .rotation
                     .angle_to(&cand.world_from_model.rotation);
                 let same_exp_ok = if cand.fused_revision == Some(active.revision) {
-                    dp <= JUMP_HARD_POS_M && dr <= JUMP_HARD_ROT_RAD
+                    let max_dr = if active.pose.matched_leds >= SAME_EXP_STRONG_LEDS
+                        && cand.matched_leds < SAME_EXP_STRONG_LEDS
+                    {
+                        SAME_EXP_WEAK_PULL_ROT_RAD
+                    } else {
+                        JUMP_HARD_ROT_RAD
+                    };
+                    dp <= JUMP_HARD_POS_M && dr <= max_dr
                 } else if cand.from_engine_seed {
                     dp <= SEED_MAX_POS_M && dr <= SEED_MAX_ROT_RAD
                 } else {
                     dp <= JUMP_BASE_POS_M && dr <= JUMP_BASE_ROT_RAD
                 };
                 if same_exp_ok {
-                    self.pending_jumps = [None; PENDING_JUMP_SLOTS];
+                    // Retain any pending jump from a strictly newer exposure so a trailing
+                    // same-exposure camera cannot wipe out a newer fast-motion candidate.
+                    for slot in &mut self.pending_jumps {
+                        if slot.is_some_and(|p| p.exposure_host_ns <= cand.exposure_host_ns) {
+                            *slot = None;
+                        }
+                    }
                     let (damped_lin_vel, damped_ang_vel, has_velocity) = if let Some(prev) =
                         active.prev_ref
                     {
@@ -593,6 +647,9 @@ impl OverlapBridge {
                         prev_ref: active.prev_ref,
                     });
                     return ObserveOutcome::Accepted;
+                }
+                if active.pose.camera_count >= 2 {
+                    return ObserveOutcome::RejectedFitFailed;
                 }
                 // Fall through to corroboration when a same-exposure camera disagrees strongly.
             }
@@ -731,7 +788,14 @@ impl OverlapBridge {
         }
 
         let reference = reference.expect("corroboration branch handles None");
-        self.pending_jumps = [None; PENDING_JUMP_SLOTS];
+        // Retain same-exposure or strictly newer pending jump candidates until a second camera
+        // confirms this exposure, so one weak single-camera fit cannot wipe out a same-exposure
+        // multi-camera jump before the second camera arrives to corroborate it.
+        for slot in &mut self.pending_jumps {
+            if slot.is_some_and(|p| p.exposure_host_ns < cand.exposure_host_ns) {
+                *slot = None;
+            }
+        }
         let (damped_lin_vel, damped_ang_vel, has_velocity) = if dt_s >= VEL_MIN_DT_S {
             let (v, w) = if reference.has_velocity {
                 update_damped_velocity(
@@ -801,6 +865,14 @@ impl OverlapBridge {
     /// used right after `observe_candidate_with_other` returns Accepted/CorroboratedJumpAccepted.
     pub fn active_pose(&self) -> Option<BridgePose> {
         self.active.map(|a| a.pose)
+    }
+
+    /// Whether the bridge holds a fresh optical lock at `now_ns` so OpenHMD can skip blocking
+    /// brute-force correspondence search for this hand during overlap.
+    pub fn has_recent_lock(&self, now_ns: u64) -> bool {
+        self.active.is_some_and(|a| {
+            now_ns.saturating_sub(a.pose.exposure_host_ns) <= BRIDGE_LOCK_SKIP_MAX_AGE_NS
+        })
     }
 
     /// Returns the current bridge pose if overlap is active, the bridge is needed (tracker
@@ -1909,6 +1981,100 @@ mod tests {
         assert_eq!(
             bridge.observe_candidate(true, true, recover_cam2, None, t0 + 68_000_000),
             ObserveOutcome::CorroboratedJumpAccepted
+        );
+    }
+
+    #[test]
+    fn published_velocities_decay_smoothly_with_exposure_age() {
+        let t_exp = 10_000_000_000u64;
+        let bp = BridgePose {
+            exposure_host_ns: t_exp,
+            world_from_model: Isometry3::identity(),
+            camera_id: 0,
+            matched_leds: 10,
+            camera_count: 2,
+            damped_lin_vel: Vector3::new(2.0, 0.0, 0.0),
+            damped_ang_vel: Vector3::new(0.0, 10.0, 0.0),
+            has_velocity: true,
+            pos_stddev: Vector3::repeat(0.005),
+            rot_stddev: Vector3::repeat(0.02),
+        };
+        let (v0, w0) = bp.published_velocities(t_exp);
+        assert!((v0.x - 2.0).abs() < 1e-9);
+        assert!((w0.y - 10.0).abs() < 1e-9);
+
+        let (v20, w20) = bp.published_velocities(t_exp + 20_000_000);
+        assert!(v20.x > 1.85 && v20.x < 2.0, "20 ms linear={}", v20.x);
+        assert!(w20.y > 9.0 && w20.y < 10.0, "20 ms angular={}", w20.y);
+
+        let (v80, w80) = bp.published_velocities(t_exp + 80_000_000);
+        assert!(v80.x < v20.x && v80.x > 1.5, "80 ms linear={}", v80.x);
+        assert!(w80.y < w20.y && w80.y > 6.5, "80 ms angular={}", w80.y);
+
+        let cold = BridgePose {
+            has_velocity: false,
+            ..bp
+        };
+        assert_eq!(
+            cold.published_velocities(t_exp + 20_000_000),
+            (Vector3::zeros(), Vector3::zeros())
+        );
+    }
+
+    #[test]
+    fn single_camera_accept_retains_same_exposure_pending_jump_and_stereo_blocks_pull() {
+        let mut bridge = OverlapBridge::new();
+        let t0 = 11_000_000_000u64;
+        bridge.note_live_pose(t0, Isometry3::translation(0.0, 0.0, 1.0));
+
+        let t_exp = t0 + 50_000_000;
+        let jumped = Isometry3::translation(0.28, 0.0, 1.0);
+
+        // Camera 4 sees the true moved controller (9 LEDs) -> stored in pending_jumps.
+        let cam4 = OpticalCandidate::from_pose(t_exp, jumped, 4, 9);
+        assert_eq!(
+            bridge.observe_candidate(true, false, cam4, None, t_exp + 20_000_000),
+            ObserveOutcome::PendingCorroboration
+        );
+
+        // Camera 3 lands a weak 4-LED fit near the stale pose -> accepted as single-camera active,
+        // but must retain cam4's same-exposure pending jump.
+        let cam3_stale =
+            OpticalCandidate::from_pose(t_exp, Isometry3::translation(0.01, 0.0, 1.0), 3, 4);
+        assert_eq!(
+            bridge.observe_candidate(true, false, cam3_stale, None, t_exp + 21_000_000),
+            ObserveOutcome::Accepted
+        );
+        assert!(bridge.has_recent_lock(t_exp + BRIDGE_LOCK_SKIP_MAX_AGE_NS));
+        assert!(!bridge.has_recent_lock(t_exp + BRIDGE_LOCK_SKIP_MAX_AGE_NS + 1));
+
+        // Camera 1 arrives on the same exposure matching cam4 (11 LEDs) -> corroborates cam4 and
+        // replaces the stale single-camera pose with a 2-camera lock.
+        let cam1 = OpticalCandidate::from_pose(t_exp, jumped, 1, 11);
+        assert_eq!(
+            bridge.observe_candidate(true, false, cam1, None, t_exp + 22_000_000),
+            ObserveOutcome::CorroboratedJumpAccepted
+        );
+        let active = bridge.active_pose().expect("corroborated active pose");
+        assert_eq!(active.camera_count, 2);
+        assert!(
+            (active.world_from_model.translation.vector - jumped.translation.vector).norm() < 1e-6
+        );
+
+        // A 3rd camera on the already stereo-confirmed exposure that strongly disagrees is
+        // rejected instead of seeding a competing jump.
+        let cam2_bad = OpticalCandidate::from_pose(
+            t_exp,
+            Isometry3::from_parts(
+                Translation3::new(0.28, 0.0, 1.0),
+                UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 1.2),
+            ),
+            2,
+            5,
+        );
+        assert_eq!(
+            bridge.observe_candidate(true, false, cam2_bad, None, t_exp + 23_000_000),
+            ObserveOutcome::RejectedFitFailed
         );
     }
 }

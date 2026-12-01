@@ -1703,22 +1703,37 @@ fn apply_tracked(state: &mut ControllerState, s: &Stamped) {
     }
 }
 
+/// Maximum age of a real radio sample for its physical gyroscope reading to override finite-diff
+/// optical angular velocity while the overlap bridge publishes during tracker re-acquisition (25 ms).
+const BRIDGE_FRESH_GYRO_MAX_AGE_NS: u64 = 25_000_000;
+/// Maximum optical exposure age for using instantaneous fresh radio gyro as angular velocity (45 ms).
+const BRIDGE_FRESH_GYRO_MAX_EXP_AGE_NS: u64 = 45_000_000;
+/// Safety clamp on body-frame angular velocity from raw radio gyro during bridge overlay (rad/s).
+const BRIDGE_FRESH_GYRO_MAX_RAD_S: f64 = 25.0;
+
 /// Overlays an optical-only overlap bridge pose onto a published controller state without
 /// faking `received_host_ns` or `device_time_ns`. Publishes filtered optical linear and body-frame
-/// angular velocity when grounded across observations (zeroed after a cold corroborated jump).
+/// angular velocity when grounded across observations (zeroed after a cold corroborated jump),
+/// attenuated with exposure age, and prefers a fresh radio gyro rate for angular velocity.
 fn apply_optical_bridge(
     state: &mut ControllerState,
     b: &cv1touch::track::overlap_bridge::BridgePose,
+    now_ns: u64,
 ) {
+    let use_fresh_gyro = (state.flags & ffi::CV1T_FLAG_RADIO_GAP == 0)
+        && state.received_host_ns != 0
+        && now_ns.saturating_sub(state.received_host_ns) <= BRIDGE_FRESH_GYRO_MAX_AGE_NS
+        && now_ns.saturating_sub(b.exposure_host_ns) <= BRIDGE_FRESH_GYRO_MAX_EXP_AGE_NS;
+    let saved_imu_gyro = state.imu_gyro;
     let q = b.world_from_model.rotation;
     let t = b.world_from_model.translation.vector;
     state.orient = [q.i as f32, q.j as f32, q.k as f32, q.w as f32];
     state.pos = [t.x as f32, t.y as f32, t.z as f32];
     if b.has_velocity {
-        let v = b.damped_lin_vel;
+        let (v, w_world) = b.published_velocities(now_ns);
         state.lin_vel = [v.x as f32, v.y as f32, v.z as f32];
         // Driver sends `ang_vel - gyro_bias` as body-frame angular rate (driver/src/pose.cpp).
-        let w_body = q.inverse() * b.damped_ang_vel;
+        let w_body = q.inverse() * w_world;
         state.ang_vel = [
             w_body.x as f32 + state.gyro_bias[0],
             w_body.y as f32 + state.gyro_bias[1],
@@ -1727,6 +1742,27 @@ fn apply_optical_bridge(
     } else {
         state.lin_vel = [0.0; 3];
         state.ang_vel = state.gyro_bias;
+    }
+    if use_fresh_gyro {
+        // While tracker is re-acquiring after a radio gap, fresh 500 Hz IMU packets often arrive
+        // before a 2-camera position lock completes; prefer the physical gyro rate over lagged
+        // optical finite-differencing (or zero after a corroborated jump).
+        let wx = (saved_imu_gyro[0] - state.gyro_bias[0]) as f64;
+        let wy = (saved_imu_gyro[1] - state.gyro_bias[1]) as f64;
+        let wz = (saved_imu_gyro[2] - state.gyro_bias[2]) as f64;
+        let n = (wx * wx + wy * wy + wz * wz).sqrt();
+        if n.is_finite() {
+            let scale = if n > BRIDGE_FRESH_GYRO_MAX_RAD_S {
+                BRIDGE_FRESH_GYRO_MAX_RAD_S / n
+            } else {
+                1.0
+            };
+            state.ang_vel = [
+                (wx * scale) as f32 + state.gyro_bias[0],
+                (wy * scale) as f32 + state.gyro_bias[1],
+                (wz * scale) as f32 + state.gyro_bias[2],
+            ];
+        }
     }
     state.pos_stddev = b.pos_stddev.cast::<f32>().into();
     state.rot_stddev = b.rot_stddev.cast::<f32>().into();
@@ -5272,10 +5308,17 @@ fn radio_main(
                         .and_then(|t| Some(t.newest_imu()?.saturating_sub(t.last_fix())));
                     let since_sample =
                         own.newest[h].map(|s| now.saturating_sub(s.received_host_ns));
+                    let overlap_active = d.stream_overlap[h].load(Ordering::Acquire);
+                    let bridge_locked =
+                        overlap_active && d.overlap_bridges[h].lock().unwrap().has_recent_lock(now);
                     search_skip.hands[h] = link.hands.radio_publishes(h)
                         && pipe.has_body(h)
-                        && !d.stream_overlap[h].load(Ordering::Acquire)
-                        && search_needless(since_fix, since_sample);
+                        && search_needless_for_hand(
+                            overlap_active,
+                            bridge_locked,
+                            since_fix,
+                            since_sample,
+                        );
                 }
                 if let Some(hands) = search_skip.changed() {
                     dec.set_search_skip(hands);
@@ -5574,6 +5617,26 @@ fn search_needless(since_fix_ns: Option<u64>, since_sample_ns: Option<u64>) -> b
     since_sample_ns.is_none_or(|t| t >= SEARCH_SKIP_ASLEEP_NS)
         || (since_fix_ns.is_some_and(|t| t <= SEARCH_SKIP_FIX_NS)
             && since_sample_ns.is_some_and(|t| t <= SEARCH_SKIP_FIX_NS))
+}
+
+/// During same-hand overlap, keep OpenHMD out of blocking long-analysis searches whenever either
+/// the tracker has fresh optical fixes or the optical overlap bridge holds a fresh lock; fall back
+/// to full search immediately after a body swap (`since_sample_ns == None`) or if both the tracker
+/// and bridge lose lock during an active radio dropout (< `BRIDGE_QUIET_MAX_NS`).
+fn search_needless_for_hand(
+    overlap_active: bool,
+    bridge_locked: bool,
+    since_fix_ns: Option<u64>,
+    since_sample_ns: Option<u64>,
+) -> bool {
+    if !overlap_active {
+        return search_needless(since_fix_ns, since_sample_ns);
+    }
+    bridge_locked
+        || since_sample_ns.is_some_and(|t| {
+            (t < SEARCH_SKIP_ASLEEP_NS && search_needless(since_fix_ns, Some(t)))
+                || t >= cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS
+        })
 }
 
 /// The controllers the engine is told to leave out of its brute-force search (`search_needless`).
@@ -6550,7 +6613,7 @@ fn publish_hand_state_for_reader(
             state.received_host_ns,
             now,
         ) {
-            apply_optical_bridge(&mut state, &bridge_pose);
+            apply_optical_bridge(&mut state, &bridge_pose, now);
             memory.last_seen = Some(state.pos);
         }
     }
@@ -6637,7 +6700,7 @@ impl HandPublisher {
                     last.received_host_ns,
                     now,
                 ) {
-                    apply_optical_bridge(&mut state, &bridge_pose);
+                    apply_optical_bridge(&mut state, &bridge_pose, now);
                     let mut held = state;
                     held.flags &= !ffi::CV1T_FLAG_ASLEEP;
                     self.memory.last_live = Some(held);
@@ -20002,6 +20065,59 @@ mod tests {
     }
 
     #[test]
+    fn overlap_search_skip_protects_locked_bridge_and_resumes_on_swap_or_loss() {
+        let ms = 1_000_000;
+        // Non-overlap mode matches search_needless identically.
+        assert!(search_needless_for_hand(
+            false,
+            false,
+            Some(50 * ms),
+            Some(50 * ms)
+        ));
+        assert!(!search_needless_for_hand(
+            false,
+            false,
+            None,
+            Some(200 * ms)
+        ));
+        assert!(search_needless_for_hand(false, false, None, None));
+
+        // During overlap, fresh tracker fixes or an active optical bridge lock suppress search.
+        assert!(search_needless_for_hand(
+            true,
+            false,
+            Some(50 * ms),
+            Some(50 * ms)
+        ));
+        assert!(search_needless_for_hand(true, true, None, Some(2_000 * ms)));
+
+        // Immediately after a swap (`since_sample == None`) or when both tracker and bridge lose
+        // lock during an active radio dropout (< 10 s), OpenHMD must run full search.
+        assert!(!search_needless_for_hand(true, false, None, None));
+        assert!(!search_needless_for_hand(true, false, None, Some(200 * ms)));
+        assert!(!search_needless_for_hand(
+            true,
+            false,
+            None,
+            Some(2_000 * ms)
+        ));
+        assert!(!search_needless_for_hand(
+            true,
+            false,
+            None,
+            Some(9_999 * ms)
+        ));
+
+        // Silent beyond BRIDGE_QUIET_MAX_NS (10 s) is genuinely asleep and skips search.
+        assert!(search_needless_for_hand(
+            true,
+            false,
+            None,
+            Some(cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS)
+        ));
+    }
+
+    #[test]
     fn optical_bridge_preserves_received_host_ns_and_truthful_velocities() {
         let mut state = ControllerState {
             received_host_ns: 1_000_000_000,
@@ -20025,7 +20141,7 @@ mod tests {
             pos_stddev: nalgebra::Vector3::repeat(0.005),
             rot_stddev: nalgebra::Vector3::repeat(0.02),
         };
-        apply_optical_bridge(&mut state, &bridge_pose);
+        apply_optical_bridge(&mut state, &bridge_pose, 1_200_000_000);
 
         assert_eq!(state.received_host_ns, 1_000_000_000);
         assert_eq!(state.device_time_ns, 555_000_000);
@@ -20038,6 +20154,15 @@ mod tests {
         assert!((state.pos[0] - 0.25).abs() < 1e-6);
         assert!((state.pos[1] + 0.5).abs() < 1e-6);
         assert!((state.pos[2] - 1.25).abs() < 1e-6);
+
+        // Aged exposures smoothly attenuate optical finite-difference velocity.
+        let mut aged = state;
+        aged.flags = ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP;
+        apply_optical_bridge(&mut aged, &bridge_pose, 1_270_000_000);
+        assert!(aged.lin_vel[0] > 0.40 && aged.lin_vel[0] < 0.50);
+        assert!(
+            aged.ang_vel[1] - aged.gyro_bias[1] > 1.0 && aged.ang_vel[1] - aged.gyro_bias[1] < 1.5
+        );
 
         // Non-identity orientation rotates world angular velocity into the controller body frame
         // before adding `gyro_bias` (matching `driver/src/pose.cpp`'s subtraction).
@@ -20052,19 +20177,44 @@ mod tests {
             damped_ang_vel: nalgebra::Vector3::new(1.5, 0.0, 0.0),
             ..bridge_pose
         };
-        apply_optical_bridge(&mut state, &rotated_bridge);
+        state.flags = ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP;
+        apply_optical_bridge(&mut state, &rotated_bridge, 1_200_000_000);
         assert!((state.ang_vel[0] - state.gyro_bias[0]).abs() < 1e-6);
         assert!((state.ang_vel[1] - (-1.5 + state.gyro_bias[1])).abs() < 1e-6);
         assert!((state.ang_vel[2] - state.gyro_bias[2]).abs() < 1e-6);
 
-        // Cold corroborated jump (`has_velocity == false`) keeps velocities zeroed truthfully.
+        // Cold corroborated jump (`has_velocity == false`) keeps velocities zeroed during radio gap.
         let cold_bridge = cv1touch::track::overlap_bridge::BridgePose {
             has_velocity: false,
             ..bridge_pose
         };
-        apply_optical_bridge(&mut state, &cold_bridge);
+        state.flags = ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP;
+        apply_optical_bridge(&mut state, &cold_bridge, 1_215_000_000);
         assert_eq!(state.lin_vel, [0.0; 3]);
         assert_eq!(state.ang_vel, state.gyro_bias);
+
+        // Fresh physical radio gyro overrides optical angular velocity while re-acquiring,
+        // clamping extreme readings to BRIDGE_FRESH_GYRO_MAX_RAD_S.
+        let mut fresh_radio = ControllerState {
+            received_host_ns: 1_210_000_000,
+            gyro_bias: [0.01, -0.02, 0.03],
+            imu_gyro: [3.01, -0.02, 0.03],
+            flags: ffi::CV1T_FLAG_CONNECTED,
+            ..Default::default()
+        };
+        apply_optical_bridge(&mut fresh_radio, &bridge_pose, 1_220_000_000);
+        assert!((fresh_radio.ang_vel[0] - 3.01).abs() < 1e-5);
+        assert!((fresh_radio.ang_vel[1] - fresh_radio.gyro_bias[1]).abs() < 1e-5);
+
+        let mut extreme_gyro = ControllerState {
+            received_host_ns: 1_210_000_000,
+            gyro_bias: [0.0; 3],
+            imu_gyro: [40.0, 0.0, 0.0],
+            flags: ffi::CV1T_FLAG_CONNECTED,
+            ..Default::default()
+        };
+        apply_optical_bridge(&mut extreme_gyro, &bridge_pose, 1_220_000_000);
+        assert!((extreme_gyro.ang_vel[0] - BRIDGE_FRESH_GYRO_MAX_RAD_S as f32).abs() < 1e-5);
     }
 
     #[test]
