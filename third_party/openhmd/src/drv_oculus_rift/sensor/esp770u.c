@@ -8,6 +8,7 @@
 
 #include "../../platform.h"
 #include "esp770u.h"
+#include "startup-wait.h"
 #include "uvc.h"
 
 #define ESP770U_EXTENSION_UNIT		4
@@ -170,71 +171,66 @@ static int esp770u_spi_get_data(libusb_device_handle *devh, uint8_t *data,
 			   ESP770U_SELECTOR_DATA, data, len);
 }
 
-static int radio_write(libusb_device_handle *devhandle, const uint8_t *buf, size_t len)
+static int radio_xfer_once(void *ctx, const uint8_t *buf, size_t len, uint8_t data[127])
 {
-	unsigned char data[127];
+	libusb_device_handle *devhandle = ctx;
 	int ret;
-	int i;
+	size_t i;
 
-	if (len > 126)
+	if (len < 2 || len > 126)
 		return -EINVAL;
 
-	memset(data, 0, sizeof data);
+	memset(data, 0, 127);
 	for (i = 0; i < len; i++) {
 		data[i] = buf[i];
 		data[126] -= buf[i]; /* calculate checksum */
 	}
 
-	ret = esp770u_spi_set_control(devhandle, 0x81, sizeof data);
+	ret = esp770u_spi_set_control(devhandle, 0x81, 127);
 	if (ret < 0) return ret;
 
 	/* send data */
-	ret = esp770u_spi_set_data(devhandle, data, sizeof data);
+	ret = esp770u_spi_set_data(devhandle, data, 127);
 	if (ret < 0) return ret;
 
-	ret = esp770u_spi_set_control(devhandle, 0x41, sizeof data);
+	ret = esp770u_spi_set_control(devhandle, 0x41, 127);
 	if (ret < 0) return ret;
 
 	/* expect all zeros */
-	ret = esp770u_spi_get_data(devhandle, data, sizeof data);
+	ret = esp770u_spi_get_data(devhandle, data, 127);
 	if (ret < 0) return ret;
 
-	ret = esp770u_spi_set_control(devhandle, 0x81, sizeof data);
+	ret = esp770u_spi_set_control(devhandle, 0x81, 127);
 	if (ret < 0) return ret;
 
 	/* clear */
-	memset(data, 0, sizeof data);
-	ret = esp770u_spi_set_data(devhandle, data, sizeof data);
+	memset(data, 0, 127);
+	ret = esp770u_spi_set_data(devhandle, data, 127);
 	if (ret < 0) return ret;
 
-	ret = esp770u_spi_set_control(devhandle, 0x41, sizeof data);
+	ret = esp770u_spi_set_control(devhandle, 0x41, 127);
 	if (ret < 0) return ret;
 
-	ret = esp770u_spi_get_data(devhandle, data, sizeof data);
+	ret = esp770u_spi_get_data(devhandle, data, 127);
 	if (ret < 0) return ret;
-
-	/* Expect zeros */
-	for (i = 2; i < 126; i++)
-		if (data[i])
-			break;
-	if (data[0] != buf[0] || data[1] != buf[1]) {
-		ohmd_log_printf("eSP770U: Unexpected read (%02x %02x):\n", buf[0], buf[1]);
-		for (i = 0; i < 127; i++)
-			ohmd_log_printf("%02x ", data[i]);
-		ohmd_log_printf("\n");
-	}
-
-	uint8_t chksum = 0;
-	for (i = 0; i < 127; i++)
-		chksum += data[i];
-	if (chksum) {
-		ohmd_log_printf("eSP770U: Checksum mismatch: %02x\n", chksum);
-		for (i = 0; i < 127; i++)
-			ohmd_log_printf("%02x ", data[i]);
-		ohmd_log_printf("\n");
-	}
 
 	return 0;
+}
+
+static void radio_sleep_ms(void *ctx, unsigned ms)
+{
+	(void)ctx;
+	ohmd_sleep(ms / 1000.0);
+}
+
+/* The nRF51288 reboots after the GPIO0 pulse in init_regs and answers 0xff
+ * until it is up again, so retry each command until it is acknowledged. */
+static int radio_write(libusb_device_handle *devhandle, const uint8_t *buf, size_t len)
+{
+	if (len < 2 || len > 126)
+		return -EINVAL;
+	return rift_sensor_esp770u_radio_retry(radio_xfer_once, radio_sleep_ms,
+			devhandle, buf, len, 1000, 20);
 }
 
 int rift_sensor_esp770u_setup_radio(libusb_device_handle *devhandle, const uint8_t radio_id[5])

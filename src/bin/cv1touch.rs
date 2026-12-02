@@ -588,6 +588,9 @@ fn daemon_checks(
     if let Some((ok, note)) = status::sensor_hotplug_check(status, explained) {
         checks.push(("sensor_hotplug", ok, note));
     }
+    if let Some((ok, note)) = status::sensor_stream_health_check(status, explained) {
+        checks.push(("sensor_stream_health", ok, note));
+    }
     if let Some(note) = status::other_headset_note(status) {
         checks.push(("headset", true, format!("warning: {note}")));
     }
@@ -1028,6 +1031,12 @@ fn status_board(shm_name: &str) -> i32 {
         if let Some(note) = complete
             .as_ref()
             .and_then(|v| status::sensor_hotplug_note(v, &stream_explained))
+        {
+            push_line(&mut frame, &note);
+        }
+        if let Some(note) = complete
+            .as_ref()
+            .and_then(|v| status::sensor_stream_health_note(v, &stream_explained))
         {
             push_line(&mut frame, &note);
         }

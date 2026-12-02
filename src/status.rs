@@ -438,6 +438,61 @@ fn hotplug_note(pending: &[&serde_json::Value], value: &serde_json::Value) -> Op
     (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
+/// Live stream health warnings for open sensors (`stream_health` / `stream_detail` on each
+/// sensor in status JSON), excluding any sensor whose reason the same surface already gave.
+pub fn sensor_stream_health_note(
+    value: &serde_json::Value,
+    explained: &BTreeSet<String>,
+) -> Option<String> {
+    stream_health_note(&unexplained_stream_health(value, explained))
+}
+
+/// Doctor check for open sensors with a live stream health problem not already explained by
+/// `sensor_streams`: recovering sensors pass (in progress); wedged sensors fail with replug advice.
+pub fn sensor_stream_health_check(
+    value: &serde_json::Value,
+    explained: &BTreeSet<String>,
+) -> Option<(bool, String)> {
+    let entries = unexplained_stream_health(value, explained);
+    let note = stream_health_note(&entries)?;
+    let recovering = entries
+        .iter()
+        .all(|s| s["stream_health"].as_str() == Some("recovering"));
+    Some((recovering, note))
+}
+
+fn unexplained_stream_health<'a>(
+    value: &'a serde_json::Value,
+    explained: &BTreeSet<String>,
+) -> Vec<&'a serde_json::Value> {
+    value["sensors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            s["stream_health"].as_str().is_some()
+                && s["stream_detail"].as_str().is_some()
+                && s["serial"]
+                    .as_str()
+                    .is_some_and(|serial| !explained.contains(&sensor_identity(serial)))
+        })
+        .collect()
+}
+
+fn stream_health_note(entries: &[&serde_json::Value]) -> Option<String> {
+    let notes: Vec<String> = entries
+        .iter()
+        .filter_map(|s| {
+            Some(format!(
+                "Sensor {}: {}",
+                s["serial"].as_str()?,
+                s["stream_detail"].as_str()?
+            ))
+        })
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("\n"))
+}
+
 fn state_text(s: &ControllerState) -> &'static str {
     if s.flags & FLAG_CALIBRATED == 0 {
         "not heard from yet: press a button on it"
@@ -1195,5 +1250,35 @@ mod tests {
                 "Could not check for plugged-in sensors: USB listing interrupted".into()
             ))
         );
+    }
+
+    #[test]
+    fn stream_health_note_and_check_surface_recovering_and_wedged_without_duplicates() {
+        let none = BTreeSet::new();
+        let healthy = serde_json::json!({"sensors": [{"serial": "SENSORALPHA", "frames": 10}]});
+        assert_eq!(sensor_stream_health_note(&healthy, &none), None);
+        assert_eq!(sensor_stream_health_check(&healthy, &none), None);
+
+        let value = serde_json::json!({"sensors": [
+            {"serial": "SensorAlpha", "stream_health": "recovering", "stream_detail": "Restarting this sensor (attempt 1 of 2)."},
+            {"serial": "SENSORBRAVO", "stream_health": "wedged", "stream_detail": "Unplug this sensor (SENSORBRAVO) and plug it back in."}
+        ]});
+        let (ok, note) = sensor_stream_health_check(&value, &none).unwrap();
+        assert!(!ok);
+        assert_eq!(
+            note,
+            "Sensor SensorAlpha: Restarting this sensor (attempt 1 of 2).\nSensor SENSORBRAVO: Unplug this sensor (SENSORBRAVO) and plug it back in."
+        );
+        let bravo = BTreeSet::from(["SENSORBRAVO".to_string()]);
+        assert_eq!(
+            sensor_stream_health_check(&value, &bravo),
+            Some((
+                true,
+                "Sensor SensorAlpha: Restarting this sensor (attempt 1 of 2).".into()
+            ))
+        );
+        let both = BTreeSet::from(["SENSORALPHA".to_string(), "SENSORBRAVO".to_string()]);
+        assert_eq!(sensor_stream_health_note(&value, &both), None);
+        assert_eq!(sensor_stream_health_check(&value, &both), None);
     }
 }

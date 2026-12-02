@@ -240,10 +240,29 @@ fn stream_failure(current: &serde_json::Value, serial: &str) -> Option<String> {
     })?;
     match stream["error_kind"].as_str()? {
         "likely_usb_bandwidth" => Some("most likely not enough USB bandwidth on this controller: plug it into a different USB controller; the daemon tries to start it there".to_string()),
+        "sensor_init" => Some(format!(
+            "its camera or radio did not respond while starting (error {}): unplug it and plug it back in; {USED_AGAIN}",
+            stream["error_code"].as_i64().unwrap_or(0)
+        )),
         "other" => Some(format!("USB video couldn't start (error {}, system error {}): check USB access and daemon logs, then unplug it and plug it back in; {USED_AGAIN}",
             stream["error_code"].as_i64().unwrap_or(0), stream["os_error"].as_i64().unwrap_or(0))),
         _ => None,
     }
+}
+
+fn sensor_stream_health<'a>(
+    current: &'a serde_json::Value,
+    serial: &str,
+) -> Option<(&'a str, &'a str)> {
+    let entry = current["sensors"].as_array()?.iter().find(|s| {
+        s["serial"]
+            .as_str()
+            .is_some_and(|found| status::sensor_identity(found) == serial)
+    })?;
+    Some((
+        entry["stream_health"].as_str()?,
+        entry["stream_detail"].as_str()?,
+    ))
 }
 
 fn identities(serials: &[String]) -> BTreeSet<String> {
@@ -432,6 +451,15 @@ fn with_sources(
                     text
                 }
             });
+        } else if let Some((health, text)) = sensor_stream_health(current, serial) {
+            explained.insert(serial.clone());
+            let text = text.trim_end_matches('.');
+            if health == "recovering" {
+                pending = true;
+            } else {
+                failed = true;
+            }
+            detail.push(format!("{serial}: {text}"));
         } else if let Some(reason) = stream_failure(current, serial) {
             failed = true;
             if let Err(error) = &connected {
@@ -2187,5 +2215,70 @@ mod tests {
             .board_line()
             .to_ascii_lowercase()
             .contains("bandwidth"));
+    }
+
+    #[test]
+    fn sensor_init_and_stream_health_report_own_reason_without_bandwidth_guess() {
+        let init_fail = serde_json::json!({
+            "generation": 1, "mode": "calibrated", "engine_ready": true,
+            "calibrated_sensors": ["SENSORX"], "sensor_video_quality": true,
+            "sensors": [],
+            "sensor_streams": [{"serial": "SENSORX", "error_kind": "sensor_init", "error_code": -5, "os_error": 0}]
+        });
+        let result = with_sources(
+            || unreachable!(),
+            || Ok(cameras(&["SENSORX"])),
+            Some(&init_fail),
+            Some(&init_fail),
+        );
+        assert_eq!(result.outcome, Outcome::Fail);
+        let (_, text) = result.conclusion();
+        assert!(text.contains("camera or radio did not respond"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("bandwidth"), "{text}");
+
+        let health_snap = |health: &str, detail: &str| {
+            serde_json::json!({
+                "generation": 1, "mode": "calibrated", "engine_ready": true,
+                "calibrated_sensors": ["SENSORX"], "sensor_video_quality": true,
+                "sensors": [{
+                    "serial": "SENSORX", "frames": 0, "frames_received": 0,
+                    "video_format": "raw", "frames_decoded": null, "frames_dropped": 150,
+                    "stream_health": health, "stream_detail": detail
+                }]
+            })
+        };
+        let recovering = health_snap(
+            "recovering",
+            "No usable images arrived; restarting this sensor (attempt 1 of 2).",
+        );
+        let res = with_sources(
+            || unreachable!(),
+            || Ok(cameras(&["SENSORX"])),
+            Some(&recovering),
+            Some(&recovering),
+        );
+        assert_eq!(res.outcome, Outcome::Pending);
+        assert!(res.explained.contains("SENSORX"));
+        assert_eq!(
+            status::sensor_stream_health_check(&recovering, &res.explained),
+            None
+        );
+
+        let wedged = health_snap(
+            "wedged",
+            "Its camera stopped sending usable images (150 damaged, 0 good) and restarting it did not help. Unplug this sensor (SENSORX) and plug it back in.",
+        );
+        let res = with_sources(
+            || unreachable!(),
+            || Ok(cameras(&["SENSORX"])),
+            Some(&wedged),
+            Some(&wedged),
+        );
+        assert_eq!(res.outcome, Outcome::Fail);
+        assert!(res.explained.contains("SENSORX"));
+        let (ok, text) = res.conclusion();
+        assert!(!ok);
+        assert!(text.contains("Unplug this sensor (SENSORX)"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("bandwidth"), "{text}");
     }
 }

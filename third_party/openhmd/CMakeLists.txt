@@ -91,6 +91,7 @@ if(OPENHMD_DRIVER_OCULUS_RIFT)
 	${CMAKE_CURRENT_LIST_DIR}/src/drv_oculus_rift/rift-kalman-6dof.c
 	${CMAKE_CURRENT_LIST_DIR}/src/drv_oculus_rift/sensor/esp570.c
 	${CMAKE_CURRENT_LIST_DIR}/src/drv_oculus_rift/sensor/esp770u.c
+	${CMAKE_CURRENT_LIST_DIR}/src/drv_oculus_rift/sensor/startup-wait.c
 	${CMAKE_CURRENT_LIST_DIR}/src/drv_oculus_rift/sensor/mt9v034.c
 	${CMAKE_CURRENT_LIST_DIR}/src/drv_oculus_rift/sensor/ar0134.c
 	${CMAKE_CURRENT_LIST_DIR}/src/drv_oculus_rift/sensor/uvc.c

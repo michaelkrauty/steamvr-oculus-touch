@@ -249,6 +249,8 @@ struct Daemon {
     /// Held by the engine thread across its native live-add calls (see `service_sensors`): the
     /// radio thread never takes it.
     sensor_watch: Mutex<sensor_hotplug::Monitor>,
+    /// Live stream-stall detector and recovery budget per sensor attachment.
+    sensor_health: Mutex<sensor_hotplug::StreamWatch>,
     sensor_retirement: Mutex<Option<engine::SensorRetirement>>,
     /// Advanced after each change to the sensors: events queued, a sensor to add.
     sensor_revision: std::sync::atomic::AtomicU64,
@@ -2424,7 +2426,9 @@ fn poll_sensors(d: &Daemon, now: u64, listed: io::Result<Vec<platform::usb::Sens
     retire_sensor_state(d, &watch, &change);
     let running = watch.engine_adds();
     let retirements = decide_retirements(d, &change.unplugged);
+    let present = watch.present_attachments();
     drop(watch);
+    d.sensor_health.lock().unwrap().sync_present(&present);
     retire_native_sensors(retirements);
     log_sensor_change(change, running);
 }
@@ -2648,14 +2652,17 @@ impl Default for LiveSensorState {
 }
 
 /// A transient reason a live add is tried again, in a few plain words.
-fn add_trouble(outcome: engine::AddOutcome, error_code: i32) -> &'static str {
-    match (outcome, error_code) {
-        (engine::AddOutcome::Stale, _) => "another USB connection took its place",
-        (engine::AddOutcome::NotFound, _) | (_, sensor_hotplug::LIBUSB_ERROR_NOT_FOUND) => {
+fn add_trouble(outcome: engine::AddOutcome, error_kind: &str, error_code: i32) -> &'static str {
+    match (outcome, error_kind, error_code) {
+        (engine::AddOutcome::StartFailed, "sensor_init", _) => {
+            "its camera or radio did not respond while starting"
+        }
+        (engine::AddOutcome::Stale, _, _) => "another USB connection took its place",
+        (engine::AddOutcome::NotFound, _, _) | (_, _, sensor_hotplug::LIBUSB_ERROR_NOT_FOUND) => {
             "its USB device was not there yet"
         }
-        (_, sensor_hotplug::LIBUSB_ERROR_BUSY) => "its USB device was busy",
-        (_, sensor_hotplug::LIBUSB_ERROR_ACCESS) => "its USB device could not be opened yet",
+        (_, _, sensor_hotplug::LIBUSB_ERROR_BUSY) => "its USB device was busy",
+        (_, _, sensor_hotplug::LIBUSB_ERROR_ACCESS) => "its USB device could not be opened yet",
         _ => "its USB device could not be opened",
     }
 }
@@ -2767,7 +2774,14 @@ fn service_sensors(
                 "opened in {} ms, video started in {} ms",
                 added.open_ms, added.start_ms
             );
-            match watch.add_finished(&asked, &attachment, added.outcome, added.error_code, now) {
+            match watch.add_finished(
+                &asked,
+                &attachment,
+                added.outcome,
+                added.start.error_kind,
+                added.error_code,
+                now,
+            ) {
                 sensor_hotplug::AddVerdict::Use => {
                     let model = native
                         .iter()
@@ -2809,7 +2823,7 @@ fn service_sensors(
                 }
                 sensor_hotplug::AddVerdict::Retry { attempt } => notes.push(format!(
                     "sensor {serial}: {}; trying again in {} s ({attempt} of {})",
-                    add_trouble(added.outcome, added.error_code),
+                    add_trouble(added.outcome, added.start.error_kind, added.error_code),
                     sensor_hotplug::ADD_RETRY_NS / 1_000_000_000,
                     sensor_hotplug::ADD_RETRIES
                 )),
@@ -2821,6 +2835,8 @@ fn service_sensors(
                         changed = true;
                         notes.push(if added.start.error_kind == "likely_usb_bandwidth" {
                             format!("sensor {serial}: its video could not start, most likely for lack of USB bandwidth on that USB controller ({times}). Plug it into a different USB port or controller; the daemon starts it there by itself.")
+                        } else if added.start.error_kind == "sensor_init" {
+                            format!("sensor {serial}: its camera or radio did not respond while starting (error {}). Unplug it and plug it back in.", added.error_code)
                         } else if added.error_code == sensor_hotplug::LIBUSB_ERROR_NO_DEVICE {
                             format!("sensor {serial}: its USB device went away while its video started")
                         } else {
@@ -3093,6 +3109,7 @@ fn admit_engine_sensors(
 fn end_engine_sensors(d: &Daemon) {
     let mut watch = d.sensor_watch.lock().unwrap();
     watch.closed();
+    d.sensor_health.lock().unwrap().engine_closed();
     *d.sensor_retirement.lock().unwrap() = None;
 }
 
@@ -3140,6 +3157,108 @@ fn reconcile_engine_sensors(
     for serial in change.unopened {
         log!("sensor {serial}: the engine did not open it as it started; opening it now");
     }
+    for serial in change.retry_init {
+        log!(
+            "sensor {serial}: its camera or radio did not respond while starting; trying again in {} s",
+            sensor_hotplug::ADD_RETRY_NS / 1_000_000_000
+        );
+    }
+}
+
+/// Check open sensors' live video counters for stalls or wedged bridges. Returns true if any
+/// sensor was retired for recovery so the engine loop releases it right away.
+fn check_sensor_stalls(
+    d: &Daemon,
+    video: &[engine::SensorVideo],
+    quality: &[engine::SensorVideoQuality],
+    now: u64,
+) -> bool {
+    let quality_by_id: std::collections::HashMap<_, _> = quality
+        .iter()
+        .map(|q| (cv1touch::status::sensor_identity(&q.serial), q))
+        .collect();
+    let (present, samples) = {
+        let watch = d.sensor_watch.lock().unwrap();
+        let present = watch.present_attachments();
+        let samples: Vec<sensor_hotplug::StreamSample> = video
+            .iter()
+            .filter(|v| watch.in_use(&v.serial) && watch.admitted(&v.serial))
+            .map(|v| {
+                let id = cv1touch::status::sensor_identity(&v.serial);
+                let q = quality_by_id.get(&id).copied();
+                // JPEG (USB 2.0) sensors increment `frames_received` before decoding; use the
+                // validated `frames_decoded` counter so corrupt JPEG streams are detected.
+                let usable_frames = match q.and_then(|q| q.video_format) {
+                    Some(engine::VideoFormat::Jpeg) => {
+                        q.and_then(|q| q.frames_decoded).unwrap_or(0)
+                    }
+                    _ => v.frames_received,
+                };
+                sensor_hotplug::StreamSample {
+                    serial: v.serial.clone(),
+                    attachment: watch
+                        .current_attachment(&v.serial)
+                        .unwrap_or_default()
+                        .to_string(),
+                    frames_received: usable_frames,
+                    frames_dropped: q.map_or(0, |q| q.frames_dropped),
+                }
+            })
+            .collect();
+        (present, samples)
+    };
+    let verdicts = {
+        let mut health = d.sensor_health.lock().unwrap();
+        health.sync_present(&present);
+        health.observe(now, &samples)
+    };
+    if verdicts.is_empty() {
+        return false;
+    }
+    let mut recovered = false;
+    let mut retirements = Vec::new();
+    let mut notes = Vec::new();
+    for verdict in verdicts {
+        match verdict {
+            sensor_hotplug::StreamVerdict::Recover {
+                serial,
+                attempt,
+                backoff_ns,
+                damaged,
+            } => {
+                let retired = {
+                    let mut watch = d.sensor_watch.lock().unwrap();
+                    if let Some(change) = watch.recover_stream(&serial, backoff_ns, now) {
+                        retire_sensor_state(d, &watch, &change);
+                        Some(decide_retirements(d, &change.unplugged))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(retire) = retired {
+                    retirements.push(retire);
+                    recovered = true;
+                    notes.push(format!(
+                        "sensor {serial}: no usable images for {} s (received 0, damaged {damaged}); restarting it (attempt {attempt} of {})",
+                        sensor_hotplug::STALL_WINDOW_NS / 1_000_000_000,
+                        sensor_hotplug::STALL_RECOVERIES
+                    ));
+                } else {
+                    d.sensor_health.lock().unwrap().cancel_recovery(&serial);
+                }
+            }
+            sensor_hotplug::StreamVerdict::Wedged { serial, detail, .. } => {
+                notes.push(format!("sensor {serial}: {detail}"));
+            }
+        }
+    }
+    for retire in retirements {
+        retire_native_sensors(retire);
+    }
+    for note in notes {
+        log(note);
+    }
+    recovered
 }
 
 /// Mark startup and loop panics before the scope can wait for a radio thread to finish.
@@ -5418,16 +5537,13 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, sessio
         if now >= next_sensors {
             let native = e.sensors();
             let streams = e.sensor_streams();
+            let video = e.sensor_video();
+            let quality = e.sensor_video_quality();
             retire_gone_sensors(d, &native, &streams);
+            let stalled = check_sensor_stalls(d, &video, &quality, now);
             let sensors: Vec<SensorStatus> = native.iter().map(sensor_status).collect();
-            publish_sensor_snapshot(
-                d,
-                &sensors,
-                &streams,
-                &e.sensor_video(),
-                &e.sensor_video_quality(),
-            );
-            next_sensors = now + SENSOR_PUBLISH_NS;
+            publish_sensor_snapshot(d, &sensors, &streams, &video, &quality);
+            next_sensors = if stalled { 0 } else { now + SENSOR_PUBLISH_NS };
             if d.rec.active() {
                 let radio_handles = [
                     radio && link.hands.radio_publishes(HAND_LEFT),
@@ -7960,6 +8076,7 @@ fn status_json(d: &Daemon) -> String {
         .iter()
         .map(|q| (cv1touch::status::sensor_identity(&q.serial), q))
         .collect();
+    let stream_health = d.sensor_health.lock().unwrap().snapshot();
     let sensors_json: Vec<serde_json::Value> = sensors
         .iter()
         .map(|s| {
@@ -7985,7 +8102,7 @@ fn status_json(d: &Daemon) -> String {
                 })
             });
             let quality = quality.get(&cv1touch::status::sensor_identity(&serial));
-            serde_json::json!({
+            let mut entry = serde_json::json!({
                 "serial": serial,
                 "placed": s.placed,
                 "frames": s.frames,
@@ -8001,7 +8118,14 @@ fn status_json(d: &Daemon) -> String {
                 "landmark_shift": shift,
                 "pose": pose,
                 "agreement": agreement,
-            })
+            });
+            if let Some((state, detail)) =
+                stream_health.get(&cv1touch::status::sensor_identity(&serial))
+            {
+                entry["stream_health"] = serde_json::json!(state);
+                entry["stream_detail"] = serde_json::json!(detail);
+            }
+            entry
         })
         .collect();
     // a lock of its own: `base_pin_status` below takes it again
@@ -9197,6 +9321,7 @@ fn main() {
         mode: Mutex::new(mode),
         reopen: AtomicBool::new(false),
         sensor_watch: Mutex::new(sensor_watch),
+        sensor_health: Mutex::new(Default::default()),
         sensor_retirement: Mutex::new(None),
         sensor_revision: std::sync::atomic::AtomicU64::new(0),
         sensor_events: Mutex::new(Default::default()),
@@ -11336,6 +11461,7 @@ mod tests {
             mode: Mutex::new("calibrated".into()),
             reopen: AtomicBool::new(false),
             sensor_watch: Mutex::new(sensor_hotplug::Monitor::new(Ok(Vec::new()), &[])),
+            sensor_health: Mutex::new(Default::default()),
             sensor_retirement: Mutex::new(None),
             sensor_revision: std::sync::atomic::AtomicU64::new(0),
             sensor_events: Mutex::new(Default::default()),
@@ -25973,5 +26099,269 @@ mod tests {
         ));
         assert_eq!(own.bridge_pending_since[HAND_LEFT], 0);
         assert_eq!(d.shm.hand(HAND_LEFT).unwrap().sample_host_ns, exp2);
+    }
+
+    /// A sensor sending only damaged images is released and re-added with its calibrated pose
+    /// while healthy peers stay untouched, and `status_json` only emits `stream_health` when set.
+    #[test]
+    fn stalled_sensor_is_released_and_readded_with_calibrated_pose() {
+        let d = live_daemon(vec![]);
+        let pose = engine::SensorPose {
+            serial: "SENSORALPHA".into(),
+            orient: [0.0, 0.0, 0.0, 1.0],
+            pos: [1.0, 2.0, 3.0],
+        };
+        d.opts.lock().unwrap().fixed_poses.push(pose.clone());
+        let a = live_sensor("SENSORALPHA", 7);
+        let b = live_sensor("SENSORBRAVO", 8);
+        let fake = FakeLive::new(&d);
+        let mut state = LiveSensorState::default();
+        poll_sensors(&d, 1, Ok(vec![a.clone(), b.clone()]));
+        poll_sensors(
+            &d,
+            1 + sensor_hotplug::DEBOUNCE_NS,
+            Ok(vec![a.clone(), b.clone()]),
+        );
+        service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.finish(&a.serial, &a.attachment, engine::AddOutcome::Started, 0);
+        fake.finish(&b.serial, &b.attachment, engine::AddOutcome::Started, 0);
+        service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.asked.lock().unwrap().clear();
+        fake.released.lock().unwrap().clear();
+
+        let snap = |a_recv: u64, a_drop: u64, b_recv: u64| {
+            let video = vec![
+                engine::SensorVideo {
+                    serial: a.serial.clone(),
+                    frames_received: a_recv,
+                },
+                engine::SensorVideo {
+                    serial: b.serial.clone(),
+                    frames_received: b_recv,
+                },
+            ];
+            let quality = vec![
+                engine::SensorVideoQuality {
+                    serial: a.serial.clone(),
+                    video_format: Some(engine::VideoFormat::Raw),
+                    frames_decoded: None,
+                    frames_dropped: a_drop,
+                },
+                engine::SensorVideoQuality {
+                    serial: b.serial.clone(),
+                    video_format: Some(engine::VideoFormat::Raw),
+                    frames_decoded: None,
+                    frames_dropped: 0,
+                },
+            ];
+            (video, quality)
+        };
+        let mut sensors = vec![SensorStatus::default(), SensorStatus::default()];
+        shm::set_serial(&mut sensors[0], &a.serial);
+        shm::set_serial(&mut sensors[1], &b.serial);
+        *d.sensors.lock().unwrap() = sensors;
+
+        // Healthy: status JSON has no stream_health field.
+        let ok_json: serde_json::Value =
+            serde_json::from_str(status_json(&d).strip_prefix("ok ").unwrap()).unwrap();
+        assert!(ok_json["sensors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s.get("stream_health").is_none()));
+
+        let t0 = 10 * sensor_hotplug::DEBOUNCE_NS;
+        let (v0, q0) = snap(0, 0, 0);
+        assert!(!check_sensor_stalls(&d, &v0, &q0, t0));
+        let (v1, q1) = snap(0, 100, 100);
+        assert!(!check_sensor_stalls(&d, &v1, &q1, t0 + 2_000_000_000));
+        let (v2, q2) = snap(0, 260, 260);
+        assert!(!check_sensor_stalls(
+            &d,
+            &v2,
+            &q2,
+            t0 + sensor_hotplug::STALL_GRACE_NS
+        ));
+        let trigger_t = t0 + sensor_hotplug::STALL_GRACE_NS + sensor_hotplug::STALL_WINDOW_NS;
+        let (v3, q3) = snap(0, 416, 416);
+        assert!(check_sensor_stalls(&d, &v3, &q3, trigger_t));
+
+        // Only SENSORALPHA is released; SENSORBRAVO is untouched.
+        service_sensors(&d, &fake, true, &mut state, trigger_t);
+        assert_eq!(*fake.released.lock().unwrap(), vec![a.serial.clone()]);
+        assert!(fake.asked.lock().unwrap().is_empty(), "waiting backoff");
+
+        // After backoff, SENSORALPHA is re-added with its calibrated pose.
+        let readd_t = trigger_t + sensor_hotplug::STALL_BACKOFF_NS[0];
+        service_sensors(&d, &fake, true, &mut state, readd_t);
+        let asked = fake.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, a.serial);
+        assert_eq!(asked[0].1, a.attachment);
+        assert_eq!(
+            asked[0].2.as_ref().map(|p| (p.orient, p.pos)),
+            Some((pose.orient, pose.pos))
+        );
+        drop(asked);
+
+        // While recovering, status JSON surfaces stream_health only for SENSORALPHA.
+        let mut sensors = vec![SensorStatus::default(), SensorStatus::default()];
+        shm::set_serial(&mut sensors[0], &a.serial);
+        shm::set_serial(&mut sensors[1], &b.serial);
+        *d.sensors.lock().unwrap() = sensors;
+        let rec_json: serde_json::Value =
+            serde_json::from_str(status_json(&d).strip_prefix("ok ").unwrap()).unwrap();
+        let list = rec_json["sensors"].as_array().unwrap();
+        assert_eq!(list[0]["stream_health"], "recovering");
+        assert!(list[0]["stream_detail"]
+            .as_str()
+            .unwrap()
+            .contains("attempt 1 of 2"));
+        assert!(list[1].get("stream_health").is_none());
+    }
+
+    /// A sensor that goes quiet with zero damaged images while peers stream (a temporary 2.4 GHz
+    /// radio exposure-sync dropout) is neither released nor marked wedged.
+    #[test]
+    fn silent_radio_sync_dropout_is_not_reopened_or_marked_wedged() {
+        let d = live_daemon(vec![]);
+        let a = live_sensor("SENSORALPHA", 7);
+        let b = live_sensor("SENSORBRAVO", 8);
+        let fake = FakeLive::new(&d);
+        let mut state = LiveSensorState::default();
+        poll_sensors(&d, 1, Ok(vec![a.clone(), b.clone()]));
+        poll_sensors(
+            &d,
+            1 + sensor_hotplug::DEBOUNCE_NS,
+            Ok(vec![a.clone(), b.clone()]),
+        );
+        service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.finish(&a.serial, &a.attachment, engine::AddOutcome::Started, 0);
+        fake.finish(&b.serial, &b.attachment, engine::AddOutcome::Started, 0);
+        service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.released.lock().unwrap().clear();
+
+        let quality = vec![
+            engine::SensorVideoQuality {
+                serial: a.serial.clone(),
+                video_format: Some(engine::VideoFormat::Raw),
+                frames_decoded: None,
+                frames_dropped: 0,
+            },
+            engine::SensorVideoQuality {
+                serial: b.serial.clone(),
+                video_format: Some(engine::VideoFormat::Raw),
+                frames_decoded: None,
+                frames_dropped: 0,
+            },
+        ];
+        let t0 = 10 * sensor_hotplug::DEBOUNCE_NS;
+        for step in 0..=30u64 {
+            let video = vec![
+                engine::SensorVideo {
+                    serial: a.serial.clone(),
+                    frames_received: 0,
+                },
+                engine::SensorVideo {
+                    serial: b.serial.clone(),
+                    frames_received: step * 52,
+                },
+            ];
+            assert!(!check_sensor_stalls(
+                &d,
+                &video,
+                &quality,
+                t0 + step * 1_000_000_000
+            ));
+        }
+        service_sensors(&d, &fake, true, &mut state, t0 + 30_000_000_000);
+        assert!(fake.released.lock().unwrap().is_empty());
+        assert!(d.sensor_health.lock().unwrap().health(&a.serial).is_none());
+    }
+
+    /// A `sensor_init` live-add failure is retried with the transient backoff instead of giving up
+    /// after one attempt.
+    #[test]
+    fn hotplug_sensor_init_start_failure_is_retried_by_service_sensors() {
+        let d = live_daemon(vec![]);
+        let a = live_sensor("SENSORALPHA", 7);
+        let fake = FakeLive::new(&d);
+        let mut state = LiveSensorState::default();
+        poll_sensors(&d, 1, Ok(vec![a.clone()]));
+        poll_sensors(&d, 1 + sensor_hotplug::DEBOUNCE_NS, Ok(vec![a.clone()]));
+        let mut now = 2 * sensor_hotplug::DEBOUNCE_NS;
+        service_sensors(&d, &fake, true, &mut state, now);
+        assert_eq!(fake.asked.lock().unwrap().len(), 1);
+
+        let mut raw = ffi::ohmd_cv1touch_sensor_stream::default();
+        for (out, byte) in raw.serial.iter_mut().zip(a.serial.bytes()) {
+            *out = byte as std::ffi::c_char;
+        }
+        raw.error_kind = ffi::OHMD_CV1TOUCH_STREAM_ERROR_SENSOR_INIT;
+        raw.error_code = -5;
+        let mut start = engine::SensorStreamStart::from(raw);
+        start.attachment = Some(a.attachment.clone());
+        fake.finished.lock().unwrap().push(engine::SensorAdded {
+            outcome: engine::AddOutcome::StartFailed,
+            start,
+            error_code: -5,
+            open_ms: 40,
+            start_ms: 1050,
+            lifetime: 0,
+        });
+        service_sensors(&d, &fake, true, &mut state, now);
+        assert_eq!(state.retry_at, Some(now + sensor_hotplug::ADD_RETRY_NS));
+
+        now += sensor_hotplug::ADD_RETRY_NS;
+        service_sensors(&d, &fake, true, &mut state, now);
+        assert_eq!(fake.asked.lock().unwrap().len(), 2);
+        fake.finish(&a.serial, &a.attachment, engine::AddOutcome::Started, 0);
+        service_sensors(&d, &fake, true, &mut state, now);
+        assert!(d.sensor_watch.lock().unwrap().in_use(&a.serial));
+    }
+
+    /// A USB 2.0 JPEG sensor whose capture counter advances while JPEG decoding fails (zero
+    /// `frames_decoded`, rising `frames_dropped`) still triggers stall recovery.
+    #[test]
+    fn jpeg_corrupt_frames_trigger_stall_recovery_via_frames_decoded() {
+        let d = live_daemon(vec![]);
+        let a = live_sensor("SENSORALPHA", 7);
+        let fake = FakeLive::new(&d);
+        let mut state = LiveSensorState::default();
+        poll_sensors(&d, 1, Ok(vec![a.clone()]));
+        poll_sensors(&d, 1 + sensor_hotplug::DEBOUNCE_NS, Ok(vec![a.clone()]));
+        service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.finish(&a.serial, &a.attachment, engine::AddOutcome::Started, 0);
+        service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.released.lock().unwrap().clear();
+
+        let snap = |received: u64, decoded: u64, dropped: u64| {
+            let video = vec![engine::SensorVideo {
+                serial: a.serial.clone(),
+                frames_received: received,
+            }];
+            let quality = vec![engine::SensorVideoQuality {
+                serial: a.serial.clone(),
+                video_format: Some(engine::VideoFormat::Jpeg),
+                frames_decoded: Some(decoded),
+                frames_dropped: dropped,
+            }];
+            (video, quality)
+        };
+        let t0 = 10 * sensor_hotplug::DEBOUNCE_NS;
+        let (v0, q0) = snap(0, 0, 0);
+        assert!(!check_sensor_stalls(&d, &v0, &q0, t0));
+        let (v1, q1) = snap(260, 0, 260);
+        assert!(!check_sensor_stalls(
+            &d,
+            &v1,
+            &q1,
+            t0 + sensor_hotplug::STALL_GRACE_NS
+        ));
+        let trigger_t = t0 + sensor_hotplug::STALL_GRACE_NS + sensor_hotplug::STALL_WINDOW_NS;
+        let (v2, q2) = snap(416, 0, 416);
+        assert!(check_sensor_stalls(&d, &v2, &q2, trigger_t));
+        service_sensors(&d, &fake, true, &mut state, trigger_t);
+        assert_eq!(*fake.released.lock().unwrap(), vec![a.serial]);
     }
 }
