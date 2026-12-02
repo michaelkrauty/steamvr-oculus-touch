@@ -6,8 +6,20 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ### Added
 
+- Pair Touch controllers from Settings, the tray menu, or `cv1touch-gui --pair`. The pairing window shows which controllers answer and which are asking to pair. It stops the daemon if it was running and starts it again when pairing ends.
 - `cv1touch pair` pairs Rift CV1 Touch controllers to the CV1 headset without Oculus software on Linux and Windows. `--check` (with optional `--json`) reads and saves what is paired without changing anything, `--listen` lists controllers asking to be paired without pairing them, and `--normal` returns a headset left in pairing mode back to normal mode. Every run saves snapshots of what was paired before and after, and returns the headset to normal mode on exit or Ctrl+C.
 - Multi-controller hot-swap: swapping between multiple paired Touch controllers automatically detects the waking or picked-up controller, selects its radio stream and reloads its cached factory LED and IMU calibration live (including while the previous controller is still awake), updates per-controller input calibrations and render offsets, and supports single-hand calibration via `cv1touch calibrate inputs --hand left|right`. Two controllers of one hand answer in the same radio slot and drown each other out while both are awake, so for as long as both are, cv1touchd has that hand's controllers fall asleep one second after they stop moving instead of a minute: the one you set down goes quiet within a few seconds, and the usual minute is then put back on the one you hold.
+- `cv1touch-gui` shows the current version in the status window header and tray tooltip.
+
+### Changed
+
+- `cv1touch calibrate refine` now refits all connected sensors jointly in a single replay pass using tracker-associated multi-sensor observations (working on ordinary play sessions without requiring cold-search labels), anchors the refit rigidly onto the prior calibration across all sensors (excluding a single moved outlier sensor when three or more sensors participate), and accepts changes only when chronological held-out reprojection RMS improves without regressing individual sensors.
+- `cv1touchd` now runs background session-fresh joint sensor refits during ordinary play once enough varied multi-sensor motion is observed, adjusting all connected sensors together in memory (anchored to the loaded calibration) without interrupting tracking or overwriting `calibration.json` for small thermal or mount drift. When three or more sensors participate and a single sensor stands out with clear pose and pixel evidence of having physically moved, only that sensor's new pose is saved to `calibration.json`.
+- Raised the single-sensor small-bias fallback threshold in `cv1touchd` from `0.6` px to `1.2` px so coverage-dependent sub-pixel residual shifts no longer pull sensors out of tracking for cold-search re-placement while background joint refit handles small drift directly.
+
+### Fixed
+
+- `cv1touchd` debounces Touch controller battery change logs (requiring a 5% step after 60 s, 1% at or below 10%, or an immediate 15% jump after 5 s) so haptic voltage sag no longer floods the daemon log ring while live status updates remain immediate.
 
 ## [0.7.0](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.7.0) - 2026-11-26
 
