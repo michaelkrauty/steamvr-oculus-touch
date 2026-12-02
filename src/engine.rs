@@ -313,6 +313,7 @@ pub fn build_config(opts: &EngineOptions) -> ffi::ohmd_cv1touch_config {
         hmd_tracking: false,
         hmd_leds_off: opts.hmd_leds_off,
         fixed_poses_only: opts.fixed_poses_only,
+        manage_idle_timeout: true,
         ..Default::default()
     }
 }
@@ -740,6 +741,16 @@ impl Engine {
         })
     }
 
+    /// Monotonic calibration generation for this controller (0 until calibrated; increments on
+    /// every live controller swap).
+    pub fn controller_calibration_gen(&self, hand: usize) -> u32 {
+        let Some(&device) = self.hands.get(hand) else {
+            return 0;
+        };
+        // SAFETY: valid device owned by this Engine.
+        unsafe { ffi::ohmd_cv1touch_get_controller_calibration_gen(device) }
+    }
+
     pub fn controller(&self, hand: usize) -> Option<Controller> {
         let mut c = Controller::default();
         // SAFETY: valid device and out-pointer.
@@ -1097,6 +1108,17 @@ impl RadioDecoder {
         // SAFETY: valid decoder.
         unsafe { ffi::ohmd_cv1touch_radio_decoder_set_search_skip(self.0, device_mask(hands)) }
     }
+
+    /// Calibration generation currently loaded in the decoder for `hand` (0 until calibrated).
+    pub fn calibration_gen(&self, hand: usize) -> u32 {
+        let device_id = match hand {
+            HAND_RIGHT => 1,
+            HAND_LEFT => 2,
+            _ => return 0,
+        };
+        // SAFETY: valid decoder.
+        unsafe { ffi::ohmd_cv1touch_radio_decoder_calibration_gen(self.0, device_id) }
+    }
 }
 
 /// The engine's device mask for hands (bit 1 << OpenHMD device id; the headset, 0, never), as
@@ -1412,6 +1434,7 @@ mod tests {
         };
         let cfg = build_config(&opts);
         assert!(cfg.fixed_poses_only && cfg.hmd_leds_off && cfg.radio_wait_ms == 2);
+        assert!(cfg.manage_idle_timeout);
         let sensors = build_sensor_config(&opts).unwrap();
         assert_eq!(cstr_field(&sensors.ignored[0]), "WMTD000000004");
         assert_eq!(cstr_field(&sensors.poses[0].serial), "WMTD000000001");

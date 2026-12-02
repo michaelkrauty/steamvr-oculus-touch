@@ -14,6 +14,7 @@ use super::eskf::{Cov, Filter, Noise, Nominal, BA, BG, POS, ROT, VEL};
 use super::factory::{Gyro, GYRO_PER_COUNT};
 use super::search::{self, SearchParams};
 use super::vision::{self, Blob, Body, Camera, FitParams};
+use crate::calib::capture::Observation;
 
 /// A first lock not yet told from its ring turns (see `Tracker::undecided`).
 #[derive(Debug, Clone, PartialEq)]
@@ -47,10 +48,13 @@ const WRONG_LOCK_MAX_REFUSED: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Provisional {
     t: u64,
-    /// Acquired inside the cold accelerometer-bias tilt band (`steady_up_with_raw`): must be
-    /// confirmed by a second sensor (`track_confirmed`), never by a repeated strong engine pose from
-    /// the same camera.
+    /// Acquired inside the cold accelerometer-bias tilt band (`steady_up_with_raw`) or during
+    /// same-hand overlap with multiple active tracking cameras: must be confirmed by a second
+    /// sensor (`track_confirmed`), never by a repeated strong engine pose from the same camera.
     needs_peer: bool,
+    /// Whether `needs_peer` came from the cold accelerometer-bias tilt band (independent of
+    /// active camera count or overlap).
+    tilt_peer: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,6 +380,63 @@ pub struct Stats {
     pub searches: u64,
 }
 
+impl Stats {
+    /// Add every counter from `other` into `self` (used when replay accumulates diagnostics
+    /// across tracker replacements on a controller swap or `TRACKER_RESET`).
+    pub fn accumulate(&mut self, other: &Self) {
+        let Self {
+            frames,
+            updates,
+            leds_used,
+            not_visible,
+            too_few,
+            rejected,
+            acquisitions,
+            failed_acquisitions,
+            refused_acquisitions,
+            out_of_order,
+            dropped_on_rebuild,
+            too_old,
+            imu_gaps,
+            imu_samples,
+            imu_lost,
+            relocks,
+            wrong_locks,
+            refuted,
+            alias_turns,
+            ambiguous_acquisitions,
+            good_acquisitions,
+            searched_acquisitions,
+            unconfirmed_acquisitions,
+            searches,
+        } = *other;
+        self.frames += frames;
+        self.updates += updates;
+        self.leds_used += leds_used;
+        self.not_visible += not_visible;
+        self.too_few += too_few;
+        self.rejected += rejected;
+        self.acquisitions += acquisitions;
+        self.failed_acquisitions += failed_acquisitions;
+        self.refused_acquisitions += refused_acquisitions;
+        self.out_of_order += out_of_order;
+        self.dropped_on_rebuild += dropped_on_rebuild;
+        self.too_old += too_old;
+        self.imu_gaps += imu_gaps;
+        self.imu_samples += imu_samples;
+        self.imu_lost += imu_lost;
+        self.relocks += relocks;
+        self.wrong_locks += wrong_locks;
+        self.refuted += refuted;
+        self.alias_turns += alias_turns;
+        self.ambiguous_acquisitions += ambiguous_acquisitions;
+        self.good_acquisitions += good_acquisitions;
+        self.searched_acquisitions += searched_acquisitions;
+        self.unconfirmed_acquisitions += unconfirmed_acquisitions;
+        self.searches += searches;
+    }
+}
+
 /// The engine's pose for a controller in one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnginePose {
@@ -388,6 +449,12 @@ pub struct EnginePose {
     /// Native camera/IMU relative motion identified this hand independently of calibration.
     /// Agreement may use it through a disputed camera pose; fusion still checks its attitude.
     pub identified: bool,
+    /// Optical-only overlap bridge candidate (unlabelled blobs allowed, always requires a second
+    /// distinct camera to confirm before publishing).
+    pub from_bridge: bool,
+    /// Optional initial IMU world-frame linear velocity (m/s) carried across a same-hand overlap
+    /// gap from the optical bridge so post-gap re-acquisition does not reset velocity to zero.
+    pub initial_vel: Option<Vector3<f64>>,
 }
 
 impl EnginePose {
@@ -396,6 +463,8 @@ impl EnginePose {
             world_from_model,
             strong: true,
             identified: false,
+            from_bridge: false,
+            initial_vel: None,
         }
     }
 
@@ -404,6 +473,25 @@ impl EnginePose {
             world_from_model,
             strong: false,
             identified: false,
+            from_bridge: false,
+            initial_vel: None,
+        }
+    }
+
+    pub fn bridge(world_from_model: Isometry3<f64>) -> EnginePose {
+        EnginePose::bridge_with_vel(world_from_model, None)
+    }
+
+    pub fn bridge_with_vel(
+        world_from_model: Isometry3<f64>,
+        initial_vel: Option<Vector3<f64>>,
+    ) -> EnginePose {
+        EnginePose {
+            world_from_model,
+            strong: false,
+            identified: false,
+            from_bridge: true,
+            initial_vel,
         }
     }
 }
@@ -469,6 +557,17 @@ pub struct ForeignLed {
     pub seen: bool,
 }
 
+/// LED-to-blob correspondences accepted by a confirmed tracker update, for joint sensor refit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcceptedObs {
+    pub camera: usize,
+    pub t_e: u64,
+    pub world_from_model: Isometry3<f64>,
+    /// Position standard deviation of the updated pose (metres, largest axis).
+    pub pos_sd: f64,
+    pub obs: Vec<Observation>,
+}
+
 /// A blob at `xy` under the prediction `uv` with covariance `cov`: its Mahalanobis^2, and its
 /// negative log-likelihood (less a constant).
 fn prediction_fit(uv: Vector2<f64>, cov: &Matrix2<f64>, xy: Vector2<f64>) -> (f64, f64) {
@@ -526,6 +625,9 @@ struct Applied {
 
 #[derive(Debug, Clone)]
 pub struct Tracker {
+    overlap: bool,
+    pub(crate) parked_pose: Option<Isometry3<f64>>,
+    pub(crate) parked_body: Option<Body>,
     pub params: Params,
     pub body: Body,
     /// The OpenHMD device id whose labels this controller's blobs carry.
@@ -618,6 +720,9 @@ pub struct Tracker {
     inspection_frames: VecDeque<InspectionFrame>,
     /// Per registered camera, the exposure of its last frame searched with a kept orientation.
     searched_at: Vec<u64>,
+    /// Whether each registered camera slot is currently an active (non-retired, non-probing,
+    /// non-ignored) tracking camera.
+    camera_active: Vec<bool>,
     pub agreement: Vec<CameraAgreement>,
     pub stats: Stats,
     /// When set, every miss appends (LEDs predicted visible, of them with a blob within 3 px,
@@ -626,6 +731,10 @@ pub struct Tracker {
     pub misses: Vec<(usize, usize, usize, usize)>,
     /// When `debug`: (matched, unexplained) of every accepted update.
     pub fits: Vec<(usize, usize)>,
+    /// Record accepted confirmed-track LED-to-blob correspondences in `last_obs`.
+    pub collect_obs: bool,
+    /// Correspondences from the most recent `frame()` call, when `collect_obs` is enabled.
+    last_obs: Option<AcceptedObs>,
 }
 
 /// Only native searches retain an exposure beyond the ordinary filter history. The native
@@ -754,6 +863,9 @@ impl Tracker {
     pub fn new(device_id: i32, body: Body, params: Params, camera_count: usize) -> Tracker {
         let aliases = vision::ring_aliases(&body.leds);
         Tracker {
+            overlap: false,
+            parked_pose: None,
+            parked_body: None,
             params,
             body,
             device_id,
@@ -792,19 +904,30 @@ impl Tracker {
             camera_updates: vec![VecDeque::new(); camera_count],
             inspection_frames: VecDeque::new(),
             searched_at: vec![0; camera_count],
+            camera_active: vec![true; camera_count],
             agreement: vec![CameraAgreement::default(); camera_count],
             stats: Stats::default(),
             debug: false,
             misses: Vec::new(),
             fits: Vec::new(),
+            collect_obs: false,
+            last_obs: None,
         }
     }
 
     /// Adds one camera admitted by the owning pipeline; arbitrary frame IDs never grow storage.
-    pub(super) fn register_camera(&mut self) {
+    pub(super) fn register_camera(&mut self, active: bool) {
         self.camera_updates.push(VecDeque::new());
         self.searched_at.push(0);
         self.agreement.push(CameraAgreement::default());
+        self.camera_active.push(active);
+    }
+
+    pub(super) fn set_camera_active(&mut self, id: usize, active: bool) {
+        if let Some(slot) = self.camera_active.get_mut(id) {
+            *slot = active;
+        }
+        self.relax_overlap_peer_requirement();
     }
 
     pub(super) fn forget_camera(&mut self, id: usize) {
@@ -812,8 +935,26 @@ impl Tracker {
         self.cancel_inspection(id);
         self.searched_at[id] = 0;
         self.agreement[id] = CameraAgreement::default();
+        if let Some(slot) = self.camera_active.get_mut(id) {
+            *slot = false;
+        }
         if self.track_camera == Some(id) {
             self.track_camera = None;
+        }
+        self.relax_overlap_peer_requirement();
+    }
+
+    fn active_camera_count(&self) -> usize {
+        self.camera_active.iter().filter(|&&active| active).count()
+    }
+
+    fn relax_overlap_peer_requirement(&mut self) {
+        if !self.overlap || self.active_camera_count() <= 1 {
+            if let Some(prov) = &mut self.provisional {
+                if !prov.tilt_peer {
+                    prov.needs_peer = false;
+                }
+            }
         }
     }
 
@@ -851,6 +992,11 @@ impl Tracker {
         self.has_track() && self.provisional.is_none() && !self.undecided_now()
     }
 
+    /// Takes the confirmed LED-to-blob observations from the last `frame()` call, if any.
+    pub fn take_last_obs(&mut self) -> Option<AcceptedObs> {
+        self.last_obs.take()
+    }
+
     /// An undecided track (see `undecided`) is published at the latest `max_refusing_ns` after
     /// its acquisition, whatever happened since.
     fn undecided_now(&self) -> bool {
@@ -861,13 +1007,75 @@ impl Tracker {
         })
     }
 
+    fn lost_after_ns(&self) -> u64 {
+        // During same-hand overlap, sparse IMU holes can diverge rapidly without optical fixes;
+        // cap dead-reckoning at 200 ms so the optical bridge holds position cleanly instead.
+        if self.overlap {
+            200_000_000
+        } else {
+            self.params.lost_after_ns
+        }
+    }
+
     /// A fix holds the position, confirmed or not: the track takes updates.
     fn has_track(&self) -> bool {
         self.last_fix != 0
             && self
                 .history
                 .back()
-                .is_some_and(|&(t, _)| t.saturating_sub(self.last_fix) <= self.params.lost_after_ns)
+                .is_some_and(|&(t, _)| t.saturating_sub(self.last_fix) <= self.lost_after_ns())
+    }
+
+    pub(crate) fn set_overlap(&mut self, overlap: bool) {
+        self.overlap = overlap;
+        if !overlap {
+            self.parked_pose = None;
+            self.parked_body = None;
+        }
+        self.relax_overlap_peer_requirement();
+    }
+
+    pub(crate) fn imu_gap_limit(&self) -> u64 {
+        self.params.max_imu_gap_ns
+    }
+
+    pub(crate) fn is_parked(&self, pose: &Isometry3<f64>) -> bool {
+        self.overlap
+            && self.parked_pose.is_some_and(|p| {
+                (p.translation.vector - pose.translation.vector).norm() <= 0.12
+                    && p.rotation.angle_to(&pose.rotation) <= 20f64.to_radians()
+            })
+    }
+
+    fn parked_masked_pixels(&self, cam: &Camera, t_e: u64) -> Vec<nalgebra::Vector2<f64>> {
+        self.parked_pose
+            .filter(|parked| {
+                self.overlap
+                    && (!self.tracking()
+                        || self.filter_at(t_e).is_some_and(|f| {
+                            (self.body.world_from_model(&f.x).translation.vector
+                                - parked.translation.vector)
+                                .norm()
+                                > 0.15
+                        }))
+            })
+            .map(|parked| {
+                let cam_from_model = cam.world_from_cam.inverse() * parked;
+                self.parked_body
+                    .as_ref()
+                    .unwrap_or(&self.body)
+                    .leds
+                    .iter()
+                    .filter_map(|led| {
+                        let pc = cam_from_model.transform_point(&nalgebra::Point3::from(led.pos));
+                        let dir = cam_from_model.rotation * led.dir;
+                        (dir.dot(&-pc.coords) > 0.0)
+                            .then(|| cam.model.project(&pc.coords))
+                            .flatten()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn imu(&mut self, s: ImuSample) {
@@ -877,7 +1085,7 @@ impl Tracker {
         let gap = self
             .imu
             .back()
-            .is_some_and(|l| s.t - l.t > self.params.max_imu_gap_ns);
+            .is_some_and(|l| s.t - l.t > self.imu_gap_limit());
         self.stats.imu_samples += 1;
         if let Some(l) = self.imu.back().filter(|_| !gap) {
             self.stats.imu_lost += samples_lost_in(s.t - l.t);
@@ -1510,7 +1718,7 @@ impl Tracker {
 
     /// The filter at controller time `t`, when it is within the history and a fix holds the position.
     pub fn filter_at(&self, t: u64) -> Option<Filter> {
-        (self.tracking() && t.saturating_sub(self.last_fix) <= self.params.lost_after_ns)
+        (self.tracking() && t.saturating_sub(self.last_fix) <= self.lost_after_ns())
             .then(|| self.state_at(t).map(|(_, f)| f))
             .flatten()
     }
@@ -1617,7 +1825,9 @@ impl Tracker {
                     .unwrap_or(t_e)
                     .saturating_add(remaining_ns),
                 prior,
-                peers: self.provisional.is_none() && self.others_set_prior(camera, t_e),
+                peers: !self.overlap
+                    && self.provisional.is_none()
+                    && self.others_set_prior(camera, t_e),
             });
         }
     }
@@ -1655,6 +1865,7 @@ impl Tracker {
         engine: Option<EnginePose>,
         foreign: &[ForeignLed],
     ) -> Outcome {
+        self.last_obs = None;
         if camera >= self.camera_updates.len() {
             return Outcome::UnknownCamera;
         }
@@ -1677,16 +1888,23 @@ impl Tracker {
             self.stats.unconfirmed_acquisitions += 1;
             self.forget_track();
         }
+        // A parked predecessor can retain this device's labels. Mask its projected LEDs
+        // until acquisition, and thereafter only when the confirmed track is well separated.
+        let parked_pixels = self.parked_masked_pixels(cam, t_e);
         // the other controller's blobs: labelled as another device, or on one of its LEDs
         let own: Vec<Blob> = blobs
             .iter()
             .filter(|b| {
                 let ours = b.led_id >= 0 && b.led_id >> 8 == self.device_id;
                 let theirs = b.led_id >= 0 && !ours;
-                ours || (!theirs
-                    && !foreign
-                        .iter()
-                        .any(|f| (f.uv - b.xy).norm() < self.params.foreign_px))
+                !parked_pixels
+                    .iter()
+                    .any(|uv| (uv - b.xy).norm() < self.params.foreign_px)
+                    && (ours
+                        || (!theirs
+                            && !foreign
+                                .iter()
+                                .any(|f| (f.uv - b.xy).norm() < self.params.foreign_px)))
             })
             .copied()
             .collect();
@@ -1710,7 +1928,7 @@ impl Tracker {
                 .translation
                 .vector
                 .z;
-                let comparable = held.peers && depth >= CHECK_MIN_DEPTH_M;
+                let comparable = !self.overlap && held.peers && depth >= CHECK_MIN_DEPTH_M;
                 let labels_off = engine.is_some_and(|e| {
                     e.world_from_model.rotation.angle_to(&held.prior.x.q)
                         > self.params.acquire_max_turn_rad
@@ -1781,7 +1999,8 @@ impl Tracker {
                 .translation
                 .vector
                 .z;
-            let comparable = camera < self.camera_updates.len()
+            let comparable = !self.overlap
+                && camera < self.camera_updates.len()
                 && self.provisional.is_none()
                 && self.others_set_prior(camera, t_e)
                 && depth >= CHECK_MIN_DEPTH_M;
@@ -1825,6 +2044,20 @@ impl Tracker {
                         self.stats.out_of_order += 1;
                     }
                     let n = fit.pairs.len();
+                    let will_confirm = !relock
+                        && (self.track_confirmed
+                            || self.track_camera.is_some_and(|first| first != camera));
+                    let captured = (self.collect_obs && will_confirm).then(|| {
+                        let obs: Vec<Observation> = fit
+                            .pairs
+                            .iter()
+                            .map(|&(led, blob)| Observation {
+                                led,
+                                xy: blobs[blob].xy,
+                            })
+                            .collect();
+                        (obs, fit.updated.filter)
+                    });
                     self.rebuild(
                         k,
                         Applied {
@@ -1853,6 +2086,21 @@ impl Tracker {
                     self.refusing_since = 0;
                     self.decide(t_e, cam, blobs);
                     self.bias_pending = Some(self.bias_pending.map_or(t_e, |t| t.max(t_e)));
+                    if let Some((obs, f)) = captured {
+                        if self.tracking() && self.track_confirmed {
+                            let pos_sd = (0..3)
+                                .map(|i| f.cov[(3 + i, 3 + i)])
+                                .fold(0.0, f64::max)
+                                .sqrt();
+                            self.last_obs = Some(AcceptedObs {
+                                camera,
+                                t_e,
+                                world_from_model: self.body.world_from_model(&f.x),
+                                pos_sd,
+                                obs,
+                            });
+                        }
+                    }
                     if self.tracking() && self.track_confirmed {
                         if let Some(&(t_now, f_now)) = self.history.back() {
                             if let Some(verified) = self.bias_verifier.observe(
@@ -1919,7 +2167,14 @@ impl Tracker {
                 }
             }
         }
-        let engine = engine.filter(|_| labelled.len() >= self.params.acquire_min_leds);
+        let engine = engine.filter(|e| {
+            !self.is_parked(&e.world_from_model)
+                && if e.from_bridge {
+                    self.overlap && blobs.len() >= self.params.acquire_min_leds
+                } else {
+                    labelled.len() >= self.params.acquire_min_leds
+                }
+        });
         // the gyro keeps the orientation for a long while after the position is lost
         let remembered = self.last_confirmed != 0
             && t_e.saturating_sub(self.last_confirmed) <= self.params.orientation_memory_ns;
@@ -1998,14 +2253,27 @@ impl Tracker {
                     }
                 }
                 self.refusing_since = 0;
-                let Some(mut chosen) = self.attempt(
-                    cam,
-                    blobs,
-                    &world_from_model,
-                    labelled.clone(),
-                    carried.as_ref(),
-                    &fit_params,
-                ) else {
+                let chosen = if e.from_bridge {
+                    let prior = self.acquisition_prior_with_vel(
+                        &world_from_model,
+                        carried.as_ref(),
+                        e.initial_vel,
+                    );
+                    vision::fit_frame(cam, &self.body, &prior, blobs, &[], &fit_params)
+                        .ok()
+                        .map(|fit| (prior, fit))
+                } else {
+                    self.attempt(
+                        cam,
+                        blobs,
+                        &world_from_model,
+                        labelled.clone(),
+                        carried.as_ref(),
+                        e.initial_vel,
+                        &fit_params,
+                    )
+                };
+                let Some(mut chosen) = chosen else {
                     self.stats.failed_acquisitions += 1;
                     return Outcome::Waiting;
                 };
@@ -2017,8 +2285,13 @@ impl Tracker {
                     let original_cost = self.acquisition_cost(cam, blobs, &chosen.1);
                     let mut costs = [Some(original_cost), None];
                     let mut best: Option<(f64, (Filter, vision::Fit), usize)> = None;
+                    let seed_pairs: &[(usize, usize)] = if e.from_bridge {
+                        &chosen.1.pairs
+                    } else {
+                        &labelled
+                    };
                     for (k, a) in self.aliases.iter().enumerate() {
-                        let pairs: Vec<(usize, usize)> = labelled
+                        let pairs: Vec<(usize, usize)> = seed_pairs
                             .iter()
                             .filter_map(|&(i, b)| a.led_at[i].map(|j| (j, b)))
                             .collect();
@@ -2028,6 +2301,7 @@ impl Tracker {
                             &(world_from_model * a.turn),
                             pairs,
                             carried.as_ref(),
+                            e.initial_vel,
                             &fit_params,
                         ) {
                             let c = self.acquisition_cost(cam, blobs, &h.1);
@@ -2062,7 +2336,8 @@ impl Tracker {
                 if !e.strong {
                     self.stats.good_acquisitions += 1;
                 }
-                (chosen, turned, !e.strong)
+                let multi_cam = self.active_camera_count() > 1;
+                (chosen, turned, !e.strong || (self.overlap && multi_cam))
             }
             // no pose from the engine, or one refused: the kept orientation may find the
             // controller in this frame by itself
@@ -2088,7 +2363,8 @@ impl Tracker {
         };
         self.ambiguous_since = 0;
         // lying still, the accelerometer knows which way is up
-        let mut needs_peer = false;
+        let mut needs_peer = self.overlap && self.active_camera_count() > 1;
+        let mut tilt_peer = false;
         let steady_ba = carried
             .map(|f| f.x.ba)
             .or(self.bias_ref)
@@ -2119,6 +2395,7 @@ impl Tracker {
                 }
                 unconfirmed = true;
                 needs_peer = true;
+                tilt_peer = true;
             }
         }
         // a turned pose can be the orientation of a lock just dropped as wrong
@@ -2138,7 +2415,11 @@ impl Tracker {
         if unconfirmed {
             self.refusing_since = 0;
         }
-        self.provisional = unconfirmed.then_some(Provisional { t: t_e, needs_peer });
+        self.provisional = unconfirmed.then_some(Provisional {
+            t: t_e,
+            needs_peer,
+            tilt_peer,
+        });
         // labels from an engine pose turned from the track's are a flip or a mislabel
         self.engine_labels_off = turned || refused;
         let (prior, fit) = chosen;
@@ -2286,6 +2567,7 @@ impl Tracker {
     /// One acquisition hypothesis: a pose, and the pairs that seed it (the engine's labels as they
     /// read under it, or a search's). Our own association under that fit adds what they missed,
     /// and the frame is fused once, from the acquisition prior. Returns the prior and the fit.
+    #[allow(clippy::too_many_arguments)]
     fn attempt(
         &self,
         cam: &Camera,
@@ -2293,9 +2575,10 @@ impl Tracker {
         pose: &Isometry3<f64>,
         pairs: Vec<(usize, usize)>,
         carried: Option<&Filter>,
+        initial_vel: Option<Vector3<f64>>,
         fit_params: &FitParams,
     ) -> Option<(Filter, vision::Fit)> {
-        let prior = self.acquisition_prior(pose, carried);
+        let prior = self.acquisition_prior_with_vel(pose, carried, initial_vel);
         let fit = vision::fit_pairs(cam, &self.body, &prior, blobs, pairs, fit_params).ok()?;
         let more = vision::merge_pairs(
             fit.pairs.clone(),
@@ -2333,6 +2616,7 @@ impl Tracker {
     ) -> bool {
         let Some(e) = engine.filter(|e| {
             e.strong
+                && !self.is_parked(&e.world_from_model)
                 && labelled.len() >= self.params.acquire_min_leds
                 && e.world_from_model.rotation.angle_to(&prior.x.q)
                     <= self.params.acquire_max_turn_rad
@@ -2349,6 +2633,7 @@ impl Tracker {
             &e.world_from_model,
             labelled.to_vec(),
             Some(prior),
+            None,
             &fit_params,
         ) else {
             return false;
@@ -2385,6 +2670,7 @@ impl Tracker {
                     &c.world_from_model,
                     c.pairs,
                     carried,
+                    None,
                     fit_params,
                 )
             })
@@ -2603,6 +2889,15 @@ impl Tracker {
         world_from_model: &Isometry3<f64>,
         carried: Option<&Filter>,
     ) -> Filter {
+        self.acquisition_prior_with_vel(world_from_model, carried, None)
+    }
+
+    fn acquisition_prior_with_vel(
+        &self,
+        world_from_model: &Isometry3<f64>,
+        carried: Option<&Filter>,
+        initial_vel: Option<Vector3<f64>>,
+    ) -> Filter {
         let q = world_from_model.rotation;
         let p = world_from_model * nalgebra::Point3::from(self.body.imu_pos);
         let [rot, pos, vel, bg, _] = self.params.acquire_sd;
@@ -2611,7 +2906,7 @@ impl Tracker {
         let mut x = Nominal {
             q,
             p: p.coords,
-            v: Vector3::zeros(),
+            v: initial_vel.unwrap_or_default(),
             bg: Vector3::zeros(),
             ba: self.bias_ref.unwrap_or_default(),
         };
@@ -2723,6 +3018,7 @@ mod tests {
         assert!(tr.camera_updates[0].is_empty());
         assert_eq!(tr.camera_updates[1], [10]);
         assert_eq!(tr.searched_at, [0, 10, 0]);
+        assert_eq!(tr.camera_active, [false, true, true]);
         assert_eq!(
             tr.inspection_frames
                 .iter()
@@ -3110,6 +3406,8 @@ mod tests {
                             || opts.strong_every.is_some_and(|n| {
                                 ((te - 0.01) * 52.0).round() as usize % n == n - 1
                             }),
+                        from_bridge: false,
+                        initial_vel: None,
                     }),
                     &foreign,
                 );
@@ -4105,7 +4403,7 @@ mod tests {
             .map(|(i, b)| ((b.led_id & 0xff) as usize, i))
             .collect();
         let (_, fit) = tr
-            .attempt(cam, &blobs, &pose, labels, None, &fit_params)
+            .attempt(cam, &blobs, &pose, labels, None, None, &fit_params)
             .unwrap();
         assert!(fit.pairs.len() >= 8 && tr.explains_frame(cam, &blobs, &fit));
         assert!(tr.explains_frame_baseline(cam, &blobs, &fit));
@@ -4180,9 +4478,15 @@ mod tests {
                     .enumerate()
                     .map(|(i, b)| ((b.led_id & 0xff) as usize, i))
                     .collect();
-                if let Some((_, fit)) =
-                    tr.attempt(cam, &blobs, &w.motion.pose(t), labels, None, &tr.params.fit)
-                {
+                if let Some((_, fit)) = tr.attempt(
+                    cam,
+                    &blobs,
+                    &w.motion.pose(t),
+                    labels,
+                    None,
+                    None,
+                    &tr.params.fit,
+                ) {
                     cases.push((*cam, blobs, fit));
                 }
             }
@@ -4430,6 +4734,8 @@ mod tests {
                 world_from_model: w.motion.pose(te),
                 strong,
                 identified: false,
+                from_bridge: false,
+                initial_vel: None,
             };
             tr.frame(
                 (1e9 + te * 1e9) as u64,
@@ -4536,6 +4842,7 @@ mod tests {
         tr.provisional = Some(Provisional {
             t: tr.last_fix,
             needs_peer: false,
+            tilt_peer: false,
         });
         for (_, f) in tr.history.iter_mut() {
             f.x.p += Vector3::new(0.3, 0.0, 0.0);
@@ -6195,6 +6502,119 @@ mod tests {
         assert_eq!(ok, Some(true_ba));
     }
 
+    #[test]
+    fn parked_engine_pose_blocks_acquisition_and_refutation_only_during_overlap() {
+        let w = world(5);
+        let desk =
+            Isometry3::from_parts(Translation3::new(0.0, 1.0, 0.0), UnitQuaternion::identity());
+        let mut moved = desk;
+        moved.translation.vector.x += 0.25;
+        let blobs =
+            |pose: &Isometry3<f64>| sight_posed(&w, &w.cams[0], pose, &mut Rng::new(7), 0.0);
+        let make = || {
+            let mut tr = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+            for tick in 0..=200 {
+                tr.imu(ImuSample {
+                    t: 1_000_000_000 + tick * 2_000_000,
+                    hidden: None,
+                    gyro: Vector3::zeros(),
+                    accel: Vector3::y() * G,
+                });
+            }
+            tr
+        };
+        let mut tr = make();
+        tr.set_overlap(true);
+        tr.parked_pose = Some(desk);
+        let at = 1_400_000_000;
+        assert!(matches!(
+            tr.frame(
+                at,
+                0,
+                &w.cams[0],
+                &blobs(&desk),
+                Some(EnginePose::strong(desk)),
+                &[]
+            ),
+            Outcome::Waiting
+        ));
+        assert!(matches!(
+            tr.frame(
+                at,
+                0,
+                &w.cams[0],
+                &blobs(&moved),
+                Some(EnginePose::strong(moved)),
+                &[]
+            ),
+            Outcome::Acquired(_)
+        ));
+        let (_, mut prior) = tr.state_at(at).unwrap();
+        prior.x.p += Vector3::new(0.5, 0.0, 0.0);
+        let desk_blobs = blobs(&desk);
+        let labels: Vec<_> = desk_blobs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| ((b.led_id & 0xff) as usize, i))
+            .collect();
+        assert!(!tr.refutes(
+            &w.cams[0],
+            &desk_blobs,
+            &prior,
+            Some(EnginePose::strong(desk)),
+            &labels
+        ));
+        let moved_blobs = blobs(&moved);
+        let moved_labels: Vec<_> = moved_blobs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| ((b.led_id & 0xff) as usize, i))
+            .collect();
+        assert!(tr.refutes(
+            &w.cams[0],
+            &moved_blobs,
+            &prior,
+            Some(EnginePose::strong(moved)),
+            &moved_labels
+        ));
+        // A replacement starts with the new outgoing pose, not the earlier parked pose.
+        let mut swapped = make();
+        swapped.set_overlap(true);
+        swapped.parked_pose = Some(moved);
+        assert!(matches!(
+            swapped.frame(
+                at,
+                0,
+                &w.cams[0],
+                &desk_blobs,
+                Some(EnginePose::strong(desk)),
+                &[]
+            ),
+            Outcome::Acquired(_)
+        ));
+        tr.set_overlap(false);
+        assert!(tr.refutes(
+            &w.cams[0],
+            &desk_blobs,
+            &prior,
+            Some(EnginePose::strong(desk)),
+            &labels
+        ));
+        let mut fresh = make();
+        fresh.parked_pose = Some(desk);
+        assert!(matches!(
+            fresh.frame(
+                at,
+                0,
+                &w.cams[0],
+                &desk_blobs,
+                Some(EnginePose::strong(desk)),
+                &[]
+            ),
+            Outcome::Acquired(_)
+        ));
+    }
+
     /// A cold resting controller whose large accelerometer bias is perpendicular to gravity tilts
     /// the raw accelerometer vector by ~11 deg while passing the magnitude check. Without a
     /// verified reference, one sensor marks it unconfirmed (preventing single-sensor 10-deg wrong
@@ -6705,6 +7125,353 @@ mod tests {
         assert!(!tr_far.tracking());
         assert_eq!(tr_far.stale_ref_windows, 0);
         assert!(tr_far.stats.refused_acquisitions > 100);
+    }
+
+    /// Parked-LED masking during overlap only masks front-facing LEDs of the parked controller
+    /// (not LEDs facing away from the camera, which cannot produce blobs on that sensor).
+    #[test]
+    fn parked_mask_ignores_back_facing_leds() {
+        let w = world(2);
+        let mut tr = Tracker::new(2, w.body.clone(), Params::default(), w.cams.len());
+        tr.set_overlap(true);
+        let cam = &w.cams[0];
+        let cam_from_model = Isometry3::translation(0.0, 0.0, 1.5);
+        let parked = cam.world_from_cam * cam_from_model;
+        tr.parked_pose = Some(parked);
+        let mut front_uv = None;
+        let mut back_uv = None;
+        for led in &w.body.leds {
+            let pc = cam_from_model.transform_point(&nalgebra::Point3::from(led.pos));
+            let dir = cam_from_model.rotation * led.dir;
+            if let Some(uv) = cam.model.project(&pc.coords) {
+                if dir.dot(&-pc.coords) > 0.2 && front_uv.is_none() {
+                    front_uv = Some(uv);
+                } else if dir.dot(&-pc.coords) < -0.2 && back_uv.is_none() {
+                    back_uv = Some(uv);
+                }
+            }
+        }
+        let (front_uv, back_uv) = (front_uv.expect("front LED"), back_uv.expect("back LED"));
+        let masked = tr.parked_masked_pixels(cam, 1_000_000_000);
+        assert!(masked.iter().any(|uv| (uv - front_uv).norm() < 1e-6));
+        assert!(!masked.iter().any(|uv| (uv - back_uv).norm() < 1e-6));
+
+        // Clearing overlap drops the parked mask completely.
+        tr.set_overlap(false);
+        assert!(tr.parked_masked_pixels(cam, 1_000_000_000).is_empty());
+    }
+
+    /// An `EnginePose::bridge` acquisition seed carries unlabelled blobs during overlap;
+    /// `Tracker::frame` must associate blobs from the bridge prior rather than passing an empty
+    /// hint list to `fit_pairs`, acquire provisionally, and confirm once a second camera agrees.
+    #[test]
+    fn bridge_acquisition_associates_unlabelled_blobs_and_confirms_with_peer() {
+        let w = world(2);
+        let mut tr = Tracker::new(2, w.body.clone(), Params::default(), w.cams.len());
+        tr.set_overlap(true);
+        let mut rng = Rng::new(77);
+        let t0 = 1_000_000_000u64;
+        for step in 0..=40 {
+            let t_s = step as f64 * 0.002;
+            tr.imu(imu(&w, t_s));
+        }
+        // Pick two cameras that each see enough unlabelled LEDs at t = 0.04 s.
+        let t_a = 0.04;
+        let t_b = 0.06;
+        let visible_cams: Vec<usize> = (0..w.cams.len())
+            .filter(|&c| {
+                sight(&w, &w.cams[c], t_a, &mut Rng::new(10 + c as u64), 0.0).len()
+                    >= Params::default().acquire_min_leds
+                    && sight(&w, &w.cams[c], t_b, &mut Rng::new(20 + c as u64), 0.0).len()
+                        >= Params::default().acquire_min_leds
+            })
+            .collect();
+        assert!(
+            visible_cams.len() >= 2,
+            "expected at least 2 cameras seeing the controller"
+        );
+        let (cam0, cam1) = (visible_cams[0], visible_cams[1]);
+        let unlabelled = |cam_idx: usize, t_s: f64, rng: &mut Rng| -> Vec<Blob> {
+            sight(&w, &w.cams[cam_idx], t_s, rng, 0.2)
+                .into_iter()
+                .map(|mut b| {
+                    b.led_id = -1;
+                    b
+                })
+                .collect()
+        };
+
+        let truth_a = w.motion.pose(t_a);
+        // Slightly perturbed optical bridge pose (~8 mm, ~1.5 deg) with unlabelled blobs.
+        let bridge_a = truth_a
+            * Isometry3::from_parts(
+                Translation3::new(0.006, -0.005, 0.002),
+                UnitQuaternion::from_scaled_axis(Vector3::new(0.015, -0.01, 0.01)),
+            );
+        let blobs0 = unlabelled(cam0, t_a, &mut rng);
+        let out0 = tr.frame(
+            t0 + (t_a * 1e9) as u64,
+            cam0,
+            &w.cams[cam0],
+            &blobs0,
+            Some(EnginePose::bridge(bridge_a)),
+            &[],
+        );
+        assert!(
+            matches!(out0, Outcome::Acquired(_)),
+            "bridge seed must associate unlabelled blobs and acquire provisionally, got {out0:?}"
+        );
+        assert_eq!(tr.stats.failed_acquisitions, 0);
+        assert!(
+            !tr.tracking(),
+            "overlap bridge acquisition must remain provisional until a peer camera confirms"
+        );
+
+        // A second distinct camera seeing unlabelled blobs confirms the provisional track.
+        let blobs1 = unlabelled(cam1, t_b, &mut rng);
+        let out1 = tr.frame(
+            t0 + (t_b * 1e9) as u64,
+            cam1,
+            &w.cams[cam1],
+            &blobs1,
+            None,
+            &[],
+        );
+        assert!(
+            matches!(out1, Outcome::Updated(_)),
+            "peer camera must confirm bridge acquisition, got {out1:?}"
+        );
+        assert!(tr.tracking(), "peer camera confirmation must publish track");
+        let pos_err = (tr.output().unwrap().world_from_model.translation.vector
+            - w.motion.pose(0.08).translation.vector)
+            .norm();
+        assert!(pos_err < 0.02, "unexpected position error: {pos_err:.4} m");
+    }
+
+    /// During same-hand overlap, retiring or deactivating peer cameras down to a single active
+    /// tracking camera must not leave acquisitions stuck provisional waiting for a nonexistent peer.
+    #[test]
+    fn overlap_reacquires_without_peer_when_only_one_camera_remains_active() {
+        let w = world(2);
+        let mut rng = Rng::new(88);
+        let t0 = 1_000_000_000u64;
+        let t_a = 0.04;
+        let t_b = 0.06;
+        let cam_idx = (0..w.cams.len())
+            .find(|&c| {
+                sight(&w, &w.cams[c], t_a, &mut Rng::new(30 + c as u64), 0.0).len()
+                    >= Params::default().acquire_min_leds
+                    && sight(&w, &w.cams[c], t_b, &mut Rng::new(40 + c as u64), 0.0).len()
+                        >= Params::default().acquire_min_leds
+            })
+            .expect("visible camera");
+
+        // Case 1: 2 historical slots, peer already forgotten -> immediate strong acquisition.
+        let mut tr = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        tr.set_overlap(true);
+        for c in 0..w.cams.len() {
+            if c != cam_idx {
+                tr.forget_camera(c);
+            }
+        }
+        assert!(tr.searched_at.len() > 1);
+        assert_eq!(tr.active_camera_count(), 1);
+        for step in 0..=40 {
+            tr.imu(imu(&w, step as f64 * 0.002));
+        }
+        let blobs_a = sight(&w, &w.cams[cam_idx], t_a, &mut rng, 0.2);
+        let out_a = tr.frame(
+            t0 + (t_a * 1e9) as u64,
+            cam_idx,
+            &w.cams[cam_idx],
+            &blobs_a,
+            Some(EnginePose::strong(w.motion.pose(t_a))),
+            &[],
+        );
+        assert!(matches!(out_a, Outcome::Acquired(_)), "got {out_a:?}");
+        assert!(
+            tr.tracking() && tr.provisional.is_none(),
+            "sole active camera must publish strong acquisition during overlap"
+        );
+
+        // Case 2: acquired provisionally with 2 active cameras, then peer disappears -> next
+        // strong pose from the sole remaining camera settles the provisional track.
+        let mut tr2 = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        tr2.set_overlap(true);
+        for step in 0..=40 {
+            tr2.imu(imu(&w, step as f64 * 0.002));
+        }
+        let out0 = tr2.frame(
+            t0 + (t_a * 1e9) as u64,
+            cam_idx,
+            &w.cams[cam_idx],
+            &blobs_a,
+            Some(EnginePose::strong(w.motion.pose(t_a))),
+            &[],
+        );
+        assert!(matches!(out0, Outcome::Acquired(_)), "got {out0:?}");
+        assert!(
+            !tr2.tracking() && tr2.provisional.is_some_and(|p| p.needs_peer),
+            "multi-camera overlap acquisition must start provisional requiring a peer"
+        );
+        for c in 0..w.cams.len() {
+            if c != cam_idx {
+                tr2.set_camera_active(c, false);
+            }
+        }
+        assert_eq!(tr2.active_camera_count(), 1);
+        let blobs_b = sight(&w, &w.cams[cam_idx], t_b, &mut rng, 0.2);
+        let out1 = tr2.frame(
+            t0 + (t_b * 1e9) as u64,
+            cam_idx,
+            &w.cams[cam_idx],
+            &blobs_b,
+            Some(EnginePose::strong(w.motion.pose(t_b))),
+            &[],
+        );
+        assert!(matches!(out1, Outcome::Updated(_)), "got {out1:?}");
+        assert!(
+            tr2.tracking() && tr2.provisional.is_none(),
+            "strong pose from sole remaining camera must clear overlap provisional state"
+        );
+    }
+
+    #[test]
+    fn bridge_initial_vel_seeds_acquisition_prior() {
+        let w = world(2);
+        let mut rng = Rng::new(91);
+        let t0 = 1_000_000_000u64;
+        let t_a = 0.04;
+        let cam_idx = (0..w.cams.len())
+            .find(|&c| {
+                sight(&w, &w.cams[c], t_a, &mut Rng::new(50 + c as u64), 0.0).len()
+                    >= Params::default().acquire_min_leds
+            })
+            .expect("visible camera");
+        let blobs_unlabelled: Vec<Blob> = sight(&w, &w.cams[cam_idx], t_a, &mut rng, 0.1)
+            .into_iter()
+            .map(|mut b| {
+                b.led_id = -1;
+                b
+            })
+            .collect();
+
+        let v_seed = Vector3::new(1.2, -0.4, 0.3);
+        let mut tr_seeded = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        let mut tr_zero = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        tr_seeded.set_overlap(true);
+        tr_zero.set_overlap(true);
+        for step in 0..=30 {
+            let s = imu(&w, step as f64 * 0.002);
+            tr_seeded.imu(s);
+            tr_zero.imu(s);
+        }
+
+        let t_e = t0 + (t_a * 1e9) as u64;
+        let pose = w.motion.pose(t_a);
+        assert!(matches!(
+            tr_seeded.frame(
+                t_e,
+                cam_idx,
+                &w.cams[cam_idx],
+                &blobs_unlabelled,
+                Some(EnginePose::bridge_with_vel(pose, Some(v_seed))),
+                &[],
+            ),
+            Outcome::Acquired(_)
+        ));
+        assert!(matches!(
+            tr_zero.frame(
+                t_e,
+                cam_idx,
+                &w.cams[cam_idx],
+                &blobs_unlabelled,
+                Some(EnginePose::bridge(pose)),
+                &[],
+            ),
+            Outcome::Acquired(_)
+        ));
+
+        let (_, f_seeded) = tr_seeded.state_at(t_e).expect("seeded acquired filter");
+        let (_, f_zero) = tr_zero.state_at(t_e).expect("zero acquired filter");
+        assert!(
+            (f_seeded.x.v - v_seed).norm() < 0.05,
+            "expected initial velocity near {v_seed:?}, got {:?}",
+            f_seeded.x.v
+        );
+        assert!(
+            f_zero.x.v.norm() < 0.05,
+            "expected zero initial velocity without seed, got {:?}",
+            f_zero.x.v
+        );
+    }
+
+    #[test]
+    fn overlap_suppresses_sensor_agreement_checks() {
+        let w = world(2);
+        let mut rng = Rng::new(97);
+        let t0 = 1_000_000_000u64;
+        let mut tr = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        let cams: Vec<usize> = (0..w.cams.len())
+            .filter(|&c| {
+                sight(&w, &w.cams[c], 0.06, &mut Rng::new(70 + c as u64), 0.0).len()
+                    >= Params::default().acquire_min_leds
+            })
+            .collect();
+        assert!(cams.len() >= 2, "expected at least 2 visible cameras");
+        let (cam0, cam1) = (cams[0], cams[1]);
+
+        for step in 0..=120 {
+            tr.imu(imu(&w, step as f64 * 0.002));
+        }
+        // Acquire and run normal multi-camera frames so agreement checks accumulate.
+        for (k, &t_s) in [0.02, 0.04, 0.06, 0.08, 0.10].iter().enumerate() {
+            let c = if k % 2 == 0 { cam0 } else { cam1 };
+            let blobs = sight(&w, &w.cams[c], t_s, &mut rng, 0.2);
+            let _ = tr.frame(
+                t0 + (t_s * 1e9) as u64,
+                c,
+                &w.cams[c],
+                &blobs,
+                Some(EnginePose::strong(w.motion.pose(t_s))),
+                &[],
+            );
+        }
+        assert!(tr.tracking(), "tracker should be tracking before overlap");
+        assert!(
+            tr.agreement[cam0].checks > 0 || tr.agreement[cam1].checks > 0,
+            "expected sensor agreement checks before overlap"
+        );
+
+        tr.set_overlap(true);
+        let before0 = tr.agreement[cam0];
+        let before1 = tr.agreement[cam1];
+        for &t_s in &[0.12, 0.14, 0.16, 0.18] {
+            let b1 = sight(&w, &w.cams[cam1], t_s, &mut rng, 0.2);
+            let _ = tr.frame(
+                t0 + (t_s * 1e9) as u64,
+                cam1,
+                &w.cams[cam1],
+                &b1,
+                Some(EnginePose::strong(w.motion.pose(t_s))),
+                &[],
+            );
+            // Perturbed/empty observations on cam0 must not record misses during overlap.
+            let _ = tr.frame(
+                t0 + ((t_s + 0.005) * 1e9) as u64,
+                cam0,
+                &w.cams[cam0],
+                &[],
+                None,
+                &[],
+            );
+        }
+        assert_eq!(tr.agreement[cam0].checks, before0.checks);
+        assert_eq!(tr.agreement[cam0].misses, before0.misses);
+        assert_eq!(tr.agreement[cam0].observed_checks, before0.observed_checks);
+        assert_eq!(tr.agreement[cam1].checks, before1.checks);
+        assert_eq!(tr.agreement[cam1].misses, before1.misses);
+        assert_eq!(tr.agreement[cam1].observed_checks, before1.observed_checks);
     }
 }
 

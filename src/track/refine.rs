@@ -150,7 +150,7 @@ pub fn refine_sensor(
         .iter()
         .filter(|p| p.pos_sd <= max_pos_sd && !p.blobs.is_empty())
         .filter_map(|p| {
-            let leds = bodies[p.hand]?;
+            let leds = p.leds.as_deref().or(bodies[p.hand])?;
             let world: Vec<Vector3<f64>> = leds
                 .iter()
                 .filter_map(|l| {
@@ -226,7 +226,9 @@ pub fn place_sensor(
     // (LED in the world, blob, ray in the camera)
     let mut seen: Vec<(Vector3<f64>, Vector2<f64>, Vector3<f64>)> = Vec::new();
     for p in probes.iter().filter(|p| p.pos_sd <= max_pos_sd) {
-        let Some(leds) = bodies[p.hand] else { continue };
+        let Some(leds) = p.leds.as_deref().or(bodies[p.hand]) else {
+            continue;
+        };
         for (xy, &label) in p.blobs.iter().zip(&p.labels) {
             if label < 0 || label >> 8 != p.device_id {
                 continue;
@@ -449,6 +451,7 @@ mod tests {
                     pos_sd: 5e-4,
                     blobs,
                     labels: Vec::new(),
+                    leds: None,
                 }
             })
             .collect();
@@ -508,6 +511,7 @@ mod tests {
                     pos_sd: 5e-4,
                     blobs,
                     labels,
+                    leds: None,
                 }
             })
             .collect();
@@ -532,5 +536,95 @@ mod tests {
             "refined off by {:?}",
             d
         );
+    }
+
+    /// Probes captured before and after a controller swap on the same hand carry their own LED
+    /// geometry, so `place_sensor` and `refine_sensor` match each probe against its own model even
+    /// when `bodies` only contains the first controller's LEDs.
+    #[test]
+    fn mixed_controller_models_use_each_probes_own_leds() {
+        let model = synth::camera_model();
+        let truth = synth::look_at(
+            Vector3::new(1.9, 2.2, -1.6),
+            Vector3::new(0.0, 1.0, 0.2),
+            false,
+        );
+        let leds_a: std::sync::Arc<[Led]> = std::sync::Arc::from(synth::touch_leds().as_slice());
+        let leds_b: std::sync::Arc<[Led]> = std::sync::Arc::from(
+            synth::touch_leds()
+                .into_iter()
+                .map(|mut l| {
+                    l.pos += Vector3::new(0.04, -0.025, 0.015);
+                    l
+                })
+                .collect::<Vec<_>>()
+                .as_slice(),
+        );
+        let mut rng = Rng::new(17);
+        let motion = synth::Motion::random(&mut rng, Vector3::new(0.0, 1.0, 0.0));
+        let probes: Vec<Probe> = (0..600)
+            .map(|k| {
+                let w = motion.pose(k as f64 * 0.05);
+                let leds = if k < 300 {
+                    leds_a.clone()
+                } else {
+                    leds_b.clone()
+                };
+                let (mut blobs, mut labels) = (Vec::new(), Vec::new());
+                for (i, l) in leds.iter().enumerate() {
+                    let pc = truth.inverse() * (w * Point3::from(l.pos));
+                    let n = truth.inverse().rotation * (w.rotation * l.dir);
+                    if n.dot(&(-pc.coords)) / pc.coords.norm() <= 0.3 {
+                        continue;
+                    }
+                    let Some(uv) = model.project(&pc.coords) else {
+                        continue;
+                    };
+                    blobs.push(uv + Vector2::new(rng.gauss(), rng.gauss()) * 0.2);
+                    labels.push((1 << 8) | i as i32);
+                }
+                Probe {
+                    camera: 0,
+                    hand: 1,
+                    device_id: 1,
+                    identity_epoch: 0,
+                    world_from_model: w,
+                    pos_sd: 5e-4,
+                    blobs,
+                    labels,
+                    leds: Some(leds),
+                }
+            })
+            .collect();
+        // Pass only the first model in `bodies`, matching `recording_models`.
+        let placed = place_sensor(&model, [None, Some(&leds_a)], &probes, 1e-3).unwrap();
+        let d = placed.world_from_cam.inverse() * truth;
+        assert!(
+            d.translation.vector.norm() < 5e-3 && d.rotation.angle() < 0.3f64.to_radians(),
+            "placed off by {:?}",
+            d
+        );
+        let r = refine_sensor(
+            &model,
+            &placed.world_from_cam,
+            [None, Some(&leds_a)],
+            &probes,
+            1e-3,
+        )
+        .unwrap();
+        let d = r.world_from_cam.inverse() * truth;
+        assert!(
+            d.translation.vector.norm() < 5e-4 && d.rotation.angle() < 2e-4,
+            "refined off by {:?}",
+            d
+        );
+        assert!(r.after_px < 0.25, "{r:?}");
+        let nonempty_a = probes[..300].iter().filter(|p| !p.blobs.is_empty()).count();
+        let nonempty_b = probes[300..].iter().filter(|p| !p.blobs.is_empty()).count();
+        assert!(
+            nonempty_a > 250 && nonempty_b > 250,
+            "both models must contribute usable frames: a={nonempty_a}, b={nonempty_b}"
+        );
+        assert_eq!(r.frames, nonempty_a + nonempty_b);
     }
 }

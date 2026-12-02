@@ -23,6 +23,9 @@ pub use settings_tab::Local;
 /// The window's app ID, which Wayland compositors match to a desktop entry of that name.
 pub const APP_ID: &str = "cv1touch-gui";
 
+/// The installed GUI version, prefixed with `v` for display.
+pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// The default window fits a healthy setup's overview snugly; it grows to fit more.
 pub const SIZE: [f32; 2] = [660.0, 410.0];
 /// The heights between which the window follows its overview, and the least for the
@@ -102,6 +105,7 @@ pub enum Action {
     Service(ServiceAction),
     /// Open the setup window, at a stage if one is named.
     Setup(Request),
+    Pair,
     Report,
     OpenFolder,
     DismissReport,
@@ -438,7 +442,7 @@ impl App {
     fn act(&mut self, action: Action, ctx: &egui::Context) {
         if matches!(
             action,
-            Action::Service(_) | Action::Setup(_) | Action::Sensors
+            Action::Service(_) | Action::Setup(_) | Action::Sensors | Action::Pair
         ) {
             self.notice = None;
         }
@@ -459,6 +463,7 @@ impl App {
                 result
             }
             Action::Setup(request) => crate::tray::show_setup(request),
+            Action::Pair => crate::tray::show(crate::tray::Kind::Pair),
             Action::Sensors => crate::tray::show(crate::tray::Kind::Sensors),
             Action::Report => {
                 if self.report != Some(ReportState::Saving) {
@@ -787,7 +792,7 @@ fn header(ui: &mut Ui, view: &View, problems: &[(Level, String)], tab: &mut Tab)
 }
 
 fn subtitle(view: &View) -> String {
-    match (&view.snap.status, view.daemon) {
+    let state = match (&view.snap.status, view.daemon) {
         (_, Daemon::Busy(action)) => action.progress().to_owned(),
         (Some(status), _) => {
             let sensors = status["sensors"].as_array().map_or(0, Vec::len);
@@ -805,7 +810,8 @@ fn subtitle(view: &View) -> String {
         (None, Daemon::Stopped) => "cv1touchd is not running".to_owned(),
         (None, Daemon::Running) => "cv1touchd is not answering".to_owned(),
         (None, _) => "Looking for cv1touchd".to_owned(),
-    }
+    };
+    format!("{VERSION} · {state}")
 }
 
 /// The saved report's banner above the footer's buttons.
@@ -1349,6 +1355,42 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn subtitle_includes_version_in_every_state() {
+        let icons = Icons::load(&egui::Context::default());
+        let config = ConfigStats::default();
+        let local = Local::default();
+        let make = |snap: &Snapshot, daemon: Daemon| {
+            subtitle(&View {
+                snap,
+                config: &config,
+                daemon,
+                notice: None,
+                icons: &icons,
+                report: None,
+                local: &local,
+            })
+        };
+        let mut snap = Snapshot::default();
+        assert_eq!(
+            make(&snap, Daemon::Checking),
+            format!("{VERSION} · Looking for cv1touchd")
+        );
+        assert_eq!(
+            make(&snap, Daemon::Stopped),
+            format!("{VERSION} · cv1touchd is not running")
+        );
+        assert_eq!(
+            make(&snap, Daemon::Busy(ServiceAction::Restart)),
+            format!("{VERSION} · Restarting daemon…")
+        );
+        snap.status = Some(json!({"mode": "calibrated", "sensors": [{}, {}]}));
+        assert_eq!(
+            make(&snap, Daemon::Running),
+            format!("{VERSION} · Daemon running · calibrated · 2 sensors")
+        );
+    }
+
+    #[test]
     fn live_summary_is_conservative() {
         let mut snap = Snapshot::default();
         snap.status =
@@ -1523,5 +1565,91 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(finish_notice(&reboot_and_failed).0, Level::Bad);
+    }
+
+    #[test]
+    fn selecting_what_to_do_text_and_copying_writes_clipboard_command() {
+        let mut snap = Snapshot::default();
+        snap.doctor = Some(json!({
+            "checks": [
+                {"name": "sensor_streams", "ok": false, "detail": "Sensor 1 has no video"},
+            ]
+        }));
+        let config = ConfigStats::default();
+        let local = Local::default();
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let icons = Icons::load(&ctx);
+        let view = View {
+            snap: &snap,
+            config: &config,
+            daemon: Daemon::from(&snap, None),
+            notice: None,
+            icons: &icons,
+            report: None,
+            local: &local,
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SIZE[0], SIZE[1]));
+        let run_frame = |events: Vec<egui::Event>| {
+            let mut tab = Tab::Overview;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    draw(ui, &view, &mut tab);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let mut alert_rect = None;
+        for _ in 0..2 {
+            let out = run_frame(Vec::new());
+            alert_rect = out.shapes.iter().find_map(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    (text.galley.text() == "Sensor 1 has no video")
+                        .then_some(clipped.shape.visual_bounding_rect())
+                } else {
+                    None
+                }
+            });
+        }
+        let rect = alert_rect.expect("alert text on What to do card");
+        let start = egui::pos2(rect.left() + 1.0, rect.center().y);
+        let end = egui::pos2(rect.right() - 1.0, rect.center().y);
+        let _ = run_frame(vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = run_frame(vec![
+            egui::Event::PointerMoved(end),
+            egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let out = run_frame(vec![egui::Event::Copy]);
+        let selected = out
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            });
+        assert!(
+            selected.is_some_and(|text| text.contains("Sensor 1")),
+            "expected selected alert text on Copy event, got {selected:?}"
+        );
     }
 }
