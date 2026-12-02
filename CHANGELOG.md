@@ -21,6 +21,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 - `cv1touchd` debounces Touch controller battery change logs (requiring a 5% step after 60 s, 1% at or below 10%, or an immediate 15% jump after 5 s) so haptic voltage sag no longer floods the daemon log ring while live status updates remain immediate.
 
+### Fixed
+
+- `cv1touch-gui` now enables the OS clipboard backend so selected text can be copied with Ctrl+C across all windows.
+
 ## [0.7.0](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.7.0) - 2026-11-26
 
 ### Added

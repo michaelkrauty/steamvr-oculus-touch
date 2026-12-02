@@ -1566,4 +1566,90 @@ mod tests {
         };
         assert_eq!(finish_notice(&reboot_and_failed).0, Level::Bad);
     }
+
+    #[test]
+    fn selecting_what_to_do_text_and_copying_writes_clipboard_command() {
+        let mut snap = Snapshot::default();
+        snap.doctor = Some(json!({
+            "checks": [
+                {"name": "sensor_streams", "ok": false, "detail": "Sensor 1 has no video"},
+            ]
+        }));
+        let config = ConfigStats::default();
+        let local = Local::default();
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let icons = Icons::load(&ctx);
+        let view = View {
+            snap: &snap,
+            config: &config,
+            daemon: Daemon::from(&snap, None),
+            notice: None,
+            icons: &icons,
+            report: None,
+            local: &local,
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SIZE[0], SIZE[1]));
+        let run_frame = |events: Vec<egui::Event>| {
+            let mut tab = Tab::Overview;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    draw(ui, &view, &mut tab);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let mut alert_rect = None;
+        for _ in 0..2 {
+            let out = run_frame(Vec::new());
+            alert_rect = out.shapes.iter().find_map(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    (text.galley.text() == "Sensor 1 has no video")
+                        .then_some(clipped.shape.visual_bounding_rect())
+                } else {
+                    None
+                }
+            });
+        }
+        let rect = alert_rect.expect("alert text on What to do card");
+        let start = egui::pos2(rect.left() + 1.0, rect.center().y);
+        let end = egui::pos2(rect.right() - 1.0, rect.center().y);
+        let _ = run_frame(vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = run_frame(vec![
+            egui::Event::PointerMoved(end),
+            egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let out = run_frame(vec![egui::Event::Copy]);
+        let selected = out
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            });
+        assert!(
+            selected.is_some_and(|text| text.contains("Sensor 1")),
+            "expected selected alert text on Copy event, got {selected:?}"
+        );
+    }
 }
