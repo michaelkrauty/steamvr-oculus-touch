@@ -4,6 +4,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+## [0.8.0](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.0) - 2026-12-01
+
 ### Added
 
 - Pair Touch controllers from Settings, the tray menu, or `cv1touch-gui --pair`. The pairing window shows which controllers answer and which are asking to pair. It stops the daemon if it was running and starts it again when pairing ends.
