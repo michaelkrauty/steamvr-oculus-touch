@@ -18,6 +18,14 @@
 //! SENSOR_ADDED = a sensor addition was accepted, serial in UTF-8 (additive to v2).
 //! IDENTITIES_RETIRED = the sensor's serial, UTF-8 (its restored pose was acknowledged and its
 //! invalidated identities retired).
+//! TRACKER_RESET = u32 device_id, u32 calibration_gen (a controller tracker body was reinstalled
+//! for a new calibration generation, e.g. power-cycle without changing LED geometry; additive to v2).
+//! STREAM_OVERLAP = u32 hand, u32 active (0 or 1: whether two same-hand controllers are sending on
+//! that hand's radio slot; additive to v2).
+//! OVERLAP_HINT = u64 frame_start_host_ns, u32 hand, u32 has_vel (0 or 1), 3 x f64 translation,
+//! 4 x f64 rotation (x, y, z, w), 3 x f64 velocity (zero without has_vel), sensor serial in UTF-8
+//! (the optical bridge hint the daemon offered its tracking pipeline for that frame and hand;
+//! written after the frame's FRAME_OBS; additive to v2).
 //! Tracking threads only copy into a ring under a mutex (no I/O); a writer thread does the file I/O.
 
 use std::fs::{File, OpenOptions};
@@ -61,6 +69,16 @@ pub const SENSOR_ADDED: u16 = 12;
 /// Updated camera extrinsics batch applied to the live pipeline (`count`, then per sensor:
 /// `serial_len`, UTF-8 `serial`, `orient_xyzw: [f64; 4]`, `pos: [f64; 3]`). Additive to v2.
 pub const SENSOR_POSES: u16 = 13;
+/// A controller tracker body was reinstalled for a new calibration generation (for example,
+/// when the same controller power-cycles and restarts its device clock without changing LED
+/// geometry). Payload: `u32 device_id`, `u32 calibration_gen`. Additive to v2.
+pub const TRACKER_RESET: u16 = 14;
+/// Same-hand stream overlap state changed for a hand. Payload: `u32 hand`, `u32 active` (`0` =
+/// false, `1` = true). Additive to v2.
+pub const STREAM_OVERLAP: u16 = 15;
+/// Optical bridge hint offered to the pipeline with one frame for one hand. Payload: see the
+/// module comment and `overlap_hint_payload`. Additive to v2.
+pub const OVERLAP_HINT: u16 = 16;
 
 pub fn decode_inspection_identity(payload: &[u8]) -> Option<crate::engine::InspectionIdentity> {
     (payload.len() == size_of::<crate::engine::InspectionIdentity>())
@@ -104,6 +122,94 @@ pub fn led_model_prefix(device_id: i32, n: usize) -> [u8; 8] {
     p
 }
 
+/// TRACKER_RESET payload: u32 device_id, u32 calibration_gen.
+pub fn tracker_reset_payload(device_id: i32, calibration_gen: u32) -> [u8; 8] {
+    let mut p = [0u8; 8];
+    p[..4].copy_from_slice(&(device_id as u32).to_le_bytes());
+    p[4..].copy_from_slice(&calibration_gen.to_le_bytes());
+    p
+}
+
+/// STREAM_OVERLAP payload: u32 hand, u32 active (`0` or `1`).
+pub fn stream_overlap_payload(hand: usize, overlap: bool) -> [u8; 8] {
+    let mut p = [0u8; 8];
+    p[..4].copy_from_slice(&(hand as u32).to_le_bytes());
+    p[4..].copy_from_slice(&u32::from(overlap).to_le_bytes());
+    p
+}
+
+const OVERLAP_HINT_FIXED_LEN: usize = 16 + 10 * 8;
+
+/// OVERLAP_HINT payload for the frame `(serial, frame_start_host_ns)` and `hand`.
+pub fn overlap_hint_payload(
+    serial: &str,
+    frame_start_host_ns: u64,
+    hand: usize,
+    hint: &crate::track::pipeline::OverlapHint,
+) -> Vec<u8> {
+    let mut p = Vec::with_capacity(OVERLAP_HINT_FIXED_LEN + serial.len());
+    p.extend_from_slice(&frame_start_host_ns.to_le_bytes());
+    p.extend_from_slice(&(hand as u32).to_le_bytes());
+    p.extend_from_slice(&u32::from(hint.imu_vel.is_some()).to_le_bytes());
+    let t = hint.world_from_model.translation.vector;
+    let q = hint.world_from_model.rotation.coords;
+    let v = hint.imu_vel.unwrap_or_else(nalgebra::Vector3::zeros);
+    for x in t.iter().chain(q.iter()).chain(v.iter()) {
+        p.extend_from_slice(&x.to_le_bytes());
+    }
+    p.extend_from_slice(serial.as_bytes());
+    p
+}
+
+/// Decodes an OVERLAP_HINT payload into `(serial, frame_start_host_ns, hand, hint)`.
+pub fn decode_overlap_hint(
+    payload: &[u8],
+) -> Option<(String, u64, usize, crate::track::pipeline::OverlapHint)> {
+    if payload.len() <= OVERLAP_HINT_FIXED_LEN {
+        return None;
+    }
+    let ns = u64::from_le_bytes(payload[..8].try_into().ok()?);
+    let hand = u32::from_le_bytes(payload[8..12].try_into().ok()?) as usize;
+    let has_vel = u32::from_le_bytes(payload[12..16].try_into().ok()?);
+    let mut f = [0f64; 10];
+    for (i, x) in f.iter_mut().enumerate() {
+        let o = 16 + i * 8;
+        *x = f64::from_le_bytes(payload[o..o + 8].try_into().ok()?);
+    }
+    if hand > 1 || has_vel > 1 || !f.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let serial = std::str::from_utf8(&payload[OVERLAP_HINT_FIXED_LEN..]).ok()?;
+    let q = nalgebra::Quaternion::new(f[6], f[3], f[4], f[5]);
+    let norm = q.norm();
+    if !norm.is_finite() || norm == 0.0 {
+        return None;
+    }
+    let rot = nalgebra::UnitQuaternion::from_quaternion(q);
+    if !rot.coords.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let hint = crate::track::pipeline::OverlapHint {
+        world_from_model: nalgebra::Isometry3::from_parts(
+            nalgebra::Translation3::new(f[0], f[1], f[2]),
+            rot,
+        ),
+        imu_vel: (has_vel == 1).then(|| nalgebra::Vector3::new(f[7], f[8], f[9])),
+    };
+    Some((serial.to_owned(), ns, hand, hint))
+}
+
+/// Recording action returned by `SessionInfo` for a controller body update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelRecord {
+    /// Nothing new to write (same model and generation already recorded).
+    None,
+    /// Write a `LED_MODEL` record (first model in this recording, or geometry changed).
+    Model,
+    /// Write a `TRACKER_RESET` record (same geometry, new calibration generation).
+    Reset,
+}
+
 /// Which session-info records (sensor intrinsics, per-controller LED models) a recording still
 /// needs. Each is written as soon as it is available, so a controller that sleeps through the
 /// recording does not hold back the sensors or the other controller, and a sensor plugged in
@@ -112,7 +218,12 @@ pub fn led_model_prefix(device_id: i32, n: usize) -> [u8; 8] {
 pub struct SessionInfo {
     /// Sensor serials (`status::sensor_identity`) whose intrinsics are written.
     sensors_written: std::collections::BTreeSet<String>,
-    models_written: Vec<i32>,
+    /// Per controller device id: the hash and calibration generation of the most recently written
+    /// LED model (`None` when recorded via legacy `plan` without a hash).
+    models_written: std::collections::BTreeMap<i32, Option<(u64, u32)>>,
+    /// Per hand: the most recently recorded same-hand stream overlap state (`None` until observed
+    /// in this recording session).
+    overlap_written: [Option<bool>; 2],
 }
 
 impl SessionInfo {
@@ -136,20 +247,130 @@ impl SessionInfo {
             .collect();
         let new: Vec<i32> = models
             .iter()
-            .filter(|(d, known)| *known && !self.models_written.contains(d))
+            .filter(|(d, known)| *known && !self.models_written.contains_key(d))
             .map(|(d, _)| *d)
             .collect();
-        self.models_written.extend(&new);
+        for &d in &new {
+            self.models_written.insert(d, None);
+        }
         (sensors, new)
     }
 
-    /// Marks controller `device`'s LED model written; true if it was not yet.
-    pub fn model_written(&mut self, device: i32) -> bool {
-        let new = !self.models_written.contains(&device);
-        if new {
-            self.models_written.push(device);
+    /// Like `plan`, but keys each controller's LED model by its content hash so a live controller
+    /// swap during an active recording writes a new `LED_MODEL` record.
+    pub fn plan_models(
+        &mut self,
+        sensors: &[String],
+        models: &[(i32, Option<u64>)],
+    ) -> (Vec<usize>, Vec<i32>) {
+        let keyed: Vec<(i32, Option<(u64, u32)>)> = models
+            .iter()
+            .map(|&(device, hash)| (device, hash.map(|h| (h, 0))))
+            .collect();
+        let (sensors, actions) = self.plan_model_generations(sensors, &keyed);
+        let new = actions
+            .into_iter()
+            .filter_map(|(device, action)| (action == ModelRecord::Model).then_some(device))
+            .collect();
+        (sensors, new)
+    }
+
+    /// Like `plan_models`, but also tracks each controller's calibration generation so a
+    /// same-geometry tracker reset (such as a power-cycled controller) records `TRACKER_RESET`.
+    pub fn plan_model_generations(
+        &mut self,
+        sensors: &[String],
+        models: &[(i32, Option<(u64, u32)>)],
+    ) -> (Vec<usize>, Vec<(i32, ModelRecord)>) {
+        let sensors: Vec<usize> = sensors
+            .iter()
+            .enumerate()
+            .filter(|(_, serial)| {
+                self.sensors_written
+                    .insert(crate::status::sensor_identity(serial))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let mut actions = Vec::new();
+        for &(device, key) in models {
+            let Some((hash, gen)) = key else { continue };
+            let action = self.model_generation_written(device, hash, gen);
+            if action != ModelRecord::None {
+                actions.push((device, action));
+            }
         }
-        new
+        (sensors, actions)
+    }
+
+    /// Marks controller `device`'s LED model (`model_hash`) written; true if this device had no
+    /// model yet or its model changed since the last record.
+    pub fn model_written(&mut self, device: i32, model_hash: u64) -> bool {
+        self.model_generation_written(device, model_hash, 0) == ModelRecord::Model
+    }
+
+    /// Marks controller `device`'s LED model (`model_hash`, `calibration_gen`) written and
+    /// reports whether to emit `LED_MODEL`, `TRACKER_RESET`, or nothing.
+    pub fn model_generation_written(
+        &mut self,
+        device: i32,
+        model_hash: u64,
+        calibration_gen: u32,
+    ) -> ModelRecord {
+        match self.models_written.get(&device).copied() {
+            None | Some(None) => {
+                self.models_written
+                    .insert(device, Some((model_hash, calibration_gen)));
+                ModelRecord::Model
+            }
+            Some(Some((prev_hash, _))) if prev_hash != model_hash => {
+                self.models_written
+                    .insert(device, Some((model_hash, calibration_gen)));
+                ModelRecord::Model
+            }
+            Some(Some((_, prev_gen))) => {
+                if calibration_gen == 0 || prev_gen == calibration_gen {
+                    ModelRecord::None
+                } else if prev_gen == 0 {
+                    self.models_written
+                        .insert(device, Some((model_hash, calibration_gen)));
+                    ModelRecord::None
+                } else {
+                    self.models_written
+                        .insert(device, Some((model_hash, calibration_gen)));
+                    ModelRecord::Reset
+                }
+            }
+        }
+    }
+
+    /// True when any LED model has already been recorded for `device` in this session.
+    pub fn has_model(&self, device: i32) -> bool {
+        self.models_written.contains_key(&device)
+    }
+
+    /// True when `hand`'s overlap state has already been recorded in this session.
+    pub fn has_overlap(&self, hand: usize) -> bool {
+        self.overlap_written.get(hand).is_some_and(Option::is_some)
+    }
+
+    /// Marks `hand`'s overlap state for this recording session, returning `true` when a
+    /// `STREAM_OVERLAP` record should be emitted (an initial `true` when recording starts
+    /// mid-overlap, or any transition from the previously recorded state).
+    pub fn stream_overlap_written(&mut self, hand: usize, overlap: bool) -> bool {
+        let Some(slot) = self.overlap_written.get_mut(hand) else {
+            return false;
+        };
+        match *slot {
+            None if !overlap => {
+                *slot = Some(false);
+                false
+            }
+            Some(prev) if prev == overlap => false,
+            _ => {
+                *slot = Some(overlap);
+                true
+            }
+        }
     }
 
     /// True once `sensors` (the open serials) and `controllers` LED models are written.
@@ -1195,13 +1416,8 @@ impl Reader {
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
-}
 
-impl Iterator for Reader {
-    type Item = Record;
-
-    /// Stops at end of file or at a truncated final record (crash mid-write).
-    fn next(&mut self) -> Option<Record> {
+    fn read_header(&mut self) -> Option<(u16, usize, u64)> {
         if self.error.is_some() {
             return None;
         }
@@ -1221,6 +1437,10 @@ impl Iterator for Reader {
             ));
             return None;
         }
+        Some((rtype, len, host_ns))
+    }
+
+    fn read_payload(&mut self, len: usize) -> Option<Vec<u8>> {
         let mut payload = vec![0u8; len];
         if let Err(e) = self.file.read_exact(&mut payload) {
             if e.kind() != std::io::ErrorKind::UnexpectedEof {
@@ -1228,6 +1448,36 @@ impl Iterator for Reader {
             }
             return None;
         }
+        Some(payload)
+    }
+
+    /// Next record of type `want`, seeking past other payloads without reading or allocating them.
+    pub fn next_of(&mut self, want: u16) -> Option<Record> {
+        while let Some((rtype, len, host_ns)) = self.read_header() {
+            if rtype == want {
+                let payload = self.read_payload(len)?;
+                return Some(Record {
+                    rtype,
+                    host_ns,
+                    payload,
+                });
+            }
+            if let Err(e) = self.file.seek_relative(len as i64) {
+                self.error = Some(e.to_string());
+                return None;
+            }
+        }
+        None
+    }
+}
+
+impl Iterator for Reader {
+    type Item = Record;
+
+    /// Stops at end of file or at a truncated final record (crash mid-write).
+    fn next(&mut self) -> Option<Record> {
+        let (rtype, len, host_ns) = self.read_header()?;
+        let payload = self.read_payload(len)?;
         Some(Record {
             rtype,
             host_ns,
@@ -1426,6 +1676,24 @@ pub fn decode_sensor_poses(payload: &[u8]) -> Option<Vec<RecordedSensorPose>> {
         });
     }
     p.is_empty().then_some(out)
+}
+
+pub fn decode_tracker_reset(payload: &[u8]) -> Option<(i32, u32)> {
+    if payload.len() != 8 {
+        return None;
+    }
+    let device = u32::from_le_bytes(payload[..4].try_into().ok()?) as i32;
+    let gen = u32::from_le_bytes(payload[4..8].try_into().ok()?);
+    Some((device, gen))
+}
+
+pub fn decode_stream_overlap(payload: &[u8]) -> Option<(usize, bool)> {
+    if payload.len() != 8 {
+        return None;
+    }
+    let hand = u32::from_le_bytes(payload[..4].try_into().ok()?) as usize;
+    let active = u32::from_le_bytes(payload[4..8].try_into().ok()?);
+    (hand < 2 && active <= 1).then_some((hand, active != 0))
 }
 
 #[cfg(test)]
@@ -2694,5 +2962,186 @@ mod tests {
             "replugged"
         );
         assert!(s.plan(&more, &models).0.is_empty());
+    }
+
+    #[test]
+    fn session_info_records_replacement_led_model_on_swap() {
+        let mut s = SessionInfo::default();
+        let sensors = vec!["CAMERA1".to_string()];
+        assert_eq!(
+            s.plan_models(&sensors, &[(1, Some(100))]),
+            (vec![0], vec![1])
+        );
+        assert_eq!(s.plan_models(&sensors, &[(1, Some(100))]), (vec![], vec![]));
+        assert!(!s.model_written(1, 100));
+        // Swapping to a replacement controller with a different LED model hash must emit again.
+        assert!(s.model_written(1, 200));
+        assert!(!s.model_written(1, 200));
+        assert_eq!(s.plan_models(&sensors, &[(1, Some(200))]), (vec![], vec![]));
+        assert_eq!(
+            s.plan_models(&sensors, &[(1, Some(300))]),
+            (vec![], vec![1])
+        );
+        assert!(!s.model_written(1, 300));
+    }
+
+    #[test]
+    fn tracker_reset_payload_round_trips_and_rejects_bad_lengths() {
+        let p = tracker_reset_payload(2, 7);
+        assert_eq!(decode_tracker_reset(&p), Some((2, 7)));
+        assert_eq!(decode_tracker_reset(&p[..7]), None);
+        assert_eq!(decode_tracker_reset(&[0u8; 9]), None);
+    }
+
+    #[test]
+    fn session_info_records_tracker_reset_on_same_geometry_generation_change() {
+        let mut s = SessionInfo::default();
+        let sensors = vec!["CAMERA1".to_string()];
+        assert_eq!(
+            s.plan_model_generations(&sensors, &[(1, Some((100, 1)))]),
+            (vec![0], vec![(1, ModelRecord::Model)])
+        );
+        // Same model and same generation emits nothing.
+        assert_eq!(s.model_generation_written(1, 100, 1), ModelRecord::None);
+        // Power-cycle of the same controller increments calibration_gen with identical geometry.
+        assert_eq!(s.model_generation_written(1, 100, 2), ModelRecord::Reset);
+        assert_eq!(s.model_generation_written(1, 100, 2), ModelRecord::None);
+        // Another power-cycle emits another reset boundary.
+        assert_eq!(
+            s.plan_model_generations(&sensors, &[(1, Some((100, 3)))]),
+            (vec![], vec![(1, ModelRecord::Reset)])
+        );
+        // Swapping to different geometry emits a new LED_MODEL record.
+        assert_eq!(s.model_generation_written(1, 200, 4), ModelRecord::Model);
+        assert_eq!(s.model_generation_written(1, 200, 4), ModelRecord::None);
+        // Upgrading an unknown (0) generation to the initial nonzero generation does not reset.
+        let mut s0 = SessionInfo::default();
+        assert_eq!(s0.model_generation_written(1, 100, 0), ModelRecord::Model);
+        assert_eq!(s0.model_generation_written(1, 100, 1), ModelRecord::None);
+        assert_eq!(s0.model_generation_written(1, 100, 2), ModelRecord::Reset);
+    }
+
+    #[test]
+    fn stream_overlap_payload_round_trips_and_rejects_invalid_values() {
+        assert_eq!(
+            decode_stream_overlap(&stream_overlap_payload(0, false)),
+            Some((0, false))
+        );
+        assert_eq!(
+            decode_stream_overlap(&stream_overlap_payload(1, true)),
+            Some((1, true))
+        );
+        assert_eq!(decode_stream_overlap(&[0u8; 7]), None);
+        assert_eq!(decode_stream_overlap(&[0u8; 9]), None);
+        assert_eq!(
+            decode_stream_overlap(&stream_overlap_payload(2, true)),
+            None
+        );
+        let mut bad_flag = [0u8; 8];
+        bad_flag[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(decode_stream_overlap(&bad_flag), None);
+    }
+
+    #[test]
+    fn overlap_hint_payload_round_trips_and_rejects_malformed() {
+        use crate::track::pipeline::OverlapHint;
+        let hint = OverlapHint {
+            world_from_model: nalgebra::Isometry3::new(
+                nalgebra::Vector3::new(0.1, -0.2, 1.5),
+                nalgebra::Vector3::new(0.3, 0.1, -0.2),
+            ),
+            imu_vel: Some(nalgebra::Vector3::new(0.5, 0.0, -0.25)),
+        };
+        let p = overlap_hint_payload("CAM1", 42, 1, &hint);
+        let (serial, ns, hand, got) = decode_overlap_hint(&p).unwrap();
+        assert_eq!((serial.as_str(), ns, hand), ("CAM1", 42, 1));
+        assert_eq!(got.imu_vel, hint.imu_vel);
+        assert!(
+            (got.world_from_model.to_homogeneous() - hint.world_from_model.to_homogeneous()).norm()
+                < 1e-12
+        );
+        let no_vel = OverlapHint {
+            imu_vel: None,
+            ..hint
+        };
+        let p0 = overlap_hint_payload("CAM1", 42, 0, &no_vel);
+        assert_eq!(decode_overlap_hint(&p0).unwrap().3.imu_vel, None);
+
+        assert!(
+            decode_overlap_hint(&p[..OVERLAP_HINT_FIXED_LEN]).is_none(),
+            "no serial"
+        );
+        assert!(decode_overlap_hint(&p[..20]).is_none());
+        let mut bad_hand = p.clone();
+        bad_hand[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_overlap_hint(&bad_hand).is_none());
+        let mut bad_flag = p.clone();
+        bad_flag[12..16].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_overlap_hint(&bad_flag).is_none());
+        let mut nan = p.clone();
+        nan[16..24].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(decode_overlap_hint(&nan).is_none());
+        let mut inf = p.clone();
+        inf[16 + 9 * 8..16 + 10 * 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        assert!(decode_overlap_hint(&inf).is_none());
+        let mut zero_q = p.clone();
+        zero_q[16 + 3 * 8..16 + 7 * 8].fill(0);
+        assert!(decode_overlap_hint(&zero_q).is_none());
+        let mut huge_q = p.clone();
+        huge_q[16 + 3 * 8..16 + 4 * 8].copy_from_slice(&1e200f64.to_le_bytes());
+        assert!(decode_overlap_hint(&huge_q).is_none());
+        let mut bad_utf8 = p;
+        bad_utf8.push(0xff);
+        assert!(decode_overlap_hint(&bad_utf8).is_none());
+    }
+
+    #[test]
+    fn reader_next_of_skips_other_records_and_stops_at_truncated_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skip.rec");
+        let r = Recorder::new(1 << 20);
+        r.start(&path, 1).unwrap();
+        r.write(RAW_REPORT, 10, &[&[0xaa; 512]]);
+        r.write(OVERLAP_HINT, 20, &[b"first"]);
+        r.write(FRAME_OBS, 30, &[&[0xbb; 4096]]);
+        r.write(OVERLAP_HINT, 40, &[b"second"]);
+        r.write(RAW_REPORT, 50, &[&[0xcc; 256]]);
+        r.stop();
+        // Truncate inside the final RAW_REPORT payload.
+        let meta = std::fs::metadata(&path).unwrap();
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(meta.len() - 100).unwrap();
+
+        let mut reader = Reader::open(&path).unwrap();
+        let mut found = Vec::new();
+        while let Some(rec) = reader.next_of(OVERLAP_HINT) {
+            found.push((rec.host_ns, rec.payload));
+        }
+        assert_eq!(reader.error(), None);
+        assert_eq!(
+            found,
+            vec![(20, b"first".to_vec()), (40, b"second".to_vec())]
+        );
+    }
+
+    #[test]
+    fn session_info_tracks_stream_overlap_transitions() {
+        let mut s = SessionInfo::default();
+        assert!(!s.has_overlap(0));
+        // Initial non-overlap stays quiet so normal recordings emit no extra records.
+        assert!(!s.stream_overlap_written(0, false));
+        assert!(s.has_overlap(0));
+        assert!(!s.stream_overlap_written(0, false));
+        // Transitions emit once each.
+        assert!(s.stream_overlap_written(0, true));
+        assert!(!s.stream_overlap_written(0, true));
+        assert!(s.stream_overlap_written(0, false));
+        assert!(!s.stream_overlap_written(0, false));
+        // Recording starting mid-overlap emits immediately.
+        assert!(s.stream_overlap_written(1, true));
+        assert!(!s.stream_overlap_written(1, true));
+        s.reset();
+        assert!(!s.has_overlap(0));
+        assert!(s.stream_overlap_written(0, true));
     }
 }

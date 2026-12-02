@@ -189,6 +189,58 @@ pub struct Update {
     pub updated_unix_s: u64,
 }
 
+/// Applies one controller bias update to `file` in memory without clobbering a newer
+/// `verified_accel` that does not match `invalidated_from`. Returns `true` if `file` changed.
+pub fn apply_update(file: &mut BiasFile, key: &str, u: &Update) -> bool {
+    let disk = file.controllers.get(key).copied();
+    let disk_verified = disk.and_then(|e| e.verified_accel);
+    let verified_accel = match u.verified_accel {
+        Some(Some(v)) => Some(v),
+        Some(None) => {
+            if disk_verified == u.invalidated_from {
+                None
+            } else {
+                disk_verified
+            }
+        }
+        None => disk_verified,
+    };
+    if let Some((gyro, accel)) = u.tracking {
+        file.controllers.insert(
+            key.to_string(),
+            Entry {
+                gyro,
+                accel,
+                verified_accel,
+                updated_unix_s: u.updated_unix_s,
+            },
+        );
+        true
+    } else if let Some(mut e) = disk {
+        if e.verified_accel != verified_accel {
+            e.verified_accel = verified_accel;
+            e.updated_unix_s = u.updated_unix_s;
+            file.controllers.insert(key.to_string(), e);
+            true
+        } else {
+            false
+        }
+    } else if let Some(v) = verified_accel {
+        file.controllers.insert(
+            key.to_string(),
+            Entry {
+                gyro: [0.0; 3],
+                accel: v,
+                verified_accel: Some(v),
+                updated_unix_s: u.updated_unix_s,
+            },
+        );
+        true
+    } else {
+        false
+    }
+}
+
 /// Merges daemon bias updates into `path` without clobbering untouched controllers or an externally
 /// written `verified_accel`.
 pub fn merge_updates(path: &Path, updates: &BTreeMap<String, Update>) -> Result<(), String> {
@@ -199,49 +251,7 @@ pub fn merge_updates(path: &Path, updates: &BTreeMap<String, Update>) -> Result<
         let mut file = load(path);
         let mut changed = false;
         for (k, u) in updates {
-            let disk = file.controllers.get(k).copied();
-            let disk_verified = disk.and_then(|e| e.verified_accel);
-            let verified_accel = match u.verified_accel {
-                Some(Some(v)) => Some(v),
-                Some(None) => {
-                    if disk_verified == u.invalidated_from {
-                        None
-                    } else {
-                        disk_verified
-                    }
-                }
-                None => disk_verified,
-            };
-            if let Some((gyro, accel)) = u.tracking {
-                file.controllers.insert(
-                    k.clone(),
-                    Entry {
-                        gyro,
-                        accel,
-                        verified_accel,
-                        updated_unix_s: u.updated_unix_s,
-                    },
-                );
-                changed = true;
-            } else if let Some(mut e) = disk {
-                if e.verified_accel != verified_accel {
-                    e.verified_accel = verified_accel;
-                    e.updated_unix_s = u.updated_unix_s;
-                    file.controllers.insert(k.clone(), e);
-                    changed = true;
-                }
-            } else if let Some(v) = verified_accel {
-                file.controllers.insert(
-                    k.clone(),
-                    Entry {
-                        gyro: [0.0; 3],
-                        accel: v,
-                        verified_accel: Some(v),
-                        updated_unix_s: u.updated_unix_s,
-                    },
-                );
-                changed = true;
-            }
+            changed |= apply_update(&mut file, k, u);
         }
         if changed {
             save_unlocked(path, &file)?;

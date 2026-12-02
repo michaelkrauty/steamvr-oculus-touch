@@ -11,6 +11,7 @@ pub mod epochs;
 pub mod eskf;
 pub mod factory;
 pub mod landmarks;
+pub mod overlap_bridge;
 pub mod pipeline;
 pub mod refine;
 pub mod replay;

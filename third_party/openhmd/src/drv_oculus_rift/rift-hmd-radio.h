@@ -19,6 +19,8 @@ enum rift_radio_cmd_state {
 	RIFT_FW_READ_CMD_CALIBRATION_HDR,
 	RIFT_FW_READ_CMD_CALIBRATION,
 	RIFT_RADIO_WRITE_CMD_HAPTICS,
+	RIFT_RADIO_READ_CMD_IDLE_TIMEOUT,
+	RIFT_RADIO_WRITE_CMD_IDLE_TIMEOUT,
 };
 
 /* What carries the controllers' radio. Commands are polled: -EINPROGRESS asks the
@@ -30,6 +32,9 @@ struct rift_hmd_radio_ops {
 	int (*read_flash)(rift_hmd_radio_state *radio, uint8_t device_type,
 			uint16_t offset, uint16_t length, uint8_t *data);
 	int (*send_haptics)(rift_hmd_radio_state *radio, uint8_t device_type, bool low_freq, uint8_t amplitude);
+	/* a controller's idle timeout in seconds; NULL means not supported */
+	int (*get_idle_timeout)(rift_hmd_radio_state *radio, uint8_t device_type, uint32_t *seconds);
+	int (*set_idle_timeout)(rift_hmd_radio_state *radio, uint8_t device_type, uint32_t seconds);
 	/* 0 once no abandoned command can answer a new one, -EBUSY while one still may */
 	int (*drain_abandoned)(ohmd_context *ctx, rift_hmd_radio_state *radio);
 	/* give up on the command in progress */
@@ -47,6 +52,7 @@ struct rift_hmd_radio_state {
 
 	enum rift_radio_cmd_state cur_read_cmd; /* Which radio read/write command is in progress */
 	bool discard_reply; /* drain an abandoned command before submitting another */
+	bool cv1touch_cache_only; /* a changed hash loads only from the cache; never a flash read */
 	uint64_t drain_started, drain_next_poll; /* shared by calibration and haptics */
 	bool drain_warned;
 	bool command_result_pending; /* We are waiting for a response to a read/write command */
@@ -64,12 +70,20 @@ struct rift_hmd_radio_state {
 
 void rift_hmd_radio_init(rift_hmd_radio_state *radio, hid_device *handle, hid_device *hmd_handle);
 void rift_hmd_radio_clear(rift_hmd_radio_state *radio);
+#define RIFT_TOUCH_CALIBRATION_UNCHANGED 1
 int rift_touch_get_calibration(ohmd_context* ctx,
 		rift_hmd_radio_state *radio,
 		int device_id,
 		rift_touch_calibration *calibration, rift_touch_calibration_state *state);
+int rift_touch_get_calibration_if_changed(ohmd_context* ctx,
+		rift_hmd_radio_state *radio,
+		int device_id,
+		const uint8_t *current_hash,
+		rift_touch_calibration *calibration, rift_touch_calibration_state *state);
 void rift_touch_clear_calibration(rift_touch_calibration *calibration);
 int rift_touch_send_haptics(ohmd_context *ctx, rift_hmd_radio_state *radio, int device_id, bool low_freq, uint8_t amplitude);
+int rift_touch_set_idle_timeout(ohmd_context *ctx, rift_hmd_radio_state *radio, int device_id, uint32_t seconds);
+int rift_touch_get_idle_timeout(ohmd_context *ctx, rift_hmd_radio_state *radio, int device_id, uint32_t *seconds);
 void rift_touch_cancel_in_progress(rift_hmd_radio_state *radio, int device_id);
 
 #endif /* RIFT_HMD_RADIO_H */

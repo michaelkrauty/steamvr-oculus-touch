@@ -7,8 +7,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 ### Added
 
 - Pair Touch controllers from Settings, the tray menu, or `cv1touch-gui --pair`. The pairing window shows which controllers answer and which are asking to pair. It stops the daemon if it was running and starts it again when pairing ends.
-
 - `cv1touch pair` pairs Rift CV1 Touch controllers to the CV1 headset without Oculus software on Linux and Windows. `--check` (with optional `--json`) reads and saves what is paired without changing anything, `--listen` lists controllers asking to be paired without pairing them, and `--normal` returns a headset left in pairing mode back to normal mode. Every run saves snapshots of what was paired before and after, and returns the headset to normal mode on exit or Ctrl+C.
+- Multi-controller hot-swap: swapping between multiple paired Touch controllers automatically detects the waking or picked-up controller, selects its radio stream and reloads its cached factory LED and IMU calibration live (including while the previous controller is still awake), updates per-controller input calibrations and render offsets, and supports single-hand calibration via `cv1touch calibrate inputs --hand left|right`. Two controllers of one hand answer in the same radio slot and drown each other out while both are awake, so for as long as both are, cv1touchd has that hand's controllers fall asleep one second after they stop moving instead of a minute: the one you set down goes quiet within a few seconds, and the usual minute is then put back on the one you hold.
 - `cv1touch-gui` shows the current version in the status window header and tray tooltip.
 
 ### Changed

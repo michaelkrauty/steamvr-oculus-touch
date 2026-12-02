@@ -11,6 +11,10 @@
 
 static int handles, tracker_calls, radio_clears, calibration_clears;
 double ohmd_get_tick(void) { return 0; }
+ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx) { (void)ctx; return (ohmd_mutex *)(uintptr_t)1; }
+void ohmd_destroy_mutex(ohmd_mutex *mutex) { (void)mutex; }
+void ohmd_lock_mutex(ohmd_mutex *mutex) { (void)mutex; }
+void ohmd_unlock_mutex(ohmd_mutex *mutex) { (void)mutex; }
 /* The address reaches the tracker from the radio's ops */
 static bool fake_radio_address(rift_hmd_radio_state *radio, uint8_t address[5]) {
     CHECK(radio->hmd_handle && radio->handle != radio->hmd_handle);
