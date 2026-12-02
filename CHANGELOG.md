@@ -15,6 +15,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - `cv1touchd` now runs background session-fresh joint sensor refits during ordinary play once enough varied multi-sensor motion is observed, adjusting all connected sensors together in memory (anchored to the loaded calibration) without interrupting tracking or overwriting `calibration.json` for small thermal or mount drift. When three or more sensors participate and a single sensor stands out with clear pose and pixel evidence of having physically moved, only that sensor's new pose is saved to `calibration.json`.
 - Raised the single-sensor small-bias fallback threshold in `cv1touchd` from `0.6` px to `1.2` px so coverage-dependent sub-pixel residual shifts no longer pull sensors out of tracking for cold-search re-placement while background joint refit handles small drift directly.
 
+### Fixed
+
+- `cv1touchd` debounces Touch controller battery change logs (requiring a 5% step after 60 s, 1% at or below 10%, or an immediate 15% jump after 5 s) so haptic voltage sag no longer floods the daemon log ring while live status updates remain immediate.
+
 ## [0.7.0](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.7.0) - 2026-11-26
 
 ### Added
