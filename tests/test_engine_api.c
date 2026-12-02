@@ -88,6 +88,8 @@ int main(void)
 	CHECK(identity[0] == '\0');
 	CHECK(ohmd_cv1touch_get_controller_identity(NULL, NULL, 33) == -1);
 	CHECK(ohmd_cv1touch_get_controller_identity(NULL, identity, 32) == -1);
+	CHECK(ohmd_cv1touch_get_controller_calibration_gen(NULL) == 0);
+	CHECK(ohmd_cv1touch_radio_decoder_calibration_gen(NULL, 1) == 0);
 	ohmd_ctx_destroy(ctx);
 	return 0;
 }

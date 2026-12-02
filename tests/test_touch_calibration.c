@@ -148,6 +148,10 @@ static uint64_t fake_time;
 static int tracker_creations, imu_updates;
 uint64_t ohmd_monotonic_get(ohmd_context *ctx) { (void)ctx; return fake_time; }
 uint64_t ohmd_monotonic_per_sec(ohmd_context *ctx) { (void)ctx; return 1000000000; }
+ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx) { (void)ctx; return (ohmd_mutex *)(uintptr_t)1; }
+void ohmd_destroy_mutex(ohmd_mutex *mutex) { (void)mutex; }
+void ohmd_lock_mutex(ohmd_mutex *mutex) { (void)mutex; }
+void ohmd_unlock_mutex(ohmd_mutex *mutex) { (void)mutex; }
 rift_tracked_device *rift_tracker_add_device(rift_tracker_ctx *ctx, int id,
     posef *imu, posef *model, rift_leds *leds, rift_tracked_device_imu_calibration *calibration)
 {
@@ -267,11 +271,54 @@ static int pulse_response(unsigned char *data, size_t length)
 	}
 	return (int)length;
 }
+/* Idle-timeout model: records every command, answers it with the chosen status and keeps the
+ * controller's value, which a successful write changes only if idle_applies is set. */
+static struct { int write, ok, device; uint32_t value; uint64_t t; } idle_log[512];
+static int idle_model, idle_count, idle_active, idle_fail_next, idle_applies, idle_queue_n, idle_queue_i;
+static uint32_t idle_value, idle_queue[8];
+static unsigned char idle_staged[31];
+static int idle_send(const unsigned char *data, size_t length)
+{
+	CHECK(idle_count < 512 && length >= 6 && (data[3] == 2 || data[3] == 3));
+	int i = idle_count++;
+	idle_log[i].write = data[3] == 2;
+	idle_log[i].ok = idle_fail_next == 0;
+	idle_log[i].device = data[5];
+	idle_log[i].t = fake_time;
+	if (idle_fail_next > 0) idle_fail_next--;
+	uint32_t staged = idle_staged[3] | idle_staged[4] << 8 | idle_staged[5] << 16 | (uint32_t)idle_staged[6] << 24;
+	if (idle_log[i].write) {
+		idle_log[i].value = staged;
+		if (idle_log[i].ok && idle_applies) idle_value = staged;
+	} else {
+		CHECK(staged == 0);
+		idle_log[i].value = idle_queue_i < idle_queue_n ? idle_queue[idle_queue_i++] : idle_value;
+	}
+	idle_active = 1;
+	return (int)length;
+}
+static int idle_response(unsigned char *data, size_t length)
+{
+	if (data[0] == RIFT_CMD_RADIO_CONTROL) {
+		const int i = idle_count - 1;
+		if (!idle_log[i].ok) data[3] = 0x08;
+		idle_active = idle_log[i].ok && !idle_log[i].write ? 2 : 0;
+	} else {
+		CHECK(idle_active == 2);
+		uint32_t v = idle_log[idle_count - 1].value;
+		for (int b = 0; b < 4; b++) data[3 + b] = (v >> (8 * b)) & 0xff;
+		idle_active = 0;
+	}
+	return (int)length;
+}
 int hid_send_feature_report(hid_device *handle, const unsigned char *data, size_t length)
 {
 	CHECK(handle != NULL && data != NULL);
 	fake_time += hid_delay_ns;
 	hid_sends++;
+	if (idle_model && data[0] == RIFT_CMD_RADIO_READ_DATA) memcpy(idle_staged, data, 31);
+	if (idle_model && data[0] == RIFT_CMD_RADIO_CONTROL && data[4] == RIFT_HMD_RADIO_IDLE_TIMEOUT_CONTROL)
+		return idle_send(data, length);
 	if (pulse_model) return pulse_send(data, length);
 	if (independent_radio) {
 		if (data[0] == RIFT_CMD_RADIO_READ_DATA) memcpy(staged_data, data, length);
@@ -305,6 +352,7 @@ int hid_get_feature_report(hid_device *handle, unsigned char *data, size_t lengt
 	if (get_error && data[0] == RIFT_CMD_RADIO_READ_DATA) return -1;
 	/* Each fixture controls the controller identity independently of its JSON. */
 	memset(data + 1, 0, length - 1);
+	if (idle_active) return idle_response(data, length);
 	if (pulse_model) return pulse_response(data, length);
 	/* A status read that fails does not consume the command's completion. */
 	if (data[0] == RIFT_CMD_RADIO_CONTROL && fail_status_reads > 0) { fail_status_reads--; return 1; }
@@ -371,9 +419,8 @@ int ohmd_set_config(ohmd_context *ctx, const char *key, char *buf, unsigned long
  * data. These callbacks are outside this fixture and must never execute. */
 uint64_t ohmd_monotonic_conv(uint64_t ticks, uint64_t source, uint64_t destination)
 {
-	(void)ticks; (void)source; (void)destination;
-	CHECK(update_fixture);
-	return ticks * destination / source;
+	CHECK(source > 0);
+	return (ticks / source) * destination + (ticks % source) * destination / source;
 }
 double ohmd_get_tick(void) { CHECK(update_fixture); return (double)fake_time / 1000000000; }
 void rift_tracker_retry_video(rift_tracker_ctx *ctx, uint64_t now_ns)
@@ -520,6 +567,8 @@ static void retry_fixture(rift_hmd_t *hmd, ohmd_context *ctx)
 	fail_node_after = -1;
 	CHECK(live_nodes == 0);
 	pulse_model = 0;
+	idle_model = idle_count = idle_active = idle_fail_next = idle_applies = idle_queue_n = idle_queue_i = 0;
+	idle_value = 60;
 	independent_radio = transaction_count = 0;
 	fail_status_reads = set_config_error = hash_timeouts = status_reads = 0;
 	transaction_data = -1;
@@ -1735,6 +1784,695 @@ static void repeated_timeouts_warn_after_the_second_failure_in_plain_words(void)
 	CHECK(warning_logs == 1 && !hmd.touch_dev[1].have_calibration);
 	clear_retry_fixture(&hmd);
 }
+static void wake_recheck_same_hash_skips_download_and_preserves_tracking(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	flash_hash[0] = 0x51;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 1000000000);
+	CHECK(hmd.touch_dev[0].have_calibration);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hash_reads == 1 && cache_reads == 1 && flash_headers == 0 && tracker_creations == 1);
+
+	/* An asleep spare's sleep beacon interleaved 2 ms between active packets must neither
+	 * overwrite active buttons nor trigger a spurious hash recheck. */
+	hmd.touch_dev[0].buttons = 0x5;
+	pkt_rift_radio_message empty = {0};
+	empty.valid = true;
+	empty.device_type = RIFT_TOUCH_CONTROLLER_RIGHT;
+	handle_touch_controller_message(&hmd, 1002000000, &hmd.touch_dev[0], &empty);
+	CHECK(hmd.touch_dev[0].cv1touch_was_asleep);
+	CHECK(hmd.touch_dev[0].buttons == 0x5);
+	report_frame(&hmd, 0, 1004000000);
+	CHECK(hmd.touch_dev[0].have_calibration);
+	CHECK(!hmd.touch_dev[0].cv1touch_recheck_pending);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hash_reads == 1 && cache_reads == 1 && flash_headers == 0 && tracker_creations == 1);
+
+	/* Genuine sleep pause (>= 250 ms) with beacon, then wake with same hash: re-checks hash
+	 * only, no download or reset. */
+	handle_touch_controller_message(&hmd, 1006000000, &hmd.touch_dev[0], &empty);
+	CHECK(hmd.touch_dev[0].cv1touch_was_asleep);
+	report_frame(&hmd, 0, 1306000000);
+	CHECK(hmd.touch_dev[0].have_calibration);
+	CHECK(!hmd.touch_dev[0].cv1touch_recheck_pending);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hash_reads == 2 && cache_reads == 1 && flash_headers == 0 && tracker_creations == 1);
+
+	/* Inactivity gap >= 1 s with same hash: re-checks hash only. */
+	report_frame(&hmd, 0, 2406000000);
+	CHECK(hmd.touch_dev[0].have_calibration);
+	CHECK(!hmd.touch_dev[0].cv1touch_recheck_pending);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hash_reads == 3 && cache_reads == 1 && flash_headers == 0 && tracker_creations == 1);
+	clear_retry_fixture(&hmd);
+}
+/* One right-hand message of a stream: its clock, rotation and battery reading at host time `t`. */
+static void stream_frame(rift_hmd_t *hmd, uint64_t t, uint32_t ts, int16_t gyro_z, uint16_t battery)
+{
+	if (fake_time < t) fake_time = t;
+	pkt_rift_radio_message m = {0};
+	m.valid = true;
+	m.device_type = RIFT_TOUCH_CONTROLLER_RIGHT;
+	m.touch.timestamp = ts;
+	m.touch.gyro[2] = gyro_z;
+	m.touch.adc_channel = RIFT_TOUCH_CONTROLLER_ADC_BATTERY;
+	m.touch.adc_value = battery;
+	handle_touch_controller_message(hmd, t, &hmd->touch_dev[0], &m);
+}
+static void a_silent_selected_stream_times_out_to_the_other(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	flash_hash[0] = 0x81;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 10000000000ull);
+	CHECK(touch->have_calibration && touch->cv1touch_calibration_gen == 1 && hash_reads == 1);
+	CHECK(touch->cv1touch_stream_gen == 1 && imu_updates == 1);
+
+	/* Another clock, still: while the selected one may only be in a radio gap it is ignored,
+	 * and the slot's calibration is not read. */
+	flash_hash[0] = 0x82;
+	uint32_t other = 12000000u;
+	uint64_t t = 10002000000ull;
+	for (; t < 25000000000ull; t += 500000000ull, other += 500000u) {
+		stream_frame(&hmd, t, other, 0, 40);
+		CHECK(touch->cv1touch_stream_gen == 1);
+			CHECK(touch->cv1touch_overlap);
+		CHECK(hash_reads == 1 && imu_updates == 1 && touch->cv1touch_calibration_gen == 1);
+	}
+	/* Silent for the stream timeout: the other stream is selected, and confirmed at once since
+	 * the first one no longer sends. */
+	stream_frame(&hmd, t, other, 0, 40);
+	CHECK(touch->cv1touch_stream_gen == 2 && !touch->cv1touch_overlap);
+	CHECK(hash_reads == 2 && touch->cv1touch_calibration_gen == 2 && touch->cv1touch_calibration_hash[0] == 0x82);
+	CHECK(!touch->cv1touch_unverified && imu_updates == 2 && touch->cv1touch_battery == 40);
+	CHECK(touch->time_valid && touch->last_timestamp == other);
+	clear_retry_fixture(&hmd);
+}
+/* The set-down controller's (still) and the picked-up one's (turning) messages, interleaved. */
+static void overlap_frames(rift_hmd_t *hmd, uint64_t from, uint64_t to)
+{
+	for (uint64_t t = from; t < to; t += 2000000ull) {
+		stream_frame(hmd, t, (uint32_t)(t / 1000), 0, 80);
+		stream_frame(hmd, t + 1000000ull, 7000000u + (uint32_t)(t / 1000), 4000, 30);
+	}
+}
+/* Confirms the set-down controller (hash `parked`). */
+static void confirm_parked(rift_hmd_t *hmd, uint8_t parked)
+{
+	flash_hash[0] = parked;
+	cached_json = valid_json;
+	report_frame(hmd, 0, 10000000000ull);
+	CHECK(hmd->touch_dev[0].cv1touch_calibration_gen == 1 && hash_reads == 1 && imu_updates == 1);
+}
+/* Interleaves until the picked-up controller (hash `picked`) is selected; returns the next
+ * frame time. */
+static uint64_t take_over_while_overlapping(rift_hmd_t *hmd, uint8_t picked, const char *picked_cache)
+{
+	rift_touch_controller_t *touch = &hmd->touch_dev[0];
+	flash_hash[0] = picked;
+	cached_json = picked_cache;
+	uint64_t t = 10002000000ull;
+	for (; touch->cv1touch_stream_gen == 1; t += 2000000ull) {
+		CHECK(t < 10410000000ull);
+		overlap_frames(hmd, t, t + 1);
+		CHECK(touch->cv1touch_overlap);
+		CHECK(touch->cv1touch_stream_gen != 1 || (touch->cv1touch_battery == 80 && hash_reads == 1));
+	}
+	/* Sustained turning for 300 ms while the selected one is still. */
+	CHECK(t >= 10300000000ull && touch->cv1touch_battery == 30);
+	return t;
+}
+static void a_picked_up_controller_with_another_hash_is_confirmed_during_the_overlap(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	/* A read of the slot in flight when the second controller wakes is abandoned. */
+	flash_hash[0] = 0x84;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 10000000000ull);
+	hmd.radio.cur_read_cmd = RIFT_FW_READ_CMD_CALIBRATION_HASH;
+	hmd.radio.device_in_progress = RIFT_TOUCH_CONTROLLER_RIGHT;
+	stream_frame(&hmd, 10001000000ull, 7000000u + 10001000u, 4000, 30);
+	CHECK(hmd.radio.cur_read_cmd == RIFT_RADIO_CMD_NONE && hmd.radio.discard_reply);
+	clear_retry_fixture(&hmd);
+
+	retry_fixture(&hmd, &ctx);
+	confirm_parked(&hmd, 0x84);
+	uint64_t t = take_over_while_overlapping(&hmd, 0x85, valid_json);
+	/* The slot answered with a hash unlike the parked controller's: only the picked-up one has
+	 * it, and its cached calibration is confirmed while the other still sends. */
+	CHECK(hash_reads == 2 && flash_headers == 0 && touch->cv1touch_overlap);
+	CHECK(!touch->cv1touch_unverified && touch->cv1touch_calibration_gen == 2);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x85 && tracker_creations == 2);
+	int updates = imu_updates;
+	overlap_frames(&hmd, t, t + 100000000ull);
+	CHECK(imu_updates == updates + 50 && hash_reads == 2);
+	clear_retry_fixture(&hmd);
+}
+static void the_parked_controllers_hash_stays_ambiguous_until_it_sleeps(void)
+{
+	for (int uncached = 0; uncached < 2; uncached++) {
+		ohmd_context ctx = {0};
+		rift_hmd_t hmd;
+		retry_fixture(&hmd, &ctx);
+		rift_touch_controller_t *touch = &hmd.touch_dev[0];
+		/* The parked controller's own hash, or another without a cached calibration: never a
+		 * flash read that either controller could answer. */
+		confirm_parked(&hmd, 0x86);
+		uint64_t t = take_over_while_overlapping(&hmd, uncached ? 0x87 : 0x86,
+		        uncached ? "{\"bad\":true}" : valid_json);
+		int updates = imu_updates;
+		overlap_frames(&hmd, t, t + 2000000000ull);
+		CHECK(touch->cv1touch_unverified && touch->cv1touch_calibration_gen == 1);
+		CHECK(imu_updates == updates && flash_headers == 0);
+		CHECK(hash_reads >= (uncached ? 3 : 9) && hash_reads <= (uncached ? 5 : 11));
+		/* Once the parked one has been silent for the timeout, the slot answers for one. */
+		radio_json = valid_json;
+		t += 2000000000ull;
+		for (uint64_t end = t + 5100000000ull; t < end; t += 2000000ull)
+			stream_frame(&hmd, t, 7000000u + (uint32_t)(t / 1000), 4000, 30);
+		CHECK(!touch->cv1touch_overlap && !touch->cv1touch_unverified);
+		CHECK(touch->cv1touch_calibration_gen == 2 && imu_updates > updates);
+		clear_retry_fixture(&hmd);
+	}
+}
+static void overlapping_hand_does_not_disturb_other_radio_owner(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *left = &hmd.touch_dev[1];
+	hmd.radio.device_in_progress = hmd.touch_dev[0].device_num;
+	hmd.radio.cur_read_cmd = RIFT_FW_READ_CMD_CALIBRATION_HASH;
+	hmd.radio.cv1touch_cache_only = false;
+	left->cv1touch_overlap_read = true;
+	CHECK(!update_touch_calibration(&hmd, left));
+	CHECK(!hmd.radio.cv1touch_cache_only && hmd.radio.device_in_progress == hmd.touch_dev[0].device_num);
+	clear_retry_fixture(&hmd);
+}
+static void unverified_stream_does_not_update_buttons(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	confirm_parked(&hmd, 0x86);
+	take_over_while_overlapping(&hmd, 0x86, valid_json);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	CHECK(touch->cv1touch_unverified);
+	touch->buttons = 1;
+	pkt_rift_radio_message m = {0};
+	m.valid = true;
+	m.touch.timestamp = (uint32_t)(fake_time / 1000) + 1000 + 7000000u;
+	m.touch.buttons = 2;
+	handle_touch_controller_message(&hmd, fake_time + 1000000, touch, &m);
+	CHECK(touch->buttons == 1);
+	touch->calibration_state.retry_time = 0;
+	clear_retry_fixture(&hmd);
+}
+static void a_third_stream_keeps_the_overlap_ambiguous(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	flash_hash[0] = 0x88;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 10000000000ull);
+	flash_hash[0] = 0x89;
+	/* A third clock interrupts the picked-up one's stream once. */
+	overlap_frames(&hmd, 10002000000ull, 10100000000ull);
+	stream_frame(&hmd, 10100500000ull, 900000000u, 4000, 30);
+	uint64_t t = 10102000000ull;
+	for (; touch->cv1touch_stream_gen == 1; t += 2000000ull) {
+		CHECK(t < 10600000000ull);
+		overlap_frames(&hmd, t, t + 1);
+	}
+	overlap_frames(&hmd, t, t + 1000000000ull);
+	CHECK(touch->cv1touch_unverified && hash_reads == 1 && touch->cv1touch_calibration_gen == 1);
+	/* Five seconds after the third was last heard, the two-stream rule applies again. */
+	overlap_frames(&hmd, t + 1000000000ull, 15200000000ull);
+	CHECK(!touch->cv1touch_unverified && touch->cv1touch_overlap && touch->cv1touch_calibration_hash[0] == 0x89);
+	clear_retry_fixture(&hmd);
+}
+static void a_switch_during_the_read_leaves_it_unconfirmed(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	confirm_parked(&hmd, 0x8a);
+	pending_polls = 1000000;
+	uint64_t t = take_over_while_overlapping(&hmd, 0x8b, valid_json);
+	CHECK(calibration_read_in_progress(&hmd.radio) && hmd.radio.cv1touch_cache_only);
+	/* The other reader selects the set-down controller again while the read is in flight. */
+	for (uint64_t u = t; touch->cv1touch_stream_gen == 2; u += 2000000ull) {
+		CHECK(u < t + 2000000000ull);
+		pkt_rift_radio_message m = {0};
+		m.valid = true;
+		m.touch.timestamp = (uint32_t)(u / 1000);
+		m.touch.gyro[2] = 4000;
+		touch_select(touch, 1, &m, u);
+	}
+	pending_polls = 0;
+	update_pending_calibration(&hmd);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8a && touch->cv1touch_calibration_gen == 1);
+	CHECK(touch->cv1touch_unverified && touch->cv1touch_recheck_pending);
+	CHECK(!calibration_read_in_progress(&hmd.radio));
+	clear_retry_fixture(&hmd);
+}
+static void a_third_stream_during_the_read_invalidates_and_rejects_it(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	confirm_parked(&hmd, 0x8a);
+	pending_polls = 1000000;
+	/* Third controller's cached hash answers the in-flight overlap read. */
+	uint64_t t = take_over_while_overlapping(&hmd, 0x8c, valid_json);
+	CHECK(calibration_read_in_progress(&hmd.radio) && hmd.radio.cv1touch_cache_only);
+	/* Radio decoder (reader 1) is caught up and hears a third same-hand controller before
+	 * engine reports drain. */
+	touch->cv1touch_reader_seq[1] = touch->cv1touch_seen_seq;
+	pkt_rift_radio_message third = {0};
+	third.valid = true;
+	third.touch.timestamp = 900000000u;
+	third.touch.gyro[2] = 4000;
+	cv1touch_selection sel = touch_select(touch, 1, &third, t + 1000000ull);
+	CHECK(sel.crowded && !sel.usable && touch->cv1touch_unverified);
+	/* Pending calibration poll completes before handle_touch_controller_message sees crowded. */
+	pending_polls = 0;
+	fake_time = t + 2000000ull;
+	update_pending_calibration(&hmd);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8a && touch->cv1touch_calibration_gen == 1);
+	CHECK(touch->cv1touch_unverified && touch->cv1touch_recheck_pending);
+	CHECK(!calibration_read_in_progress(&hmd.radio));
+	/* Selected stream remains unverified/unusable while crowded. */
+	pkt_rift_radio_message sel_msg = {0};
+	sel_msg.valid = true;
+	sel_msg.touch.timestamp = 7000000u + (uint32_t)((t + 2000000ull) / 1000);
+	sel_msg.touch.gyro[2] = 4000;
+	cv1touch_selection after = touch_select(touch, 1, &sel_msg, t + 2000000ull);
+	CHECK(after.accept && after.crowded && after.unverified && !after.usable);
+	/* Five seconds after the third stream was last heard, a clean overlap read verifies 0x8b. */
+	flash_hash[0] = 0x8b;
+	overlap_frames(&hmd, t + 5100000000ull, t + 5200000000ull);
+	CHECK(!touch->cv1touch_unverified && touch->cv1touch_overlap);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8b && touch->cv1touch_calibration_gen == 2);
+	clear_retry_fixture(&hmd);
+}
+static void unverified_switch_back_clears_parked_identity(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	confirm_parked(&hmd, 0x8a);
+	/* Switch A -> B while overlapping, but keep B unverified (parked controller A answers). */
+	uint64_t t = take_over_while_overlapping(&hmd, 0x8a, valid_json);
+	CHECK(touch->cv1touch_stream_gen == 2 && touch->cv1touch_unverified);
+	CHECK(touch->cv1touch_parked_known && touch->cv1touch_parked_hash[0] == 0x8a);
+	CHECK(touch->cv1touch_calibration_gen == 1);
+
+	/* Switch back B -> A before B is verified: B is now parked and unverified, so A's hash
+	 * must no longer be treated as the parked controller's identity, and B's cached hash must
+	 * not be accepted for A during the overlap. */
+	cached_json = valid_json;
+	uint64_t u = t;
+	for (; touch->cv1touch_stream_gen == 2; u += 2000000ull) {
+		CHECK(u < t + 1000000000ull);
+		stream_frame(&hmd, u, 7000000u + (uint32_t)(u / 1000), 0, 30);
+		stream_frame(&hmd, u + 1000000ull, (uint32_t)((u + 1000000ull) / 1000), 4000, 80);
+	}
+	CHECK(touch->cv1touch_stream_gen == 3 && touch->cv1touch_overlap);
+	CHECK(!touch->cv1touch_parked_known && !touch->cv1touch_overlap_read);
+	CHECK(touch->cv1touch_unverified);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8a && touch->cv1touch_calibration_gen == 1);
+
+	/* Further overlap frames past the retry interval with B's cached hash cannot mis-verify A. */
+	flash_hash[0] = 0x8b;
+	for (uint64_t v = u; v < u + 400000000ull; v += 2000000ull) {
+		stream_frame(&hmd, v, 7000000u + (uint32_t)(v / 1000), 0, 30);
+		stream_frame(&hmd, v + 1000000ull, (uint32_t)((v + 1000000ull) / 1000), 4000, 80);
+	}
+	CHECK(touch->cv1touch_unverified && touch->cv1touch_calibration_hash[0] == 0x8a);
+	CHECK(touch->cv1touch_calibration_gen == 1);
+
+	/* Once B goes silent for >5 s (overlap ends), A's own hash confirms cleanly. */
+	flash_hash[0] = 0x8a;
+	uint64_t solo = u + 5600000000ull;
+	stream_frame(&hmd, solo, (uint32_t)(solo / 1000), 4000, 80);
+	CHECK(!touch->cv1touch_overlap && !touch->cv1touch_unverified);
+	CHECK(touch->cv1touch_calibration_hash[0] == 0x8a && touch->cv1touch_calibration_gen == 2);
+	clear_retry_fixture(&hmd);
+}
+static void overlap_swap_zero_skew_is_caught_by_periodic_recheck(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	flash_hash[0] = 0x86;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 10000000000ull);
+	CHECK(hmd.touch_dev[0].have_calibration && hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hash_reads == 1);
+
+	/* Replacement controller takes over with zero MCU-vs-host skew. */
+	flash_hash[0] = 0x87;
+	pkt_rift_radio_message other = {0};
+	other.valid = true;
+	other.device_type = RIFT_TOUCH_CONTROLLER_RIGHT;
+	other.touch.timestamp = hmd.touch_dev[0].last_timestamp;
+	for (uint64_t t = 10500000000ull; t < 40000000000ull; t += 500000000ull) {
+		other.touch.timestamp += 500000u;
+		fake_time = t;
+		handle_touch_controller_message(&hmd, t, &hmd.touch_dev[0], &other);
+		CHECK(hash_reads == 1);
+		CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	}
+	/* 30 s after last verification, periodic check catches the replacement and swaps. */
+	other.touch.timestamp += 500000u;
+	fake_time = 40000000000ull;
+	handle_touch_controller_message(&hmd, 40000000000ull, &hmd.touch_dev[0], &other);
+	CHECK(hash_reads == 2);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x87);
+
+	/* Quiet for another < 30 s, then verifies unchanged at +30 s without resetting generation. */
+	for (uint64_t t = 40500000000ull; t < 70000000000ull; t += 500000000ull) {
+		other.touch.timestamp += 500000u;
+		fake_time = t;
+		handle_touch_controller_message(&hmd, t, &hmd.touch_dev[0], &other);
+		CHECK(hash_reads == 2);
+		CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
+	}
+	other.touch.timestamp += 500000u;
+	fake_time = 70000000000ull;
+	handle_touch_controller_message(&hmd, 70000000000ull, &hmd.touch_dev[0], &other);
+	CHECK(hash_reads == 3);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
+	clear_retry_fixture(&hmd);
+}
+static void wake_recheck_different_hash_swaps_calibration_and_resets_time(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	flash_hash[0] = 0x61;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 1000000000);
+	CHECK(hmd.touch_dev[0].have_calibration && hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x61);
+
+	/* Repeated swaps across cached and flash-downloaded calibrations. */
+	for (int swap = 1; swap <= 4; swap++) {
+		flash_hash[0] = (uint8_t)(0x61 + swap);
+		if (swap % 2 == 1) {
+			cached_json = valid_json;
+		} else {
+			cached_json = "{\"bad\":true}";
+			radio_json = valid_json;
+		}
+		report_frame(&hmd, 0, 1000000000ull + (uint64_t)swap * 2000000000ull);
+		CHECK(hmd.touch_dev[0].have_calibration);
+		CHECK(!hmd.touch_dev[0].cv1touch_recheck_pending);
+		CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == (uint32_t)(1 + swap));
+		CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == (uint8_t)(0x61 + swap));
+		CHECK(tracker_creations == 1 + swap);
+	}
+	clear_retry_fixture(&hmd);
+}
+static void wake_recheck_failure_preserves_active_calibration_and_backs_off(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	flash_hash[0] = 0x71;
+	cached_json = valid_json;
+	report_frame(&hmd, 0, 1000000000);
+	CHECK(hmd.touch_dev[0].have_calibration && hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+
+	/* Wake with radio failure: active calibration and hash stay intact. */
+	hash_timeouts = 1;
+	report_frame(&hmd, 0, 3000000000);
+	CHECK(hmd.touch_dev[0].have_calibration);
+	CHECK(hmd.touch_dev[0].cv1touch_recheck_pending);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 1);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x71);
+	CHECK(hmd.radio.cur_read_cmd == RIFT_RADIO_CMD_NONE);
+
+	/* Recover after backoff with new hash. */
+	hash_timeouts = 0;
+	flash_hash[0] = 0x72;
+	report_frame(&hmd, 0, 5000000000);
+	CHECK(hmd.touch_dev[0].have_calibration);
+	CHECK(!hmd.touch_dev[0].cv1touch_recheck_pending);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_gen == 2);
+	CHECK(hmd.touch_dev[0].cv1touch_calibration_hash[0] == 0x72);
+	clear_retry_fixture(&hmd);
+}
+/* Idle-timeout management: the right hand's selected stream (still) and optionally a second
+ * one, 2 ms apart, with the engine's outputs updated after each. */
+static void idle_fixture(rift_hmd_t *hmd, ohmd_context *ctx, bool on)
+{
+	retry_fixture(hmd, ctx);
+	ctx->cv1touch_config.manage_idle_timeout = on;
+	hmd->radio.device_in_progress = -1;
+	hmd->handle = (hid_device *)(uintptr_t)1;
+	hmd->sensor_config.keep_alive_interval = 60000;
+	update_fixture = 1;
+	flash_hash[0] = 0x81;
+	cached_json = valid_json;
+	idle_model = 1;
+}
+static void idle_run(rift_hmd_t *hmd, uint64_t from, uint64_t to, uint64_t step, bool other)
+{
+	for (uint64_t t = from; t < to; t += step) {
+		stream_frame(hmd, t, (uint32_t)(t / 1000), 0, 80);
+		if (other) stream_frame(hmd, t + 1000000ull, 7000000u + (uint32_t)(t / 1000), 0, 30);
+		update_hmd_outputs(hmd, fake_time);
+		CHECK(hmd->touch_dev[0].cv1touch_stream_gen == 1);
+	}
+}
+/* The commands logged from index `from`: 'r'/'w' and value per entry, as a string like "r60 w1". */
+static const char *idle_trace(int from)
+{
+	static char out[4096];
+	out[0] = 0;
+	for (int i = from; i < idle_count; i++) {
+		size_t used = strlen(out);
+		CHECK(idle_log[i].device == RIFT_TOUCH_CONTROLLER_RIGHT);
+		snprintf(out + used, sizeof out - used, "%s%c%u%s", used ? " " : "", idle_log[i].write ? 'w' : 'r',
+		         (unsigned)idle_log[i].value, idle_log[i].ok ? "" : "!");
+	}
+	return out;
+}
+#define S 1000000000ull
+#define MS 1000000ull
+static void idle_switch_off_sends_nothing(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, false);
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	idle_run(&hmd, 13 * S, 20 * S, 2 * MS, true);
+	idle_run(&hmd, 22 * S, 30 * S, 2 * MS, false);
+	CHECK(idle_count == 0 && hmd.touch_dev[0].idle.seq == 0);
+	clear_retry_fixture(&hmd);
+}
+static void idle_wake_reads_twice_and_remembers_the_normal_value(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_value = 90;
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r90 r90") == 0);
+	CHECK(!hmd.touch_dev[0].idle.verify && hmd.touch_dev[0].idle.normal == 90);
+	clear_retry_fixture(&hmd);
+}
+static void idle_overlap_shortens_twice_every_five_seconds(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r60 r60") == 0);
+	idle_run(&hmd, 11 * S, 15 * S + 900 * MS, 2 * MS, true);
+	/* ... once the second stream has lasted 50 ms */
+	CHECK(strcmp(idle_trace(2), "w1 w1") == 0);
+	CHECK(idle_log[2].t >= 11 * S + 50 * MS && idle_log[2].t < 11 * S + 60 * MS);
+	CHECK(strstr(diagnostics, "Right controller: two are awake at once") != NULL);
+	idle_run(&hmd, 15 * S + 900 * MS, 16 * S + 100 * MS, 2 * MS, true);
+	CHECK(strcmp(idle_trace(2), "w1 w1 w1 w1") == 0 && idle_log[4].t >= idle_log[3].t + 5 * S);
+	clear_retry_fixture(&hmd);
+}
+static void idle_a_lone_message_of_another_controller_changes_nothing(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	stream_frame(&hmd, 11 * S + MS, 7000000u, 0, 30);
+	idle_run(&hmd, 11 * S + 2 * MS, 13 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r60 r60") == 0 && !hmd.touch_dev[0].idle.verify);
+	clear_retry_fixture(&hmd);
+}
+static void idle_short_write_is_repeated_until_it_reaches_the_hand(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	idle_fail_next = 3;
+	idle_run(&hmd, 11 * S, 12 * S, 2 * MS, true);
+	CHECK(strcmp(idle_trace(2), "w1! w1! w1! w1 w1") == 0);
+	CHECK(idle_log[3].t >= idle_log[2].t + 10 * MS);
+	clear_retry_fixture(&hmd);
+}
+/* Overlap from 11 s to 12 s with a controller that applies the short value. */
+static void idle_shorten_then_part(rift_hmd_t *hmd, ohmd_context *ctx)
+{
+	idle_fixture(hmd, ctx, true);
+	idle_applies = 1;
+	idle_run(hmd, 10 * S, 11 * S, 2 * MS, false);
+	idle_run(hmd, 11 * S, 12 * S, 2 * MS, true);
+	CHECK(strcmp(idle_trace(0), "r60 r60 w1 w1") == 0 && idle_value == 1);
+}
+static void idle_restore_waits_for_settle_and_a_clean_window(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_shorten_then_part(&hmd, &ctx);
+	const uint64_t shortened = idle_log[3].t;
+	/* Sparse messages: no clean window, even after the settle time. */
+	idle_run(&hmd, 12 * S, 16 * S, 5 * MS, false);
+	CHECK(idle_count == 4);
+	idle_run(&hmd, 16 * S, 17 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(4), "r1 r1 w60 w60 r60 r60") == 0 && idle_log[4].t >= shortened + 3200 * MS);
+	CHECK(idle_value == 60 && !hmd.touch_dev[0].idle.verify);
+	CHECK(strstr(diagnostics, "Right controller: controllers of this hand again stay awake for 60 s") != NULL);
+	idle_run(&hmd, 17 * S, 30 * S, 2 * MS, false);
+	CHECK(idle_count == 10);
+	clear_retry_fixture(&hmd);
+}
+static void idle_restore_stops_when_the_other_wakes(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_shorten_then_part(&hmd, &ctx);
+	uint64_t t = 12 * S;
+	for (; idle_count == 4; t += 2 * MS) idle_run(&hmd, t, t + 1, 2 * MS, false);
+	CHECK(strcmp(idle_trace(4), "r1") == 0);
+	idle_run(&hmd, t, 17 * S, 2 * MS, true);
+	CHECK(strcmp(idle_trace(4), "r1 w1 w1") == 0 && hmd.touch_dev[0].idle.verify);
+	clear_retry_fixture(&hmd);
+}
+static void idle_commands_wait_for_haptics_and_calibration(void)
+{
+	/* Haptics on the other hand in flight for 20 ms. */
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	pulse_fixture(&hmd, &ctx);
+	ctx.cv1touch_config.manage_idle_timeout = true;
+	idle_model = 1;
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	pulses[0].delay = 20 * MS;
+	pulse_request(&hmd, 1, .1f, 160, .2f);
+	pulse_frame(&hmd, 1000);
+	CHECK(pulse_count == 1 && pulse_active == 0 && idle_count == 0);
+	touch->idle.verify = true;
+	for (unsigned ms = 1002; ms < 1030; ms += 2) {
+		touch->cv1touch_streams[0].host_ns = (uint64_t)ms * MS;
+		pulse_frame(&hmd, ms);
+		CHECK(idle_count == 0 || pulses[0].ack != 0);
+	}
+	CHECK(pulses[0].ack == 1020 * MS && strcmp(idle_trace(0), "r60 r60") == 0);
+	CHECK(!touch->idle.verify);
+
+	/* A calibration read of the same hand waiting for its status. */
+	idle_fixture(&hmd, &ctx, true);
+	radio_json = valid_json;
+	cached_json = "{";
+	touch->idle.verify = true;
+	pending_polls = 3;
+	CHECK(rift_touch_get_calibration(&ctx, &hmd.radio, touch->device_num, &touch->calibration,
+	      &touch->calibration_state) == -EINPROGRESS);
+	touch->cv1touch_streams[0].host_ns = fake_time;
+	check_idle_timeout(&hmd, fake_time, touch);
+	CHECK(idle_count == 0 && hash_reads == 0);
+	int ret;
+	while ((ret = rift_touch_get_calibration(&ctx, &hmd.radio, touch->device_num, &touch->calibration,
+	        &touch->calibration_state)) == -EINPROGRESS) {
+		check_idle_timeout(&hmd, fake_time, touch);
+		CHECK(idle_count == 0);
+	}
+	CHECK(ret == 0 && hash_reads == 1 && flash_headers == 1);
+	for (int i = 0; i < 4; i++) {
+		fake_time += 50 * MS;
+		touch->cv1touch_streams[0].host_ns = fake_time;
+		check_idle_timeout(&hmd, fake_time, touch);
+	}
+	CHECK(strcmp(idle_trace(0), "r60 r60") == 0 && !touch->idle.verify);
+	cached_json = valid_json;
+	clear_retry_fixture(&hmd);
+}
+static void idle_wake_with_the_short_value_restores_it(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_value = 1;
+	idle_applies = 1;
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r1 r1 w60 w60 r60 r60") == 0 && !hmd.touch_dev[0].idle.verify);
+	clear_retry_fixture(&hmd);
+}
+static void idle_implausible_values_are_ignored(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_value = 0;
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	idle_value = 0x00101bf0;
+	idle_run(&hmd, 13 * S, 14 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r0 r0 r1055728 r1055728") == 0);
+	CHECK(hmd.touch_dev[0].idle.normal == 0 && !hmd.touch_dev[0].idle.verify);
+	clear_retry_fixture(&hmd);
+}
+static void idle_without_the_ops_stays_quiet(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	hmd.radio.ops = &fake_radio_ops;
+	uint32_t v;
+	CHECK(rift_touch_get_idle_timeout(&ctx, &hmd.radio, RIFT_TOUCH_CONTROLLER_RIGHT, &v) == -ENOSYS);
+	CHECK(rift_touch_set_idle_timeout(&ctx, &hmd.radio, RIFT_TOUCH_CONTROLLER_RIGHT, 1) == -ENOSYS);
+	rift_touch_controller_t *touch = &hmd.touch_dev[0];
+	touch->idle.verify = true;
+	for (int i = 0; i < 10; i++) {
+		fake_time += 10 * MS;
+		touch->cv1touch_streams[0].host_ns = fake_time;
+		touch->cv1touch_streams[1].host_ns = i < 5 ? fake_time : 0;
+		check_idle_timeout(&hmd, fake_time, touch);
+	}
+	CHECK(hid_sends == 0 && ops_drains == 0 && ops_abandons == 0 && hmd.radio.cur_read_cmd == RIFT_RADIO_CMD_NONE);
+	clear_retry_fixture(&hmd);
+}
+static void idle_timeout_management(void)
+{
+	idle_switch_off_sends_nothing();
+	idle_wake_reads_twice_and_remembers_the_normal_value();
+	idle_overlap_shortens_twice_every_five_seconds();
+	idle_a_lone_message_of_another_controller_changes_nothing();
+	idle_short_write_is_repeated_until_it_reaches_the_hand();
+	idle_restore_waits_for_settle_and_a_clean_window();
+	idle_restore_stops_when_the_other_wakes();
+	idle_commands_wait_for_haptics_and_calibration();
+	idle_wake_with_the_short_value_restores_it();
+	idle_implausible_values_are_ignored();
+	idle_without_the_ops_stays_quiet();
+	idle_model = 0;
+}
+#undef S
+#undef MS
 int main(int argc, char **argv)
 {
 	CHECK(argc <= 2);
@@ -1743,6 +2481,21 @@ int main(int argc, char **argv)
 	if (argc == 1 || strcmp(argv[1], "drain_notice") == 0) a_long_drain_warns_once_and_a_later_drain_can_warn_again();
 	if (argc == 1 || strcmp(argv[1], "wake") == 0) one_wake_up_timeout_recovers_without_a_warning();
 	if (argc == 1 || strcmp(argv[1], "wake_reason") == 0) repeated_timeouts_warn_after_the_second_failure_in_plain_words();
+	if (argc == 1 || strcmp(argv[1], "hotswap") == 0) {
+		wake_recheck_same_hash_skips_download_and_preserves_tracking();
+		wake_recheck_different_hash_swaps_calibration_and_resets_time();
+		wake_recheck_failure_preserves_active_calibration_and_backs_off();
+		a_silent_selected_stream_times_out_to_the_other();
+		a_picked_up_controller_with_another_hash_is_confirmed_during_the_overlap();
+		the_parked_controllers_hash_stays_ambiguous_until_it_sleeps();
+		overlapping_hand_does_not_disturb_other_radio_owner();
+		unverified_stream_does_not_update_buttons();
+		a_third_stream_keeps_the_overlap_ambiguous();
+		a_switch_during_the_read_leaves_it_unconfirmed();
+		a_third_stream_during_the_read_invalidates_and_rejects_it();
+		unverified_switch_back_clears_parked_identity();
+		overlap_swap_zero_skew_is_caught_by_periodic_recheck();
+	}
 	if (argc == 1 || strcmp(argv[1], "parser") == 0)
 		parser_failures_release_the_copy();
 	if (argc == 1 || strcmp(argv[1], "cache") == 0) {
@@ -1816,9 +2569,11 @@ int main(int argc, char **argv)
 	      strcmp(argv[1], "diagnostics") == 0 ||
 	      strcmp(argv[1], "drain") == 0 || strcmp(argv[1], "drain_slow") == 0 || strcmp(argv[1], "drain_notice") == 0 ||
 	      strcmp(argv[1], "wake") == 0 || strcmp(argv[1], "wake_reason") == 0 ||
-	      strcmp(argv[1], "ops") == 0);
+	      strcmp(argv[1], "hotswap") == 0 ||
+	      strcmp(argv[1], "ops") == 0 || strcmp(argv[1], "idle") == 0);
 	if (argc == 1 || strcmp(argv[1], "haptics") == 0) haptics_confirm_only_the_wanted_state();
 	if (argc == 1 || strcmp(argv[1], "ops") == 0) another_radio_carries_calibration_and_haptics();
+	if (argc == 1 || strcmp(argv[1], "idle") == 0) idle_timeout_management();
 	puts("test_touch_calibration: ok");
 	return 0;
 }

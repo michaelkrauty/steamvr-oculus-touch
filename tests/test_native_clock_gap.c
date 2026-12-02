@@ -102,9 +102,13 @@ void ohmd_cond_broadcast(ohmd_cond *c) { CHECK(pthread_cond_broadcast((pthread_c
 void ohmd_destroy_mutex(ohmd_mutex *m) { CHECK(pthread_mutex_destroy((pthread_mutex_t *)m) == 0); free(m); }
 void ohmd_lock_mutex(ohmd_mutex *m) { CHECK(locks_held == 0); CHECK(pthread_mutex_lock((pthread_mutex_t *)m) == 0); locks_held++; }
 void ohmd_unlock_mutex(ohmd_mutex *m) { CHECK(locks_held == 1); locks_held--; CHECK(pthread_mutex_unlock((pthread_mutex_t *)m) == 0); }
+void ohmd_cond_wait(ohmd_cond *c, ohmd_mutex *m) { (void)c; (void)m; }
 uint64_t ohmd_monotonic_get(ohmd_context *ctx) { (void)ctx; return 10000000000ull; }
 led_search_model_t *led_search_model_new(rift_leds *leds) { (void)leds; return NULL; }
 bool rift_sensor_add_device(rift_sensor_ctx *ctx, rift_tracked_device *dev) { (void)ctx; (void)dev; return true; }
+void rift_sensor_pause_for_model_swap(rift_sensor_ctx *ctx, int device_id) { (void)ctx; (void)device_id; }
+void rift_sensor_update_device_model_parked(rift_sensor_ctx *ctx, rift_tracked_device *dev) { (void)ctx; (void)dev; }
+void rift_sensor_resume_after_model_swap(rift_sensor_ctx *ctx) { (void)ctx; }
 
 static const vec3f accel = {{0, 9.80665f, 0}}, mag = {{0}};
 static const posef identity = {.orient = {.w = 1}};
@@ -134,9 +138,15 @@ static struct fixture *create_fixture(int slots, uint32_t first_message)
 	f->ctx.sensors = &f->sensor;
 	posef imu_pose = {.pos = {{.01f, .02f, .03f}}, .orient = {.w = 1}};
 	posef model_pose = {.pos = {{.04f, .05f, .06f}}, .orient = {.w = 1}};
+	f->leds.radius_mm = 0.004f;
 	f->dev = (rift_tracked_device_priv *)rift_tracker_add_device(&f->ctx, 2,
 		&imu_pose, &model_pose, &f->leds, &f->calibration);
 	CHECK(f->dev->n_delay_slots == 3 && f->dev->index == 0);
+	CHECK(f->dev->base.leds != NULL && f->dev->base.leds->radius_mm == 0.004f);
+	/* Allocation/input failure during a live swap must preserve the existing model untouched. */
+	rift_leds invalid_leds = {.points = NULL, .num_points = 4, .radius_mm = 0.009f};
+	CHECK(rift_tracker_add_device(&f->ctx, 2, &imu_pose, &model_pose, &invalid_leds, &f->calibration) == NULL);
+	CHECK(f->dev->base.leds != NULL && f->dev->base.leds->radius_mm == 0.004f);
 	f->touch.have_calibration = true;
 	for (int i = 0; i < 3; i++) {
 		f->touch.calibration.accel_matrix[i][i] = 1;
@@ -149,6 +159,7 @@ static struct fixture *create_fixture(int slots, uint32_t first_message)
 static void destroy_fixture(struct fixture *f)
 {
 	rift_kalman_6dof_clear(&f->dev->ukf_fusion);
+	rift_leds_free_owned(f->dev->owned_leds);
 	ohmd_destroy_mutex(f->dev->device_lock);
 	ohmd_destroy_mutex(f->ctx.tracker_lock);
 	free(f);
@@ -227,7 +238,7 @@ static void optical(rift_tracked_device_priv *d)
 /* Compare the owner reset with a separately allocated fresh filter, not another
  * reset call. Different configured noise must survive, while learned biases and
  * all delayed state/cross-covariance must be discarded. */
-static void reset_matches_fresh(struct fixture *f)
+static void reset_matches_fresh(struct fixture *f, uint32_t gap_us)
 {
 	rift_tracked_device_priv *d = f->dev;
 	rift_kalman_6dof_filter *u = &d->ukf_fusion, fresh = {0};
@@ -259,9 +270,8 @@ static void reset_matches_fresh(struct fixture *f)
 	d->reported_lin_vel = d->reported_lin_accel = d->reported_ang_vel = (vec3f){{1, 2, 3}};
 	d->last_no_free_delay_slot = d->device_time_ns;
 	uint64_t previous = d->device_time_ns;
-	uint32_t sample_gap_us = f->message_ts - d->last_device_ts;
-	report(f, 2000, .05f);
-	CHECK(d->device_time_ns - previous == (uint64_t)sample_gap_us * 1000);
+	report(f, gap_us, .05f);
+	CHECK(d->device_time_ns - previous == (uint64_t)gap_us * 1000);
 	CHECK(last_prediction_dt == 0); /* Fresh epoch, not propagation across missing IMUs. */
 	vec3f gyro = {{0, .05f, 0}};
 	rift_kalman_6dof_imu_update(&fresh, d->device_time_ns, &gyro, &accel, &mag);
@@ -282,7 +292,7 @@ static void reset_matches_fresh(struct fixture *f)
 	CHECK(memcmp(&sensors, &f->ohmd.cv1touch_sensors, sizeof sensors) == 0);
 	CHECK(memcmp(&calibration, &f->calibration, sizeof calibration) == 0);
 	CHECK(memcmp(&touch_calibration, &f->touch.calibration, sizeof touch_calibration) == 0);
-	CHECK(d->base.leds == &f->leds);
+		CHECK(d->base.leds != NULL && d->base.leds->num_points == f->leds.num_points);
 	CHECK(memcmp(&allocation_identity, &u->ukf, sizeof allocation_identity) == 0);
 	CHECK(memcmp(&imu_allocation, &u->m1, sizeof imu_allocation) == 0);
 	CHECK(memcmp(&pose_allocation, &u->m2, sizeof pose_allocation) == 0);
@@ -312,12 +322,8 @@ static void gap_sequence(int slots, uint32_t gap, uint32_t start)
 	for (int i = 0; i < (slots ? 2500 : 100); i++) report(f, i ? 2000 : 0, .05f);
 	if (slots) optical(d);
 	healthy(d);
-	uint64_t previous = d->device_time_ns;
-	/* This receive gap is deliberately NOT yet a sample gap. */
-	report(f, gap, .05f);
-	CHECK(d->device_time_ns == previous + 2000000);
-	CHECK_NEAR(last_prediction_dt, .002, 1e-12);
-	reset_matches_fresh(f); /* The next received report exposes the sample gap. */
+	/* The post-gap report immediately exposes the sample gap and resets continuity. */
+	reset_matches_fresh(f, gap);
 	for (int i = 0; i < 5000; i++) {
 		double before = MATRIX2D_Y(d->ukf_fusion.ukf.x_prior, STATE_ORIENTATION + 1);
 		report(f, 2000, (i & 1) ? .07f : .09f);
@@ -328,8 +334,7 @@ static void gap_sequence(int slots, uint32_t gap, uint32_t start)
 	healthy(d);
 	CHECK(!prediction_failures && !update_failures);
 	/* A second gap must reset using the same storage and clear reacquired optical evidence. */
-	report(f, gap, .05f);
-	reset_matches_fresh(f);
+	reset_matches_fresh(f, gap);
 	printf("native gap: slots=%d gap_us=%u start_us=%u predictions=%u updates=%u ok\n", slots, gap, start, predictions, updates);
 	destroy_fixture(f);
 }
@@ -355,8 +360,6 @@ static void short_gaps_and_early_epoch(void)
 		CHECK(d->reported_pose.pos.x == 0 && d->model_pose.pos.x == 0);
 		optical(d);
 		uint64_t observed = d->last_observed_pose_ts;
-		report(f, gaps[j], .05f);
-		CHECK(d->last_observed_pose_ts == observed);
 		/* For <=100 ms compare directly with the unchanged UKF continuity path. */
 		rift_kalman_6dof_filter control = {0};
 		posef initial = {.orient = {.y = 1}};
@@ -367,7 +370,7 @@ static void short_gaps_and_early_epoch(void)
 		control.current_ts = d->ukf_fusion.current_ts;
 		control.saw_pose_update = d->ukf_fusion.saw_pose_update;
 		memcpy(control.slot_inuse, d->ukf_fusion.slot_inuse, sizeof control.slot_inuse);
-		report(f, 2000, .05f);
+		report(f, gaps[j], .05f);
 		if (gaps[j] <= 100000) {
 			vec3f gyro = {{0, .05f, 0}};
 			rift_kalman_6dof_imu_update(&control, d->device_time_ns, &gyro, &accel, &mag);

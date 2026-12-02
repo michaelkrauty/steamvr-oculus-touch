@@ -33,22 +33,6 @@ pub const CAP_TRIGGER: usize = ffi::CV1T_CAP_TRIGGER as usize;
 pub const CAP_AX: usize = ffi::CV1T_CAP_AX as usize;
 pub const CAP_THUMBREST: usize = ffi::CV1T_CAP_THUMBREST as usize;
 
-/// Battery reports in a radio report from the headset (64 bytes, id 0x0c, two 28-byte messages):
-/// (hand, percent) for each Touch message whose multiplexed ADC channel is the battery (0x21).
-pub fn battery_from_radio(d: &[u8]) -> impl Iterator<Item = (usize, i32)> + '_ {
-    let messages = if d.len() != 64 || d[0] != 0x0c { 0 } else { 2 };
-    (0..messages).filter_map(move |i| {
-        let m = &d[3 + 28 * i..3 + 28 * (i + 1)];
-        let hand = match m[2] {
-            2 => HAND_LEFT,
-            3 => HAND_RIGHT,
-            _ => return None,
-        };
-        (u16::from_le_bytes([m[0], m[1]]) == 0x1c && m[25] == 0x21)
-            .then(|| (hand, u16::from_le_bytes([m[26], m[27]]).min(100) as i32))
-    })
-}
-
 /// Whether a published state is of a controller whose samples are arriving: connected and not in
 /// a radio gap.
 pub fn reporting(flags: u32) -> bool {
@@ -87,6 +71,7 @@ const ACTIVITY_SLOTS: usize = 256;
 pub struct RadioActivityQueue {
     slots: [ActivitySlot; ACTIVITY_SLOTS],
     latest: std::sync::atomic::AtomicU64,
+    latest_awake: std::sync::atomic::AtomicU64,
     head: std::sync::atomic::AtomicUsize,
     tail: std::sync::atomic::AtomicUsize,
     lost: std::sync::atomic::AtomicBool,
@@ -110,6 +95,7 @@ impl Default for RadioActivityQueue {
         Self {
             slots: std::array::from_fn(|_| ActivitySlot::default()),
             latest: Default::default(),
+            latest_awake: Default::default(),
             head: Default::default(),
             tail: Default::default(),
             lost: Default::default(),
@@ -132,6 +118,13 @@ impl RadioActivityQueue {
         (packed != 0).then(|| ((packed >> 1) - 1, packed & 1 != 0))
     }
 
+    /// Independent of the queue consumer and overflow: newest host time of a non-empty (awake)
+    /// sample. Sleep beacons from an asleep spare paired to the same headset do not clear this.
+    pub fn latest_awake(&self) -> Option<u64> {
+        let stored = self.latest_awake.load(std::sync::atomic::Ordering::Relaxed);
+        (stored != 0).then(|| stored - 1)
+    }
+
     pub fn push(&self, activity: RadioActivity) {
         use std::sync::atomic::Ordering;
         // Monotonic nanoseconds fit in 63 bits for over 290 years.
@@ -139,6 +132,10 @@ impl RadioActivityQueue {
             ((activity.received_host_ns + 1) << 1) | u64::from(activity.asleep),
             Ordering::Relaxed,
         );
+        if !activity.asleep {
+            self.latest_awake
+                .store(activity.received_host_ns + 1, Ordering::Relaxed);
+        }
         let head = self.head.load(Ordering::Relaxed);
         if head.wrapping_sub(self.tail.load(Ordering::Acquire)) == ACTIVITY_SLOTS {
             if activity.moving {
@@ -2932,33 +2929,6 @@ mod tests {
             let out = h.update(&c, c.received_host_ns);
             assert_eq!(out.touches & TOUCH_X != 0, expect, "cap {value}");
         }
-    }
-
-    #[test]
-    fn battery_comes_from_adc_channel_0x21() {
-        let mut d = [0u8; 64];
-        d[0] = 0x0c;
-        // message 0: left Touch, channel 0x21 = 87
-        d[3] = 0x1c;
-        d[3 + 2] = 2;
-        d[3 + 25] = 0x21;
-        d[3 + 26] = 87;
-        // message 1: right Touch, a capacitive channel
-        d[31] = 0x1c;
-        d[31 + 2] = 3;
-        d[31 + 25] = 0x08;
-        d[31 + 26] = 50;
-        assert_eq!(
-            battery_from_radio(&d).collect::<Vec<_>>(),
-            vec![(HAND_LEFT, 87)]
-        );
-        d[31 + 25] = 0x21;
-        assert_eq!(
-            battery_from_radio(&d).collect::<Vec<_>>(),
-            vec![(HAND_LEFT, 87), (HAND_RIGHT, 50)]
-        );
-        d[0] = 0x0b;
-        assert!(battery_from_radio(&d).next().is_none());
     }
 
     #[test]

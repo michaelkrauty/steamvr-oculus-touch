@@ -35,6 +35,8 @@ typedef struct ohmd_cv1touch_config {
 	 * fixed_poses track with that pose; any other sensor only observes (calibration capture). */
 	bool fixed_poses_only;
 	ohmd_cv1touch_sensor_pose fixed_poses[8];
+	/* Shorten the controllers' idle timeout while two controllers of one hand are awake, and restore it. */
+	bool manage_idle_timeout;
 } ohmd_cv1touch_config;
 
 typedef struct ohmd_cv1touch_controller {
@@ -63,6 +65,8 @@ typedef struct ohmd_cv1touch_controller {
 	int32_t device_id;                 /* OpenHMD device id: 1 right, 2 left */
 	float imu_accel[3];                /* newest IMU sample, factory-calibrated, IMU frame: m/s^2 */
 	float imu_gyro[3];                 /* same sample: rad/s */
+	int32_t battery;                   /* percent, the selected controller's newest report; -1 unknown */
+	bool stream_overlap;               /* another controller of this hand is sending too (rift-cv1touch-touch.h) */
 } ohmd_cv1touch_controller;
 
 #define OHMD_CV1TOUCH_STREAM_ERROR_NONE 0u
@@ -297,6 +301,12 @@ OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_radio_decoder_set_images_wante
 /* Stable factory-calibration identity, 32 lowercase hex bytes + NUL. Returns -1 until
  * calibrated or on invalid arguments. Engine thread only. Does not change sample ABI. */
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_controller_identity(ohmd_device *device, char *out, int size);
+/* Atomic calibration generation for this controller (0 until calibrated; increments on every
+ * live controller swap). */
+OHMD_APIENTRYDLL uint32_t OHMD_APIENTRY ohmd_cv1touch_get_controller_calibration_gen(ohmd_device *device);
+/* Calibration generation currently loaded in the radio decoder for device_id (1 right, 2 left),
+ * or 0 until decoded with a calibration. */
+OHMD_APIENTRYDLL uint32_t OHMD_APIENTRY ohmd_cv1touch_radio_decoder_calibration_gen(const ohmd_cv1touch_radio_decoder *dec, int device_id);
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_controller(ohmd_device *device, ohmd_cv1touch_controller *out);
 /* The controller's factory LED model: number of LEDs written (0 until read over the radio), -1 on error. */
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_led_model(ohmd_device *device, ohmd_cv1touch_led *out, int max);

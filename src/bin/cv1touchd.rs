@@ -77,6 +77,56 @@ const MAX_CLIENTS: usize = 16;
 const ENGINE_WORKER: u8 = 1;
 const RADIO_WORKER: u8 = 2;
 
+/// Minimum spacing between routine Touch battery change logs per hand. Under haptic load the
+/// battery ADC sags by 3-5% and oscillates faster than once per second; status/SHM still updates
+/// immediately on every radio report while the log stays quiet.
+const BATTERY_LOG_INTERVAL_NS: u64 = 60_000_000_000;
+/// Minimum percentage change for a routine log above the low-battery band.
+const BATTERY_LOG_STEP_PCT: i32 = 5;
+/// At or below this percentage, log any 1% change once per routine interval.
+const BATTERY_LOG_LOW_PCT: i32 = 10;
+/// Minimum spacing and percentage delta for an immediate large-jump log (e.g. a battery swap).
+const BATTERY_LOG_JUMP_INTERVAL_NS: u64 = 5_000_000_000;
+const BATTERY_LOG_JUMP_PCT: i32 = 15;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatteryLog {
+    last_pct: i32,
+    last_ts_ns: u64,
+}
+
+impl BatteryLog {
+    const EMPTY: Self = Self {
+        last_pct: -1,
+        last_ts_ns: 0,
+    };
+
+    /// Returns `Some(None)` on the first reading, `Some(Some(was))` when a change should be
+    /// logged, or `None` when suppressed as short-term voltage-sag noise.
+    fn record(&mut self, ts_ns: u64, pct: i32) -> Option<Option<i32>> {
+        if self.last_pct < 0 {
+            self.last_pct = pct;
+            self.last_ts_ns = ts_ns;
+            return Some(None);
+        }
+        let was = self.last_pct;
+        let diff = (pct - was).abs();
+        if diff == 0 {
+            return None;
+        }
+        let elapsed = ts_ns.saturating_sub(self.last_ts_ns);
+        let log_now = (diff >= BATTERY_LOG_JUMP_PCT && elapsed >= BATTERY_LOG_JUMP_INTERVAL_NS)
+            || (elapsed >= BATTERY_LOG_INTERVAL_NS
+                && (diff >= BATTERY_LOG_STEP_PCT || pct <= BATTERY_LOG_LOW_PCT));
+        if !log_now {
+            return None;
+        }
+        self.last_pct = pct;
+        self.last_ts_ns = ts_ns;
+        Some(Some(was))
+    }
+}
+
 /// Which pose cv1touchd publishes: its own tracker (OpenHMD only acquires) or OpenHMD's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TrackerKind {
@@ -84,7 +134,7 @@ enum TrackerKind {
     OpenHmd,
 }
 
-type QueuedFrame = (Box<engine::FrameInfo>, Vec<Blob>);
+type QueuedFrame = (Box<engine::FrameInfo>, Vec<Blob>, u64);
 
 #[derive(Clone, Copy)]
 struct Haptic {
@@ -138,10 +188,9 @@ impl InputRuntime {
     }
 
     fn calibration_applies(&self, hand: usize) -> bool {
-        self.calibration.as_ref().is_some_and(|c| {
-            !self.latest[hand].identity.is_empty()
-                && c.hands[hand].identity == self.latest[hand].identity
-        })
+        self.calibration
+            .as_ref()
+            .is_some_and(|c| c.has_identity(hand, &self.latest[hand].identity))
     }
 
     fn apply(&mut self, hand: usize, state: &mut ControllerState) {
@@ -229,6 +278,12 @@ struct Daemon {
     landmark_shifts: Mutex<std::collections::BTreeMap<String, (f64, f64, usize)>>,
     /// Per sensor serial: where it stands with the pose watch (`repose`), for `status`.
     sensor_poses: Mutex<std::collections::BTreeMap<String, PoseNote>>,
+    /// Active live camera extrinsics (`sensor_identity` -> `(serial, world_from_cam)`), seeded
+    /// from the calibrated pipeline at engine session start and updated on live sensor add/remove,
+    /// session refit, and single-sensor re-placement. Held across initial recording activation and
+    /// live `SENSOR_POSES` writes so every recording starts with every active camera's pose before
+    /// any tracking record is admitted, even if a later bump overwrites `calibration.json`.
+    session_poses: Mutex<std::collections::BTreeMap<String, (String, nalgebra::Isometry3<f64>)>>,
     /// Per sensor serial: its agreement with the others, as of the last tick (`status`).
     sensor_agreement: Mutex<std::collections::BTreeMap<String, track::tracker::CameraAgreement>>,
     /// Fewer than two sensors agree with each other (see `repose::Change::Unsure`).
@@ -241,6 +296,9 @@ struct Daemon {
     /// How the Lighthouse universe moved since the registration (see `universe_watch`), with
     /// the registration it was measured against (its `created_unix_s`).
     universe_shift: Mutex<Option<(u64, nalgebra::Isometry3<f64>)>>,
+    active_identities: Mutex<[Option<String>; 2]>,
+    auto_render_offsets: Mutex<Vec<align::RenderOffset>>,
+    pending_render_fits: Mutex<Vec<PendingRenderFit>>,
     /// Asks `universe_watch` to measure now rather than at its next check.
     universe_recheck: AtomicBool,
     /// The base stations' raw poses as the SteamVR driver last reported them (`stations`), with
@@ -284,9 +342,11 @@ struct Daemon {
     classification: [PublishedClassification; 2],
     /// Per hand: the newest battery percentage from the radio, -1 before the first.
     battery: [std::sync::atomic::AtomicI32; 2],
-    /// Per hand: the last two battery percentages logged, newest first, -1 before any. A reading
-    /// on a step boundary alternates between two neighbours, so either is old news.
-    battery_logged: Mutex<[[i32; 2]; 2]>,
+    /// Per hand: the last logged battery percentage and timestamp, debounced against haptic sag.
+    battery_logged: Mutex<[BatteryLog; 2]>,
+    /// Per hand: another controller of the hand is sending too, so neither's biases are saved.
+    stream_overlap: [AtomicBool; 2],
+    overlap_bridges: [Mutex<cv1touch::track::overlap_bridge::OverlapBridge>; 2],
     /// Wakes the radio thread: new camera frames or bodies, or time to stop. It lives as long as
     /// the daemon, so a sensor thread never signals a closed (or reused) handle.
     radio_wake: hid::Waker,
@@ -312,6 +372,26 @@ struct Daemon {
 }
 
 impl Daemon {
+    /// The engine's battery reading for a hand: its selected controller's newest, -1 unknown.
+    /// Only a debounced change is logged.
+    fn battery_reading(&self, hand: usize, ts: u64, pct: i32) {
+        self.battery[hand].store(pct, Ordering::Relaxed);
+        if pct >= 0 {
+            let event = self.battery_logged.lock().unwrap()[hand].record(ts, pct);
+            if let Some(was) = event {
+                log!(
+                    "{} Touch battery {pct}%{}",
+                    ["left", "right"][hand],
+                    if let Some(was) = was {
+                        format!(" (was {was}%)")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+        }
+    }
+
     /// The report as the radio thread read it, or the fallback engine delivered it, stamped now:
     /// its flight producer registers before that clock read (see `FlightRecorder::stamp`).
     /// Returns the stamp.
@@ -420,7 +500,7 @@ impl BiasMemory {
 
     /// Every 30 s, the tracking controllers' bias updates for `save_biases` (on the engine thread:
     /// no file I/O on the radio thread).
-    fn update(&mut self, p: &Pipeline, now: u64) -> Option<BiasUpdates> {
+    fn update(&mut self, p: &Pipeline, now: u64, overlap: [bool; 2]) -> Option<BiasUpdates> {
         if self.next_save == 0 {
             self.next_save = now + BIAS_SAVE_NS;
             return None;
@@ -429,77 +509,94 @@ impl BiasMemory {
             return None;
         }
         self.next_save = now + BIAS_SAVE_NS;
-        self.record(p);
+        self.record(p, overlap);
         self.take_changed()
     }
 
-    /// Snapshots any tracking hand's current biases (and verified/invalidated accelerometer bias).
-    fn record(&mut self, p: &Pipeline) {
+    /// Snapshots any tracking hand's current biases (and verified/invalidated accelerometer bias),
+    /// except a hand with two controllers sending, whose tracker cannot be told whose they are.
+    fn record(&mut self, p: &Pipeline, overlap: [bool; 2]) {
+        for h in [HAND_LEFT, HAND_RIGHT] {
+            if !overlap[h] {
+                self.record_hand(p, h);
+            }
+        }
+    }
+
+    /// Snapshots one non-overlapping hand's current biases into both the in-memory `file` snapshot
+    /// (used when reseeding a returning controller) and `pending` (for engine-thread disk merge).
+    fn record_hand(&mut self, p: &Pipeline, h: usize) {
+        let Some(key) = self.keys[h].clone() else {
+            return;
+        };
         let unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        for h in [HAND_LEFT, HAND_RIGHT] {
-            let Some(key) = self.keys[h].as_ref() else {
-                continue;
-            };
-            let verified = p.verified_accel_bias(h).map(|v| [v.x, v.y, v.z]);
-            let invalidated = p.accel_bias_invalidated(h);
-            if let Some(v) = verified {
-                let changed_log = self.logged_verified[h].is_none_or(|prev| {
-                    (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
-                });
-                if changed_log {
-                    log!(
-                        "{}: verified accelerometer bias ({:+.3} {:+.3} {:+.3} m/s^2)",
-                        ["left", "right"][h],
-                        v[0],
-                        v[1],
-                        v[2]
-                    );
-                    self.logged_verified[h] = Some(v);
-                    self.logged_invalidated[h] = false;
-                }
-            } else if invalidated && !self.logged_invalidated[h] {
-                log!(
-                    "{}: cleared stale verified accelerometer bias",
-                    ["left", "right"][h]
-                );
-                self.logged_invalidated[h] = true;
-                self.logged_verified[h] = None;
-            }
-            let (verified_change, invalidated_from) = match verified {
-                Some(v)
-                    if self.saved_verified[h].is_none_or(|prev| {
-                        (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
-                    }) =>
-                {
-                    self.saved_verified[h] = Some(v);
-                    (Some(Some(v)), None)
-                }
-                None if invalidated && self.saved_verified[h].is_some() => {
-                    (Some(None), self.saved_verified[h].take())
-                }
-                _ => (None, None),
-            };
-            let tracking = p.latest(h).filter(|s| s.output.tracking).map(|s| {
-                let (g, a) = (s.output.gyro_bias, s.output.accel_bias);
-                ([g.x, g.y, g.z], [a.x, a.y, a.z])
+        let verified = p.verified_accel_bias(h).map(|v| [v.x, v.y, v.z]);
+        let invalidated = p.accel_bias_invalidated(h);
+        if let Some(v) = verified {
+            let changed_log = self.logged_verified[h].is_none_or(|prev| {
+                (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
             });
-            if tracking.is_some() || verified_change.is_some() {
-                let update = track::biases::Update {
-                    tracking,
-                    verified_accel: verified_change,
-                    invalidated_from,
-                    updated_unix_s: unix,
-                };
-                match self.pending.get_mut(key) {
-                    Some(dst) => merge_queued_update(dst, update),
-                    None => {
-                        self.pending.insert(key.clone(), update);
-                    }
+            if changed_log {
+                log!(
+                    "{}: verified accelerometer bias ({:+.3} {:+.3} {:+.3} m/s^2)",
+                    ["left", "right"][h],
+                    v[0],
+                    v[1],
+                    v[2]
+                );
+                self.logged_verified[h] = Some(v);
+                self.logged_invalidated[h] = false;
+            }
+        } else if invalidated && !self.logged_invalidated[h] {
+            log!(
+                "{}: cleared stale verified accelerometer bias",
+                ["left", "right"][h]
+            );
+            self.logged_invalidated[h] = true;
+            self.logged_verified[h] = None;
+        }
+        let (verified_change, invalidated_from) = match verified {
+            Some(v)
+                if self.saved_verified[h].is_none_or(|prev| {
+                    (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
+                }) =>
+            {
+                self.saved_verified[h] = Some(v);
+                (Some(Some(v)), None)
+            }
+            None if invalidated && self.saved_verified[h].is_some() => {
+                (Some(None), self.saved_verified[h].take())
+            }
+            _ => (None, None),
+        };
+        let tracking = p.latest(h).filter(|s| s.output.tracking).map(|s| {
+            let (g, a) = (s.output.gyro_bias, s.output.accel_bias);
+            ([g.x, g.y, g.z], [a.x, a.y, a.z])
+        });
+        if tracking.is_some() || verified_change.is_some() {
+            let update = track::biases::Update {
+                tracking,
+                verified_accel: verified_change,
+                invalidated_from,
+                updated_unix_s: unix,
+            };
+            track::biases::apply_update(&mut self.file, &key, &update);
+            match self.pending.get_mut(&key) {
+                Some(dst) => merge_queued_update(dst, update),
+                None => {
+                    self.pending.insert(key, update);
                 }
             }
         }
+    }
+
+    fn forget_hand(&mut self, h: usize) {
+        self.keys[h] = None;
+        self.saved_verified[h] = None;
+        self.logged_verified[h] = None;
+        self.logged_invalidated[h] = false;
     }
 
     /// The updates queued since last taken.
@@ -753,9 +850,8 @@ impl EngineSink for Daemon {
             let activity = &self.radio_activity[reader as usize][h];
             let engine_wake = reader as usize == engine::RadioReader::Engine as usize
                 && !asleep
-                && activity.latest_activity().is_none_or(|(at, was_asleep)| {
-                    was_asleep
-                        || host_ns.saturating_sub(at) >= HandConfig::default().connect_timeout_ns
+                && activity.latest_awake().is_none_or(|at| {
+                    host_ns.saturating_sub(at) >= HandConfig::default().connect_timeout_ns
                 });
             activity.push(cv1touch::hand::RadioActivity {
                 device_time_ns: device_ns,
@@ -806,22 +902,38 @@ impl EngineSink for Daemon {
     }
 
     fn frame(&self, info: &engine::FrameInfo, lifetime: u64, blobs: &[Blob]) {
-        if self.rec.active() {
+        if self.tracker == TrackerKind::Rust {
+            let serial = engine::cstr_field(&info.serial);
+            let frame_info = Box::new(*info);
+            let frame_blobs = blobs.to_vec();
+            {
+                // Lock order everywhere is `d.session_poses` -> `d.track_in` -> `d.rec` ring:
+                // recording `FRAME_OBS` and tagging the queued frame with `pose_epoch` under
+                // `d.track_in` guarantees live consumption and offline replay process each frame
+                // under the same camera extrinsics across pose updates.
+                let mut ingress = self.track_in.lock().unwrap();
+                let epoch = ingress.pose_epoch();
+                if self.rec.active() {
+                    self.rec.write(
+                        recorder::FRAME_OBS,
+                        info.frame_start_host_ns,
+                        &[recorder::as_bytes(info), recorder::slice_bytes(blobs)],
+                    );
+                }
+                ingress.push_frame(
+                    &serial,
+                    lifetime,
+                    info.frame_start_host_ns,
+                    (frame_info, frame_blobs, epoch),
+                );
+            }
+            self.wake_radio();
+        } else if self.rec.active() {
             self.rec.write(
                 recorder::FRAME_OBS,
                 info.frame_start_host_ns,
                 &[recorder::as_bytes(info), recorder::slice_bytes(blobs)],
             );
-        }
-        if self.tracker == TrackerKind::Rust {
-            enqueue_frame(
-                &self.track_in,
-                engine::cstr_field(&info.serial),
-                lifetime,
-                info.frame_start_host_ns,
-                (Box::new(*info), blobs.to_vec()),
-            );
-            self.wake_radio();
         }
         if self.preview.leased() {
             self.preview.on_frame(info, blobs, shm::now_ns());
@@ -857,25 +969,6 @@ impl EngineSink for Daemon {
                 ts,
                 &[&(source as u32).to_le_bytes(), data],
             );
-        }
-        if source == 1 {
-            for (hand, pct) in cv1touch::hand::battery_from_radio(data) {
-                self.battery[hand].store(pct, Ordering::Relaxed);
-                let mut logged = self.battery_logged.lock().unwrap();
-                let [was, before] = logged[hand];
-                if pct != was && pct != before {
-                    logged[hand] = [pct, was];
-                    log!(
-                        "{} Touch battery {pct}%{}",
-                        ["left", "right"][hand],
-                        if was >= 0 {
-                            format!(" (was {was}%)")
-                        } else {
-                            String::new()
-                        }
-                    );
-                }
-            }
         }
         if self.tracker == TrackerKind::Rust && source == 0 {
             if let Some(us) = pipeline::hmd_report_timestamp(data) {
@@ -971,7 +1064,7 @@ fn publish_unavailable_with_lock<'a>(
         d.shm.signal();
     }
     for (h, event) in notices.iter().enumerate() {
-        event.emit(h, &mut emit);
+        event.emit(d, h, &mut emit);
     }
 }
 
@@ -1121,21 +1214,70 @@ fn sensor_status(s: &engine::Sensor) -> SensorStatus {
 /// described once it is open. A controller's LED model is written here when the recording started
 /// after its tracker got the body (`record_led_model`), or when no tracker takes the body (no
 /// radio thread, or no factory IMU position). `sensors`: the engine's sensors, as just read.
-fn write_session_info(d: &Daemon, e: &Engine, sensors: &[engine::Sensor]) {
+fn led_entries_hash(model: &[engine::LedEntry]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for l in model {
+        for v in [l.pos[0], l.pos[1], l.pos[2], l.dir[0], l.dir[1], l.dir[2]] {
+            h ^= u64::from(v.to_bits());
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+struct PendingRenderFit {
+    hand: usize,
+    identity: String,
+    leds: Vec<calib::capture::Led>,
+    swapped: bool,
+}
+
+fn write_session_info(
+    d: &Daemon,
+    e: &Engine,
+    sensors: &[engine::Sensor],
+    radio_handles: [bool; 2],
+) {
     let serials: Vec<String> = sensors.iter().map(engine::sensor_serial).collect();
+    let models: Vec<(usize, i32, u32, Vec<engine::LedEntry>)> = [HAND_LEFT, HAND_RIGHT]
+        .iter()
+        .filter_map(|&h| {
+            Some((
+                h,
+                e.controller(h)?.device_id,
+                e.controller_calibration_gen(h),
+                e.led_model(h),
+            ))
+        })
+        .collect();
     let mut session = d.session.lock().unwrap();
-    if session.complete(&serials, 2) {
+    let mut overlaps = Vec::new();
+    for h in [HAND_LEFT, HAND_RIGHT] {
+        if !radio_handles[h] || !session.has_overlap(h) {
+            let overlap = d.stream_overlap[h].load(Ordering::Acquire);
+            if session.stream_overlap_written(h, overlap) {
+                overlaps.push((h, overlap));
+            }
+        }
+    }
+    let known: Vec<(i32, Option<(u64, u32)>)> = models
+        .iter()
+        .map(|(h, dev, gen, m)| {
+            // For hands owned by the radio tracker pipeline, only backfill an initial model
+            // here; replacement models and generation resets are emitted at the
+            // deliver_new_bodies boundary so they line up with the tracker swap.
+            let key = if m.is_empty() || (radio_handles[*h] && session.has_model(*dev)) {
+                None
+            } else {
+                Some((led_entries_hash(m), *gen))
+            };
+            (*dev, key)
+        })
+        .collect();
+    let (write_sensors, actions) = session.plan_model_generations(&serials, &known);
+    if write_sensors.is_empty() && actions.is_empty() && overlaps.is_empty() {
         return;
     }
-    let models: Vec<(i32, Vec<engine::LedEntry>)> = [HAND_LEFT, HAND_RIGHT]
-        .iter()
-        .filter_map(|&h| Some((e.controller(h)?.device_id, e.led_model(h))))
-        .collect();
-    let known: Vec<(i32, bool)> = models
-        .iter()
-        .map(|(dev, m)| (*dev, !m.is_empty()))
-        .collect();
-    let (write_sensors, devices) = session.plan(&serials, &known);
     let now = shm::now_ns();
     for &i in &write_sensors {
         d.rec.write(
@@ -1144,19 +1286,51 @@ fn write_session_info(d: &Daemon, e: &Engine, sensors: &[engine::Sensor]) {
             &[recorder::as_bytes(&sensors[i])],
         );
     }
-    for (device, model) in models.iter().filter(|(dev, _)| devices.contains(dev)) {
-        write_led_model(d, now, *device, model);
+    for (hand, overlap) in overlaps {
+        write_stream_overlap(d, now, hand, overlap);
+    }
+    for (device, action) in actions {
+        let Some((_, _, gen, model)) = models.iter().find(|(_, dev, _, _)| *dev == device) else {
+            continue;
+        };
+        match action {
+            recorder::ModelRecord::Model => write_led_model(d, now, device, model),
+            recorder::ModelRecord::Reset => write_tracker_reset(d, now, device, *gen),
+            recorder::ModelRecord::None => {}
+        }
     }
 }
 
 /// Records controller `device`'s LED model as its tracker gets the body, unless the recording
-/// has it already, so that a replay starts that hand's tracker where the daemon did. The session
-/// info can still write it first, when its check falls in the engine pass that handed the body
-/// over, before the install; the record is then early by at most that gap.
-fn record_led_model(d: &Daemon, device: i32, model: &[engine::LedEntry]) {
-    if d.rec.active() && d.session.lock().unwrap().model_written(device) {
-        write_led_model(d, shm::now_ns(), device, model);
+/// has it already, or records `TRACKER_RESET` when the same geometry is reinstalled for a new
+/// calibration generation, so that a replay starts or resets that hand's tracker where the daemon
+/// did. The session info can still write the initial model first, when its check falls in the
+/// engine pass that handed the body over, before the install; the record is then early by at most
+/// that gap.
+fn record_led_model(
+    d: &Daemon,
+    device: i32,
+    calibration_gen: u32,
+    model: &[engine::LedEntry],
+    overlap: bool,
+) -> recorder::ModelRecord {
+    if !d.rec.active() || model.is_empty() {
+        return recorder::ModelRecord::None;
     }
+    let mut session = d.session.lock().unwrap();
+    let now = shm::now_ns();
+    if let Some(hand) = pipeline::device_hand(device) {
+        if session.stream_overlap_written(hand, overlap) {
+            write_stream_overlap(d, now, hand, overlap);
+        }
+    }
+    let action = session.model_generation_written(device, led_entries_hash(model), calibration_gen);
+    match action {
+        recorder::ModelRecord::Model => write_led_model(d, now, device, model),
+        recorder::ModelRecord::Reset => write_tracker_reset(d, now, device, calibration_gen),
+        recorder::ModelRecord::None => {}
+    }
+    action
 }
 
 fn write_led_model(d: &Daemon, at: u64, device: i32, model: &[engine::LedEntry]) {
@@ -1168,6 +1342,32 @@ fn write_led_model(d: &Daemon, at: u64, device: i32, model: &[engine::LedEntry])
             recorder::slice_bytes(model),
         ],
     );
+}
+
+fn write_tracker_reset(d: &Daemon, at: u64, device: i32, calibration_gen: u32) {
+    d.rec.write(
+        recorder::TRACKER_RESET,
+        at,
+        &[&recorder::tracker_reset_payload(device, calibration_gen)],
+    );
+}
+
+fn write_stream_overlap(d: &Daemon, at: u64, hand: usize, overlap: bool) {
+    d.rec.write(
+        recorder::STREAM_OVERLAP,
+        at,
+        &[&recorder::stream_overlap_payload(hand, overlap)],
+    );
+}
+
+fn record_stream_overlap(d: &Daemon, hand: usize, overlap: bool) {
+    if !d.rec.active() {
+        return;
+    }
+    let mut session = d.session.lock().unwrap();
+    if session.stream_overlap_written(hand, overlap) {
+        write_stream_overlap(d, shm::now_ns(), hand, overlap);
+    }
 }
 
 /// The tracking pipeline for an engine just opened: calibrated sensors only (None without any, so
@@ -1197,7 +1397,10 @@ fn new_pipeline(d: &Daemon, opts: &EngineOptions, e: &Engine) -> Option<Pipeline
 /// spelling their frames carry (the calibration may spell the serial in another letter case, as
 /// the native engine allows).
 fn calibrated_pipeline(opts: &EngineOptions, sensors: &[engine::Sensor]) -> Pipeline {
-    let mut p = Pipeline::new(pipeline::Options::default());
+    let mut p = Pipeline::new(pipeline::Options {
+        collect_refit: true,
+        ..Default::default()
+    });
     for s in sensors {
         let serial = engine::sensor_serial(s);
         if let Some(pose) = modes::calibrated_pose(opts, &serial) {
@@ -1375,6 +1578,153 @@ fn tilt_text(deg: f64) -> String {
 }
 
 /// Publishes `alignment` with the daemon's tilt. One at a time, the tilt read while publishing: a
+fn current_active_identities(d: &Daemon) -> [Option<String>; 2] {
+    let mut ids = d.active_identities.lock().unwrap().clone();
+    let inputs = d.inputs.lock().unwrap();
+    for (h, slot) in ids.iter_mut().enumerate() {
+        if slot.is_none() && !inputs.latest[h].identity.is_empty() {
+            *slot = Some(inputs.latest[h].identity.clone());
+        }
+    }
+    ids
+}
+
+fn publish_current_alignment(d: &Daemon) -> Vec<String> {
+    let created = align::load_registration(&align::registration_path())
+        .map(|r| r.created_unix_s)
+        .ok();
+    let shift = d
+        .universe_shift
+        .lock()
+        .unwrap()
+        .filter(|p| Some(p.0) == created)
+        .map(|p| p.1);
+    let ids = current_active_identities(d);
+    let id_refs = [ids[0].as_deref(), ids[1].as_deref()];
+    let (mut alignment, notes) = align::load_with_identities(shift.as_ref(), id_refs);
+    let extra = d.auto_render_offsets.lock().unwrap().clone();
+    if !extra.is_empty() {
+        let mut render =
+            align::load_render(&align::render_path()).unwrap_or_else(|_| align::RenderOffsets {
+                format: align::RENDER_FORMAT.into(),
+                version: align::VERSION,
+                created_unix_s: 0,
+                source: "auto-fit".into(),
+                hands: Vec::new(),
+            });
+        for entry in extra {
+            if entry
+                .identity
+                .as_deref()
+                .is_some_and(|id| !render.has_identity(&entry.hand, id))
+            {
+                render.upsert(entry);
+            }
+        }
+        for (hand, name, bit) in [
+            (HAND_LEFT, "left", ffi::CV1T_ALIGN_RENDER_LEFT),
+            (HAND_RIGHT, "right", ffi::CV1T_ALIGN_RENDER_RIGHT),
+        ] {
+            if let Some(h) = render.lookup(name, id_refs[hand]) {
+                alignment.valid |= bit;
+                alignment.render_orient[hand] = h.model_from_render.orient_xyzw;
+                alignment.render_pos[hand] = h.model_from_render.pos;
+            }
+        }
+    }
+    publish_alignment(d, alignment);
+    notes
+}
+
+fn process_pending_render_fits(d: &Daemon) {
+    let jobs = mem::take(&mut *d.pending_render_fits.lock().unwrap());
+    for PendingRenderFit {
+        hand,
+        identity,
+        leds,
+        swapped,
+    } in jobs
+    {
+        if d.active_identities.lock().unwrap()[hand].as_deref() != Some(identity.as_str()) {
+            continue;
+        }
+        let hand_name = ["left", "right"][hand];
+        let manual = align::load_render(&align::render_path()).ok();
+        let manual_has_exact = manual
+            .as_ref()
+            .is_some_and(|r| r.has_identity(hand_name, &identity));
+        let auto_has_exact = d
+            .auto_render_offsets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.hand == hand_name && h.identity.as_deref() == Some(identity.as_str()));
+        let keep_legacy = !swapped
+            && manual.as_ref().is_some_and(|r| {
+                r.hands
+                    .iter()
+                    .any(|h| h.hand == hand_name && h.identity.is_none())
+                    && !r
+                        .hands
+                        .iter()
+                        .any(|h| h.hand == hand_name && h.identity.is_some())
+            });
+        if !manual_has_exact && !auto_has_exact && !keep_legacy && !leds.is_empty() {
+            let obj_path = cv1touch::rendermodel::steamvr_body_obj(hand == HAND_LEFT);
+            if let Ok(text) = std::fs::read_to_string(&obj_path) {
+                if let Ok(mesh) = cv1touch::rendermodel::parse_obj(&text) {
+                    let fit = cv1touch::rendermodel::fit(&leds, &mesh);
+                    if fit.used >= 6 {
+                        let now_s = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        let entry = align::RenderOffset {
+                            hand: hand_name.into(),
+                            identity: Some(identity.clone()),
+                            model_from_render: align::PoseEntry::from_iso(
+                                &fit.render_from_model.inverse(),
+                            ),
+                            rms_mm: fit.rms_m * 1e3,
+                            leds: fit.used,
+                        };
+                        let snapshot = {
+                            let mut mem_offsets = d.auto_render_offsets.lock().unwrap();
+                            if let Some(slot) = mem_offsets
+                                .iter_mut()
+                                .find(|h| h.hand == entry.hand && h.identity == entry.identity)
+                            {
+                                *slot = entry;
+                            } else {
+                                mem_offsets.push(entry);
+                            }
+                            align::RenderOffsets {
+                                format: align::RENDER_FORMAT.into(),
+                                version: align::VERSION,
+                                created_unix_s: now_s,
+                                source: "auto-fit".into(),
+                                hands: mem_offsets.clone(),
+                            }
+                        };
+                        let auto_path = align::auto_render_path();
+                        if let Err(err) = align::save_auto_render(&auto_path, &snapshot) {
+                            log!("{hand_name}: could not save auto-fitted render offset: {err}");
+                        } else {
+                            log!(
+                                "{hand_name}: auto-fitted render offset ({} LEDs, rms {:.2} mm)",
+                                fit.used,
+                                fit.rms_m * 1e3
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if d.active_identities.lock().unwrap()[hand].as_deref() == Some(identity.as_str()) {
+            publish_current_alignment(d);
+        }
+    }
+}
+
 /// reload or the universe watch cannot put back a tilt a `tilt` request has just changed.
 fn publish_alignment(d: &Daemon, mut alignment: shm::Alignment) {
     let _one = d.alignment_publish.lock().unwrap();
@@ -1425,6 +1775,75 @@ fn apply_tracked(state: &mut ControllerState, s: &Stamped) {
     } else {
         state.flags &= !ffi::CV1T_FLAG_POSITION;
     }
+}
+
+/// Maximum age of a real radio sample for its physical gyroscope reading to override finite-diff
+/// optical angular velocity while the overlap bridge publishes during tracker re-acquisition (25 ms).
+const BRIDGE_FRESH_GYRO_MAX_AGE_NS: u64 = 25_000_000;
+/// Maximum optical exposure age for using instantaneous fresh radio gyro as angular velocity (45 ms).
+const BRIDGE_FRESH_GYRO_MAX_EXP_AGE_NS: u64 = 45_000_000;
+/// Safety clamp on body-frame angular velocity from raw radio gyro during bridge overlay (rad/s).
+const BRIDGE_FRESH_GYRO_MAX_RAD_S: f64 = 25.0;
+
+/// Overlays an optical-only overlap bridge pose onto a published controller state without
+/// faking `received_host_ns` or `device_time_ns`. Publishes filtered optical linear and body-frame
+/// angular velocity when grounded across observations (zeroed after a cold corroborated jump),
+/// attenuated with exposure age, and prefers a fresh radio gyro rate for angular velocity.
+fn apply_optical_bridge(
+    state: &mut ControllerState,
+    b: &cv1touch::track::overlap_bridge::BridgePose,
+    now_ns: u64,
+) {
+    let use_fresh_gyro = (state.flags & ffi::CV1T_FLAG_RADIO_GAP == 0)
+        && state.received_host_ns != 0
+        && now_ns.saturating_sub(state.received_host_ns) <= BRIDGE_FRESH_GYRO_MAX_AGE_NS
+        && now_ns.saturating_sub(b.exposure_host_ns) <= BRIDGE_FRESH_GYRO_MAX_EXP_AGE_NS;
+    let saved_imu_gyro = state.imu_gyro;
+    let q = b.world_from_model.rotation;
+    let t = b.world_from_model.translation.vector;
+    state.orient = [q.i as f32, q.j as f32, q.k as f32, q.w as f32];
+    state.pos = [t.x as f32, t.y as f32, t.z as f32];
+    if b.has_velocity {
+        let (v, w_world) = b.published_velocities(now_ns);
+        state.lin_vel = [v.x as f32, v.y as f32, v.z as f32];
+        // Driver sends `ang_vel - gyro_bias` as body-frame angular rate (driver/src/pose.cpp).
+        let w_body = q.inverse() * w_world;
+        state.ang_vel = [
+            w_body.x as f32 + state.gyro_bias[0],
+            w_body.y as f32 + state.gyro_bias[1],
+            w_body.z as f32 + state.gyro_bias[2],
+        ];
+    } else {
+        state.lin_vel = [0.0; 3];
+        state.ang_vel = state.gyro_bias;
+    }
+    if use_fresh_gyro {
+        // While tracker is re-acquiring after a radio gap, fresh 500 Hz IMU packets often arrive
+        // before a 2-camera position lock completes; prefer the physical gyro rate over lagged
+        // optical finite-differencing (or zero after a corroborated jump).
+        let wx = (saved_imu_gyro[0] - state.gyro_bias[0]) as f64;
+        let wy = (saved_imu_gyro[1] - state.gyro_bias[1]) as f64;
+        let wz = (saved_imu_gyro[2] - state.gyro_bias[2]) as f64;
+        let n = (wx * wx + wy * wy + wz * wz).sqrt();
+        if n.is_finite() {
+            let scale = if n > BRIDGE_FRESH_GYRO_MAX_RAD_S {
+                BRIDGE_FRESH_GYRO_MAX_RAD_S / n
+            } else {
+                1.0
+            };
+            state.ang_vel = [
+                (wx * scale) as f32 + state.gyro_bias[0],
+                (wy * scale) as f32 + state.gyro_bias[1],
+                (wz * scale) as f32 + state.gyro_bias[2],
+            ];
+        }
+    }
+    state.pos_stddev = b.pos_stddev.cast::<f32>().into();
+    state.rot_stddev = b.rot_stddev.cast::<f32>().into();
+    state.sample_host_ns = b.exposure_host_ns;
+    state.last_position_fix_host_ns = b.exposure_host_ns;
+    state.flags &= !ffi::CV1T_FLAG_RADIO_GAP;
+    state.flags |= ffi::CV1T_FLAG_POSITION;
 }
 
 /// Stamps a fresh sample, and its fix, when the controller measured them rather than at the
@@ -1737,8 +2156,10 @@ fn universe_watch(d: Arc<Daemon>) {
     while !d.quit.load(Ordering::Acquire) {
         sleep_until(&d, if first { 5_000 } else { UNIVERSE_TICK_MS }, || {
             d.universe_recheck.swap(false, Ordering::AcqRel)
+                || !d.pending_render_fits.lock().unwrap().is_empty()
         });
         first = false;
+        process_pending_render_fits(&d);
         if !d.universe_watch_on.load(Ordering::Acquire) {
             say(String::new());
             unmeasured(None);
@@ -1910,8 +2331,7 @@ fn universe_watch(d: Arc<Daemon>) {
         say(how.to_string());
         if moved {
             *d.universe_shift.lock().unwrap() = Some((reg.created_unix_s, s));
-            let (alignment, _) = align::load_with(Some(&s));
-            publish_alignment(&d, alignment);
+            publish_current_alignment(&d);
         }
         if (moved
             && (s != nalgebra::Isometry3::identity()
@@ -2523,6 +2943,9 @@ fn begin_engine_session(d: &Daemon) {
     // The engine numbers its identities afresh, and only after an inspection request: frames
     // it delivered before this mark carry none.
     d.rec.write(recorder::ENGINE_SESSION, shm::now_ns(), &[]);
+    for overlap in &d.stream_overlap {
+        overlap.store(false, Ordering::Release);
+    }
     d.session.lock().unwrap().reset(); // sensors may differ after a reopen
     d.sensor_poses.lock().unwrap().clear();
     d.sensor_agreement.lock().unwrap().clear();
@@ -2550,28 +2973,44 @@ fn engine_session(
     log!("engine running with {} sensor(s)", e.sensors().len());
     make_usb_thread_realtime();
     let open: Vec<String> = e.sensors().iter().map(engine::sensor_serial).collect();
-    {
+    let admitted: Vec<(String, u64)> = {
         let watch = d.sensor_watch.lock().unwrap();
         // each as its open native object, whose callbacks alone are admitted
-        let admitted: Vec<(String, u64)> = open
-            .iter()
+        open.iter()
             .filter(|s| watch.admitted(s))
             .filter_map(|s| Some((s.clone(), e.sensor_lifetime(s)?)))
-            .collect();
-        d.track_in
-            .lock()
-            .unwrap()
-            .register(admitted.iter().cloned());
-        d.track_searches
-            .lock()
-            .unwrap()
-            .register(admitted.iter().cloned());
-        d.track_identities.lock().unwrap().register(admitted);
-        // the new radio thread's pipeline starts from this engine's admitted sensors, and counts
-        // their removals from here
-        clear_sensor_events(d);
-        d.sensor_removals.lock().unwrap().clear();
-    }
+            .collect()
+    };
+    let initial_poses: Vec<(String, nalgebra::Isometry3<f64>)> =
+        if d.tracker == TrackerKind::Rust && !opts.fixed_poses.is_empty() {
+            admitted
+                .iter()
+                .filter_map(|(serial, _)| {
+                    let pose = modes::calibrated_pose(opts, serial)?;
+                    Some((serial.clone(), calib::iso_from_xyzw(pose.orient, pose.pos)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let initial_pose_refs: Vec<(&str, nalgebra::Isometry3<f64>)> = initial_poses
+        .iter()
+        .map(|(serial, iso)| (serial.as_str(), *iso))
+        .collect();
+    Reposing::replace_session_poses(d, shm::now_ns(), &initial_pose_refs);
+    d.track_in
+        .lock()
+        .unwrap()
+        .register(admitted.iter().cloned());
+    d.track_searches
+        .lock()
+        .unwrap()
+        .register(admitted.iter().cloned());
+    d.track_identities.lock().unwrap().register(admitted);
+    // the new radio thread's pipeline starts from this engine's admitted sensors, and counts
+    // their removals from here
+    clear_sensor_events(d);
+    d.sensor_removals.lock().unwrap().clear();
     for serial in modes::unposed_sensors(opts, &open) {
         log!("sensor {serial} has no calibrated pose: it only observes (run `cv1touch calibrate`)");
     }
@@ -2614,7 +3053,7 @@ fn engine_session(
                 }
             })
         });
-        engine_loop(d, e, &link, radio.is_some());
+        engine_loop(d, e, &link, radio.is_some(), revision);
         drop(stop);
         finish_engine_run(d, reopening_since, || {
             if let Some(Err(_)) = radio.map(|r| r.join()) {
@@ -2908,8 +3347,8 @@ struct RadioLink {
     engine_view: Mutex<[Option<engine::Controller>; 2]>,
     /// Which thread publishes each hand.
     hands: HandOwnership,
-    /// Bodies the engine found for the radio thread to add.
-    bodies: Mutex<Vec<NewBody>>,
+    /// Body additions and releases the engine queued for the radio thread.
+    bodies: Mutex<Vec<BodyChange>>,
     /// Queued bias updates from the radio thread, for the engine thread to merge on disk.
     biases: Mutex<Option<BiasUpdates>>,
     /// Sensor pose changes from the radio thread, for the engine thread to give the engine (and
@@ -2918,6 +3357,8 @@ struct RadioLink {
     reposed: Mutex<Vec<(PoseChange, u64)>>,
     /// Native acknowledgements that a restored pose has stopped its previous search.
     restored: Mutex<Vec<String>>,
+    /// Persisted bump writes confirmed by the engine thread after `write_reposed` succeeds.
+    refit_saved: Mutex<Vec<SavedRefitBump>>,
 }
 
 /// The calibration file the daemon's sensor poses came from.
@@ -2925,6 +3366,7 @@ struct RadioLink {
 struct LoadedCalibration {
     path: PathBuf,
     sha256: String,
+    revision: u64,
 }
 
 impl LoadedCalibration {
@@ -2932,7 +3374,11 @@ impl LoadedCalibration {
     /// so that it is never written over.
     fn at(path: PathBuf) -> LoadedCalibration {
         let sha256 = setup::fingerprint(&path).unwrap_or_default();
-        LoadedCalibration { path, sha256 }
+        LoadedCalibration {
+            path,
+            sha256,
+            revision: 1,
+        }
     }
 }
 
@@ -2955,6 +3401,7 @@ fn prune_placements(placements: &mut std::collections::BTreeMap<String, Vec<u64>
 const RELEASE_RUN_NS: u64 = 3_600_000_000_000;
 
 /// What the radio thread decided about a sensor's pose in the engine.
+#[derive(Debug)]
 enum PoseChange {
     /// A non-demoting label inspection, with a native deadline.
     Inspect(String, [bool; 2]),
@@ -2964,6 +3411,11 @@ enum PoseChange {
     /// The sensor's pose, placed again from the others (or given back, as calibrated, when it
     /// could not be placed: the engine stops its search then).
     Set(Reposed),
+    /// One rig-wide background session joint refit (`(pose, removals)` per participating sensor).
+    /// `write: false` updates the engine in memory; `write: true` persists only a single confirmed
+    /// bumped sensor if every sensor in the batch is still current and the calibration revision
+    /// has not changed. Does not participate in inspection restoration acknowledgement.
+    Refit(Vec<(Reposed, u64)>),
 }
 
 impl PoseChange {
@@ -2971,12 +3423,14 @@ impl PoseChange {
         match self {
             PoseChange::Inspect(serial, _) | PoseChange::Placing(serial) => serial,
             PoseChange::Set(r) => &r.serial,
+            PoseChange::Refit(batch) => batch.first().map_or("", |(r, _)| r.serial.as_str()),
         }
     }
 }
 
 /// A sensor placed again from the others (`repose`): its new pose, and how far it is from the
 /// calibrated one; `write` is false for a pose given back as it was.
+#[derive(Debug)]
 struct Reposed {
     serial: String,
     orient_xyzw: [f32; 4],
@@ -2988,6 +3442,32 @@ struct Reposed {
     write: bool,
 }
 
+/// Confirmation from the engine thread that a bumped sensor's new pose from a joint refit was
+/// actually written to `calibration.json` on disk.
+#[derive(Debug)]
+struct SavedRefitBump {
+    serial: String,
+    removals: u64,
+    session_revision: u64,
+    world_from_cam: nalgebra::Isometry3<f64>,
+    at_ns: u64,
+    moved_mm: f64,
+    turned_deg: f64,
+    median_px: f64,
+    matches: usize,
+}
+
+fn reposed_iso(r: &Reposed) -> nalgebra::Isometry3<f64> {
+    nalgebra::Isometry3::from_parts(
+        nalgebra::Translation3::new(r.pos[0] as f64, r.pos[1] as f64, r.pos[2] as f64),
+        nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
+            r.orient_xyzw[3] as f64,
+            r.orient_xyzw[0] as f64,
+            r.orient_xyzw[1] as f64,
+            r.orient_xyzw[2] as f64,
+        )),
+    )
+}
 /// Gives the engine its calibrated pose back without writing the calibration. `removals`: the
 /// sensor's, as the radio thread counts them (`Reposing::removals`).
 fn restore_engine_pose(link: &RadioLink, pipe: &mut Pipeline, serial: &str, removals: u64) {
@@ -3101,12 +3581,83 @@ enum PoseNote {
 const REPOSE_TICK_NS: u64 = 1_000_000_000;
 /// "Unsure" is logged at most this often.
 const UNSURE_LOG_NS: u64 = 60_000_000_000;
+/// Minimum buffered multi-sensor exposures before attempting a background session refit.
+const REFIT_MIN_SAMPLES: usize = 200;
+/// Minimum chronological span across buffered exposures before a live background session refit
+/// is accepted, preventing a brief single-corner wrist burst from overfitting.
+const REFIT_MIN_SPAN_NS: u64 = 15_000_000_000;
+/// Minimum extra exposures before retrying a refit that failed for insufficient motion or overlap.
+const REFIT_RETRY_SAMPLE_STEP: usize = 50;
+/// Cooldowns between background session refit attempts.
+const REFIT_ACCEPT_COOLDOWN_NS: u64 = 600_000_000_000;
+const REFIT_REJECT_COOLDOWN_NS: u64 = 300_000_000_000;
+const REFIT_ERROR_COOLDOWN_NS: u64 = 60_000_000_000;
+const REFIT_ELEVATED_COOLDOWN_NS: u64 = 60_000_000_000;
+/// Live agreement levels that shorten the wait before the next background session refit.
+const REFIT_ELEVATED_BIAS_PX: f64 = 0.35;
+const REFIT_ELEVATED_MEDIAN_PX: f64 = 0.40;
+const REFIT_ELEVATED_MIN_SAMPLES: u64 = 40;
+/// Held-out error levels on a rejected refit that indicate a mid-session regime shift (recent
+/// tail disagrees with older training samples), prompting trimming of the older buffer half.
+const REFIT_REGIME_SHIFT_RMS_PX: f64 = 0.25;
+const REFIT_REGIME_SHIFT_CAM_RMS_PX: f64 = 0.35;
+
+fn daemon_refit_options() -> calib::refit::RefitOptions {
+    calib::refit::RefitOptions {
+        max_train_samples: 400,
+        max_heldout_samples: 200,
+        min_span_ns: REFIT_MIN_SPAN_NS,
+        ..Default::default()
+    }
+}
 
 /// A batch for the solver thread: the probes, the sensor's camera model and the controllers' LEDs.
 struct SolveJob {
     job: repose::Job,
     model: calib::camera::CameraModel,
     bodies: [Option<Vec<calib::capture::Led>>; 2],
+}
+
+/// One background session-fresh joint sensor refit request.
+struct RefitJob {
+    version: u64,
+    serials: Vec<String>,
+    removals: std::collections::BTreeMap<String, u64>,
+    cameras: Vec<calib::camera::CameraModel>,
+    anchors: Vec<nalgebra::Isometry3<f64>>,
+    currents: Vec<nalgebra::Isometry3<f64>>,
+    leds: std::collections::BTreeMap<i32, Vec<calib::capture::Led>>,
+    samples: Vec<calib::refit::RefitSample>,
+    opts: calib::refit::RefitOptions,
+}
+
+struct RefitOutcome {
+    version: u64,
+    removals: std::collections::BTreeMap<String, u64>,
+    result: Result<calib::refit::RefitResult, String>,
+}
+
+struct PendingRefitSensor {
+    serial: String,
+    removals: u64,
+    world_from_cam: nalgebra::Isometry3<f64>,
+    reposed: Reposed,
+}
+
+enum PendingPoseUpdate {
+    Placed {
+        serial: String,
+        removals: u64,
+        world_from_cam: nalgebra::Isometry3<f64>,
+        at_ns: u64,
+        moved_mm: f64,
+        turned_deg: f64,
+        median_px: f64,
+        pairs: usize,
+    },
+    Refit {
+        sensors: Vec<PendingRefitSensor>,
+    },
 }
 
 /// The radio thread's side of placing moved sensors again: judges the agreement every
@@ -3117,6 +3668,8 @@ struct Reposing {
     reposer: repose::Reposer,
     to_solver: std::sync::mpsc::Sender<SolveJob>,
     from_solver: std::sync::mpsc::Receiver<(repose::Job, Result<repose::Solved, String>)>,
+    to_refit: std::sync::mpsc::Sender<RefitJob>,
+    from_refit: std::sync::mpsc::Receiver<RefitOutcome>,
     next_tick: u64,
     unsure_until: u64,
     unsure_logged: u64,
@@ -3137,6 +3690,28 @@ struct Reposing {
     /// Per sensor (`status::sensor_identity`): the native object last added. An add of an older
     /// one comes too late, and changes nothing.
     lifetimes: std::collections::BTreeMap<String, u64>,
+    /// Saved calibration poses per sensor (`status::sensor_identity`), used as the immutable
+    /// SE(3) gauge anchor across session refits (updated only on hotplug or persisted placement).
+    anchors: std::collections::BTreeMap<String, nalgebra::Isometry3<f64>>,
+    /// Incremented on sensor hotplug, inspection, placing, or pose update so stale background
+    /// refit results are discarded.
+    refit_version: u64,
+    refit_in_flight: bool,
+    refit_worker_dead: bool,
+    refit_last_at: Option<u64>,
+    refit_cooldown_ns: u64,
+    refit_last_samples: u64,
+    /// Sensors (`status::sensor_identity`) left unchanged on the last accepted refit due to
+    /// insufficient overlap; once one accumulates enough fresh views, the cooldown shortens.
+    refit_skipped: std::collections::BTreeSet<String>,
+    /// Consecutive rejected refits that trimmed the oldest buffer half on a suspected regime shift.
+    refit_regime_trims: u32,
+    /// Whether the last refit finished with a rejection (prevents a static elevated residual floor
+    /// from shortening the post-rejection backoff indefinitely).
+    refit_last_rejected: bool,
+    /// Pose updates already committed to `d.session_poses` and recorded as `SENSOR_POSES`, waiting
+    /// for older queued frames (`epoch < target_epoch`) to be consumed under the previous poses.
+    pending_poses: std::collections::VecDeque<(u64, PendingPoseUpdate)>,
 }
 
 impl Reposing {
@@ -3159,11 +3734,45 @@ impl Reposing {
         if let Err(e) = spawned {
             log!("no solver thread for moved sensors ({e})");
         }
+        let (to_refit, refit_jobs) = std::sync::mpsc::channel::<RefitJob>();
+        let (refit_results, from_refit) = std::sync::mpsc::channel();
+        let spawned_refit =
+            std::thread::Builder::new()
+                .name("cv1t-refit".into())
+                .spawn(move || {
+                    for w in refit_jobs {
+                        let result = calib::refit::joint_refit_against(
+                            &w.serials,
+                            &w.cameras,
+                            &w.anchors,
+                            &w.currents,
+                            &w.leds,
+                            &w.samples,
+                            &w.opts,
+                        );
+                        if refit_results
+                            .send(RefitOutcome {
+                                version: w.version,
+                                removals: w.removals,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+        let refit_worker_dead = spawned_refit.is_err();
+        if let Err(e) = spawned_refit {
+            log!("no worker thread for session sensor refit ({e})");
+        }
         Reposing {
             monitor: repose::Monitor::new(repose::WINDOW_NS),
             reposer: repose::Reposer::default(),
             to_solver,
             from_solver,
+            to_refit,
+            from_refit,
             next_tick: 0,
             unsure_until: 0,
             unsure_logged: 0,
@@ -3173,6 +3782,17 @@ impl Reposing {
             removals: Default::default(),
             stale_landmarks: Default::default(),
             lifetimes: Default::default(),
+            anchors: Default::default(),
+            refit_version: 0,
+            refit_in_flight: false,
+            refit_worker_dead,
+            refit_last_at: None,
+            refit_cooldown_ns: 0,
+            refit_last_samples: 0,
+            refit_skipped: Default::default(),
+            refit_regime_trims: 0,
+            refit_last_rejected: false,
+            pending_poses: Default::default(),
         }
     }
 
@@ -3191,10 +3811,13 @@ impl Reposing {
 
     /// The sensor was removed: whatever it left goes, and its count of removals advances.
     fn forget(&mut self, serial: &str, pipe: &mut Pipeline) {
-        *self
-            .removals
-            .entry(cv1touch::status::sensor_identity(serial))
-            .or_default() += 1;
+        let id = cv1touch::status::sensor_identity(serial);
+        *self.removals.entry(id.clone()).or_default() += 1;
+        self.anchors.remove(&id);
+        self.refit_skipped.remove(&id);
+        self.refit_regime_trims = 0;
+        self.refit_last_rejected = false;
+        self.refit_version = self.refit_version.wrapping_add(1);
         if let Some(camera) = pipe.remove_sensor(serial) {
             self.reposer.forget(camera);
         }
@@ -3205,6 +3828,212 @@ impl Reposing {
             .retain(|s, _| !cv1touch::status::same_sensor(s, serial));
         self.releases
             .retain(|s, _| !cv1touch::status::same_sensor(s, serial));
+    }
+
+    fn sync_anchors(&mut self, pipe: &Pipeline) {
+        for (_, serial, cam) in pipe.registered_sensors() {
+            self.anchors
+                .entry(cv1touch::status::sensor_identity(&serial))
+                .or_insert(cam.world_from_cam);
+        }
+    }
+
+    fn write_sensor_poses_record(d: &Daemon, now: u64, poses: &[(&str, nalgebra::Isometry3<f64>)]) {
+        if poses.is_empty() || !d.rec.active() {
+            return;
+        }
+        let encoded: Vec<(&str, [f64; 4], [f64; 3])> = poses
+            .iter()
+            .map(|&(serial, iso)| {
+                let q = iso.rotation.quaternion();
+                let t = iso.translation.vector;
+                (serial, [q.i, q.j, q.k, q.w], [t.x, t.y, t.z])
+            })
+            .collect();
+        let payload = recorder::encode_sensor_poses(&encoded);
+        d.rec
+            .write_boundary(recorder::SENSOR_POSES, now, &[&payload]);
+    }
+
+    fn replace_session_poses(d: &Daemon, now: u64, poses: &[(&str, nalgebra::Isometry3<f64>)]) {
+        let mut active = d.session_poses.lock().unwrap();
+        let mut ingress = d.track_in.lock().unwrap();
+        active.clear();
+        for &(serial, iso) in poses {
+            active.insert(
+                cv1touch::status::sensor_identity(serial),
+                (serial.to_string(), iso),
+            );
+        }
+        let _ = ingress.advance_pose_epoch();
+        Self::write_sensor_poses_record(d, now, poses);
+    }
+
+    fn record_sensor_poses(d: &Daemon, now: u64, poses: &[(&str, nalgebra::Isometry3<f64>)]) {
+        let _ = Self::record_sensor_poses_fenced(d, now, poses);
+    }
+
+    /// Updates `d.session_poses`, advances `d.track_in`'s pose epoch, and writes `SENSOR_POSES`
+    /// atomically with respect to frame admission (`d.session_poses` -> `d.track_in` -> `d.rec`).
+    /// Returns `(target_epoch, has_older_frames)` where `has_older_frames` is true when frames
+    /// admitted before this boundary are still queued in `d.track_in`.
+    fn record_sensor_poses_fenced(
+        d: &Daemon,
+        now: u64,
+        poses: &[(&str, nalgebra::Isometry3<f64>)],
+    ) -> (u64, bool) {
+        if poses.is_empty() {
+            return (0, false);
+        }
+        let mut active = d.session_poses.lock().unwrap();
+        let mut ingress = d.track_in.lock().unwrap();
+        for &(serial, iso) in poses {
+            active.insert(
+                cv1touch::status::sensor_identity(serial),
+                (serial.to_string(), iso),
+            );
+        }
+        let target_epoch = ingress.advance_pose_epoch();
+        Self::write_sensor_poses_record(d, now, poses);
+        let has_older = ingress.has_frame_matching(|&(_, _, epoch)| epoch < target_epoch);
+        (target_epoch, has_older)
+    }
+
+    fn next_pending_pose_epoch(&self) -> Option<u64> {
+        self.pending_poses.front().map(|&(epoch, _)| epoch)
+    }
+
+    fn apply_pending_pose(
+        &mut self,
+        d: &Daemon,
+        link: &RadioLink,
+        pipe: &mut Pipeline,
+        watch: &mut Option<LandmarkWatch>,
+        update: PendingPoseUpdate,
+    ) -> bool {
+        match update {
+            PendingPoseUpdate::Placed {
+                serial,
+                removals,
+                world_from_cam,
+                at_ns,
+                moved_mm,
+                turned_deg,
+                median_px,
+                pairs,
+            } => {
+                let Some(cam) = pipe.camera(&serial).copied() else {
+                    return false;
+                };
+                if self.removals(&serial) != removals {
+                    return false;
+                }
+                pipe.cancel_inspection(&serial);
+                pipe.sensor(&serial, cam.model, world_from_cam);
+                pipe.probe(&serial, false);
+                pipe.reset_agreement(&serial);
+                pipe.reset_refit_samples();
+                if let Some(w) = watch.as_mut() {
+                    w.forget(d, &serial);
+                }
+                let (orient_xyzw, pos) = calib::iso_to_xyzw(&world_from_cam);
+                let change = PoseChange::Set(Reposed {
+                    serial: serial.clone(),
+                    orient_xyzw,
+                    pos,
+                    median_px,
+                    matches: pairs,
+                    moved_mm,
+                    turned_deg,
+                    write: true,
+                });
+                link.reposed.lock().unwrap().push((change, removals));
+                d.sensor_poses.lock().unwrap().insert(
+                    serial,
+                    PoseNote::Placed {
+                        at_ns,
+                        moved_mm,
+                        turned_deg,
+                        median_px,
+                        matches: pairs,
+                    },
+                );
+                false
+            }
+            PendingPoseUpdate::Refit { sensors } => {
+                let mut batch = Vec::with_capacity(sensors.len());
+                for s in sensors {
+                    let Some(cam) = pipe.camera(&s.serial).copied() else {
+                        continue;
+                    };
+                    if pipe.is_probed(&s.serial)
+                        || pipe.is_ignored(&s.serial)
+                        || self.removals(&s.serial) != s.removals
+                    {
+                        continue;
+                    }
+                    pipe.sensor(&s.serial, cam.model, s.world_from_cam);
+                    pipe.reset_agreement(&s.serial);
+                    self.monitor.reset_agreement(&s.serial);
+                    batch.push((s.reposed, s.removals));
+                }
+                if !batch.is_empty() {
+                    pipe.reset_refit_samples();
+                    link.reposed
+                        .lock()
+                        .unwrap()
+                        .push((PoseChange::Refit(batch), 0));
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Applies any queued pose updates whose pre-boundary frames have all drained from
+    /// `d.track_in`. Returns true if a refit batch was applied to `pipe`.
+    fn apply_ready_poses(
+        &mut self,
+        d: &Daemon,
+        link: &RadioLink,
+        pipe: &mut Pipeline,
+        watch: &mut Option<LandmarkWatch>,
+    ) -> bool {
+        let mut refit_applied = false;
+        while let Some(target_epoch) = self.next_pending_pose_epoch() {
+            let has_older = d
+                .track_in
+                .lock()
+                .unwrap()
+                .has_frame_matching(|&(_, _, epoch)| epoch < target_epoch);
+            if has_older {
+                break;
+            }
+            let (_, update) = self.pending_poses.pop_front().unwrap();
+            if self.apply_pending_pose(d, link, pipe, watch, update) {
+                refit_applied = true;
+            }
+        }
+        if refit_applied {
+            *d.sensor_agreement.lock().unwrap() = pipe.camera_agreement().into_iter().collect();
+        }
+        refit_applied
+    }
+
+    fn note_sensor_added(&mut self, serial: &str, world_from_cam: nalgebra::Isometry3<f64>) {
+        let id = cv1touch::status::sensor_identity(serial);
+        self.anchors.insert(id.clone(), world_from_cam);
+        self.refit_skipped.insert(id);
+        self.refit_regime_trims = 0;
+        self.refit_last_rejected = false;
+        self.refit_version = self.refit_version.wrapping_add(1);
+    }
+
+    fn repose_busy(&self) -> bool {
+        self.monitor.inspecting().is_some()
+            || !self.probed_since.is_empty()
+            || !self.monitor.restoring().is_empty()
     }
 
     /// Lets a probed sensor go, tracked with again as calibrated: the engine gets its pose back,
@@ -3290,6 +4119,7 @@ impl Reposing {
         pipe.probe(&serial, true);
         self.reposer.watch(camera);
         self.probed_since.insert(serial.clone(), now);
+        self.refit_version = self.refit_version.wrapping_add(1);
         let change = PoseChange::Placing(serial.clone());
         link.reposed
             .lock()
@@ -3335,6 +4165,7 @@ impl Reposing {
             match change {
                 repose::Change::Inspect(serial) => {
                     pipe.begin_inspection(&serial);
+                    self.refit_version = self.refit_version.wrapping_add(1);
                     // Missing sightings request labels for these hands without demoting the
                     // sensor or disturbing the other hand's native fast tracking.
                     let change = PoseChange::Inspect(
@@ -3402,6 +4233,7 @@ impl Reposing {
             return Vec::new();
         }
         self.next_tick = now + REPOSE_TICK_NS;
+        self.sync_anchors(pipe);
         prune_placements(&mut self.placements, now);
         // An acknowledgement may still be arriving: the radio thread never waits for it.
         let restored = link
@@ -3420,10 +4252,10 @@ impl Reposing {
                     .track_in
                     .lock()
                     .unwrap()
-                    .take_sensor_frames(serial, |(info, _)| pipe.retracts(info));
+                    .take_sensor_frames(serial, |(info, _, _)| pipe.retracts(info));
                 // the landmark watch reads unlabelled blobs, which no identity retracts
                 if let Some(w) = watch.as_mut() {
-                    for (info, blobs) in &retracted {
+                    for (info, blobs, _) in &retracted {
                         w.frame(info, blobs);
                     }
                 }
@@ -3433,7 +4265,48 @@ impl Reposing {
                     .write(recorder::IDENTITIES_RETIRED, now, &[serial.as_bytes()]);
             }
         }
-        while let Ok((job, result)) = self.from_solver.try_recv() {
+        self.apply_ready_poses(d, link, pipe, watch);
+        let saved_bumps = link
+            .refit_saved
+            .try_lock()
+            .map(|mut saved| mem::take(&mut *saved))
+            .unwrap_or_default();
+        for bump in saved_bumps {
+            if pipe.camera(&bump.serial).is_none()
+                || self.removals(&bump.serial) != bump.removals
+                || d.reopen.load(Ordering::Acquire)
+                || d.engine_requested.load(Ordering::Acquire) != bump.session_revision
+            {
+                continue;
+            }
+            self.anchors.insert(
+                cv1touch::status::sensor_identity(&bump.serial),
+                bump.world_from_cam,
+            );
+            self.placements
+                .entry(bump.serial.clone())
+                .or_default()
+                .push(bump.at_ns);
+            self.releases.remove(&bump.serial);
+            if let Some(w) = watch.as_mut() {
+                w.forget(d, &bump.serial);
+            }
+            self.stale_landmarks.insert(bump.serial.clone());
+            d.sensor_poses.lock().unwrap().insert(
+                bump.serial,
+                PoseNote::Placed {
+                    at_ns: bump.at_ns,
+                    moved_mm: bump.moved_mm,
+                    turned_deg: bump.turned_deg,
+                    median_px: bump.median_px,
+                    matches: bump.matches,
+                },
+            );
+        }
+        while self.pending_poses.is_empty() {
+            let Ok((job, result)) = self.from_solver.try_recv() else {
+                break;
+            };
             let camera = job.camera;
             let Some(serial) = pipe.serial_of(camera).map(str::to_string) else {
                 continue;
@@ -3461,48 +4334,41 @@ impl Reposing {
                     let delta = cam.world_from_cam.inverse() * fit.world_from_cam;
                     let moved_mm = delta.translation.vector.norm() * 1e3;
                     let turned_deg = delta.rotation.angle().to_degrees();
+                    let removals = self.removals(&serial);
+                    let (target_epoch, has_older) =
+                        Self::record_sensor_poses_fenced(d, now, &[(&serial, fit.world_from_cam)]);
                     self.placements.entry(serial.clone()).or_default().push(now);
                     self.releases.remove(&serial);
-                    pipe.cancel_inspection(&serial);
-                    pipe.sensor(&serial, cam.model, fit.world_from_cam);
-                    pipe.probe(&serial, false);
-                    pipe.reset_agreement(&serial);
                     self.reposer.forget(camera);
                     self.probed_since.remove(&serial);
                     self.monitor.released(&serial);
-                    if let Some(w) = watch.as_mut() {
-                        w.forget(d, &serial);
-                    }
-                    self.stale_landmarks.insert(serial.clone());
-                    let (orient_xyzw, pos) = calib::iso_to_xyzw(&fit.world_from_cam);
-                    let change = PoseChange::Set(Reposed {
-                        serial: serial.clone(),
-                        orient_xyzw,
-                        pos,
-                        median_px: fit.median_px,
-                        matches: fit.pairs,
-                        moved_mm,
-                        turned_deg,
-                        write: true,
-                    });
-                    link.reposed
-                        .lock()
-                        .unwrap()
-                        .push((change, self.removals(&serial)));
-                    d.sensor_poses.lock().unwrap().insert(
-                        serial.clone(),
-                        PoseNote::Placed {
-                            at_ns: now,
-                            moved_mm,
-                            turned_deg,
-                            median_px: fit.median_px,
-                            matches: fit.pairs,
-                        },
+                    self.anchors.insert(
+                        cv1touch::status::sensor_identity(&serial),
+                        fit.world_from_cam,
                     );
+                    self.refit_regime_trims = 0;
+                    self.refit_last_rejected = false;
+                    self.refit_version = self.refit_version.wrapping_add(1);
+                    self.stale_landmarks.insert(serial.clone());
                     log!(
                         "sensor {serial}: placed again from the other sensors, {moved_mm:.0} mm and {turned_deg:.1} degrees from its calibrated pose ({:.2} px median over {} LED matches in {} frames); tracking with it again",
                         fit.median_px, fit.pairs, fit.frames
                     );
+                    let update = PendingPoseUpdate::Placed {
+                        serial: serial.clone(),
+                        removals,
+                        world_from_cam: fit.world_from_cam,
+                        at_ns: now,
+                        moved_mm,
+                        turned_deg,
+                        median_px: fit.median_px,
+                        pairs: fit.pairs,
+                    };
+                    if has_older {
+                        self.pending_poses.push_back((target_epoch, update));
+                    } else {
+                        self.apply_pending_pose(d, link, pipe, watch, update);
+                    }
                 }
                 repose::Outcome::GaveUp {
                     attempts, reason, ..
@@ -3528,6 +4394,12 @@ impl Reposing {
                 }
             }
         }
+        // Wait until any fenced pose boundary drains its pre-boundary queued frames before running
+        // monitor state transitions (which could probe/ignore a sensor already recorded in
+        // `SENSOR_POSES`) or starting another refit. `radio_main` keeps `idle_ms = 0` meanwhile.
+        if !self.pending_poses.is_empty() {
+            return Vec::new();
+        }
         let changes = cv1touch::track::epochs::commit(&d.track_identities, pipe, |pipe| {
             // Late invalidation and overflow still retract window state after a timeout,
             // while native restoration is draining frames and inspection counters are gone.
@@ -3548,7 +4420,6 @@ impl Reposing {
         let said = self.apply_changes(d, link, pipe, changes, now);
         d.sensors_unsure
             .store(now < self.unsure_until, Ordering::Relaxed);
-        *d.sensor_agreement.lock().unwrap() = agreement.into_iter().collect();
         // a probed sensor that gathers no labelled sighting in `PROBATION_NS`, or whose probes
         // bring no pose in `PATIENCE_NS`, is let go, so that the engine's search on it ends
         let waited_out: Vec<(String, repose::LetGo)> = self
@@ -3598,31 +4469,377 @@ impl Reposing {
                 log!("the solver thread for moved sensors is gone");
             }
         }
+        let refit_applied = if self.pending_poses.is_empty() {
+            self.tick_session_refit(d, link, pipe, watch, &agreement, now)
+        } else {
+            false
+        };
+        let published_agreement = if refit_applied {
+            pipe.camera_agreement()
+        } else {
+            agreement
+        };
+        *d.sensor_agreement.lock().unwrap() = published_agreement.into_iter().collect();
         said
+    }
+
+    /// Polls any completed background session refit and dispatches a fresh job when eligible.
+    /// Returns true if an accepted refit was applied to `pipe`.
+    fn tick_session_refit(
+        &mut self,
+        d: &Daemon,
+        link: &RadioLink,
+        pipe: &mut Pipeline,
+        watch: &mut Option<LandmarkWatch>,
+        agreement: &[(String, track::tracker::CameraAgreement)],
+        now: u64,
+    ) -> bool {
+        let mut applied = false;
+        while self.pending_poses.is_empty() {
+            let outcome = match self.from_refit.try_recv() {
+                Ok(outcome) => {
+                    self.refit_in_flight = false;
+                    outcome
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.refit_in_flight = false;
+                    if !self.refit_worker_dead {
+                        self.refit_worker_dead = true;
+                        log!("the worker thread for session sensor refit is gone");
+                    }
+                    break;
+                }
+            };
+            if outcome.version != self.refit_version || self.repose_busy() {
+                continue;
+            }
+            match outcome.result {
+                Ok(res) if res.accepted => {
+                    let still_valid = res.sensors.iter().all(|s| {
+                        pipe.camera(&s.serial).is_some()
+                            && !pipe.is_probed(&s.serial)
+                            && !pipe.is_ignored(&s.serial)
+                            && outcome.removals.get(&s.serial).copied()
+                                == Some(self.removals(&s.serial))
+                    });
+                    if !still_valid {
+                        self.refit_last_at = Some(now);
+                        self.refit_cooldown_ns = REFIT_ERROR_COOLDOWN_NS;
+                        self.refit_last_samples = pipe.refit_total_samples();
+                        continue;
+                    }
+                    let bumped = res.bumped_sensor().map(|b| b.serial.clone());
+                    let persist_bump = bumped.as_ref().is_some_and(|serial| {
+                        self.placements.get(serial).map_or(0, Vec::len) < MAX_PLACEMENTS
+                    });
+                    let mut max_mm = 0.0_f64;
+                    let mut max_deg = 0.0_f64;
+                    let mut bumped_summary: Option<(String, f64, f64, f64, f64)> = None;
+                    let mut pending_sensors = Vec::with_capacity(res.sensors.len());
+                    let mut rec_poses = Vec::with_capacity(res.sensors.len());
+                    for s in &res.sensors {
+                        if pipe.camera(&s.serial).is_none() {
+                            continue;
+                        }
+                        let moved_mm = s.delta_m * 1e3;
+                        let turned_deg = s.delta_rad.to_degrees();
+                        max_mm = max_mm.max(moved_mm);
+                        max_deg = max_deg.max(turned_deg);
+                        let write = persist_bump && bumped.as_deref() == Some(s.serial.as_str());
+                        rec_poses.push((s.serial.as_str(), s.world_from_cam));
+                        let (orient_xyzw, pos) = calib::iso_to_xyzw(&s.world_from_cam);
+                        let matches = s.train_obs + s.heldout_obs;
+                        pending_sensors.push(PendingRefitSensor {
+                            serial: s.serial.clone(),
+                            removals: self.removals(&s.serial),
+                            world_from_cam: s.world_from_cam,
+                            reposed: Reposed {
+                                serial: s.serial.clone(),
+                                orient_xyzw,
+                                pos,
+                                median_px: s.after_median_px,
+                                matches,
+                                moved_mm,
+                                turned_deg,
+                                write,
+                            },
+                        });
+                        if write {
+                            bumped_summary = Some((
+                                s.serial.clone(),
+                                moved_mm,
+                                turned_deg,
+                                s.before_rms_px,
+                                s.after_rms_px,
+                            ));
+                        }
+                    }
+                    let (target_epoch, has_older) =
+                        Self::record_sensor_poses_fenced(d, now, &rec_poses);
+                    self.refit_version = self.refit_version.wrapping_add(1);
+                    self.refit_last_at = Some(now);
+                    self.refit_cooldown_ns = REFIT_ACCEPT_COOLDOWN_NS;
+                    self.refit_last_samples = pipe.refit_total_samples();
+                    self.refit_regime_trims = 0;
+                    self.refit_last_rejected = false;
+                    self.refit_skipped = res
+                        .skipped_serials
+                        .iter()
+                        .map(|s| cv1touch::status::sensor_identity(s))
+                        .collect();
+                    if let Some((serial, moved_mm, turned_deg, before_px, after_px)) =
+                        bumped_summary
+                    {
+                        log!(
+                            "sensor {serial}: moved relative to the other sensors ({moved_mm:.0} mm and {turned_deg:.1} degrees; held-out RMS {before_px:.2} -> {after_px:.2} px); requesting calibration save for its new pose and adjusting {} sensor(s) for this session",
+                            res.sensors.len()
+                        );
+                    } else {
+                        log!(
+                            "session sensor refit: adjusted {} sensor(s) in memory (held-out RMS {:.2} -> {:.2} px over {} samples, max shift {:.1} mm / {:.2} deg)",
+                            res.sensors.len(),
+                            res.before.pooled_rms_px,
+                            res.after.pooled_rms_px,
+                            res.train_samples + res.heldout_samples,
+                            max_mm,
+                            max_deg
+                        );
+                    }
+                    let update = PendingPoseUpdate::Refit {
+                        sensors: pending_sensors,
+                    };
+                    if has_older {
+                        self.pending_poses.push_back((target_epoch, update));
+                    } else if self.apply_pending_pose(d, link, pipe, watch, update) {
+                        applied = true;
+                    }
+                }
+                Ok(rej) => {
+                    for s in &rej.sensors {
+                        self.refit_skipped
+                            .remove(&cv1touch::status::sensor_identity(&s.serial));
+                    }
+                    let regime_shift = rej.before.pooled_rms_px >= REFIT_REGIME_SHIFT_RMS_PX
+                        || rej
+                            .sensors
+                            .iter()
+                            .any(|s| s.before_rms_px >= REFIT_REGIME_SHIFT_CAM_RMS_PX);
+                    if regime_shift && self.refit_regime_trims < 2 {
+                        pipe.trim_refit_samples_oldest_half();
+                        self.refit_regime_trims += 1;
+                        self.refit_cooldown_ns = REFIT_ELEVATED_COOLDOWN_NS;
+                    } else {
+                        if !regime_shift {
+                            self.refit_regime_trims = 0;
+                        }
+                        self.refit_cooldown_ns = REFIT_REJECT_COOLDOWN_NS;
+                    }
+                    self.refit_last_at = Some(now);
+                    self.refit_last_samples = pipe.refit_total_samples();
+                    self.refit_last_rejected = true;
+                }
+                Err(_) => {
+                    self.refit_last_at = Some(now);
+                    self.refit_cooldown_ns = REFIT_ERROR_COOLDOWN_NS;
+                    self.refit_last_samples = pipe.refit_total_samples();
+                    self.refit_last_rejected = false;
+                }
+            }
+        }
+        if applied || self.refit_in_flight || self.refit_worker_dead || self.repose_busy() {
+            return applied;
+        }
+        pipe.expire_refit_samples(now);
+        let sample_count = pipe.refit_sample_count();
+        if sample_count < REFIT_MIN_SAMPLES {
+            return false;
+        }
+        let opts = daemon_refit_options();
+        if opts.min_span_ns > 0 && pipe.refit_sample_span_ns() < opts.min_span_ns {
+            return false;
+        }
+        let total_samples = pipe.refit_total_samples();
+        let elevated = agreement.iter().any(|(serial, a)| {
+            !pipe.is_probed(serial)
+                && !pipe.is_ignored(serial)
+                && a.samples >= REFIT_ELEVATED_MIN_SAMPLES
+                && (a.bias_px.norm() >= REFIT_ELEVATED_BIAS_PX
+                    || a.median_px >= REFIT_ELEVATED_MEDIAN_PX)
+        });
+        let skipped_ready = !self.refit_skipped.is_empty()
+            && pipe.registered_sensors().iter().any(|(cam_id, serial, _)| {
+                !pipe.is_probed(serial)
+                    && !pipe.is_ignored(serial)
+                    && self
+                        .refit_skipped
+                        .contains(&cv1touch::status::sensor_identity(serial))
+                    && pipe.refit_camera_views(*cam_id)
+                        >= opts.min_camera_views + opts.min_heldout_camera_views
+            });
+        if let Some(last) = self.refit_last_at {
+            let elapsed = now.saturating_sub(last);
+            let wait = if (skipped_ready || elevated) && !self.refit_last_rejected {
+                self.refit_cooldown_ns.min(REFIT_ELEVATED_COOLDOWN_NS)
+            } else {
+                self.refit_cooldown_ns
+            };
+            if elapsed < wait {
+                return false;
+            }
+            if total_samples
+                < self
+                    .refit_last_samples
+                    .saturating_add(REFIT_RETRY_SAMPLE_STEP as u64)
+            {
+                return false;
+            }
+        }
+        let mut leds = std::collections::BTreeMap::new();
+        if let Some(tr) = pipe.tracker(HAND_LEFT) {
+            leds.insert(calib::DEVICE_LEFT, tr.body.leds.clone());
+        }
+        if let Some(tr) = pipe.tracker(HAND_RIGHT) {
+            leds.insert(calib::DEVICE_RIGHT, tr.body.leds.clone());
+        }
+        if leds.is_empty() {
+            return false;
+        }
+        let mut serials = Vec::new();
+        let mut removals = std::collections::BTreeMap::new();
+        let mut cameras = Vec::new();
+        let mut anchors = Vec::new();
+        let mut currents = Vec::new();
+        let mut id_to_idx = std::collections::HashMap::new();
+        for (cam_id, serial, cam) in pipe.registered_sensors() {
+            if pipe.is_probed(&serial) || pipe.is_ignored(&serial) {
+                continue;
+            }
+            let idx = serials.len();
+            id_to_idx.insert(cam_id, idx);
+            let anchor = self
+                .anchors
+                .get(&cv1touch::status::sensor_identity(&serial))
+                .copied()
+                .unwrap_or(cam.world_from_cam);
+            removals.insert(serial.clone(), self.removals(&serial));
+            serials.push(serial);
+            cameras.push(cam.model);
+            anchors.push(anchor);
+            currents.push(cam.world_from_cam);
+        }
+        if serials.len() < 2 {
+            return false;
+        }
+        let samples: Vec<calib::refit::RefitSample> = pipe
+            .refit_samples()
+            .into_iter()
+            .filter_map(|mut rs| {
+                rs.sample.views.retain_mut(|v| {
+                    let Some(&idx) = id_to_idx.get(&v.camera) else {
+                        return false;
+                    };
+                    v.camera = idx;
+                    true
+                });
+                (rs.sample.views.len() >= 2).then_some(rs)
+            })
+            .collect();
+        if samples.len() < opts.min_train_samples + opts.min_heldout_samples {
+            return false;
+        }
+        if opts.min_span_ns > 0 {
+            let (lo, hi) = samples.iter().fold((u64::MAX, 0u64), |(lo, hi), rs| {
+                (lo.min(rs.sample.host_ns), hi.max(rs.sample.host_ns))
+            });
+            if hi.saturating_sub(lo) < opts.min_span_ns {
+                return false;
+            }
+        }
+        let job = RefitJob {
+            version: self.refit_version,
+            serials,
+            removals,
+            cameras,
+            anchors,
+            currents,
+            leds,
+            samples,
+            opts,
+        };
+        if self.to_refit.send(job).is_ok() {
+            self.refit_in_flight = true;
+        } else {
+            self.refit_worker_dead = true;
+            log!("the worker thread for session sensor refit is gone");
+        }
+        false
     }
 }
 
 /// The engine thread's side: the engine tracks with the new pose, the options keep it for a
 /// reopen, the calibration file records it (with a backup of the old), and the sensor's
 /// landmarks, learned where it stood, are dropped.
-fn apply_reposed(d: &Daemon, e: &Engine, r: &Reposed) {
-    if let Err(err) = e.set_sensor_pose(
-        &r.serial,
-        r.orient_xyzw.map(f64::from),
-        r.pos.map(f64::from),
-    ) {
+fn apply_reposed(d: &Daemon, e: &Engine, r: &Reposed, session_revision: u64) -> bool {
+    let landmarks = track::landmarks::default_path();
+    apply_reposed_with(
+        d,
+        r,
+        session_revision,
+        &platform::dirs::get().state,
+        &landmarks,
+        |r| {
+            e.set_sensor_pose(
+                &r.serial,
+                r.orient_xyzw.map(f64::from),
+                r.pos.map(f64::from),
+            )
+        },
+    )
+}
+
+fn apply_reposed_with(
+    d: &Daemon,
+    r: &Reposed,
+    session_revision: u64,
+    state_dir: &std::path::Path,
+    landmarks_path: &std::path::Path,
+    set_pose: impl FnOnce(&Reposed) -> Result<(), String>,
+) -> bool {
+    if let Err(err) = set_pose(r) {
         log!(
             "sensor {}: the engine did not take the pose ({err}); it has what it had",
             r.serial
         );
+        return false;
     }
     if !r.write {
-        return;
+        return false;
     }
-    adopt_reposed_pose(&mut d.opts.lock().unwrap(), r);
+    if d.reopen.load(Ordering::Acquire) {
+        log!(
+            "sensor {}: new pose not written: engine is reopening",
+            r.serial
+        );
+        return false;
+    }
+    if d.engine_requested.load(Ordering::Acquire) != session_revision {
+        log!(
+            "sensor {}: new pose not written: calibration changed since this engine opened",
+            r.serial
+        );
+        return false;
+    }
     let loaded = d.calibration.lock().unwrap().clone();
     let written = match loaded {
-        Some(loaded) => match write_reposed(&loaded, r, &platform::dirs::get().state) {
+        Some(loaded) if loaded.revision != session_revision => {
+            log!(
+                "sensor {}: new pose not written: calibration changed since this engine opened",
+                r.serial
+            );
+            false
+        }
+        Some(loaded) => match write_reposed(&loaded, r, state_dir) {
             Ok((backup, sha256)) => {
                 log!(
                     "sensor {}: wrote its new pose to {}{}",
@@ -3633,7 +4850,9 @@ fn apply_reposed(d: &Daemon, e: &Engine, r: &Reposed) {
                         .map_or(String::new(), |b| format!(" (previous: {})", b.display()))
                 );
                 if let Some(c) = d.calibration.lock().unwrap().as_mut() {
-                    c.sha256 = sha256;
+                    if c.revision == session_revision {
+                        c.sha256 = sha256;
+                    }
                 }
                 if let Some(backup) = backup {
                     thin_own_backups(&mut d.own_backups.lock().unwrap(), backup);
@@ -3655,17 +4874,82 @@ fn apply_reposed(d: &Daemon, e: &Engine, r: &Reposed) {
     };
     if !written {
         // the old pose comes back at the next start: its landmarks stay with it
-        return;
+        return false;
     }
-    let landmarks = track::landmarks::default_path();
-    match track::landmarks::forget_in_file(&landmarks, &r.serial) {
+    {
+        let mut opts = d.opts.lock().unwrap();
+        if d.engine_requested.load(Ordering::Acquire) == session_revision {
+            adopt_reposed_pose(&mut opts, r);
+        }
+    }
+    match track::landmarks::forget_in_file(landmarks_path, &r.serial) {
         Ok(0) => {}
         Ok(n) => log!(
             "sensor {}: dropped its {n} landmark(s) from {}, learned where it stood; cv1touch setup learns new ones",
             r.serial,
-            landmarks.display()
+            landmarks_path.display()
         ),
         Err(err) => log!("sensor {}: {err}", r.serial),
+    }
+    true
+}
+
+struct ReposePaths<'a> {
+    state_dir: &'a std::path::Path,
+    landmarks: &'a std::path::Path,
+}
+
+/// Applies one rig-wide joint refit batch on the engine thread. Still-current sensors receive
+/// their updated in-memory poses; a confirmed bumped sensor is persisted to `calibration.json`
+/// only when every sensor in the batch is still current and `write_reposed` succeeds, in which
+/// case a `SavedRefitBump` confirmation is sent back to the radio thread.
+fn apply_refit_batch_with(
+    d: &Daemon,
+    link: &RadioLink,
+    batch: Vec<(Reposed, u64)>,
+    session_revision: u64,
+    paths: ReposePaths<'_>,
+    now_ns: u64,
+    mut set_pose: impl FnMut(&Reposed) -> Result<(), String>,
+) {
+    if d.reopen.load(Ordering::Acquire) {
+        return;
+    }
+    let all_current = batch
+        .iter()
+        .all(|(r, removals)| sensor_removals_match(d, &r.serial, *removals));
+    for (mut r, removals) in batch {
+        if !sensor_removals_match(d, &r.serial, removals) {
+            continue;
+        }
+        if r.write && !all_current {
+            log!(
+                "sensor {}: new pose not written: another sensor changed while refit was pending",
+                r.serial
+            );
+            r.write = false;
+        }
+        if apply_reposed_with(
+            d,
+            &r,
+            session_revision,
+            paths.state_dir,
+            paths.landmarks,
+            &mut set_pose,
+        ) && r.write
+        {
+            link.refit_saved.lock().unwrap().push(SavedRefitBump {
+                world_from_cam: reposed_iso(&r),
+                serial: r.serial,
+                removals,
+                session_revision,
+                at_ns: now_ns,
+                moved_mm: r.moved_mm,
+                turned_deg: r.turned_deg,
+                median_px: r.median_px,
+                matches: r.matches,
+            });
+        }
     }
 }
 
@@ -3777,32 +5061,61 @@ fn thin_own_backups(own: &mut Vec<PathBuf>, backup: PathBuf) {
 struct NewBody {
     hand: usize,
     device_id: i32,
+    calibration_gen: u32,
     /// The engine's LED model, for the recording.
     model: Vec<engine::LedEntry>,
     leds: Vec<calib::capture::Led>,
     imu: track::factory::Imu,
 }
 
+enum BodyChange {
+    Install(Box<NewBody>),
+    /// The engine swapped to a replacement controller without a cached factory IMU; drop the old
+    /// tracker body and hand publication back to the engine.
+    Release {
+        hand: usize,
+    },
+}
+
+const OWNER_ENGINE: u8 = 0;
+const OWNER_REQUESTED: u8 = 1;
+const OWNER_RADIO: u8 = 2;
+
 /// Which thread writes a hand's shm slot, which takes one writer at a time: the engine (OpenHMD's
 /// pose) until the radio thread has the hand's tracker body and the engine, between two of its own
 /// publishes, lets go; the radio thread from then on; the engine again once the radio thread has
-/// exited, after its last publish.
+/// released the hand or exited, after its last publish.
 #[derive(Default)]
 struct HandOwnership {
-    wanted: [AtomicBool; 2],
-    radio: [AtomicBool; 2],
+    state: [std::sync::atomic::AtomicU8; 2],
     radio_gone: AtomicBool,
 }
 
 impl HandOwnership {
     /// Radio thread: it has the hand's body and asks for the hand.
     fn request(&self, hand: usize) {
-        self.wanted[hand].store(true, Ordering::Release);
+        let _ = self.state[hand].compare_exchange(
+            OWNER_ENGINE,
+            OWNER_REQUESTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Radio thread, after its last publish for `hand`: give the hand back to the engine (or
+    /// cancel a pending request before the engine hands off).
+    fn release(&self, hand: usize) {
+        self.state[hand].store(OWNER_ENGINE, Ordering::Release);
     }
 
     /// Radio thread: whether it may publish the hand.
     fn radio_publishes(&self, hand: usize) -> bool {
-        self.radio[hand].load(Ordering::Acquire)
+        self.state[hand].load(Ordering::Acquire) == OWNER_RADIO
+    }
+
+    /// Radio thread: whether it has asked for the hand and is waiting for the engine to let go.
+    fn radio_waiting(&self, hand: usize) -> bool {
+        self.state[hand].load(Ordering::Acquire) == OWNER_REQUESTED
     }
 
     /// Radio thread, after its last publish: every hand goes back to the engine.
@@ -3816,14 +5129,19 @@ impl HandOwnership {
         if self.radio_gone.load(Ordering::Acquire) {
             return true;
         }
-        if self.radio[hand].load(Ordering::Relaxed) {
-            return false;
+        match self.state[hand].load(Ordering::Acquire) {
+            OWNER_ENGINE => true,
+            OWNER_RADIO => false,
+            OWNER_REQUESTED => self.state[hand]
+                .compare_exchange(
+                    OWNER_REQUESTED,
+                    OWNER_RADIO,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err(),
+            _ => unreachable!(),
         }
-        if self.wanted[hand].load(Ordering::Acquire) {
-            self.radio[hand].store(true, Ordering::Release);
-            return false;
-        }
-        true
     }
 }
 
@@ -3892,11 +5210,56 @@ fn deliver_engine_queues(
 /// model first (`record_led_model`). The engine thread pushes the next body on that lock. A `for`
 /// keeps its iterator temporaries until the loop ends, in every edition, so a `for` over the
 /// locked queue would keep it through tracker setup and the log line.
-fn deliver_new_bodies(d: &Daemon, queued: &Mutex<Vec<NewBody>>, mut install: impl FnMut(NewBody)) {
+fn schedule_render_offset_for_hand(
+    d: &Daemon,
+    hand: usize,
+    identity: &str,
+    leds: &[calib::capture::Led],
+) {
+    if identity.is_empty() {
+        return;
+    }
+    let swapped = {
+        let mut active = d.active_identities.lock().unwrap();
+        if active[hand].as_deref() == Some(identity) {
+            return;
+        }
+        let was_some = active[hand].is_some();
+        active[hand] = Some(identity.to_string());
+        was_some
+    };
+    {
+        let mut pending = d.pending_render_fits.lock().unwrap();
+        pending.retain(|job| job.hand != hand);
+        pending.push(PendingRenderFit {
+            hand,
+            identity: identity.to_string(),
+            leds: leds.to_vec(),
+            swapped,
+        });
+    }
+    d.wake_sleepers();
+}
+
+fn deliver_new_bodies(
+    d: &Daemon,
+    queued: &Mutex<Vec<BodyChange>>,
+    overlap: [bool; 2],
+    mut handle: impl FnMut(BodyChange, recorder::ModelRecord),
+) {
     let queued = mem::take(&mut *queued.lock().unwrap());
-    for body in queued {
-        record_led_model(d, body.device_id, &body.model);
-        install(body);
+    for change in queued {
+        let recorded = match change {
+            BodyChange::Install(ref body) => record_led_model(
+                d,
+                body.device_id,
+                body.calibration_gen,
+                &body.model,
+                overlap[body.hand],
+            ),
+            BodyChange::Release { .. } => recorder::ModelRecord::None,
+        };
+        handle(change, recorded);
     }
 }
 
@@ -3904,7 +5267,7 @@ fn deliver_new_bodies(d: &Daemon, queued: &Mutex<Vec<NewBody>>, mut install: imp
 /// the tracker relies on, the headset, haptics), each controller's engine view for the radio
 /// thread, and the hands the radio thread does not publish (no tracker body, or no radio thread),
 /// from OpenHMD. Returns when the engine is to close.
-fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool) {
+fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, session_revision: u64) {
     let mut live_sensors = LiveSensorState::default();
     let mut holds = HoldStats::default();
     let mut bodies = BodyFinder::default();
@@ -3940,8 +5303,29 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool) {
         for h in [HAND_LEFT, HAND_RIGHT] {
             let read_from = shm::now_ns();
             let Some(c) = e.controller(h) else { continue };
+            d.battery_reading(h, read_from, c.battery);
+            let prev_overlap = d.stream_overlap[h].swap(c.stream_overlap, Ordering::AcqRel);
+            if !radio {
+                record_stream_overlap(d, h, c.stream_overlap);
+            } else if prev_overlap != c.stream_overlap {
+                d.wake_radio();
+            }
             if let Some(identity) = e.controller_identity(h) {
-                d.inputs.lock().unwrap().set_identity(h, identity.as_str());
+                let id_str = identity.as_str();
+                d.inputs.lock().unwrap().set_identity(h, id_str);
+                let needs_render =
+                    d.active_identities.lock().unwrap()[h].as_deref() != Some(id_str);
+                if needs_render {
+                    let leds: Vec<calib::capture::Led> = e
+                        .led_model(h)
+                        .iter()
+                        .map(|l| calib::capture::Led {
+                            pos: calib::vec3(l.pos),
+                            dir: calib::vec3(l.dir),
+                        })
+                        .collect();
+                    schedule_render_offset_for_hand(d, h, id_str, &leds);
+                }
             }
             link.engine_view.lock().unwrap()[h] = Some(c);
             if !engine_publishes_hand_persistent(d, &link.hands, h, &c, shm::now_ns) {
@@ -3968,30 +5352,49 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool) {
         }
         d.shm.heartbeat(now);
         holds.note(arrived, shm::now_ns());
-        deliver_engine_queues(link, save_biases, |change, removals| {
-            if !made_for_its_camera(d, &change, removals) {
-                return;
+        deliver_engine_queues(link, save_biases, |change, removals| match change {
+            PoseChange::Refit(batch) => {
+                let landmarks = track::landmarks::default_path();
+                apply_refit_batch_with(
+                    d,
+                    link,
+                    batch,
+                    session_revision,
+                    ReposePaths {
+                        state_dir: &platform::dirs::get().state,
+                        landmarks: &landmarks,
+                    },
+                    now,
+                    |r| {
+                        e.set_sensor_pose(
+                            &r.serial,
+                            r.orient_xyzw.map(f64::from),
+                            r.pos.map(f64::from),
+                        )
+                    },
+                );
             }
-            match change {
-                PoseChange::Inspect(serial, hands) => {
-                    match e.inspect_sensor(&serial, hands, repose::INSPECTION_NS) {
-                        Ok(()) => {
-                            log!("sensor {serial}: the engine is looking for its controller LEDs")
-                        }
-                        Err(err) => log!("sensor {serial}: {err}"),
+            _ if !made_for_its_camera(d, &change, removals) => {}
+            PoseChange::Inspect(serial, hands) => {
+                match e.inspect_sensor(&serial, hands, repose::INSPECTION_NS) {
+                    Ok(()) => {
+                        log!("sensor {serial}: the engine is looking for its controller LEDs")
                     }
+                    Err(err) => log!("sensor {serial}: {err}"),
                 }
-                PoseChange::Placing(serial) => {
-                    match e.inspect_sensor(&serial, [true; 2], repose::PATIENCE_NS) {
-                        Ok(()) => {
-                            log!("sensor {serial}: the engine is looking for its controller LEDs")
-                        }
-                        Err(err) => log!("sensor {serial}: {err}"),
+            }
+            PoseChange::Placing(serial) => {
+                match e.inspect_sensor(&serial, [true; 2], repose::PATIENCE_NS) {
+                    Ok(()) => {
+                        log!("sensor {serial}: the engine is looking for its controller LEDs")
                     }
+                    Err(err) => log!("sensor {serial}: {err}"),
                 }
-                PoseChange::Set(r) => {
-                    set_engine_pose(&mut restoring, r, |r| apply_reposed(d, e, r));
-                }
+            }
+            PoseChange::Set(r) => {
+                set_engine_pose(&mut restoring, r, |r| {
+                    apply_reposed(d, e, r, session_revision);
+                });
             }
         });
         acknowledge_restored(&mut restoring, &link.restored, |serial| {
@@ -4026,7 +5429,11 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool) {
             );
             next_sensors = now + SENSOR_PUBLISH_NS;
             if d.rec.active() {
-                write_session_info(d, e, &native);
+                let radio_handles = [
+                    radio && link.hands.radio_publishes(HAND_LEFT),
+                    radio && link.hands.radio_publishes(HAND_RIGHT),
+                ];
+                write_session_info(d, e, &native, radio_handles);
             }
         }
         engine_updated(d, updated, &mut opening);
@@ -4037,11 +5444,15 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool) {
 /// camera of the sensor removed since (unplugged, and maybe back as a new camera) counts fewer
 /// removals, and its pose and inspection are not the new camera's.
 fn made_for_its_camera(d: &Daemon, change: &PoseChange, removals: u64) -> bool {
+    sensor_removals_match(d, change.serial(), removals)
+}
+
+fn sensor_removals_match(d: &Daemon, serial: &str, removals: u64) -> bool {
     let since = d
         .sensor_removals
         .lock()
         .unwrap()
-        .get(&cv1touch::status::sensor_identity(change.serial()))
+        .get(&cv1touch::status::sensor_identity(serial))
         .copied()
         .unwrap_or(0);
     removals == since
@@ -4062,9 +5473,20 @@ fn engine_updated(d: &Daemon, updated: bool, opening: &mut bool) {
 
 /// Finds each controller's tracker body (its LED model and factory IMU position) once the engine
 /// has the model, for the radio thread to add.
+fn led_model_hash(leds: &[calib::capture::Led]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for l in leds {
+        for v in [l.pos.x, l.pos.y, l.pos.z, l.dir.x, l.dir.y, l.dir.z] {
+            h ^= v.to_bits();
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
 #[derive(Default)]
 struct BodyFinder {
-    sent: [bool; 2],
+    last_sent: [Option<(Option<String>, u64, u32)>; 2],
     warned: [bool; 2],
     next_try: [u64; 2],
 }
@@ -4077,7 +5499,7 @@ impl BodyFinder {
         for h in [HAND_LEFT, HAND_RIGHT] {
             // a controller with no cached configuration is looked up again every few seconds, not
             // on every pass of the engine loop
-            if self.sent[h] || now < self.next_try[h] {
+            if now < self.next_try[h] {
                 continue;
             }
             let Some(c) = e.controller(h) else { continue };
@@ -4092,19 +5514,37 @@ impl BodyFinder {
                     dir: calib::vec3(l.dir),
                 })
                 .collect();
+            let identity = e.controller_identity(h).map(|id| id.as_str().to_string());
+            let calibration_gen = e.controller_calibration_gen(h);
+            let key = (identity.clone(), led_model_hash(&leds), calibration_gen);
+            if self.last_sent[h].as_ref() == Some(&key) {
+                continue;
+            }
             match track::factory::imu(&track::factory::openhmd_config_dir(), &leds) {
                 Some(imu) => {
-                    link.bodies.lock().unwrap().push(NewBody {
-                        hand: h,
-                        device_id: c.device_id,
-                        model,
-                        leds,
-                        imu,
-                    });
-                    self.sent[h] = true;
+                    link.bodies
+                        .lock()
+                        .unwrap()
+                        .push(BodyChange::Install(Box::new(NewBody {
+                            hand: h,
+                            device_id: c.device_id,
+                            calibration_gen,
+                            model,
+                            leds,
+                            imu,
+                        })));
+                    self.last_sent[h] = Some(key);
+                    self.warned[h] = false;
                     found = true;
                 }
                 None => {
+                    if self.last_sent[h].take().is_some() {
+                        link.bodies
+                            .lock()
+                            .unwrap()
+                            .push(BodyChange::Release { hand: h });
+                        found = true;
+                    }
                     self.next_try[h] = now + 5_000_000_000;
                     if !self.warned[h] {
                         self.warned[h] = true;
@@ -4158,6 +5598,9 @@ const RADIO_REFRESH_NS: u64 = 20_000_000;
 struct RadioHands {
     newest: [Option<engine::Controller>; 2],
     last_publish: [u64; 2],
+    /// Timestamp when a single-camera bridge exposure arrived and started waiting up to
+    /// `BRIDGE_SINGLE_CAM_COALESCE_NS` for a second camera to fuse before publishing.
+    bridge_pending_since: [u64; 2],
 }
 
 struct RadioSensors<'a> {
@@ -4169,18 +5612,29 @@ struct RadioSensors<'a> {
 
 fn all_sensor_images_wanted(d: &Daemon, started: u64, now: u64) -> bool {
     let timeout = HandConfig::default().connect_timeout_ns;
+    let bridge_window = cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS;
     d.rec.active()
         || d.preview.active(now)
         || *d.mode.lock().unwrap() != "calibrated"
         || (0..2).any(|h| {
-            d.radio_activity
+            let newest_awake = d
+                .radio_activity
                 .iter()
-                .filter_map(|reader| reader[h].latest_activity())
-                // Ties are conservatively awake.
-                .max_by_key(|&(at, asleep)| (at, !asleep))
-                .map_or(now.saturating_sub(started) < timeout, |(at, asleep)| {
-                    !asleep && now.saturating_sub(at) < timeout
-                })
+                .filter_map(|reader| reader[h].latest_awake())
+                .max();
+            if let Some(at) = newest_awake {
+                let quiet = now.saturating_sub(at);
+                quiet < timeout
+                    || (d.stream_overlap[h].load(Ordering::Acquire) && quiet <= bridge_window)
+            } else if d
+                .radio_activity
+                .iter()
+                .any(|reader| reader[h].latest_activity().is_some())
+            {
+                false
+            } else {
+                now.saturating_sub(started) < timeout
+            }
         })
 }
 
@@ -4327,24 +5781,241 @@ fn publish_radio_state(
 /// consumer's queue. The frame is taken after the sensor events are applied, so a frame of an
 /// object replaced meanwhile went with its queue and never reaches its successor's camera. The
 /// ingress lock is released before any tracking work.
-fn consume_camera_frame(d: &Daemon, sensors: &mut RadioSensors<'_>, pipe: &mut Pipeline) -> bool {
+#[cfg(test)]
+fn consume_camera_frame(
+    d: &Daemon,
+    link: &RadioLink,
+    sensors: &mut RadioSensors<'_>,
+    pipe: &mut Pipeline,
+) -> bool {
+    consume_camera_frame_with_bridge(d, link, sensors, pipe).0
+}
+
+fn consume_camera_frame_with_bridge(
+    d: &Daemon,
+    link: &RadioLink,
+    sensors: &mut RadioSensors<'_>,
+    pipe: &mut Pipeline,
+) -> (bool, [u8; 2]) {
     with_radio_sensors(
         d,
         &mut sensors.revision,
         pipe,
         &mut sensors.reposing,
         sensors.watch,
-        |pipe, watch| {
-            let Some((info, blobs)) = d.track_in.lock().unwrap().pop_frame() else {
-                return false;
-            };
-            if let Some(w) = watch.as_mut() {
-                w.frame(&info, &blobs);
+        |_, _| (),
+    );
+    sensors
+        .reposing
+        .apply_ready_poses(d, link, pipe, sensors.watch);
+    let frame = {
+        let mut ingress = d.track_in.lock().unwrap();
+        if let Some(target_epoch) = sensors.reposing.next_pending_pose_epoch() {
+            ingress.pop_frame_matching(|&(_, _, epoch)| epoch < target_epoch)
+        } else {
+            ingress.pop_frame()
+        }
+    };
+    let Some((info, blobs, _epoch)) = frame else {
+        sensors
+            .reposing
+            .apply_ready_poses(d, link, pipe, sensors.watch);
+        return (false, [0; 2]);
+    };
+    if let Some(w) = sensors.watch.as_mut() {
+        w.frame(&info, &blobs);
+    }
+    let (hints, bridge_updated) = observe_overlap_bridge_frame(d, pipe, &info, &blobs);
+    record_overlap_hints(d, &info, &hints);
+    pipe.frame_with_overlap_hints(&info, &blobs, hints);
+    sensors
+        .reposing
+        .apply_ready_poses(d, link, pipe, sensors.watch);
+    (true, bridge_updated)
+}
+
+/// Records the bridge hints offered with a frame so that replay offers the same ones.
+fn record_overlap_hints(
+    d: &Daemon,
+    info: &engine::FrameInfo,
+    hints: &[Option<pipeline::OverlapHint>; 2],
+) {
+    if hints.iter().all(Option::is_none) || !d.rec.active() {
+        return;
+    }
+    let serial = engine::cstr_field(&info.serial);
+    for (hand, hint) in hints.iter().enumerate() {
+        if let Some(hint) = hint {
+            let p = recorder::overlap_hint_payload(&serial, info.frame_start_host_ns, hand, hint);
+            d.rec
+                .write(recorder::OVERLAP_HINT, info.frame_start_host_ns, &[&p]);
+        }
+    }
+}
+
+/// Feeds raw camera blobs to the optical-only overlap bridge for any hand currently in overlap.
+/// Runs `vision::fit_frame` without holding the bridge mutex and returns any accepted pose for
+/// unacquired hands (plus per-hand fused camera count: 0 = unchanged, 1 = coalesce, 2+ = publish now).
+fn observe_overlap_bridge_frame(
+    d: &Daemon,
+    pipe: &Pipeline,
+    info: &engine::FrameInfo,
+    blobs: &[engine::Blob],
+) -> ([Option<pipeline::OverlapHint>; 2], [u8; 2]) {
+    let mut out = [None; 2];
+    let mut updated = [0u8; 2];
+    let any_overlap = (0..2).any(|h| d.stream_overlap[h].load(Ordering::Acquire));
+    if !any_overlap {
+        return (out, updated);
+    }
+    let serial_bytes: Vec<u8> = info
+        .serial
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    let Ok(serial) = std::str::from_utf8(&serial_bytes) else {
+        return (out, updated);
+    };
+    let (Some((camera_id, cam)), Some(exposure_host_ns)) = (
+        pipe.tracking_camera(serial),
+        pipe.frame_exposure_host_ns(info),
+    ) else {
+        return (out, updated);
+    };
+    let vblobs: Vec<cv1touch::track::vision::Blob> = blobs
+        .iter()
+        .map(|b| cv1touch::track::vision::Blob {
+            xy: nalgebra::Vector2::new(b.x as f64, b.y as f64),
+            led_id: b.led_id,
+        })
+        .collect();
+    let fit_params = cv1touch::track::overlap_bridge::bridge_fit_params();
+    let now_ns = shm::now_ns();
+    for (h, slot) in out.iter_mut().enumerate() {
+        if !d.stream_overlap[h].load(Ordering::Acquire) {
+            continue;
+        }
+        let Some(body) = pipe.tracker_body(h) else {
+            continue;
+        };
+        let tracker_tracking = pipe.is_tracking(h);
+        let mut hints = Vec::new();
+        for (idx, b) in blobs.iter().enumerate() {
+            if b.led_id >= 0 {
+                let dev = b.led_id >> 8;
+                let led = (b.led_id & 0xff) as usize;
+                if pipeline::device_hand(dev) == Some(h) && led < body.leds.len() {
+                    hints.push((led, idx));
+                }
             }
-            pipe.frame(&info, &blobs);
-            true
-        },
-    )
+        }
+        let engine_seed = info.devices[..(info.n_devices as usize).min(info.devices.len())]
+            .iter()
+            .find(|dev| {
+                dev.pose_valid != 0
+                    && pipeline::device_hand(dev.device_id) == Some(h)
+                    && (dev.match_flags
+                        & (cv1touch::calib::capture::MATCH_GOOD
+                            | cv1touch::calib::capture::MATCH_STRONG))
+                        != 0
+            })
+            .map(|dev| {
+                let q = nalgebra::UnitQuaternion::new_normalize(nalgebra::Quaternion::new(
+                    dev.cam_orient[3] as f64,
+                    dev.cam_orient[0] as f64,
+                    dev.cam_orient[1] as f64,
+                    dev.cam_orient[2] as f64,
+                ));
+                let p = nalgebra::Translation3::new(
+                    dev.cam_pos[0] as f64,
+                    dev.cam_pos[1] as f64,
+                    dev.cam_pos[2] as f64,
+                );
+                cam.world_from_cam * nalgebra::Isometry3::from_parts(p, q)
+            });
+        let plan = {
+            let mut bridge = d.overlap_bridges[h].lock().unwrap();
+            bridge.prepare_frame(
+                true,
+                tracker_tracking,
+                exposure_host_ns,
+                engine_seed.is_some(),
+                now_ns,
+            )
+        };
+        let Ok(plan) = plan else {
+            continue;
+        };
+        let parked_pose = pipe.parked_pose(h);
+        let other_pose = pipe.pose_at_host_ns(1 - h, exposure_host_ns).or_else(|| {
+            d.overlap_bridges[1 - h]
+                .lock()
+                .unwrap()
+                .active_pose()
+                .filter(|b| b.exposure_host_ns.abs_diff(exposure_host_ns) <= 60_000_000)
+                .map(|b| b.world_from_model)
+        });
+        let other_body = pipe.tracker_body(1 - h);
+        let Some(cand) = cv1touch::track::overlap_bridge::fit_optical_candidate(
+            &plan,
+            cam,
+            camera_id,
+            body,
+            &vblobs,
+            &hints,
+            parked_pose,
+            pipe.parked_body(h),
+            other_pose,
+            other_body,
+            engine_seed,
+            &fit_params,
+        ) else {
+            continue;
+        };
+        let (outcome, active_bp) = {
+            let mut bridge = d.overlap_bridges[h].lock().unwrap();
+            let outcome = bridge.observe_candidate_with_other(
+                true,
+                tracker_tracking,
+                cand,
+                parked_pose,
+                other_pose,
+                now_ns,
+            );
+            let bp = if matches!(
+                outcome,
+                cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
+                    | cv1touch::track::overlap_bridge::ObserveOutcome::CorroboratedJumpAccepted
+            ) {
+                bridge.active_pose()
+            } else {
+                None
+            };
+            (outcome, bp)
+        };
+        if matches!(
+            outcome,
+            cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
+                | cv1touch::track::overlap_bridge::ObserveOutcome::CorroboratedJumpAccepted
+        ) {
+            updated[h] = active_bp.map_or(1, |bp| bp.camera_count.max(1));
+            if !tracker_tracking {
+                if let Some(bp) = active_bp {
+                    let imu_vel = bp.has_velocity.then(|| {
+                        bp.damped_lin_vel
+                            + bp.damped_ang_vel
+                                .cross(&(bp.world_from_model.rotation * body.imu_pos))
+                    });
+                    *slot = Some(pipeline::OverlapHint {
+                        world_from_model: bp.world_from_model,
+                        imu_vel,
+                    });
+                }
+            }
+        }
+    }
+    (out, updated)
 }
 
 /// Apply sensor removals and additions, in order, before this IMU sample or frame is consumed.
@@ -4406,6 +6077,12 @@ fn with_radio_sensors<T>(
                     retire_radio_sensor(d, pipe, reposing, watch, &serial);
                     if let Some((model, world_from_cam)) = camera {
                         pipe.sensor(&serial, model, world_from_cam);
+                        reposing.note_sensor_added(&serial, world_from_cam);
+                        Reposing::record_sensor_poses(
+                            d,
+                            shm::now_ns(),
+                            &[(&serial, world_from_cam)],
+                        );
                     }
                     // its frames, searches and identity notices are taken from now on: none of
                     // an earlier object of the serial
@@ -4437,6 +6114,10 @@ fn retire_radio_sensor(
     serial: &str,
 ) {
     reposing.forget(serial, pipe);
+    d.session_poses
+        .lock()
+        .unwrap()
+        .remove(&cv1touch::status::sensor_identity(serial));
     d.sensor_poses
         .lock()
         .unwrap()
@@ -4479,6 +6160,7 @@ fn radio_main(
     let mut biases = BiasMemory::load();
     let mut holds = HoldStats::default();
     let mut own = RadioHands::default();
+    let mut installed_gen = [0u32; 2];
     let mut search_skip = SearchSkip::default();
     let mut image_demand = None;
     let mut next_stats = 0u64;
@@ -4489,7 +6171,9 @@ fn radio_main(
     let started = shm::now_ns();
     while !link.stop.load(Ordering::Acquire) && !radio_failed {
         // Queued frames need immediate service; clock samples wake us in batches.
-        let idle_ms = if !d.track_in.lock().unwrap().has_frames() {
+        let idle_ms = if !d.track_in.lock().unwrap().has_frames()
+            && sensors.reposing.pending_poses.is_empty()
+        {
             let now = shm::now_ns();
             let timers = [next_stats, sensors.reposing.next_tick, biases.next_save];
             radio_deadline(&link.hands, &own, &d.preview, now, timers)
@@ -4507,6 +6191,32 @@ fn radio_main(
             &mut image_demand,
             started,
             |dec, sensors| {
+                let overlap = d
+                    .stream_overlap
+                    .each_ref()
+                    .map(|o| o.load(Ordering::Acquire));
+                for h in [HAND_LEFT, HAND_RIGHT] {
+                    if overlap[h] && !pipe.overlap(h) {
+                        biases.record_hand(pipe, h);
+                    }
+                    record_stream_overlap(d, h, overlap[h]);
+                    pipe.set_overlap(h, overlap[h]);
+                }
+                if let Some(u) = biases.take_changed() {
+                    queue_bias_updates(link, u);
+                }
+                deliver_new_bodies(d, &link.bodies, overlap, |change, recorded| {
+                    apply_body_change(
+                        d,
+                        link,
+                        &mut own,
+                        pipe,
+                        &mut biases,
+                        &mut installed_gen,
+                        change,
+                        recorded,
+                    );
+                });
                 // every report that is in
                 let mut arrived = [None; 2];
                 let mut published = false;
@@ -4522,6 +6232,11 @@ fn radio_main(
                             if !link.hands.radio_publishes(h) || !pipe.has_body(h) {
                                 continue;
                             }
+                            let dec_gen = dec.calibration_gen(h);
+                            if installed_gen[h] != 0 && dec_gen != 0 && dec_gen != installed_gen[h]
+                            {
+                                continue;
+                            }
                             let Some(view) = link.engine_view.lock().unwrap()[h] else {
                                 continue;
                             };
@@ -4530,6 +6245,7 @@ fn radio_main(
                             publish_radio_state(d, sensors, pipe, h, &c, shm::now_ns, log);
                             own.newest[h] = Some(*s);
                             own.last_publish[h] = now;
+                            own.bridge_pending_since[h] = 0;
                             arrived[h] = Some(HoldParts {
                                 held_ns: at,
                                 ..Default::default()
@@ -4546,20 +6262,6 @@ fn radio_main(
                     d.shm.signal();
                     holds.note(arrived, shm::now_ns());
                 }
-                deliver_new_bodies(d, &link.bodies, |b| {
-                    pipe.body(b.device_id, b.leds.clone(), b.imu.position);
-                    pipe.gyro_range(b.device_id, b.imu.gyro);
-                    log!(
-                        "{}: tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
-                        ["left", "right"][b.hand],
-                        b.leds.len(),
-                        b.imu.position.x * 1e3,
-                        b.imu.position.y * 1e3,
-                        b.imu.position.z * 1e3
-                    );
-                    biases.seed(pipe, b.hand, &b.leds);
-                    link.hands.request(b.hand);
-                });
                 with_radio_sensors(
                     d,
                     &mut sensors.revision,
@@ -4580,7 +6282,7 @@ fn radio_main(
                 if let Some((info, remaining_ns)) = search {
                     pipe.hold_inspection(&info, remaining_ns);
                 }
-                consume_camera_frame(d, sensors, pipe);
+                let (_, bridge_updated) = consume_camera_frame_with_bridge(d, link, sensors, pipe);
                 // A handoff can happen after the radio's last report. Persistent publication still
                 // refreshes and expires that hand even before this worker has a sample of its own.
                 let now = shm::now_ns();
@@ -4597,7 +6299,16 @@ fn radio_main(
                         }
                     },
                 );
-                if refresh_radio_hands(d, link, &mut own, pipe, sensors, shm::now_ns, log) {
+                if refresh_radio_hands_with_bridge(
+                    d,
+                    link,
+                    &mut own,
+                    pipe,
+                    sensors,
+                    bridge_updated,
+                    shm::now_ns,
+                    log,
+                ) {
                     d.shm.signal();
                 }
                 for h in [HAND_LEFT, HAND_RIGHT] {
@@ -4609,14 +6320,26 @@ fn radio_main(
                         .and_then(|t| Some(t.newest_imu()?.saturating_sub(t.last_fix())));
                     let since_sample =
                         own.newest[h].map(|s| now.saturating_sub(s.received_host_ns));
+                    let overlap_active = d.stream_overlap[h].load(Ordering::Acquire);
+                    let bridge_locked =
+                        overlap_active && d.overlap_bridges[h].lock().unwrap().has_recent_lock(now);
                     search_skip.hands[h] = link.hands.radio_publishes(h)
                         && pipe.has_body(h)
-                        && search_needless(since_fix, since_sample);
+                        && search_needless_for_hand(
+                            overlap_active,
+                            bridge_locked,
+                            since_fix,
+                            since_sample,
+                        );
                 }
                 if let Some(hands) = search_skip.changed() {
                     dec.set_search_skip(hands);
                 }
-                if let Some(u) = biases.update(pipe, now) {
+                let overlap = d
+                    .stream_overlap
+                    .each_ref()
+                    .map(|o| o.load(Ordering::Acquire));
+                if let Some(u) = biases.update(pipe, now, overlap) {
                     queue_bias_updates(link, u);
                 }
                 sensors.reposing.tick(d, link, pipe, sensors.watch, now);
@@ -4650,7 +6373,12 @@ fn radio_main(
             next_stats = now + SENSOR_PUBLISH_NS;
         }
     }
-    biases.record(pipe);
+    biases.record(
+        pipe,
+        d.stream_overlap
+            .each_ref()
+            .map(|o| o.load(Ordering::Acquire)),
+    );
     if let Some(u) = biases.take_changed() {
         queue_bias_updates(link, u);
     }
@@ -4673,11 +6401,15 @@ fn radio_deadline(
         .into_iter()
         .filter_map(|h| {
             if hands.radio_publishes(h) {
-                Some(own.last_publish[h] + RADIO_REFRESH_NS)
+                let mut due = own.last_publish[h] + RADIO_REFRESH_NS;
+                if own.bridge_pending_since[h] != 0 {
+                    due = due.min(own.bridge_pending_since[h].saturating_add(
+                        cv1touch::track::overlap_bridge::BRIDGE_SINGLE_CAM_COALESCE_NS,
+                    ));
+                }
+                Some(due)
             } else {
-                hands.wanted[h]
-                    .load(Ordering::Acquire)
-                    .then_some(now + RADIO_REFRESH_NS)
+                hands.radio_waiting(h).then_some(now + RADIO_REFRESH_NS)
             }
         })
         .chain(timers)
@@ -4686,12 +6418,27 @@ fn radio_deadline(
         .unwrap_or(u64::MAX)
 }
 
+#[cfg(test)]
 fn refresh_radio_hands(
     d: &Daemon,
     link: &RadioLink,
     own: &mut RadioHands,
     pipe: &mut Pipeline,
     sensors: &mut RadioSensors<'_>,
+    clock: impl Fn() -> u64,
+    emit: impl FnMut(String),
+) -> bool {
+    refresh_radio_hands_with_bridge(d, link, own, pipe, sensors, [0; 2], clock, emit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_radio_hands_with_bridge(
+    d: &Daemon,
+    link: &RadioLink,
+    own: &mut RadioHands,
+    pipe: &mut Pipeline,
+    sensors: &mut RadioSensors<'_>,
+    bridge_cams: [u8; 2],
     clock: impl Fn() -> u64,
     mut emit: impl FnMut(String),
 ) -> bool {
@@ -4700,10 +6447,18 @@ fn refresh_radio_hands(
     for h in [HAND_LEFT, HAND_RIGHT] {
         if !link.hands.radio_publishes(h) {
             d.radio_activity[engine::RadioReader::Radio as usize][h].discard();
+            own.bridge_pending_since[h] = 0;
+            continue;
         }
-        if !link.hands.radio_publishes(h)
-            || now.saturating_sub(own.last_publish[h]) < RADIO_REFRESH_NS
-        {
+        let stereo_now = bridge_cams[h] >= 2;
+        if bridge_cams[h] == 1 && own.bridge_pending_since[h] == 0 {
+            own.bridge_pending_since[h] = now;
+        }
+        let coalesce_due = own.bridge_pending_since[h] != 0
+            && now.saturating_sub(own.bridge_pending_since[h])
+                >= cv1touch::track::overlap_bridge::BRIDGE_SINGLE_CAM_COALESCE_NS;
+        let periodic_due = now.saturating_sub(own.last_publish[h]) >= RADIO_REFRESH_NS;
+        if !stereo_now && !coalesce_due && !periodic_due {
             continue;
         }
         let view = link.engine_view.lock().unwrap()[h];
@@ -4722,6 +6477,7 @@ fn refresh_radio_hands(
             let mut inputs = d.inputs.lock().unwrap();
             let now = clock();
             if d.quit.load(Ordering::Acquire) || d.engine_offline.load(Ordering::Acquire) {
+                own.bridge_pending_since[h] = 0;
                 continue;
             }
             // The engine can let go of the hand just before this pass ends, its controller still
@@ -4733,6 +6489,7 @@ fn refresh_radio_hands(
             {
                 d.hand_workers[h].store(now, Ordering::Release);
                 own.last_publish[h] = now;
+                own.bridge_pending_since[h] = 0;
                 continue;
             }
             let mut gaps = GapNotices::default();
@@ -4762,9 +6519,98 @@ fn refresh_radio_hands(
             .emit(d, h, &mut emit);
         }
         own.last_publish[h] = now;
+        own.bridge_pending_since[h] = 0;
         refreshed = true;
     }
     refreshed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_body_change(
+    d: &Daemon,
+    link: &RadioLink,
+    own: &mut RadioHands,
+    pipe: &mut Pipeline,
+    biases: &mut BiasMemory,
+    installed_gen: &mut [u32; 2],
+    change: BodyChange,
+    recorded: recorder::ModelRecord,
+) {
+    match change {
+        BodyChange::Install(b) => {
+            let swapped = pipe.has_body(b.hand);
+            if swapped && !pipe.overlap(b.hand) {
+                biases.record_hand(pipe, b.hand);
+                if let Some(u) = biases.take_changed() {
+                    queue_bias_updates(link, u);
+                }
+            }
+            if swapped
+                && recorded == recorder::ModelRecord::None
+                && d.rec.active()
+                && !b.model.is_empty()
+            {
+                let mut session = d.session.lock().unwrap();
+                let now = shm::now_ns();
+                let overlap = pipe.overlap(b.hand);
+                if session.stream_overlap_written(b.hand, overlap) {
+                    write_stream_overlap(d, now, b.hand, overlap);
+                }
+                write_tracker_reset(d, now, b.device_id, b.calibration_gen);
+            }
+            pipe.body(b.device_id, b.leds.clone(), b.imu.position);
+            pipe.gyro_range(b.device_id, b.imu.gyro);
+            d.overlap_bridges[b.hand].lock().unwrap().reset();
+            installed_gen[b.hand] = b.calibration_gen;
+            own.newest[b.hand] = None;
+            own.last_publish[b.hand] = 0;
+            own.bridge_pending_since[b.hand] = 0;
+            if swapped {
+                let mut publisher = d.hands[b.hand].lock().unwrap();
+                publisher.hand = Hand::new(b.hand, HandConfig::default());
+                publisher.memory.wrong_locks = 0;
+                drop(publisher);
+                d.radio_activity[engine::RadioReader::Radio as usize][b.hand].discard();
+                log!(
+                    "{}: controller swapped, tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
+                    ["left", "right"][b.hand],
+                    b.leds.len(),
+                    b.imu.position.x * 1e3,
+                    b.imu.position.y * 1e3,
+                    b.imu.position.z * 1e3
+                );
+            } else {
+                log!(
+                    "{}: tracking with {} LEDs, IMU at ({:.1}, {:.1}, {:.1}) mm",
+                    ["left", "right"][b.hand],
+                    b.leds.len(),
+                    b.imu.position.x * 1e3,
+                    b.imu.position.y * 1e3,
+                    b.imu.position.z * 1e3
+                );
+            }
+            biases.seed(pipe, b.hand, &b.leds);
+            link.hands.request(b.hand);
+        }
+        BodyChange::Release { hand } => {
+            if !pipe.overlap(hand) {
+                biases.record_hand(pipe, hand);
+                if let Some(u) = biases.take_changed() {
+                    queue_bias_updates(link, u);
+                }
+            }
+            biases.forget_hand(hand);
+            pipe.remove_body(hand);
+            d.overlap_bridges[hand].lock().unwrap().reset();
+            installed_gen[hand] = 0;
+            own.newest[hand] = None;
+            own.last_publish[hand] = 0;
+            own.bridge_pending_since[hand] = 0;
+            d.hands[hand].lock().unwrap().memory.wrong_locks = 0;
+            d.radio_activity[engine::RadioReader::Radio as usize][hand].discard();
+            link.hands.release(hand);
+        }
+    }
 }
 
 /// How recent our tracker's last optical fit of a controller must be for OpenHMD's brute-force
@@ -4780,8 +6626,29 @@ const SEARCH_SKIP_ASLEEP_NS: u64 = 1_000_000_000;
 /// controller we already fit found little we use (in replays, under 0.5% of the tracker's
 /// updates) at up to a core of CPU in play.
 fn search_needless(since_fix_ns: Option<u64>, since_sample_ns: Option<u64>) -> bool {
-    since_fix_ns.is_some_and(|t| t <= SEARCH_SKIP_FIX_NS)
-        || since_sample_ns.is_none_or(|t| t >= SEARCH_SKIP_ASLEEP_NS)
+    since_sample_ns.is_none_or(|t| t >= SEARCH_SKIP_ASLEEP_NS)
+        || (since_fix_ns.is_some_and(|t| t <= SEARCH_SKIP_FIX_NS)
+            && since_sample_ns.is_some_and(|t| t <= SEARCH_SKIP_FIX_NS))
+}
+
+/// During same-hand overlap, keep OpenHMD out of blocking long-analysis searches whenever either
+/// the tracker has fresh optical fixes or the optical overlap bridge holds a fresh lock; fall back
+/// to full search immediately after a body swap (`since_sample_ns == None`) or if both the tracker
+/// and bridge lose lock during an active radio dropout (< `BRIDGE_QUIET_MAX_NS`).
+fn search_needless_for_hand(
+    overlap_active: bool,
+    bridge_locked: bool,
+    since_fix_ns: Option<u64>,
+    since_sample_ns: Option<u64>,
+) -> bool {
+    if !overlap_active {
+        return search_needless(since_fix_ns, since_sample_ns);
+    }
+    bridge_locked
+        || since_sample_ns.is_some_and(|t| {
+            (t < SEARCH_SKIP_ASLEEP_NS && search_needless(since_fix_ns, Some(t)))
+                || t >= cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS
+        })
 }
 
 /// The controllers the engine is told to leave out of its brute-force search (`search_needless`).
@@ -5002,7 +6869,7 @@ impl<F: Fn() -> u64> Drop for ClassificationSession<'_, F> {
             }
         }
         for (h, notice) in notices.iter().enumerate() {
-            notice.emit(h, log);
+            notice.emit(d, h, log);
         }
     }
 }
@@ -5116,6 +6983,17 @@ fn apply_tracker(
 /// Arms in-use gaps, including explicit promotion of an open gap, and the classifier's
 /// recordable returns. A cancellation applies only to its own original anchor.
 fn record_gap(d: &Daemon, h: usize, event: GapEvent, memory: &mut HandMemory) {
+    if d.stream_overlap[h].load(Ordering::Acquire)
+        && !matches!(
+            event,
+            GapEvent::Ended {
+                recordable: false,
+                ..
+            }
+        )
+    {
+        return;
+    }
     match event {
         GapEvent::Began {
             last_sample_host_ns,
@@ -5155,6 +7033,26 @@ fn record_gap(d: &Daemon, h: usize, event: GapEvent, memory: &mut HandMemory) {
 struct GapMessage {
     name: &'static str,
     event: GapEvent,
+}
+
+fn suppress_overlap_notice(d: &Daemon, h: usize, event: GapEvent) -> bool {
+    d.stream_overlap[h].load(Ordering::Acquire)
+        && matches!(
+            event,
+            GapEvent::Began {
+                cause: GapCause::Radio,
+                ..
+            } | GapEvent::Ended {
+                cause: GapCause::Radio,
+                ..
+            } | GapEvent::Expired {
+                cause: GapCause::Radio,
+                ..
+            } | GapEvent::InUse {
+                cause: GapCause::Radio,
+                ..
+            } | GapEvent::StillSilent
+        )
 }
 
 /// A still controller's silence is logged once it has waited `SLEEP_BEACON_WAIT_NS` for a
@@ -5444,8 +7342,11 @@ impl GapNotices {
     fn is_empty(&self) -> bool {
         self.len == 0
     }
-    fn emit(&self, h: usize, mut emit: impl FnMut(String)) {
+    fn emit(&self, d: &Daemon, h: usize, mut emit: impl FnMut(String)) {
         for &event in self.inline.iter().flatten().chain(&self.spill) {
+            if suppress_overlap_notice(d, h, event) {
+                continue;
+            }
             if let Some(message) = gap_message(["left", "right"][h], event) {
                 emit(message.to_string());
             }
@@ -5522,7 +7423,7 @@ fn engine_publishes_hand_persistent(
     if !publishes {
         d.radio_activity[engine::RadioReader::Engine as usize][h].discard();
     }
-    notices.emit(h, log);
+    notices.emit(d, h, log);
     publishes
 }
 
@@ -5684,14 +7585,30 @@ fn publish_hand_state_for_reader(
     if state.flags & ffi::CV1T_FLAG_CONNECTED != 0 {
         state.battery_percent = d.battery[h].load(Ordering::Relaxed);
     }
+    if !stale && state.received_host_ns != 0 {
+        d.overlap_bridges[h]
+            .lock()
+            .unwrap()
+            .note_radio_sample(state.received_host_ns);
+    }
+    let mut tracker_tracking = tracked.is_none() && !stale;
     if let Some((wl, wl_ba, latest)) = tracked.filter(|_| !stale) {
-        if wl != memory.wrong_locks {
-            memory.wrong_locks = wl;
+        if wl > memory.wrong_locks {
             notices.messages.push(wrong_lock_note(h, wl_ba));
         }
+        memory.wrong_locks = wl;
         apply_tracker(&mut state, latest.as_ref(), memory, apply_tracked);
         let connected = state.flags & ffi::CV1T_FLAG_CONNECTED != 0;
         let tracking = latest.is_some_and(|s| s.output.tracking);
+        tracker_tracking = tracking;
+        if let Some(s) = latest.as_ref().filter(|s| s.output.tracking) {
+            d.overlap_bridges[h].lock().unwrap().note_live_state(
+                s.host_ns,
+                s.output.world_from_model,
+                s.output.vel,
+                s.output.ang_vel_world,
+            );
+        }
         if let Some(change) = memory.observe(connected, tracking, now) {
             notices
                 .messages
@@ -5700,6 +7617,18 @@ fn publish_hand_state_for_reader(
     }
     inputs.apply(h, &mut state);
     drop(inputs);
+    if state.flags & ffi::CV1T_FLAG_CONNECTED != 0 && state.flags & ffi::CV1T_FLAG_RADIO_GAP == 0 {
+        let overlap = d.stream_overlap[h].load(Ordering::Acquire);
+        if let Some(bridge_pose) = d.overlap_bridges[h].lock().unwrap().current(
+            overlap,
+            tracker_tracking,
+            state.received_host_ns,
+            now,
+        ) {
+            apply_optical_bridge(&mut state, &bridge_pose, now);
+            memory.last_seen = Some(state.pos);
+        }
+    }
     d.inject.apply(h, now, &mut state);
     if let Some(event) = publisher.publish_worker(d, h, state, now) {
         notices.gaps.push(event);
@@ -5717,14 +7646,17 @@ struct HandNotices {
 
 impl HandNotices {
     fn emit(&mut self, d: &Daemon, h: usize, mut emit: impl FnMut(String)) {
-        let gap = self.gap.map(|event| gap_notice(h, event));
+        let gap = self
+            .gap
+            .filter(|&event| !suppress_overlap_notice(d, h, event))
+            .map(|event| gap_notice(h, event));
         if gap.is_some() || !self.gaps.is_empty() || !self.messages.is_empty() {
             d.shm.signal();
         }
         for message in self.messages.drain(..) {
             emit(message);
         }
-        self.gaps.emit(h, &mut emit);
+        self.gaps.emit(d, h, &mut emit);
         if let Some(message) = gap.filter(|m| !m.is_empty()) {
             emit(message);
         }
@@ -5773,6 +7705,19 @@ impl HandPublisher {
                 let asleep = state.flags & ffi::CV1T_FLAG_ASLEEP;
                 state = held_through_gap(last, now);
                 state.flags |= asleep;
+                let overlap = d.stream_overlap[h].load(Ordering::Acquire);
+                if let Some(bridge_pose) = d.overlap_bridges[h].lock().unwrap().current(
+                    overlap,
+                    false,
+                    last.received_host_ns,
+                    now,
+                ) {
+                    apply_optical_bridge(&mut state, &bridge_pose, now);
+                    let mut held = state;
+                    held.flags &= !ffi::CV1T_FLAG_ASLEEP;
+                    self.memory.last_live = Some(held);
+                    self.memory.last_seen = Some(state.pos);
+                }
             }
         } else {
             self.memory.last_live = (state.flags & ffi::CV1T_FLAG_CONNECTED != 0).then_some(state);
@@ -6105,12 +8050,39 @@ fn status_json(d: &Daemon) -> String {
 fn recording_started(d: &Daemon, started: Result<(), String>) -> String {
     match started {
         Ok(()) => {
-            d.wake_radio();
             d.session.lock().unwrap().reset();
+            d.wake_radio();
             "ok".into()
         }
         Err(error) => format!("err {error}"),
     }
+}
+
+fn start_recording(
+    d: &Daemon,
+    reserved: recorder::ReservedRecording<'_>,
+    start_host_ns: u64,
+) -> Result<(), String> {
+    reserved.start_with(start_host_ns, |activate| {
+        let poses = d.session_poses.lock().unwrap();
+        // Lock order everywhere is `d.session_poses` -> `d.track_in` -> `d.rec` ring: serialize
+        // opening snapshot + admission against both `Daemon::frame` and fenced pose boundaries.
+        let _ingress = d.track_in.lock().unwrap();
+        if poses.is_empty() {
+            activate(None);
+        } else {
+            let encoded: Vec<(&str, [f64; 4], [f64; 3])> = poses
+                .values()
+                .map(|(serial, iso)| {
+                    let q = iso.rotation.quaternion();
+                    let t = iso.translation.vector;
+                    (serial.as_str(), [q.i, q.j, q.k, q.w], [t.x, t.y, t.z])
+                })
+                .collect();
+            let payload = recorder::encode_sensor_poses(&encoded);
+            activate(Some((recorder::SENSOR_POSES, &payload)));
+        }
+    })
 }
 
 fn handle(d: &Daemon, line: &str) -> String {
@@ -6140,7 +8112,11 @@ fn handle(d: &Daemon, line: &str) -> String {
         // Control requests start recordings in `handle_control_recording`, which reserves the
         // session under the dispatch turn; this is the same start in one step.
         Ok(Command::RecordStart(path, frames)) => {
-            recording_started(d, d.rec.start_with_frames(&path, shm::now_ns(), frames))
+            let started = d
+                .rec
+                .reserve_with_frames(&path, frames)
+                .and_then(|reserved| start_recording(d, reserved, shm::now_ns()));
+            recording_started(d, started)
         }
         Ok(Command::RecordStop) => match d.rec.stop_timeout(None, RECORD_STOP_WAIT) {
             Some(status) => record_stop_reply(&status, false),
@@ -6171,17 +8147,17 @@ fn handle(d: &Daemon, line: &str) -> String {
             }
         }
         Ok(Command::CalibrationCapture) => {
-            *d.calibration.lock().unwrap() = None;
-            switch_mode(d, modes::capture(&current_opts(d)), "capture")
+            switch_mode_with_calibration(d, None, modes::capture(&current_opts(d)), "capture")
         }
-        Ok(Command::CalibrationProvisional) => {
-            *d.calibration.lock().unwrap() = None;
-            switch_mode(d, modes::provisional(&current_opts(d)), "provisional")
-        }
+        Ok(Command::CalibrationProvisional) => switch_mode_with_calibration(
+            d,
+            None,
+            modes::provisional(&current_opts(d)),
+            "provisional",
+        ),
         Ok(Command::CalibrationLoad(path)) => match modes::calibrated(&current_opts(d), &path) {
             Ok((opts, n)) => {
-                *d.calibration.lock().unwrap() = Some(LoadedCalibration::at(path.clone()));
-                switch_mode(d, opts, "calibrated");
+                switch_mode_with_calibration(d, Some(path.clone()), opts, "calibrated");
                 format!("ok calibrated: {n} sensor poses from {}", path.display())
             }
             Err(e) => format!("err {e}"),
@@ -6310,21 +8286,9 @@ fn handle(d: &Daemon, line: &str) -> String {
             format!("ok {}{unsaved}", if on { "on" } else { "off" })
         }
         Ok(Command::AlignmentReload) => {
-            // a shift measured against another registration does not apply to this one: until
-            // the watch measures afresh (now), none
-            let created = align::load_registration(&align::registration_path())
-                .map(|r| r.created_unix_s)
-                .ok();
-            let shift = d
-                .universe_shift
-                .lock()
-                .unwrap()
-                .filter(|p| Some(p.0) == created)
-                .map(|p| p.1);
             d.universe_recheck.store(true, Ordering::Release);
             d.wake_sleepers();
-            let (alignment, notes) = align::load_with(shift.as_ref());
-            publish_alignment(d, alignment);
+            let notes = publish_current_alignment(d);
             format!("ok {}", notes.join("; "))
         }
     }
@@ -6346,11 +8310,35 @@ fn engine_is_ready(d: &Daemon, _opts: &EngineOptions) -> bool {
 }
 
 /// Installs new engine options; the engine thread reopens the engine with them.
+#[cfg(test)]
 fn switch_mode(d: &Daemon, opts: EngineOptions, mode: &str) -> String {
     {
         let mut current = d.opts.lock().unwrap();
         *current = opts;
         d.engine_requested.fetch_add(1, Ordering::AcqRel);
+    }
+    *d.mode.lock().unwrap() = mode.to_string();
+    d.reopen.store(true, Ordering::Release);
+    format!("ok {mode}")
+}
+
+/// Installs new engine options and updates `d.calibration` atomically with the new engine
+/// revision so queued pose writes from the previous engine session cannot overwrite it.
+fn switch_mode_with_calibration(
+    d: &Daemon,
+    cal: Option<PathBuf>,
+    opts: EngineOptions,
+    mode: &str,
+) -> String {
+    let loaded = cal.map(LoadedCalibration::at);
+    {
+        let mut current = d.opts.lock().unwrap();
+        *current = opts;
+        let rev = d.engine_requested.fetch_add(1, Ordering::AcqRel) + 1;
+        *d.calibration.lock().unwrap() = loaded.map(|mut c| {
+            c.revision = rev;
+            c
+        });
     }
     *d.mode.lock().unwrap() = mode.to_string();
     d.reopen.store(true, Ordering::Release);
@@ -6681,7 +8669,7 @@ fn handle_control(d: &Daemon, line: &str, one_at_a_time: &Mutex<()>) -> String {
         line,
         one_at_a_time,
         Recorder::reserve_with_frames,
-        |reserved| reserved.start(shm::now_ns()),
+        |reserved| start_recording(d, reserved, shm::now_ns()),
     )
 }
 
@@ -7226,11 +9214,17 @@ fn main() {
         pending_frames_dropped: std::sync::atomic::AtomicU64::new(0),
         landmark_shifts: Mutex::new(Default::default()),
         sensor_poses: Mutex::new(Default::default()),
+        session_poses: Mutex::new(Default::default()),
         sensor_agreement: Mutex::new(Default::default()),
         sensors_unsure: AtomicBool::new(false),
         calibration: Mutex::new(calibration_path.map(LoadedCalibration::at)),
         own_backups: Mutex::new(Vec::new()),
         universe_shift: Mutex::new(None),
+        active_identities: Mutex::new([None, None]),
+        auto_render_offsets: Mutex::new(
+            align::load_render(&align::auto_render_path()).map_or_else(|_| Vec::new(), |r| r.hands),
+        ),
+        pending_render_fits: Mutex::new(Vec::new()),
         universe_recheck: AtomicBool::new(false),
         driver_stations: Mutex::new(None),
         universe_connection: Mutex::new(UniverseConnection::default()),
@@ -7254,7 +9248,9 @@ fn main() {
             std::sync::atomic::AtomicI32::new(-1),
             std::sync::atomic::AtomicI32::new(-1),
         ],
-        battery_logged: Mutex::new([[-1; 2]; 2]),
+        battery_logged: Mutex::new([BatteryLog::EMPTY; 2]),
+        stream_overlap: Default::default(),
+        overlap_bridges: Default::default(),
         radio_wake: hid::Waker::new().expect("radio waker"),
         radio_on: AtomicBool::new(false),
         inject: Injection::default(),
@@ -9357,11 +11353,15 @@ mod tests {
             pending_frames_dropped: std::sync::atomic::AtomicU64::new(0),
             landmark_shifts: Mutex::new(Default::default()),
             sensor_poses: Mutex::new(Default::default()),
+            session_poses: Mutex::new(Default::default()),
             sensor_agreement: Mutex::new(Default::default()),
             sensors_unsure: AtomicBool::new(false),
             calibration: Mutex::new(None),
             own_backups: Mutex::new(Vec::new()),
             universe_shift: Mutex::new(None),
+            active_identities: Mutex::new([None, None]),
+            auto_render_offsets: Mutex::new(Vec::new()),
+            pending_render_fits: Mutex::new(Vec::new()),
             universe_recheck: AtomicBool::new(false),
             driver_stations: Mutex::new(None),
             universe_connection: Mutex::new(UniverseConnection::default()),
@@ -9387,7 +11387,9 @@ mod tests {
                 std::sync::atomic::AtomicI32::new(-1),
                 std::sync::atomic::AtomicI32::new(-1),
             ],
-            battery_logged: Mutex::new([[-1; 2]; 2]),
+            battery_logged: Mutex::new([BatteryLog::EMPTY; 2]),
+            stream_overlap: Default::default(),
+            overlap_bridges: Default::default(),
             radio_wake: hid::Waker::new().unwrap(),
             radio_on: AtomicBool::new(false),
             inject: Injection::default(),
@@ -9457,6 +11459,7 @@ mod tests {
                             calib::DEVICE_RIGHT
                         }) << 8,
                     ],
+                    leds: None,
                 })
             };
             let fit = repose::Fit {
@@ -9558,8 +11561,8 @@ mod tests {
                                 },
                                 observed_misses: 0,
                                 samples: 100,
-                                median_px: if c { 0.9 } else { 0.1 },
-                                bias_px: nalgebra::Vector2::new(if c { 0.9 } else { 0.1 }, 0.0),
+                                median_px: if c { 1.4 } else { 0.1 },
+                                bias_px: nalgebra::Vector2::new(if c { 1.4 } else { 0.1 }, 0.0),
                             };
                             let mut hands = [CameraAgreement::default(); 2];
                             hands[hand] = a;
@@ -9640,7 +11643,7 @@ mod tests {
                                     checks: 100,
                                     misses: 0,
                                 },
-                                residual_px: Some((0.9, 0.9)),
+                                residual_px: Some((1.4, 1.4)),
                             });
                             vec![repose::Change::Moved {
                                 serial: "C".into(),
@@ -9654,7 +11657,9 @@ mod tests {
                 }
                 assert!(link.reposed.lock().unwrap().iter().all(|(p, _)| !matches!(
                     p,
-                    PoseChange::Placing(_) | PoseChange::Set(Reposed { write: true, .. })
+                    PoseChange::Placing(_)
+                        | PoseChange::Set(Reposed { write: true, .. })
+                        | PoseChange::Refit(_)
                 )));
                 assert_eq!(states[hand].epochs[&1].state, State::Started);
             }
@@ -9882,7 +11887,7 @@ mod tests {
                 reposing.tick(&d, &link, &mut pipe, &mut None, now);
                 assert_eq!(pipe.frames_skipped, search - 1, "no frame work at the ack");
                 let left = d.track_in.lock().unwrap().pop_frame();
-                let (info, blobs) = left.expect("the valid frame stays queued");
+                let (info, blobs, _) = left.expect("the valid frame stays queued");
                 assert_eq!(info.devices[0].identity_epoch_lo, (search + 10_000) as u32);
                 assert!(!pipe.retracts(&info));
                 pipe.frame(&info, &blobs);
@@ -10493,6 +12498,7 @@ mod tests {
                     }
                     PoseChange::Placing(serial) => format!("placing {serial} {removals}"),
                     PoseChange::Set(r) => format!("set {} {} {removals}", r.serial, r.write),
+                    PoseChange::Refit(batch) => format!("refit {}", batch.len()),
                 });
             },
         );
@@ -10504,24 +12510,47 @@ mod tests {
         assert!(link.biases.lock().unwrap().is_none());
 
         let d = status_daemon();
-        deliver_new_bodies(&d, &link.bodies, |_| panic!("no body was queued"));
-        link.bodies.lock().unwrap().push(NewBody {
-            hand: HAND_LEFT,
-            device_id: 1,
-            model: Vec::new(),
-            leds: Vec::new(),
-            imu: nalgebra::Vector3::zeros().into(),
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |_, _| {
+            panic!("no body was queued")
         });
+        link.bodies
+            .lock()
+            .unwrap()
+            .push(BodyChange::Install(Box::new(NewBody {
+                hand: HAND_LEFT,
+                device_id: 1,
+                calibration_gen: 1,
+                model: Vec::new(),
+                leds: Vec::new(),
+                imu: nalgebra::Vector3::zeros().into(),
+            })));
         let mut installed = 0;
-        deliver_new_bodies(&d, &link.bodies, |body| {
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, _| {
             assert!(
                 link.bodies.try_lock().is_ok(),
                 "bodies stays locked while a controller body is installed"
             );
+            let BodyChange::Install(body) = change else {
+                panic!("expected Install");
+            };
             assert_eq!(body.hand, HAND_LEFT);
             installed += 1;
         });
         assert_eq!(installed, 1);
+        assert!(link.bodies.lock().unwrap().is_empty());
+
+        link.bodies
+            .lock()
+            .unwrap()
+            .push(BodyChange::Release { hand: HAND_RIGHT });
+        let mut released = None;
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, _| {
+            assert!(link.bodies.try_lock().is_ok());
+            if let BodyChange::Release { hand } = change {
+                released = Some(hand);
+            }
+        });
+        assert_eq!(released, Some(HAND_RIGHT));
         assert!(link.bodies.lock().unwrap().is_empty());
     }
 
@@ -10692,6 +12721,7 @@ mod tests {
         let body = |hand, device_id| NewBody {
             hand,
             device_id,
+            calibration_gen: 1,
             model: model.clone(),
             leds: Vec::new(),
             imu: nalgebra::Vector3::zeros().into(),
@@ -10700,18 +12730,27 @@ mod tests {
         link.bodies
             .lock()
             .unwrap()
-            .push(body(HAND_RIGHT, calib::DEVICE_RIGHT));
-        deliver_new_bodies(&d, &link.bodies, |_| ());
+            .push(BodyChange::Install(Box::new(body(
+                HAND_RIGHT,
+                calib::DEVICE_RIGHT,
+            ))));
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |_, _| ());
         let dir = socket_dir::SocketDir::new();
         let path = dir.path().join("bodies.rec");
         d.rec.start(&path, 1).unwrap();
         link.bodies
             .lock()
             .unwrap()
-            .push(body(HAND_LEFT, calib::DEVICE_LEFT));
+            .push(BodyChange::Install(Box::new(body(
+                HAND_LEFT,
+                calib::DEVICE_LEFT,
+            ))));
         let (before, records) = (shm::now_ns(), d.rec.stats().records);
         let mut written = None;
-        deliver_new_bodies(&d, &link.bodies, |b| {
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, _| {
+            let BodyChange::Install(b) = change else {
+                panic!("expected Install");
+            };
             assert_eq!(b.hand, HAND_LEFT);
             written = Some(d.rec.stats().records - records);
         });
@@ -10742,6 +12781,119 @@ mod tests {
         assert_eq!(*device, calib::DEVICE_LEFT);
         let entries = |m: &[engine::LedEntry]| m.iter().map(|l| (l.pos, l.dir)).collect::<Vec<_>>();
         assert_eq!(entries(leds), entries(&model));
+    }
+
+    #[test]
+    fn deliver_new_bodies_records_tracker_reset_for_same_geometry_generation_change() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let model = vec![engine::LedEntry {
+            pos: [0.01, 0.02, 0.03],
+            dir: [0.0, 1.0, 0.0],
+        }];
+        let leds = vec![calib::capture::Led {
+            pos: calib::vec3([0.01, 0.02, 0.03]),
+            dir: calib::vec3([0.0, 1.0, 0.0]),
+        }];
+        let make = |gen| {
+            BodyChange::Install(Box::new(NewBody {
+                hand: HAND_LEFT,
+                device_id: calib::DEVICE_LEFT,
+                calibration_gen: gen,
+                model: model.clone(),
+                leds: leds.clone(),
+                imu: nalgebra::Vector3::zeros().into(),
+            }))
+        };
+        let dir = socket_dir::SocketDir::new();
+        let path = dir.path().join("gen_reset.rec");
+        d.rec.start(&path, 1).unwrap();
+        let mut own = RadioHands::default();
+        let mut pipe = Pipeline::new(track::pipeline::Options::default());
+        let mut biases = BiasMemory {
+            file: track::biases::BiasFile::default(),
+            keys: [None, None],
+            saved_verified: [None, None],
+            logged_verified: [None, None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+        let mut installed_gen = [0u32; 2];
+
+        // Initial install writes LED_MODEL.
+        link.bodies.lock().unwrap().push(make(1));
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, recorded| {
+            assert_eq!(recorded, recorder::ModelRecord::Model);
+            apply_body_change(
+                &d,
+                &link,
+                &mut own,
+                &mut pipe,
+                &mut biases,
+                &mut installed_gen,
+                change,
+                recorded,
+            );
+        });
+        // Power-cycle of the same controller (unchanged geometry, new calibration_gen) writes TRACKER_RESET.
+        link.bodies.lock().unwrap().push(make(2));
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, recorded| {
+            assert_eq!(recorded, recorder::ModelRecord::Reset);
+            apply_body_change(
+                &d,
+                &link,
+                &mut own,
+                &mut pipe,
+                &mut biases,
+                &mut installed_gen,
+                change,
+                recorded,
+            );
+        });
+        // Even if write_session_info raced ahead and already marked (hash, gen 3) written before
+        // deliver_new_bodies ran, replacing an installed tracker still writes TRACKER_RESET.
+        d.session.lock().unwrap().model_generation_written(
+            calib::DEVICE_LEFT,
+            led_entries_hash(&model),
+            3,
+        );
+        link.bodies.lock().unwrap().push(make(3));
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, recorded| {
+            assert_eq!(recorded, recorder::ModelRecord::None);
+            apply_body_change(
+                &d,
+                &link,
+                &mut own,
+                &mut pipe,
+                &mut biases,
+                &mut installed_gen,
+                change,
+                recorded,
+            );
+        });
+        d.rec.stop();
+
+        let mut reader = recorder::Reader::open(&path).unwrap();
+        let records: Vec<_> = reader.by_ref().collect();
+        assert_eq!(reader.error(), None);
+        let types: Vec<u16> = records.iter().map(|r| r.rtype).collect();
+        assert_eq!(
+            types,
+            vec![
+                recorder::LED_MODEL,
+                recorder::TRACKER_RESET,
+                recorder::TRACKER_RESET
+            ]
+        );
+        assert_eq!(
+            recorder::decode_tracker_reset(&records[1].payload),
+            Some((calib::DEVICE_LEFT, 2))
+        );
+        assert_eq!(
+            recorder::decode_tracker_reset(&records[2].payload),
+            Some((calib::DEVICE_LEFT, 3))
+        );
     }
 
     /// Each engine open is marked in a recording before the new engine's identity notices,
@@ -10987,6 +13139,7 @@ mod tests {
             pos_sd: 0.001,
             blobs: vec![nalgebra::Vector2::zeros()],
             labels: vec![calib::DEVICE_RIGHT << 8],
+            leds: None,
         });
         assert_eq!(reposing.reposer.gathered(camera), 1);
         let now = start + repose::PATIENCE_NS;
@@ -11488,7 +13641,7 @@ mod tests {
         d.track_in
             .lock()
             .unwrap()
-            .push_frame(serial, 1, 1, (Box::default(), Vec::new()));
+            .push_frame(serial, 1, 1, (Box::default(), Vec::new(), 0));
         d.sensor_poses.lock().unwrap().insert(
             serial.into(),
             PoseNote::Moved {
@@ -11546,7 +13699,7 @@ mod tests {
         d.track_in
             .lock()
             .unwrap()
-            .push_frame(&a.serial, 1, 1, (Box::default(), Vec::new()));
+            .push_frame(&a.serial, 1, 1, (Box::default(), Vec::new(), 0));
         d.sensor_agreement
             .lock()
             .unwrap()
@@ -11685,14 +13838,58 @@ mod tests {
         assert!(all_sensor_images_wanted(&d, start, awake));
         assert!(all_sensor_images_wanted(&d, start, awake + timeout - 1));
         assert!(!all_sensor_images_wanted(&d, start, awake + timeout));
+        // An interleaved sleep beacon (e.g. from an asleep spare paired to the same headset)
+        // must not cut sensor capture while active samples are fresh; capture ends once no awake
+        // sample arrives for `timeout`.
         report(Radio, 1, awake + 1, true);
-        assert!(!all_sensor_images_wanted(&d, start, awake + 1));
+        assert!(all_sensor_images_wanted(&d, start, awake + 1));
+        assert!(all_sensor_images_wanted(&d, start, awake + timeout - 1));
+        assert!(!all_sensor_images_wanted(&d, start, awake + timeout));
         *d.mode.lock().unwrap() = "capture".into();
         assert!(all_sensor_images_wanted(&d, start, awake + 1));
+        assert!(all_sensor_images_wanted(&d, start, awake + timeout));
         *d.mode.lock().unwrap() = "calibrated".into();
         let dir = socket_dir::SocketDir::new();
         d.rec.start(&dir.path().join("demand.rec"), awake).unwrap();
-        assert!(all_sensor_images_wanted(&d, start, awake + 1));
+        assert!(all_sensor_images_wanted(&d, start, awake + timeout));
+    }
+
+    #[test]
+    fn overlap_keeps_image_demand_through_bridge_window() {
+        let d = status_daemon();
+        let timeout = HandConfig::default().connect_timeout_ns;
+        let bridge_window = cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS;
+        let start = 100;
+        let report = |reader, device, at, asleep| d.activity(reader, device, at, at, asleep, 0.0);
+        use engine::RadioReader::{Engine, Radio};
+        // Right hand asleep (device 1), left hand (device 2) awake then radio-silent during overlap.
+        report(Engine, 1, start, true);
+        let awake = start + 2 * timeout;
+        report(Radio, 2, awake, false);
+        assert!(!all_sensor_images_wanted(&d, start, awake + timeout));
+
+        d.stream_overlap[HAND_LEFT].store(true, Ordering::Release);
+        assert!(all_sensor_images_wanted(&d, start, awake + timeout));
+        assert!(all_sensor_images_wanted(&d, start, awake + bridge_window));
+        // Interleaved sleep beacons must not cut capture during the overlap bridge window.
+        report(Radio, 2, awake + timeout + 1, true);
+        assert!(all_sensor_images_wanted(&d, start, awake + bridge_window));
+        // Demand drops once the bridge quiet window expires.
+        assert!(!all_sensor_images_wanted(
+            &d,
+            start,
+            awake + bridge_window + 1
+        ));
+        // Clearing overlap immediately restores the normal connect timeout.
+        d.stream_overlap[HAND_LEFT].store(false, Ordering::Release);
+        assert!(!all_sensor_images_wanted(&d, start, awake + timeout));
+
+        // Overlap alone on a hand that has never produced an awake sample must not force capture.
+        let d_asleep = status_daemon();
+        d_asleep.activity(Engine, 1, start, start, true, 0.0);
+        d_asleep.activity(Engine, 2, start, start, true, 0.0);
+        d_asleep.stream_overlap[HAND_LEFT].store(true, Ordering::Release);
+        assert!(!all_sensor_images_wanted(&d_asleep, start, start + timeout));
     }
 
     #[test]
@@ -12171,7 +14368,7 @@ mod tests {
         d.track_in
             .lock()
             .unwrap()
-            .push_frame(&a.serial, 1, 1, (Box::default(), Vec::new()));
+            .push_frame(&a.serial, 1, 1, (Box::default(), Vec::new(), 0));
         let mut native = engine::Sensor::default();
         for (slot, byte) in native.serial.iter_mut().zip(a.serial.bytes()) {
             *slot = byte as _;
@@ -12341,7 +14538,7 @@ mod tests {
         d.track_in
             .lock()
             .unwrap()
-            .push_frame("SensorAlpha", 2, 1, (Box::default(), Vec::new()));
+            .push_frame("SensorAlpha", 2, 1, (Box::default(), Vec::new(), 0));
         assert!(
             d.track_in.lock().unwrap().pop_frame().is_none(),
             "its frames were admitted before its camera was registered"
@@ -12360,7 +14557,7 @@ mod tests {
         d.track_in
             .lock()
             .unwrap()
-            .push_frame("SensorAlpha", 2, 2, (Box::default(), Vec::new()));
+            .push_frame("SensorAlpha", 2, 2, (Box::default(), Vec::new(), 0));
         assert!(
             d.track_in.lock().unwrap().pop_frame().is_some(),
             "its frames are queued"
@@ -12750,7 +14947,7 @@ mod tests {
             a.serial.clone(),
             2,
             1,
-            (Box::default(), Vec::new()),
+            (Box::default(), Vec::new(), 0),
         );
         *d.sensor_events.lock().unwrap() = removed;
         d.sensor_revision.fetch_add(1, Ordering::Release);
@@ -12943,10 +15140,11 @@ mod tests {
         d.frame(&lifetime_frame("SENSORALPHA", 10), 1, &[]);
         queue_lifetime_event(&d, SensorEvent::Removed("SENSORALPHA".into()));
         queue_lifetime_event(&d, added("SENSORALPHA", 2));
-        let consumed_stale = consume_camera_frame(&d, &mut sensors, &mut pipe);
+        let link = RadioLink::default();
+        let consumed_stale = consume_camera_frame(&d, &link, &mut sensors, &mut pipe);
         let new = pipe.camera_id("SENSORALPHA");
         d.frame(&lifetime_frame("SENSORALPHA", 20), 2, &[]);
-        let consumed_current = consume_camera_frame(&d, &mut sensors, &mut pipe);
+        let consumed_current = consume_camera_frame(&d, &link, &mut sensors, &mut pipe);
         assert!(old.is_some() && new.is_some() && old != new);
         assert_eq!(
             (consumed_stale, consumed_current),
@@ -13383,7 +15581,7 @@ mod tests {
                         &a2.serial,
                         1,
                         1,
-                        (Box::default(), Vec::new()),
+                        (Box::default(), Vec::new(), 0),
                     );
                     let revision = d.sensor_revision.load(Ordering::Acquire);
                     // Read before the starts, or the replacement itself: either way not a
@@ -14039,62 +16237,40 @@ mod tests {
     }
 
     #[test]
-    fn battery_reports_keep_atomic_updates_and_change_logs_in_message_order() {
-        for radio_on in [false, true] {
-            let d = status_daemon();
-            d.radio_on.store(radio_on, Ordering::Release);
-            let lines = daemon_log::capture(|| {
-                let send = |messages: [(u8, u16); 2], expected| {
-                    let mut data = [0; 64];
-                    data[0] = 0x0c;
-                    for (i, (device, percent)) in messages.into_iter().enumerate() {
-                        let m = &mut data[3 + 28 * i..3 + 28 * (i + 1)];
-                        m[0] = 0x1c;
-                        m[2] = device;
-                        m[25] = 0x21;
-                        m[26..28].copy_from_slice(&percent.to_le_bytes());
-                    }
-                    d.report(1, 1, &data);
-                    assert_eq!(
-                        d.battery.each_ref().map(|b| b.load(Ordering::Relaxed)),
-                        expected
-                    );
-                    data[0] = 0x0b;
-                    d.report(1, 2, &data);
-                    d.report(1, 3, &data[..63]);
-                    data[0] = 0x0c;
-                    d.report(0, 4, &data);
-                };
-                send([(2, 87), (3, 50)], [87, 50]);
-                send([(2, 87), (3, 50)], [87, 50]);
-                send([(2, 86), (2, 85)], [85, 50]);
-                send([(3, 65535), (2, 0)], [0, 100]);
-                // a reading on a step boundary alternates; only a third value is news
-                send([(2, 1), (2, 0)], [0, 100]);
-                send([(2, 1), (3, 99)], [1, 99]);
-                send([(3, 100), (3, 99)], [1, 99]);
-                send([(2, 2), (3, 98)], [2, 98]);
+    fn battery_readings_keep_atomic_updates_and_debounce_logs() {
+        let d = status_daemon();
+        let s = 1_000_000_000u64;
+        let lines = daemon_log::capture(|| {
+            for (hand, ts, pct, expected) in [
+                (HAND_LEFT, 1 * s, 87, [87, -1]),
+                (HAND_RIGHT, 1 * s, 50, [87, 50]),
+                // small sag within debounce window updates atomic status without logging
+                (HAND_LEFT, 10 * s, 86, [86, 50]),
+                (HAND_LEFT, 20 * s, 87, [87, 50]),
+                (HAND_LEFT, 30 * s, 84, [84, 50]),
+                // 5% drop after 60 s logs
+                (HAND_LEFT, 65 * s, 82, [82, 50]),
+                // another controller selected: unknown until its first reading
+                (HAND_LEFT, 66 * s, -1, [-1, 50]),
+                // >=15% jump after 5 s logs immediately
+                (HAND_LEFT, 72 * s, 30, [30, 50]),
+            ] {
+                d.battery_reading(hand, ts, pct);
                 assert_eq!(
                     d.battery.each_ref().map(|b| b.load(Ordering::Relaxed)),
-                    [2, 98]
+                    expected
                 );
-            });
-            assert_eq!(
-                lines,
-                [
-                    "left Touch battery 87%",
-                    "right Touch battery 50%",
-                    "left Touch battery 86% (was 87%)",
-                    "left Touch battery 85% (was 86%)",
-                    "right Touch battery 100% (was 50%)",
-                    "left Touch battery 0% (was 85%)",
-                    "left Touch battery 1% (was 0%)",
-                    "right Touch battery 99% (was 100%)",
-                    "left Touch battery 2% (was 1%)",
-                    "right Touch battery 98% (was 99%)",
-                ]
-            );
-        }
+            }
+        });
+        assert_eq!(
+            lines,
+            [
+                "left Touch battery 87%",
+                "right Touch battery 50%",
+                "left Touch battery 82% (was 87%)",
+                "left Touch battery 30% (was 82%)",
+            ]
+        );
     }
 
     /// The fallback engine read its radio report before the report's flight producer could
@@ -18948,6 +21124,8 @@ mod tests {
         let ms = 1_000_000;
         assert!(search_needless(Some(0), Some(0)), "fitted this frame");
         assert!(search_needless(Some(100 * ms), Some(0)));
+        assert!(search_needless(Some(0), Some(100 * ms)));
+        assert!(!search_needless(Some(0), Some(101 * ms)));
         assert!(!search_needless(Some(101 * ms), Some(0)), "fits stopped");
         assert!(!search_needless(None, Some(0)), "never fitted");
         assert!(!search_needless(None, Some(999 * ms)), "a radio dropout");
@@ -18959,6 +21137,159 @@ mod tests {
         assert_eq!(skip.changed(), None, "told only on change");
         skip.hands = [true, false];
         assert_eq!(skip.changed(), Some([true, false]));
+    }
+
+    #[test]
+    fn overlap_search_skip_protects_locked_bridge_and_resumes_on_swap_or_loss() {
+        let ms = 1_000_000;
+        // Non-overlap mode matches search_needless identically.
+        assert!(search_needless_for_hand(
+            false,
+            false,
+            Some(50 * ms),
+            Some(50 * ms)
+        ));
+        assert!(!search_needless_for_hand(
+            false,
+            false,
+            None,
+            Some(200 * ms)
+        ));
+        assert!(search_needless_for_hand(false, false, None, None));
+
+        // During overlap, fresh tracker fixes or an active optical bridge lock suppress search.
+        assert!(search_needless_for_hand(
+            true,
+            false,
+            Some(50 * ms),
+            Some(50 * ms)
+        ));
+        assert!(search_needless_for_hand(true, true, None, Some(2_000 * ms)));
+
+        // Immediately after a swap (`since_sample == None`) or when both tracker and bridge lose
+        // lock during an active radio dropout (< 10 s), OpenHMD must run full search.
+        assert!(!search_needless_for_hand(true, false, None, None));
+        assert!(!search_needless_for_hand(true, false, None, Some(200 * ms)));
+        assert!(!search_needless_for_hand(
+            true,
+            false,
+            None,
+            Some(2_000 * ms)
+        ));
+        assert!(!search_needless_for_hand(
+            true,
+            false,
+            None,
+            Some(9_999 * ms)
+        ));
+
+        // Silent beyond BRIDGE_QUIET_MAX_NS (10 s) is genuinely asleep and skips search.
+        assert!(search_needless_for_hand(
+            true,
+            false,
+            None,
+            Some(cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS)
+        ));
+    }
+
+    #[test]
+    fn optical_bridge_preserves_received_host_ns_and_truthful_velocities() {
+        let mut state = ControllerState {
+            received_host_ns: 1_000_000_000,
+            device_time_ns: 555_000_000,
+            gyro_bias: [0.01, -0.02, 0.03],
+            lin_vel: [1.0, 2.0, 3.0],
+            ang_vel: [4.0, 5.0, 6.0],
+            flags: ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP,
+            ..Default::default()
+        };
+
+        let bridge_pose = cv1touch::track::overlap_bridge::BridgePose {
+            exposure_host_ns: 1_200_000_000,
+            world_from_model: nalgebra::Isometry3::translation(0.25, -0.5, 1.25),
+            camera_id: 2,
+            matched_leds: 9,
+            camera_count: 2,
+            damped_lin_vel: nalgebra::Vector3::new(0.5, 0.0, 0.0),
+            damped_ang_vel: nalgebra::Vector3::new(0.0, 1.5, 0.0),
+            has_velocity: true,
+            pos_stddev: nalgebra::Vector3::repeat(0.005),
+            rot_stddev: nalgebra::Vector3::repeat(0.02),
+        };
+        apply_optical_bridge(&mut state, &bridge_pose, 1_200_000_000);
+
+        assert_eq!(state.received_host_ns, 1_000_000_000);
+        assert_eq!(state.device_time_ns, 555_000_000);
+        assert_eq!(state.sample_host_ns, 1_200_000_000);
+        assert_eq!(state.last_position_fix_host_ns, 1_200_000_000);
+        assert!((state.lin_vel[0] - 0.5).abs() < 1e-6);
+        assert!((state.ang_vel[1] - (1.5 + state.gyro_bias[1])).abs() < 1e-6);
+        assert_ne!(state.flags & ffi::CV1T_FLAG_POSITION, 0);
+        assert_eq!(state.flags & ffi::CV1T_FLAG_RADIO_GAP, 0);
+        assert!((state.pos[0] - 0.25).abs() < 1e-6);
+        assert!((state.pos[1] + 0.5).abs() < 1e-6);
+        assert!((state.pos[2] - 1.25).abs() < 1e-6);
+
+        // Aged exposures smoothly attenuate optical finite-difference velocity.
+        let mut aged = state;
+        aged.flags = ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP;
+        apply_optical_bridge(&mut aged, &bridge_pose, 1_270_000_000);
+        assert!(aged.lin_vel[0] > 0.40 && aged.lin_vel[0] < 0.50);
+        assert!(
+            aged.ang_vel[1] - aged.gyro_bias[1] > 1.0 && aged.ang_vel[1] - aged.gyro_bias[1] < 1.5
+        );
+
+        // Non-identity orientation rotates world angular velocity into the controller body frame
+        // before adding `gyro_bias` (matching `driver/src/pose.cpp`'s subtraction).
+        let rotated_bridge = cv1touch::track::overlap_bridge::BridgePose {
+            world_from_model: nalgebra::Isometry3::from_parts(
+                nalgebra::Translation3::new(0.25, -0.5, 1.25),
+                nalgebra::UnitQuaternion::from_axis_angle(
+                    &nalgebra::Vector3::z_axis(),
+                    std::f64::consts::FRAC_PI_2,
+                ),
+            ),
+            damped_ang_vel: nalgebra::Vector3::new(1.5, 0.0, 0.0),
+            ..bridge_pose
+        };
+        state.flags = ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP;
+        apply_optical_bridge(&mut state, &rotated_bridge, 1_200_000_000);
+        assert!((state.ang_vel[0] - state.gyro_bias[0]).abs() < 1e-6);
+        assert!((state.ang_vel[1] - (-1.5 + state.gyro_bias[1])).abs() < 1e-6);
+        assert!((state.ang_vel[2] - state.gyro_bias[2]).abs() < 1e-6);
+
+        // Cold corroborated jump (`has_velocity == false`) keeps velocities zeroed during radio gap.
+        let cold_bridge = cv1touch::track::overlap_bridge::BridgePose {
+            has_velocity: false,
+            ..bridge_pose
+        };
+        state.flags = ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP;
+        apply_optical_bridge(&mut state, &cold_bridge, 1_215_000_000);
+        assert_eq!(state.lin_vel, [0.0; 3]);
+        assert_eq!(state.ang_vel, state.gyro_bias);
+
+        // Fresh physical radio gyro overrides optical angular velocity while re-acquiring,
+        // clamping extreme readings to BRIDGE_FRESH_GYRO_MAX_RAD_S.
+        let mut fresh_radio = ControllerState {
+            received_host_ns: 1_210_000_000,
+            gyro_bias: [0.01, -0.02, 0.03],
+            imu_gyro: [3.01, -0.02, 0.03],
+            flags: ffi::CV1T_FLAG_CONNECTED,
+            ..Default::default()
+        };
+        apply_optical_bridge(&mut fresh_radio, &bridge_pose, 1_220_000_000);
+        assert!((fresh_radio.ang_vel[0] - 3.01).abs() < 1e-5);
+        assert!((fresh_radio.ang_vel[1] - fresh_radio.gyro_bias[1]).abs() < 1e-5);
+
+        let mut extreme_gyro = ControllerState {
+            received_host_ns: 1_210_000_000,
+            gyro_bias: [0.0; 3],
+            imu_gyro: [40.0, 0.0, 0.0],
+            flags: ffi::CV1T_FLAG_CONNECTED,
+            ..Default::default()
+        };
+        apply_optical_bridge(&mut extreme_gyro, &bridge_pose, 1_220_000_000);
+        assert!((extreme_gyro.ang_vel[0] - BRIDGE_FRESH_GYRO_MAX_RAD_S as f32).abs() < 1e-5);
     }
 
     #[test]
@@ -21383,6 +23714,18 @@ mod tests {
             o.engine_publishes(HAND_RIGHT),
             "the other hand stays the engine's"
         );
+        // releasing a hand returns ownership to the engine without affecting the other hand
+        o.release(HAND_LEFT);
+        assert!(!o.radio_publishes(HAND_LEFT) && !o.radio_waiting(HAND_LEFT));
+        assert!(o.engine_publishes(HAND_LEFT));
+        // cancelling a pending request before the engine lets go leaves it with the engine
+        o.request(HAND_LEFT);
+        assert!(o.radio_waiting(HAND_LEFT));
+        o.release(HAND_LEFT);
+        assert!(!o.radio_waiting(HAND_LEFT) && o.engine_publishes(HAND_LEFT));
+        // a hand released back to the engine can be requested and handed off again later
+        o.request(HAND_LEFT);
+        assert!(!o.engine_publishes(HAND_LEFT) && o.radio_publishes(HAND_LEFT));
         // once the radio thread is gone (after its last publish) the engine has every hand again
         o.radio_exit();
         assert!(o.engine_publishes(HAND_LEFT) && o.engine_publishes(HAND_RIGHT));
@@ -21582,6 +23925,50 @@ mod tests {
     }
 
     #[test]
+    fn wrong_lock_count_reset_on_swap_does_not_emit_phantom_drop_notice() {
+        let d = status_daemon();
+        let c = engine::Controller {
+            calibrated: true,
+            received_host_ns: 1_000_000_000,
+            device_time_ns: 1_000_000_000,
+            ..Default::default()
+        };
+        d.hands[HAND_RIGHT].lock().unwrap().memory.wrong_locks = 2;
+
+        let mut notes = Vec::new();
+        publish_hand_state_for_reader(
+            &d,
+            HAND_RIGHT,
+            engine::RadioReader::Radio,
+            &c,
+            || 1_000_000_000,
+            || Some((0, None, None)),
+            |s| notes.push(s),
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("wrong lock")),
+            "tracker reset from 2 -> 0 should not log a phantom wrong lock: {notes:?}"
+        );
+        assert_eq!(d.hands[HAND_RIGHT].lock().unwrap().memory.wrong_locks, 0);
+
+        notes.clear();
+        publish_hand_state_for_reader(
+            &d,
+            HAND_RIGHT,
+            engine::RadioReader::Radio,
+            &c,
+            || 1_002_000_000,
+            || Some((1, Some(nalgebra::Vector3::new(0.1, -0.2, 0.3)), None)),
+            |s| notes.push(s),
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("dropped a wrong lock")),
+            "a real wrong lock after reset must still log: {notes:?}"
+        );
+        assert_eq!(d.hands[HAND_RIGHT].lock().unwrap().memory.wrong_locks, 1);
+    }
+
+    #[test]
     fn bias_memory_and_queue_coalesce_verified_updates_without_repeating_while_asleep() {
         let link = RadioLink::default();
         let mut first = BiasUpdates::new();
@@ -21630,13 +24017,1961 @@ mod tests {
             pending: BiasUpdates::new(),
             next_save: 0,
         };
-        mem.record(&pipe);
+        // Nothing is kept while another controller of the hand is sending.
+        mem.record(&pipe, [true, false]);
+        assert!(mem.take_changed().is_none());
+        mem.record(&pipe, [false; 2]);
         let emitted = mem
             .take_changed()
             .expect("newly verified bias must queue once");
         assert_eq!(emitted[&key].verified_accel, Some(Some([0.0, 1.9, 0.0])));
         // Subsequent ticks while asleep must not re-queue unchanged verified bias.
-        mem.record(&pipe);
+        mem.record(&pipe, [false; 2]);
         assert!(mem.take_changed().is_none());
+    }
+
+    /// Real CV1 Touch LED ring geometry (asymmetric, matching factory calibration).
+    fn synthetic_touch_leds() -> Vec<calib::capture::Led> {
+        use nalgebra::Vector3;
+        const LEDS: [([f64; 3], [f64; 3]); 24] = [
+            ([0.02983, -0.00837, -0.01136], [0.8841, 0.3883, -0.2601]),
+            ([0.03556, -0.03320, -0.01055], [0.9672, -0.0248, -0.2530]),
+            ([0.02961, -0.05587, -0.01147], [0.8449, -0.4430, -0.2997]),
+            ([0.01123, -0.07539, -0.01455], [0.4922, -0.8024, -0.3376]),
+            ([-0.01049, -0.08232, -0.01856], [0.1151, -0.9043, -0.4110]),
+            ([-0.03680, -0.07705, -0.02313], [-0.3608, -0.8039, -0.4728]),
+            ([-0.05492, -0.06126, -0.02616], [-0.6802, -0.5182, -0.5184]),
+            ([-0.06364, -0.03840, -0.02787], [-0.8033, -0.1040, -0.5865]),
+            ([-0.06115, -0.01498, -0.02745], [-0.7496, 0.3302, -0.5736]),
+            ([-0.04838, 0.00485, -0.02515], [-0.5021, 0.6476, -0.5732]),
+            ([0.03066, -0.00955, 0.00556], [0.9098, 0.3467, 0.2280]),
+            ([0.03551, -0.03344, 0.00638], [0.9657, -0.0479, 0.2551]),
+            ([0.02983, -0.05618, 0.00538], [0.8520, -0.4575, 0.2543]),
+            ([0.01583, -0.07364, 0.00292], [0.5794, -0.7906, 0.1980]),
+            ([-0.00404, -0.08371, -0.00048], [0.2103, -0.9706, 0.1174]),
+            ([-0.02612, -0.08458, -0.00441], [-0.2157, -0.9737, 0.0738]),
+            ([-0.04767, -0.07545, -0.00803], [-0.6127, -0.7900, 0.0218]),
+            ([-0.06220, -0.05948, -0.01079], [-0.8735, -0.4862, -0.0244]),
+            ([-0.06953, -0.03688, -0.01212], [-0.9957, -0.0612, -0.0697]),
+            ([-0.06643, -0.01323, -0.01162], [-0.9261, 0.3709, -0.0696]),
+            ([-0.05531, 0.00496, -0.00972], [-0.6969, 0.6983, -0.1633]),
+            ([-0.03976, 0.01188, -0.01375], [0.2846, 0.9449, 0.1617]),
+            ([-0.00511, 0.00148, -0.02931], [0.0084, 0.7970, -0.6039]),
+            ([0.01760, -0.00147, -0.02364], [0.5632, 0.6698, -0.4839]),
+        ];
+        LEDS.iter()
+            .map(|&(p, d)| calib::capture::Led {
+                pos: Vector3::new(p[0], p[1], p[2]),
+                dir: Vector3::new(d[0], d[1], d[2]).normalize(),
+            })
+            .collect()
+    }
+
+    /// Drives a 4-sensor synthetic moving-controller session through `Pipeline` (`collect_refit:
+    /// true`) using unlabelled blobs after initial lock, returning the populated pipeline and
+    /// final host timestamp.
+    fn run_synthetic_refit_session(
+        registered_cams: &[nalgebra::Isometry3<f64>; 4],
+        true_cams: &[nalgebra::Isometry3<f64>; 4],
+        duration_s: u64,
+    ) -> (Pipeline, u64) {
+        use cv1touch::engine::Blob;
+        use nalgebra::{Isometry3, Point3, UnitQuaternion, Vector3};
+        const H0: u64 = 10_000_000_000;
+        const C0: u64 = 9_000_000_000;
+        const HMD_DELAY: u64 = 4_000_000;
+        const IMU_DELAY: u64 = 3_000_000;
+        let hmd_us = |host: u64| ((host - H0) / 1000 + 77_000) as u32;
+        let mut pipe = Pipeline::new(pipeline::Options {
+            exposure_offset_ns: IMU_DELAY as i64 - HMD_DELAY as i64,
+            collect_refit: true,
+            ..Default::default()
+        });
+        let leds = synthetic_touch_leds();
+        let model = calib::camera::CameraModel {
+            width: 1280,
+            height: 960,
+            fx: 715.0,
+            fy: 715.0,
+            cx: 640.0,
+            cy: 480.0,
+            k: [0.0; 4],
+        };
+        let sensors = ["A", "B", "C", "D"];
+        for (serial, w) in sensors.iter().zip(registered_cams) {
+            pipe.sensor(serial, model, *w);
+        }
+        pipe.body(calib::DEVICE_RIGHT, leds.clone(), Vector3::zeros());
+
+        let omega = Vector3::new(0.30, 0.50, 0.20);
+        // Orient the ring upward toward the ceiling sensors, matching normal hand-held use.
+        let base_rot = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f64::consts::PI);
+        // Start smoothly at rest (v(0) = 0) so initial lock velocity matches the EKF.
+        let pose_at = |t_s: f64| -> Isometry3<f64> {
+            let pos = Vector3::new(
+                0.28 * (1.0 - (1.5 * t_s).cos()),
+                1.05 + 0.18 * (1.0 - (1.2 * t_s).cos()),
+                0.22 * (1.0 - (1.0 * t_s).cos()),
+            );
+            let rot = base_rot * UnitQuaternion::from_scaled_axis(omega * t_s);
+            Isometry3::from_parts(pos.into(), rot)
+        };
+        let accel_world_at = |t_s: f64| -> Vector3<f64> {
+            Vector3::new(
+                0.28 * 1.5 * 1.5 * (1.5 * t_s).cos(),
+                0.18 * 1.2 * 1.2 * (1.2 * t_s).cos(),
+                0.22 * 1.0 * 1.0 * (1.0 * t_s).cos(),
+            )
+        };
+
+        enum Ev {
+            Hmd(u64),
+            Imu(u64),
+            Frame(usize, u64, u32),
+        }
+        let end = H0 + duration_s * 1_000_000_000;
+        let mut evs: Vec<(u64, Ev)> = (H0..end)
+            .step_by(2_000_000)
+            .map(|h| (h + HMD_DELAY, Ev::Hmd(h)))
+            .chain(
+                (H0 + 2_000_000..end)
+                    .step_by(2_000_000)
+                    .map(|h| (h + IMU_DELAY, Ev::Imu(h))),
+            )
+            .collect();
+        let (mut e, mut k) = (H0 + 10_000_000, 0u32);
+        while e < end {
+            for c in 0..true_cams.len() {
+                evs.push((e + 25_000_000 + c as u64 * 1_000_000, Ev::Frame(c, e, k)));
+            }
+            k += 1;
+            e += 1_000_000_000 / 52;
+        }
+        evs.sort_by_key(|ev| ev.0);
+
+        let jitter = |n: u64| (n.wrapping_mul(2_654_435_761) % 1000) as f64 / 5000.0 - 0.1;
+        for (at, ev) in evs {
+            match ev {
+                Ev::Hmd(h) => pipe.hmd_clock_sample(at, hmd_us(h)),
+                Ev::Imu(h) => {
+                    let t_s = (h - H0) as f64 * 1e-9;
+                    let rot = base_rot * UnitQuaternion::from_scaled_axis(omega * t_s);
+                    let specific =
+                        rot.inverse() * (accel_world_at(t_s) + Vector3::new(0.0, 9.80665, 0.0));
+                    pipe.imu(HAND_RIGHT, h - C0, at, omega, specific);
+                }
+                Ev::Frame(c, e, k) => {
+                    let t_s = (e - H0) as f64 * 1e-9;
+                    let pose = pose_at(t_s);
+                    let cam_from_obj = true_cams[c].inverse() * pose;
+                    // Provide an initial engine lock on exposure 0 from an unmoved sensor; every
+                    // subsequent frame is purely unlabelled (ordinary play).
+                    let lock_seed = k == 0 && (c == 2 || c == 3);
+                    let blobs: Vec<Blob> = leds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, l)| {
+                            let pc = cam_from_obj * Point3::from(l.pos);
+                            if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm()
+                                < 0.3
+                            {
+                                return None;
+                            }
+                            let uv = model.project(&pc.coords)?;
+                            let n = u64::from(k) * 256 + c as u64 * 64 + i as u64 * 2;
+                            Some(Blob {
+                                x: (uv.x + jitter(n)) as f32,
+                                y: (uv.y + jitter(n + 1)) as f32,
+                                width: 3,
+                                height: 3,
+                                area: 9,
+                                led_id: if lock_seed {
+                                    (calib::DEVICE_RIGHT << 8) | i as i32
+                                } else {
+                                    -1
+                                },
+                            })
+                        })
+                        .collect();
+                    let mut info = engine::FrameInfo {
+                        serial: serial_field(sensors[c]),
+                        frame_start_host_ns: e,
+                        exposure_valid: 1,
+                        exposure_count: k,
+                        exposure_hmd_ts: hmd_us(e),
+                        n_devices: if lock_seed { 1 } else { 0 },
+                        ..Default::default()
+                    };
+                    if lock_seed {
+                        let (o, q) = calib::iso_to_xyzw(&cam_from_obj);
+                        let device = &mut info.devices[0];
+                        device.device_id = calib::DEVICE_RIGHT;
+                        device.match_flags =
+                            calib::capture::MATCH_GOOD | calib::capture::MATCH_STRONG;
+                        device.pose_valid = 1;
+                        device.cam_orient = o;
+                        device.cam_pos = q;
+                    }
+                    pipe.frame(&info, &blobs);
+                }
+            }
+        }
+        (pipe, end + 1_000_000_000)
+    }
+
+    fn four_synthetic_cameras() -> [nalgebra::Isometry3<f64>; 4] {
+        use nalgebra::{Isometry3, Matrix3, Rotation3, UnitQuaternion, Vector3};
+        let target = Vector3::new(0.28, 1.23, 0.22);
+        let look_at = |pos: Vector3<f64>| {
+            let z = (target - pos).normalize();
+            let y = (-Vector3::y() + z * z.y).normalize();
+            let r = Rotation3::from_matrix_unchecked(Matrix3::from_columns(&[y.cross(&z), y, z]));
+            Isometry3::from_parts(pos.into(), UnitQuaternion::from_rotation_matrix(&r))
+        };
+        [
+            look_at(Vector3::new(-1.1, 2.0, 1.3)),
+            look_at(Vector3::new(1.5, 2.0, 1.3)),
+            look_at(Vector3::new(-1.0, 2.1, -1.2)),
+            look_at(Vector3::new(1.5, 2.1, -1.2)),
+        ]
+    }
+
+    fn iso_perturbation(t: [f64; 3], rot_deg: [f64; 3]) -> nalgebra::Isometry3<f64> {
+        nalgebra::Isometry3::from_parts(
+            nalgebra::Translation3::new(t[0], t[1], t[2]),
+            nalgebra::UnitQuaternion::from_scaled_axis(nalgebra::Vector3::new(
+                rot_deg[0].to_radians(),
+                rot_deg[1].to_radians(),
+                rot_deg[2].to_radians(),
+            )),
+        )
+    }
+
+    #[test]
+    fn session_refit_adjusts_drifted_sensors_in_memory_without_persisting() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let true_cams = four_synthetic_cameras();
+        let mut registered = true_cams;
+        // Two sensors drifted slightly (typical inter-session thermal/mount shift).
+        registered[0] *= iso_perturbation([0.002, -0.001, 0.002], [0.07, -0.05, 0.04]);
+        registered[1] *= iso_perturbation([-0.002, 0.001, -0.002], [-0.06, 0.04, -0.04]);
+        let (mut pipe, mut now) = run_synthetic_refit_session(&registered, &true_cams, 32);
+        pipe.flush_refit_samples();
+        assert!(
+            pipe.refit_sample_count() >= REFIT_MIN_SAMPLES,
+            "collected only {} samples",
+            pipe.refit_sample_count()
+        );
+
+        let mut reposing = Reposing::start();
+        reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        assert!(reposing.refit_in_flight, "session refit should dispatch");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while reposing.refit_in_flight {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session refit worker timed out"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            now += REPOSE_TICK_NS;
+            reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        }
+
+        let queued = mem::take(&mut *link.reposed.lock().unwrap());
+        assert_eq!(queued.len(), 1, "one rig-wide refit batch queued");
+        let PoseChange::Refit(batch) = &queued[0].0 else {
+            panic!("expected PoseChange::Refit batch, got {:?}", queued[0].0);
+        };
+        assert_eq!(batch.len(), 4, "all 4 sensors updated in memory");
+        for (r, removals) in batch {
+            assert_eq!(*removals, 0);
+            assert!(
+                !r.write,
+                "thermal drift must stay in-memory only, got {r:?}"
+            );
+        }
+        assert!(
+            d.sensor_poses.lock().unwrap().is_empty(),
+            "in-memory session refit must not write PoseNote::Placed"
+        );
+        assert!(reposing.stale_landmarks.is_empty());
+        assert_eq!(pipe.refit_sample_count(), 0);
+        // Anchors stay fixed to the original loaded poses (no gauge walk across refits).
+        for (serial, orig) in ["A", "B", "C", "D"].iter().zip(&registered) {
+            let anchor = reposing.anchors[&cv1touch::status::sensor_identity(serial)];
+            let diff = orig.inverse() * anchor;
+            assert!(diff.translation.vector.norm() < 1e-12 && diff.rotation.angle() < 1e-12);
+        }
+        // Relative geometry between sensor A and sensor C must recover to truth.
+        let rel_true = true_cams[2].inverse() * true_cams[0];
+        let rel_fit = pipe.camera("C").unwrap().world_from_cam.inverse()
+            * pipe.camera("A").unwrap().world_from_cam;
+        let rel_err = rel_true.inverse() * rel_fit;
+        assert!(
+            rel_err.translation.vector.norm() < 0.002
+                && rel_err.rotation.angle().to_degrees() < 0.05,
+            "relative pose error too large: {:.2} mm, {:.3} deg",
+            rel_err.translation.vector.norm() * 1e3,
+            rel_err.rotation.angle().to_degrees()
+        );
+    }
+
+    #[test]
+    fn session_refit_persists_single_bumped_sensor_and_keeps_peers_in_memory() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let true_cams = four_synthetic_cameras();
+        let mut registered = true_cams;
+        // Sensor A physically bumped relative to B, C, D (within tracker association range).
+        registered[0] *= iso_perturbation([0.002, -0.001, 0.012], [0.09, -0.04, 0.26]);
+        let (mut pipe, mut now) = run_synthetic_refit_session(&registered, &true_cams, 32);
+        let mut reposing = Reposing::start();
+        reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        assert!(reposing.refit_in_flight);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while reposing.refit_in_flight {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session refit worker timed out"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            now += REPOSE_TICK_NS;
+            reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        }
+        let queued = mem::take(&mut *link.reposed.lock().unwrap());
+        assert_eq!(queued.len(), 1);
+        let PoseChange::Refit(batch) = queued.into_iter().next().unwrap().0 else {
+            panic!("expected PoseChange::Refit batch");
+        };
+        let persisted: Vec<String> = batch
+            .iter()
+            .filter(|(r, _)| r.write)
+            .map(|(r, _)| r.serial.clone())
+            .collect();
+        let in_memory: Vec<String> = batch
+            .iter()
+            .filter(|(r, _)| !r.write)
+            .map(|(r, _)| r.serial.clone())
+            .collect();
+        assert_eq!(persisted, vec!["A".to_string()]);
+        assert_eq!(in_memory, vec!["B", "C", "D"]);
+        // Before engine confirmation, anchor and PoseNote::Placed are NOT prematurely marked saved.
+        assert!(d.sensor_poses.lock().unwrap().is_empty());
+        assert!(reposing.stale_landmarks.is_empty());
+        let orig_anchor_diff = registered[0].inverse() * reposing.anchors["A"];
+        assert!(orig_anchor_diff.translation.vector.norm() < 1e-12);
+
+        // Engine applies the batch against a disposable calibration file and confirms the save.
+        let tmp = tempfile::tempdir().unwrap();
+        let cal_path = tmp.path().join("calibration.json");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cal = calib::file::CalibrationFile {
+            format: calib::file::FORMAT.into(),
+            version: calib::file::VERSION,
+            created_unix_s: 1,
+            world: "test".into(),
+            source: "test".into(),
+            sensors: ["A", "B", "C", "D"]
+                .iter()
+                .zip(&registered)
+                .map(|(serial, iso)| {
+                    let (orient_xyzw, pos) = calib::iso_to_xyzw(iso);
+                    calib::file::SensorEntry {
+                        serial: (*serial).into(),
+                        orient_xyzw,
+                        pos,
+                        rms_px: 0.2,
+                        observations: 100,
+                    }
+                })
+                .collect(),
+            stats: calib::file::Stats {
+                reference: "A".into(),
+                gravity_mps2: 9.81,
+                gravity_spread_deg: None,
+                motion_segments: 1,
+                samples: 100,
+                rejected_views: 0,
+            },
+        };
+        calib::file::save(&cal_path, &cal).unwrap();
+        *d.calibration.lock().unwrap() = Some(LoadedCalibration::at(cal_path.clone()));
+        let mut engine_applied = Vec::new();
+        let landmarks_path = tmp.path().join("landmarks.json");
+        apply_refit_batch_with(
+            &d,
+            &link,
+            batch,
+            1,
+            ReposePaths {
+                state_dir: &state_dir,
+                landmarks: &landmarks_path,
+            },
+            now,
+            |r| {
+                engine_applied.push(r.serial.clone());
+                Ok(())
+            },
+        );
+        assert_eq!(engine_applied, vec!["A", "B", "C", "D"]);
+        now += REPOSE_TICK_NS;
+        reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        assert!(matches!(
+            d.sensor_poses.lock().unwrap().get("A"),
+            Some(PoseNote::Placed { .. })
+        ));
+        assert_eq!(d.sensor_poses.lock().unwrap().len(), 1);
+        assert!(reposing.stale_landmarks.contains("A"));
+        assert_eq!(reposing.stale_landmarks.len(), 1);
+        // Bumped sensor's anchor updated to its recovered true pose; peers keep their exact anchors.
+        let err_a = true_cams[0].inverse() * pipe.camera("A").unwrap().world_from_cam;
+        assert!(
+            err_a.translation.vector.norm() < 0.002 && err_a.rotation.angle().to_degrees() < 0.05,
+            "bumped sensor A error: {:.2} mm, {:.3} deg",
+            err_a.translation.vector.norm() * 1e3,
+            err_a.rotation.angle().to_degrees()
+        );
+        let anchor_a_err = true_cams[0].inverse() * reposing.anchors["A"];
+        assert!(anchor_a_err.translation.vector.norm() < 0.002);
+        // On disk, only A changed; B stayed at its saved calibration.
+        let saved_cal = calib::file::load(&cal_path).unwrap();
+        let saved_a = saved_cal.sensor("A").unwrap();
+        let saved_b = saved_cal.sensor("B").unwrap();
+        let (_, orig_b_pos) = calib::iso_to_xyzw(&registered[1]);
+        assert_eq!(saved_b.pos, orig_b_pos);
+        assert!((saved_a.pos[2] as f64 - true_cams[0].translation.z).abs() < 0.002);
+    }
+
+    #[test]
+    fn session_refit_guards_disk_write_against_calibration_reload_and_hotplug() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let cal_path = tmp.path().join("calibration.json");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cal = calib::file::CalibrationFile {
+            format: calib::file::FORMAT.into(),
+            version: calib::file::VERSION,
+            created_unix_s: 1,
+            world: "test".into(),
+            source: "fresh-cal".into(),
+            sensors: ["A", "B"]
+                .iter()
+                .map(|serial| calib::file::SensorEntry {
+                    serial: (*serial).into(),
+                    orient_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    pos: [0.0, 1.0, 0.0],
+                    rms_px: 0.2,
+                    observations: 100,
+                })
+                .collect(),
+            stats: calib::file::Stats {
+                reference: "A".into(),
+                gravity_mps2: 9.81,
+                gravity_spread_deg: None,
+                motion_segments: 1,
+                samples: 100,
+                rejected_views: 0,
+            },
+        };
+        calib::file::save(&cal_path, &cal).unwrap();
+        let orig_bytes = std::fs::read(&cal_path).unwrap();
+
+        // Case 1: another calibration was loaded (revision bumped to 2) before batch from rev 1 lands.
+        switch_mode_with_calibration(
+            &d,
+            Some(cal_path.clone()),
+            EngineOptions::default(),
+            "calibrated",
+        );
+        d.reopen.store(false, Ordering::Release);
+        let mk_batch = || {
+            vec![
+                (
+                    Reposed {
+                        serial: "A".into(),
+                        orient_xyzw: [0.0, 0.0, 0.0, 1.0],
+                        pos: [0.2, 1.0, 0.0],
+                        median_px: 0.2,
+                        matches: 200,
+                        moved_mm: 20.0,
+                        turned_deg: 0.5,
+                        write: true,
+                    },
+                    0,
+                ),
+                (
+                    Reposed {
+                        serial: "B".into(),
+                        orient_xyzw: [0.0, 0.0, 0.0, 1.0],
+                        pos: [0.0, 1.0, 0.0],
+                        median_px: 0.2,
+                        matches: 200,
+                        moved_mm: 1.0,
+                        turned_deg: 0.01,
+                        write: false,
+                    },
+                    0,
+                ),
+            ]
+        };
+        let landmarks_path = tmp.path().join("landmarks.json");
+        apply_refit_batch_with(
+            &d,
+            &link,
+            mk_batch(),
+            1,
+            ReposePaths {
+                state_dir: &state_dir,
+                landmarks: &landmarks_path,
+            },
+            100,
+            |_| Ok(()),
+        );
+        assert!(link.refit_saved.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(&cal_path).unwrap(), orig_bytes);
+
+        // Case 2: sensor B was hotplugged (removal count advanced) before batch from rev 2 lands.
+        d.sensor_removals.lock().unwrap().insert("B".into(), 1);
+        let mut applied = Vec::new();
+        apply_refit_batch_with(
+            &d,
+            &link,
+            mk_batch(),
+            2,
+            ReposePaths {
+                state_dir: &state_dir,
+                landmarks: &landmarks_path,
+            },
+            200,
+            |r| {
+                applied.push(r.serial.clone());
+                Ok(())
+            },
+        );
+        assert_eq!(applied, vec!["A"]);
+        assert!(link.refit_saved.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(&cal_path).unwrap(), orig_bytes);
+
+        // Case 3: a SavedRefitBump from an older session_revision is ignored on the radio tick.
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let orig_a = nalgebra::Isometry3::identity();
+        pipe.sensor(
+            "A",
+            calib::camera::CameraModel {
+                width: 1280,
+                height: 960,
+                fx: 715.0,
+                fy: 715.0,
+                cx: 640.0,
+                cy: 480.0,
+                k: [0.0; 4],
+            },
+            orig_a,
+        );
+        let mut reposing = Reposing::start();
+        reposing.sync_anchors(&pipe);
+        link.refit_saved.lock().unwrap().push(SavedRefitBump {
+            serial: "A".into(),
+            removals: 0,
+            session_revision: 1,
+            world_from_cam: iso_perturbation([0.05, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            at_ns: 300,
+            moved_mm: 50.0,
+            turned_deg: 1.0,
+            median_px: 0.2,
+            matches: 200,
+        });
+        reposing.tick(&d, &link, &mut pipe, &mut None, 300);
+        assert!(d.sensor_poses.lock().unwrap().is_empty());
+        assert!(reposing.stale_landmarks.is_empty());
+        let diff = orig_a.inverse() * reposing.anchors["A"];
+        assert!(diff.translation.vector.norm() < 1e-12 && diff.rotation.angle() < 1e-12);
+    }
+
+    #[test]
+    fn session_refit_discards_stale_result_after_hotplug() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let true_cams = four_synthetic_cameras();
+        let mut registered = true_cams;
+        registered[0] *= iso_perturbation([0.004, -0.002, 0.002], [0.14, -0.08, 0.04]);
+        let (mut pipe, mut now) = run_synthetic_refit_session(&registered, &true_cams, 32);
+        let mut reposing = Reposing::start();
+        reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        assert!(reposing.refit_in_flight);
+        // Hotplug removal while refit is in flight invalidates the result.
+        reposing.forget("D", &mut pipe);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while reposing.refit_in_flight {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session refit worker timed out"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            now += REPOSE_TICK_NS;
+            reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        }
+        assert!(
+            link.reposed.lock().unwrap().is_empty(),
+            "stale refit result must not queue PoseChange::Refit"
+        );
+        // Sensor A must keep its original pre-refit pose.
+        let diff = registered[0].inverse() * pipe.camera("A").unwrap().world_from_cam;
+        assert!(diff.translation.vector.norm() < 1e-12 && diff.rotation.angle() < 1e-12);
+    }
+
+    #[test]
+    fn session_refit_trims_old_half_on_regime_shift_and_shortens_cooldown_for_skipped_sensor() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let true_cams = four_synthetic_cameras();
+        let (mut pipe, now) = run_synthetic_refit_session(&true_cams, &true_cams, 32);
+        pipe.flush_refit_samples();
+        let before_count = pipe.refit_sample_count();
+        assert!(before_count >= REFIT_MIN_SAMPLES);
+        let cam_d = pipe.camera_id("D").unwrap();
+        assert!(pipe.refit_camera_views(cam_d) >= 30);
+
+        let mut reposing = Reposing::start();
+        // Simulate an accepted partial refit that skipped D, putting us in the 10-minute cooldown.
+        reposing.refit_last_at = Some(now);
+        reposing.refit_cooldown_ns = REFIT_ACCEPT_COOLDOWN_NS;
+        reposing
+            .refit_skipped
+            .insert(cv1touch::status::sensor_identity("D"));
+        // Before REFIT_ELEVATED_COOLDOWN_NS (60 s), it still waits.
+        reposing.tick(&d, &link, &mut pipe, &mut None, now + 30_000_000_000);
+        assert!(!reposing.refit_in_flight);
+        // Once 60 s pass and skipped sensor D has enough buffered views, it dispatches early
+        // instead of waiting 10 minutes.
+        reposing.tick(
+            &d,
+            &link,
+            &mut pipe,
+            &mut None,
+            now + REFIT_ELEVATED_COOLDOWN_NS,
+        );
+        assert!(reposing.refit_in_flight);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut t = now + REFIT_ELEVATED_COOLDOWN_NS;
+        while reposing.refit_in_flight {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+            t += REPOSE_TICK_NS;
+            reposing.tick(&d, &link, &mut pipe, &mut None, t);
+        }
+        // Exact room was rejected without trimming (clean before-RMS keeps full buffer).
+        assert_eq!(pipe.refit_sample_count(), before_count);
+        assert_eq!(reposing.refit_cooldown_ns, REFIT_REJECT_COOLDOWN_NS);
+        assert!(
+            reposing.refit_skipped.is_empty(),
+            "participating skipped sensor must be cleared after evaluation"
+        );
+        // Must wait out the full rejection cooldown rather than spinning every 60 s.
+        reposing.tick(
+            &d,
+            &link,
+            &mut pipe,
+            &mut None,
+            t + REFIT_ELEVATED_COOLDOWN_NS,
+        );
+        assert!(!reposing.refit_in_flight);
+        // Even after the full rejection cooldown, an unchanged idle buffer must not re-run BA.
+        reposing.tick(
+            &d,
+            &link,
+            &mut pipe,
+            &mut None,
+            t + REFIT_REJECT_COOLDOWN_NS,
+        );
+        assert!(!reposing.refit_in_flight);
+
+        // Trimming drops the oldest half while keeping chronological order.
+        pipe.trim_refit_samples_oldest_half();
+        assert_eq!(pipe.refit_sample_count(), before_count - before_count / 2);
+    }
+
+    #[test]
+    fn session_refit_waits_for_min_span_without_error_cooldown() {
+        use cv1touch::engine::Blob;
+        use nalgebra::{Isometry3, Point3, UnitQuaternion, Vector3};
+        const H0: u64 = 10_000_000_000;
+        const C0: u64 = 9_000_000_000;
+        const HMD_DELAY: u64 = 4_000_000;
+        const IMU_DELAY: u64 = 3_000_000;
+        let hmd_us = |host: u64| ((host - H0) / 1000 + 77_000) as u32;
+
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let true_cams = four_synthetic_cameras();
+        let mut registered = true_cams;
+        registered[0] *= iso_perturbation([0.002, -0.001, 0.002], [0.07, -0.05, 0.04]);
+
+        let mut pipe = Pipeline::new(pipeline::Options {
+            exposure_offset_ns: IMU_DELAY as i64 - HMD_DELAY as i64,
+            collect_refit: true,
+            ..Default::default()
+        });
+        let leds = synthetic_touch_leds();
+        let model = calib::camera::CameraModel {
+            width: 1280,
+            height: 960,
+            fx: 715.0,
+            fy: 715.0,
+            cx: 640.0,
+            cy: 480.0,
+            k: [0.0; 4],
+        };
+        let sensors = ["A", "B", "C", "D"];
+        for (serial, w) in sensors.iter().zip(&registered) {
+            pipe.sensor(serial, model, *w);
+        }
+        pipe.body(calib::DEVICE_LEFT, leds.clone(), Vector3::zeros());
+        pipe.body(calib::DEVICE_RIGHT, leds.clone(), Vector3::zeros());
+
+        let omega = Vector3::new(0.30, 0.50, 0.20);
+        let base_rot = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f64::consts::PI);
+        let hand_pose = |hand: usize, t_s: f64| -> Isometry3<f64> {
+            let x_off = if hand == HAND_LEFT { -0.35 } else { 0.35 };
+            let pos = Vector3::new(
+                x_off + 0.20 * (1.0 - (2.2 * t_s).cos()),
+                1.05 + 0.16 * (1.0 - (1.7 * t_s).cos()),
+                0.20 * (1.0 - (1.4 * t_s).cos()),
+            );
+            let rot = base_rot * UnitQuaternion::from_scaled_axis(omega * t_s);
+            Isometry3::from_parts(pos.into(), rot)
+        };
+        let hand_accel = |t_s: f64| -> Vector3<f64> {
+            Vector3::new(
+                0.20 * 2.2 * 2.2 * (2.2 * t_s).cos(),
+                0.16 * 1.7 * 1.7 * (1.7 * t_s).cos(),
+                0.20 * 1.4 * 1.4 * (1.4 * t_s).cos(),
+            )
+        };
+
+        enum Ev {
+            Hmd(u64),
+            Imu(u64),
+            Frame(usize, u64, u32),
+        }
+        let feed_window = |pipe: &mut Pipeline, start_s: u64, end_s: u64, k_start: u32| -> u32 {
+            let start = H0 + start_s * 1_000_000_000;
+            let end = H0 + end_s * 1_000_000_000;
+            let mut evs: Vec<(u64, Ev)> = (start..end)
+                .step_by(2_000_000)
+                .map(|h| (h + HMD_DELAY, Ev::Hmd(h)))
+                .chain(
+                    (start + 2_000_000..end)
+                        .step_by(2_000_000)
+                        .map(|h| (h + IMU_DELAY, Ev::Imu(h))),
+                )
+                .collect();
+            let (mut e, mut k) = (start + 10_000_000, k_start);
+            while e < end {
+                for c in 0..true_cams.len() {
+                    evs.push((e + 25_000_000 + c as u64 * 1_000_000, Ev::Frame(c, e, k)));
+                }
+                k += 1;
+                e += 1_000_000_000 / 52;
+            }
+            evs.sort_by_key(|ev| ev.0);
+            for (at, ev) in evs {
+                match ev {
+                    Ev::Hmd(h) => pipe.hmd_clock_sample(at, hmd_us(h)),
+                    Ev::Imu(h) => {
+                        let t_s = (h - H0) as f64 * 1e-9;
+                        let rot = base_rot * UnitQuaternion::from_scaled_axis(omega * t_s);
+                        let specific =
+                            rot.inverse() * (hand_accel(t_s) + Vector3::new(0.0, 9.80665, 0.0));
+                        pipe.imu(HAND_LEFT, h - C0, at, omega, specific);
+                        pipe.imu(HAND_RIGHT, h - C0, at, omega, specific);
+                    }
+                    Ev::Frame(c, e, k) => {
+                        let t_s = (e - H0) as f64 * 1e-9;
+                        let lock_seed = k == 0 && (c == 2 || c == 3);
+                        let mut blobs = Vec::new();
+                        let mut info = engine::FrameInfo {
+                            serial: serial_field(sensors[c]),
+                            frame_start_host_ns: e,
+                            exposure_valid: 1,
+                            exposure_count: k,
+                            exposure_hmd_ts: hmd_us(e),
+                            n_devices: if lock_seed { 2 } else { 0 },
+                            ..Default::default()
+                        };
+                        for (slot, (hand, dev_id)) in [
+                            (HAND_LEFT, calib::DEVICE_LEFT),
+                            (HAND_RIGHT, calib::DEVICE_RIGHT),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let cam_from_obj = true_cams[c].inverse() * hand_pose(hand, t_s);
+                            if lock_seed {
+                                let (o, q) = calib::iso_to_xyzw(&cam_from_obj);
+                                let device = &mut info.devices[slot];
+                                device.device_id = dev_id;
+                                device.match_flags =
+                                    calib::capture::MATCH_GOOD | calib::capture::MATCH_STRONG;
+                                device.pose_valid = 1;
+                                device.cam_orient = o;
+                                device.cam_pos = q;
+                            }
+                            for (i, l) in leds.iter().enumerate() {
+                                let pc = cam_from_obj * Point3::from(l.pos);
+                                if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords))
+                                    / pc.coords.norm()
+                                    < 0.3
+                                {
+                                    continue;
+                                }
+                                let Some(uv) = model.project(&pc.coords) else {
+                                    continue;
+                                };
+                                blobs.push(Blob {
+                                    x: uv.x as f32,
+                                    y: uv.y as f32,
+                                    width: 3,
+                                    height: 3,
+                                    area: 9,
+                                    led_id: if lock_seed {
+                                        (dev_id << 8) | i as i32
+                                    } else {
+                                        -1
+                                    },
+                                });
+                            }
+                        }
+                        pipe.frame(&info, &blobs);
+                    }
+                }
+            }
+            k
+        };
+
+        // 14 s of two-hand motion exceeds REFIT_MIN_SAMPLES (200) before reaching the 15 s span.
+        let k_mid = feed_window(&mut pipe, 0, 14, 0);
+        pipe.flush_refit_samples();
+        assert!(
+            pipe.refit_sample_count() >= REFIT_MIN_SAMPLES,
+            "expected >= {REFIT_MIN_SAMPLES} samples in 14 s, got {}",
+            pipe.refit_sample_count()
+        );
+        assert!(pipe.refit_sample_span_ns() < REFIT_MIN_SPAN_NS);
+
+        let mut reposing = Reposing::start();
+        let t_mid = H0 + 14_500_000_000;
+        reposing.tick(&d, &link, &mut pipe, &mut None, t_mid);
+        assert!(
+            !reposing.refit_in_flight,
+            "must wait for min_span_ns instead of dispatching a doomed solve"
+        );
+        assert!(
+            reposing.refit_last_at.is_none() && reposing.refit_cooldown_ns == 0,
+            "span preflight must not trigger the 60 s error cooldown"
+        );
+
+        // Continuing to 18 s crosses REFIT_MIN_SPAN_NS and dispatches immediately.
+        feed_window(&mut pipe, 14, 18, k_mid);
+        pipe.flush_refit_samples();
+        assert!(pipe.refit_sample_span_ns() >= REFIT_MIN_SPAN_NS);
+        let mut t_end = H0 + 19_000_000_000;
+        reposing.tick(&d, &link, &mut pipe, &mut None, t_end);
+        assert!(
+            reposing.refit_in_flight,
+            "should dispatch immediately once span reaches min_span_ns"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while reposing.refit_in_flight {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+            t_end += REPOSE_TICK_NS;
+            reposing.tick(&d, &link, &mut pipe, &mut None, t_end);
+        }
+    }
+
+    #[test]
+    fn session_refit_records_pose_batch_for_active_and_subsequent_recordings() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let true_cams = four_synthetic_cameras();
+        let mut registered = true_cams;
+        registered[0] *= iso_perturbation([0.003, -0.002, 0.002], [0.10, -0.06, 0.04]);
+        let (mut pipe, mut now) = run_synthetic_refit_session(&registered, &true_cams, 32);
+        pipe.flush_refit_samples();
+
+        // Seed the starting calibrated poses as `engine_session` does before any refit runs, so a
+        // recording started before any adjustment captures the pre-adjustment geometry (even if a
+        // later bump persists new poses to calibration.json).
+        let initial_poses: Vec<(String, nalgebra::Isometry3<f64>)> = pipe
+            .registered_sensors()
+            .into_iter()
+            .map(|(_, serial, cam)| (serial, cam.world_from_cam))
+            .collect();
+        let initial_refs: Vec<(&str, nalgebra::Isometry3<f64>)> = initial_poses
+            .iter()
+            .map(|(serial, iso)| (serial.as_str(), *iso))
+            .collect();
+        Reposing::replace_session_poses(&d, now, &initial_refs);
+
+        let dir = tempfile::tempdir().unwrap();
+        let rec1 = dir.path().join("during.rec");
+        let reserved1 = d.rec.reserve_with_frames(&rec1, false).unwrap();
+        start_recording(&d, reserved1, now).unwrap();
+        d.rec.write(recorder::FRAME_OBS, now + 1, &[b"pre-refit"]);
+
+        let mut reposing = Reposing::start();
+        reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        assert!(reposing.refit_in_flight);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while reposing.refit_in_flight {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+            now += REPOSE_TICK_NS;
+            reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        }
+        d.rec.stop();
+
+        let r1: Vec<_> = recorder::Reader::open(&rec1).unwrap().collect();
+        assert_eq!(
+            r1.iter().map(|r| r.rtype).collect::<Vec<_>>(),
+            [
+                recorder::SENSOR_POSES,
+                recorder::FRAME_OBS,
+                recorder::SENSOR_POSES,
+            ],
+            "recording started before refit must snapshot initial poses, then emit the refit batch"
+        );
+        let p1_start = recorder::decode_sensor_poses(&r1[0].payload).unwrap();
+        assert_eq!(p1_start.len(), 4);
+        let start_a = p1_start.iter().find(|p| p.serial == "A").unwrap();
+        assert!(
+            (nalgebra::Vector3::from(start_a.pos) - registered[0].translation.vector).norm()
+                < 1e-12,
+            "opening snapshot must preserve pre-refit pose for earlier frames"
+        );
+        let p1_updated = recorder::decode_sensor_poses(&r1[2].payload).unwrap();
+        assert_eq!(p1_updated.len(), 4);
+        let updated_a = p1_updated.iter().find(|p| p.serial == "A").unwrap();
+        let pipe_a = pipe.camera("A").unwrap().world_from_cam;
+        assert!(
+            (nalgebra::Vector3::from(updated_a.pos) - pipe_a.translation.vector).norm() < 1e-12,
+            "post-refit batch must match updated pipeline pose"
+        );
+
+        // A recording started after the session refit must emit the active session poses during
+        // recording initialization, before any tracking record is admitted and even if stopped
+        // before the next periodic repose tick.
+        let rec2 = dir.path().join("after.rec");
+        now += REPOSE_TICK_NS;
+        let reserved = d.rec.reserve_with_frames(&rec2, false).unwrap();
+        start_recording(&d, reserved, now).unwrap();
+        d.rec.write(recorder::FRAME_OBS, now + 1, &[b"synthetic"]);
+        d.rec.stop();
+
+        let r2: Vec<_> = recorder::Reader::open(&rec2).unwrap().collect();
+        assert_eq!(
+            r2.iter().map(|r| r.rtype).collect::<Vec<_>>(),
+            [recorder::SENSOR_POSES, recorder::FRAME_OBS],
+            "initial session poses must precede any admitted tracking record"
+        );
+        let p2 = recorder::decode_sensor_poses(&r2[0].payload).unwrap();
+        assert_eq!(p2.len(), 4);
+
+        // Clearing active poses (e.g. capture mode) emits no SENSOR_POSES on recording start.
+        Reposing::replace_session_poses(&d, now + 2, &[]);
+        let rec3 = dir.path().join("capture.rec");
+        let reserved3 = d.rec.reserve_with_frames(&rec3, false).unwrap();
+        start_recording(&d, reserved3, now + 3).unwrap();
+        d.rec.write(recorder::FRAME_OBS, now + 4, &[b"capture"]);
+        d.rec.stop();
+        let r3: Vec<_> = recorder::Reader::open(&rec3).unwrap().collect();
+        assert_eq!(
+            r3.iter().map(|r| r.rtype).collect::<Vec<_>>(),
+            [recorder::FRAME_OBS],
+            "capture mode with no active calibrated poses must not emit SENSOR_POSES"
+        );
+    }
+
+    #[test]
+    fn session_refit_defers_live_pose_update_until_pre_refit_queued_frames_drain() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let true_cams = four_synthetic_cameras();
+        let mut registered = true_cams;
+        registered[0] *= iso_perturbation([0.003, -0.002, 0.002], [0.10, -0.06, 0.04]);
+        let (mut pipe, mut now) = run_synthetic_refit_session(&registered, &true_cams, 32);
+        pipe.flush_refit_samples();
+
+        let roster: Vec<(String, u64)> = pipe
+            .registered_sensors()
+            .into_iter()
+            .map(|(_, serial, _)| (serial, 1))
+            .collect();
+        d.track_in.lock().unwrap().register(roster);
+        let initial_poses: Vec<(String, nalgebra::Isometry3<f64>)> = pipe
+            .registered_sensors()
+            .into_iter()
+            .map(|(_, serial, cam)| (serial, cam.world_from_cam))
+            .collect();
+        let initial_refs: Vec<(&str, nalgebra::Isometry3<f64>)> = initial_poses
+            .iter()
+            .map(|(serial, iso)| (serial.as_str(), *iso))
+            .collect();
+        Reposing::replace_session_poses(&d, now, &initial_refs);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queued_refit.rec");
+        let reserved = d.rec.reserve_with_frames(&path, false).unwrap();
+        start_recording(&d, reserved, now).unwrap();
+
+        // Two camera frames arrive and are written to the recording BEFORE the refit commits.
+        let make_frame = |serial: &str, ts: u64| engine::FrameInfo {
+            serial: serial_field(serial),
+            frame_start_host_ns: ts,
+            ..Default::default()
+        };
+        d.frame(&make_frame("A", now + 100), 1, &[]);
+        d.frame(&make_frame("B", now + 200), 1, &[]);
+
+        let mut watch = None;
+        let mut sensors = RadioSensors {
+            revision: 0,
+            reposing: Reposing::start(),
+            watch: &mut watch,
+        };
+        sensors
+            .reposing
+            .tick(&d, &link, &mut pipe, sensors.watch, now);
+        assert!(sensors.reposing.refit_in_flight);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while sensors.reposing.refit_in_flight {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+            now += REPOSE_TICK_NS;
+            sensors
+                .reposing
+                .tick(&d, &link, &mut pipe, sensors.watch, now);
+        }
+        // Pre-refit frames are still queued, so live poses stay on the pre-refit extrinsics.
+        assert!(
+            !sensors.reposing.pending_poses.is_empty(),
+            "refit must defer live pose installation until pre-refit queued frames drain"
+        );
+        let old_a = registered[0].translation.vector;
+        assert!(
+            (pipe.camera("A").unwrap().world_from_cam.translation.vector - old_a).norm() < 1e-12
+        );
+
+        // A post-refit frame arrives AFTER SENSOR_POSES is recorded.
+        d.frame(&make_frame("A", now + 300), 1, &[]);
+        d.rec.stop();
+
+        // First queued frame (pre-refit) is consumed with the OLD pose.
+        assert!(consume_camera_frame(&d, &link, &mut sensors, &mut pipe));
+        assert!(
+            (pipe.camera("A").unwrap().world_from_cam.translation.vector - old_a).norm() < 1e-12,
+            "pose must still be pre-refit while a second pre-refit frame remains queued"
+        );
+        // Second queued frame (last pre-refit frame) is consumed with the OLD pose, then the
+        // deferred refit pose batch installs immediately before the post-refit frame.
+        assert!(consume_camera_frame(&d, &link, &mut sensors, &mut pipe));
+        assert!(sensors.reposing.pending_poses.is_empty());
+        let new_a = pipe.camera("A").unwrap().world_from_cam.translation.vector;
+        assert!(
+            (new_a - old_a).norm() > 1e-4,
+            "deferred refit pose must install as soon as pre-refit frames finish"
+        );
+        // Third queued frame (post-refit) is consumed under the NEW pose.
+        assert!(consume_camera_frame(&d, &link, &mut sensors, &mut pipe));
+        assert!(!consume_camera_frame(&d, &link, &mut sensors, &mut pipe));
+
+        let records: Vec<_> = recorder::Reader::open(&path).unwrap().collect();
+        assert_eq!(
+            records.iter().map(|r| r.rtype).collect::<Vec<_>>(),
+            [
+                recorder::SENSOR_POSES,
+                recorder::FRAME_OBS,
+                recorder::FRAME_OBS,
+                recorder::SENSOR_POSES,
+                recorder::FRAME_OBS,
+            ],
+            "recorded SENSOR_POSES boundary must sit strictly between pre-refit and post-refit FRAME_OBS"
+        );
+        let recorded_new = recorder::decode_sensor_poses(&records[3].payload).unwrap();
+        let recorded_a = recorded_new.iter().find(|p| p.serial == "A").unwrap();
+        assert!((nalgebra::Vector3::from(recorded_a.pos) - new_a).norm() < 1e-12);
+    }
+
+    #[test]
+    fn replacement_body_install_clears_cached_radio_sample() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let mut own = RadioHands::default();
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let mut biases = BiasMemory {
+            file: track::biases::BiasFile::default(),
+            keys: [None, None],
+            saved_verified: [None, None],
+            logged_verified: [None, None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+        let mut installed_gen = [0u32; 2];
+        let mut watch = None;
+        let mut sensors = RadioSensors {
+            revision: 0,
+            reposing: Reposing::start(),
+            watch: &mut watch,
+        };
+        let leds = vec![calib::capture::Led {
+            pos: nalgebra::Vector3::new(0.03, 0.0, 0.0),
+            dir: nalgebra::Vector3::y(),
+        }];
+        let make_body = |gen| {
+            BodyChange::Install(Box::new(NewBody {
+                hand: HAND_LEFT,
+                device_id: calib::DEVICE_LEFT,
+                leds: leds.clone(),
+                model: Vec::new(),
+                imu: track::factory::Imu::from(nalgebra::Vector3::zeros()),
+                calibration_gen: gen,
+            }))
+        };
+        // Install outgoing controller and cache a high device timestamp.
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(1),
+            recorder::ModelRecord::None,
+        );
+        assert!(!link.hands.engine_publishes(HAND_LEFT));
+        let view = engine::Controller {
+            device_id: calib::DEVICE_LEFT,
+            calibrated: true,
+            ..Default::default()
+        };
+        *link.engine_view.lock().unwrap() = [Some(view), None];
+        let mut outgoing = view;
+        outgoing.device_time_ns = 90_000_000_000;
+        outgoing.received_host_ns = 1_000_000_000;
+        outgoing.imu_accel = [0.0, 9.8, 0.0];
+        own.newest[HAND_LEFT] = Some(outgoing);
+        own.last_publish[HAND_LEFT] = 1_000_000_000;
+        // Install replacement controller before any replacement sample arrives.
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(2),
+            recorder::ModelRecord::None,
+        );
+        assert!(own.newest[HAND_LEFT].is_none());
+        assert_eq!(own.last_publish[HAND_LEFT], 0);
+        // A refresh pass must not seed the reset pipeline with the outgoing timestamp.
+        refresh_radio_hands(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut sensors,
+            || 1_200_000_000,
+            |_| {},
+        );
+        assert!(pipe.tracker(HAND_LEFT).unwrap().newest_imu().is_none());
+        // A replacement sample with an earlier device timestamp is then accepted.
+        pipe.imu(
+            HAND_LEFT,
+            1_000_000_000,
+            1_210_000_000,
+            nalgebra::Vector3::zeros(),
+            nalgebra::Vector3::y() * 9.8,
+        );
+        assert_eq!(
+            pipe.tracker(HAND_LEFT).unwrap().newest_imu(),
+            Some(1_000_000_000)
+        );
+    }
+
+    /// During a 40–100 ms radio gap in same-hand overlap, refreshing the cached non-stale radio
+    /// sample repeats the same `Pipeline::latest` timestamp; it must preserve the accepted optical
+    /// bridge pose instead of clearing it before publication.
+    #[test]
+    fn overlap_radio_refresh_preserves_bridge_pose_during_short_gap() {
+        let d = status_daemon();
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let leds: Vec<_> = (0..12)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 12.0;
+                let out = nalgebra::Vector3::new(a.cos(), 0.2, a.sin()).normalize();
+                calib::capture::Led {
+                    pos: out * 0.05,
+                    dir: out,
+                }
+            })
+            .collect();
+        pipe.body(calib::DEVICE_LEFT, leds, nalgebra::Vector3::zeros());
+
+        let t0 = 10_000_000_000u64;
+        let tracked_t = t0 - pipeline::DEFAULT_EXPOSURE_OFFSET_NS as u64;
+        let live_pose = nalgebra::Isometry3::translation(0.10, 1.00, -0.20);
+        let bridge_pose = nalgebra::Isometry3::translation(0.13, 1.02, -0.18);
+        let make_stamped = |host_ns: u64, pose: nalgebra::Isometry3<f64>| pipeline::Stamped {
+            host_ns,
+            output: cv1touch::track::tracker::Output {
+                t: host_ns,
+                world_from_model: pose,
+                vel: nalgebra::Vector3::zeros(),
+                ang_vel_world: nalgebra::Vector3::zeros(),
+                gyro_bias: nalgebra::Vector3::zeros(),
+                accel_bias: nalgebra::Vector3::zeros(),
+                pos_stddev: nalgebra::Vector3::new(0.01, 0.01, 0.01),
+                rot_stddev: nalgebra::Vector3::new(0.02, 0.02, 0.02),
+                tracking: true,
+                last_fix: host_ns,
+            },
+            gyro: nalgebra::Vector3::zeros(),
+            gyro_bias: nalgebra::Vector3::zeros(),
+            last_fix_host_ns: host_ns,
+        };
+
+        let c = engine::Controller {
+            calibrated: true,
+            device_time_ns: 1_000_000,
+            received_host_ns: t0,
+            ..Default::default()
+        };
+        // Initial live publish seeds the bridge anchor at tracked_t.
+        publish_hand_state_for_reader(
+            &d,
+            HAND_LEFT,
+            engine::RadioReader::Radio,
+            &c,
+            || t0,
+            || Some((0, None, Some(make_stamped(tracked_t, live_pose)))),
+            |_| {},
+        );
+        d.stream_overlap[HAND_LEFT].store(true, Ordering::Release);
+
+        // 60 ms into a radio gap (non-stale < 100 ms), camera frame installs a bridge pose.
+        let exp_ns = t0 + 55_000_000;
+        let refresh_now = t0 + 60_000_000;
+        let outcome = d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .observe_candidate(
+                true,
+                true,
+                cv1touch::track::overlap_bridge::OpticalCandidate::from_pose(
+                    exp_ns,
+                    bridge_pose,
+                    0,
+                    8,
+                ),
+                None,
+                refresh_now,
+            );
+        assert_eq!(
+            outcome,
+            cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
+        );
+
+        // Refreshing the cached radio sample with the same Pipeline::latest timestamp must
+        // publish the accepted optical bridge pose instead of clearing it.
+        publish_hand_state_for_reader(
+            &d,
+            HAND_LEFT,
+            engine::RadioReader::Radio,
+            &c,
+            || refresh_now,
+            || Some((0, None, Some(make_stamped(tracked_t, live_pose)))),
+            |_| {},
+        );
+        let st = d.shm.hand(HAND_LEFT).unwrap();
+        assert_ne!(st.flags & ffi::CV1T_FLAG_POSITION, 0);
+        assert_eq!(st.sample_host_ns, exp_ns);
+        assert!((st.pos[0] - 0.13).abs() < 1e-5, "got {:?}", st.pos);
+        assert!((st.pos[1] - 1.02).abs() < 1e-5, "got {:?}", st.pos);
+        assert!((st.pos[2] + 0.18).abs() < 1e-5, "got {:?}", st.pos);
+
+        // Once a genuinely newer tracked radio sample arrives, the bridge clears and live IMU
+        // tracking resumes.
+        let t_new = t0 + 90_000_000;
+        let tracked_new = t_new - pipeline::DEFAULT_EXPOSURE_OFFSET_NS as u64;
+        let resumed_pose = nalgebra::Isometry3::translation(0.15, 1.05, -0.15);
+        let c_new = engine::Controller {
+            received_host_ns: t_new,
+            device_time_ns: 91_000_000,
+            ..c
+        };
+        publish_hand_state_for_reader(
+            &d,
+            HAND_LEFT,
+            engine::RadioReader::Radio,
+            &c_new,
+            || t_new,
+            || Some((0, None, Some(make_stamped(tracked_new, resumed_pose)))),
+            |_| {},
+        );
+        let st_new = d.shm.hand(HAND_LEFT).unwrap();
+        assert_eq!(st_new.sample_host_ns, tracked_new);
+        assert!((st_new.pos[0] - 0.15).abs() < 1e-5, "got {:?}", st_new.pos);
+        assert!(d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .current(true, false, t_new, t_new + 5_000_000)
+            .is_none());
+    }
+
+    fn test_camera_model() -> calib::camera::CameraModel {
+        calib::camera::CameraModel {
+            width: 1280,
+            height: 960,
+            fx: 715.0,
+            fy: 715.0,
+            cx: 640.0,
+            cy: 480.0,
+            k: [0.03, -0.01, 0.002, 0.0],
+        }
+    }
+
+    fn test_look_at(
+        pos: nalgebra::Vector3<f64>,
+        target: nalgebra::Vector3<f64>,
+        upside_down: bool,
+    ) -> nalgebra::Isometry3<f64> {
+        let z = (target - pos).normalize();
+        let y = (-nalgebra::Vector3::y() + z * nalgebra::Vector3::y().dot(&z)).normalize();
+        let x = y.cross(&z);
+        let (x, y) = if upside_down { (-x, -y) } else { (x, y) };
+        let r =
+            nalgebra::Rotation3::from_matrix_unchecked(nalgebra::Matrix3::from_columns(&[x, y, z]));
+        nalgebra::Isometry3::from_parts(
+            nalgebra::Translation3::from(pos),
+            nalgebra::UnitQuaternion::from_rotation_matrix(&r),
+        )
+    }
+
+    fn test_touch_leds() -> Vec<calib::capture::Led> {
+        (0..24)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 24.0;
+                let h = [-0.012, 0.0, 0.012][i % 3];
+                calib::capture::Led {
+                    pos: nalgebra::Vector3::new(0.045 * a.cos(), h, 0.045 * a.sin()),
+                    dir: nalgebra::Vector3::new(a.cos(), 0.35, a.sin()).normalize(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overlap_bridge_ignores_probed_and_ignored_cameras() {
+        use pipeline::HMD_SENSORS_REPORT;
+
+        let d = status_daemon();
+        d.stream_overlap[HAND_LEFT].store(true, Ordering::Release);
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let leds = test_touch_leds();
+        let target = nalgebra::Vector3::new(0.0, 1.0, 0.0);
+        let cam_pose = test_look_at(nalgebra::Vector3::new(-2.0, 2.3, 1.8), target, true);
+        let cam_model = test_camera_model();
+        pipe.sensor("CAM0", cam_model, cam_pose);
+        pipe.body(calib::DEVICE_LEFT, leds.clone(), nalgebra::Vector3::zeros());
+
+        let t0 = shm::now_ns().saturating_sub(200_000_000);
+        for step in 0..=95u64 {
+            let h = t0 + step * 2_000_000;
+            let mut raw = [0u8; 64];
+            raw[0] = HMD_SENSORS_REPORT;
+            raw[8..12].copy_from_slice(&((h / 1000) as u32).to_le_bytes());
+            pipe.hmd_report(h, &raw);
+        }
+        let pose = nalgebra::Isometry3::translation(0.0, 1.0, 0.0);
+        d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .note_live_pose(t0, pose);
+        let cam_from_obj = cam_pose.inverse() * pose;
+        let blobs: Vec<engine::Blob> = leds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                let pc = cam_from_obj * nalgebra::Point3::from(l.pos);
+                if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm() < 0.3 {
+                    return None;
+                }
+                let uv = cam_model.project(&pc.coords)?;
+                Some(engine::Blob {
+                    x: uv.x as f32,
+                    y: uv.y as f32,
+                    width: 3,
+                    height: 3,
+                    area: 9,
+                    led_id: (calib::DEVICE_LEFT << 8) | i as i32,
+                })
+            })
+            .collect();
+        assert!(blobs.len() >= 5);
+        let mut serial_bytes = [0 as std::ffi::c_char; 32];
+        for (dst, b) in serial_bytes.iter_mut().zip(b"CAM0") {
+            *dst = *b as std::ffi::c_char;
+        }
+        let exp_ns = t0 + 185_000_000;
+        let mut info = engine::FrameInfo {
+            serial: serial_bytes,
+            frame_start_host_ns: exp_ns,
+            exposure_valid: 1,
+            exposure_count: 1,
+            exposure_hmd_ts: (exp_ns / 1000) as u32,
+            n_devices: 1,
+            ..Default::default()
+        };
+        let (o, q) = calib::iso_to_xyzw(&cam_from_obj);
+        info.devices[0].device_id = calib::DEVICE_LEFT;
+        info.devices[0].match_flags = calib::capture::MATCH_GOOD | calib::capture::MATCH_STRONG;
+        info.devices[0].pose_valid = 1;
+        info.devices[0].cam_orient = o;
+        info.devices[0].cam_pos = q;
+
+        // Probed camera is quarantined: bridge must not fit or publish from it.
+        assert!(pipe.probe("CAM0", true));
+        assert_eq!(
+            observe_overlap_bridge_frame(&d, &pipe, &info, &blobs),
+            ([None, None], [0, 0])
+        );
+        assert!(d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .current(true, false, t0, shm::now_ns())
+            .is_none());
+
+        // Ignored camera is also quarantined.
+        assert!(pipe.probe("CAM0", false));
+        assert!(pipe.ignore("CAM0", true));
+        assert_eq!(
+            observe_overlap_bridge_frame(&d, &pipe, &info, &blobs),
+            ([None, None], [0, 0])
+        );
+        assert!(d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .current(true, false, t0, shm::now_ns())
+            .is_none());
+
+        // Restoring eligibility lets the same frame update the bridge.
+        assert!(pipe.ignore("CAM0", false));
+        let (hints, updated) = observe_overlap_bridge_frame(&d, &pipe, &info, &blobs);
+        assert!(hints[HAND_LEFT].is_some());
+        assert_eq!(updated[HAND_LEFT], 1);
+        assert!(d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .current(true, false, t0, shm::now_ns())
+            .is_some());
+
+        // The offered hint is recorded for its hand and frame, only while recording.
+        let before = d.rec.stats().records;
+        record_overlap_hints(&d, &info, &hints);
+        assert_eq!(d.rec.stats().records, before, "not recording");
+        let dir = socket_dir::SocketDir::new();
+        let path = dir.path().join("hints.rec");
+        d.rec.start(&path, 1).unwrap();
+        record_overlap_hints(&d, &info, &[None, None]);
+        let mut info2 = info;
+        let exp2_ns = exp_ns + 2_000_000;
+        info2.frame_start_host_ns = exp2_ns;
+        info2.exposure_count = 2;
+        info2.exposure_hmd_ts = (exp2_ns / 1000) as u32;
+        d.track_in.lock().unwrap().add("CAM0", 1);
+        enqueue_frame(
+            &d.track_in,
+            "CAM0".into(),
+            1,
+            exp2_ns,
+            (Box::new(info2), blobs.clone(), 0),
+        );
+        let link = RadioLink::default();
+        let mut watch = None;
+        let mut sensors = radio_sensors(&mut watch);
+        let (consumed, updated2) =
+            consume_camera_frame_with_bridge(&d, &link, &mut sensors, &mut pipe);
+        assert!(consumed);
+        assert_eq!(updated2[HAND_LEFT], 1);
+        let bp = d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .active_pose()
+            .unwrap();
+        d.rec.stop();
+        let mut reader = recorder::Reader::open(&path).unwrap();
+        let recs: Vec<_> = reader
+            .by_ref()
+            .filter(|r| r.rtype == recorder::OVERLAP_HINT)
+            .collect();
+        assert_eq!(reader.error(), None);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].host_ns, exp2_ns);
+        let (serial, ns, hand, hint) = recorder::decode_overlap_hint(&recs[0].payload).unwrap();
+        assert_eq!((serial.as_str(), ns, hand), ("CAM0", exp2_ns, HAND_LEFT));
+        assert_eq!(hint.imu_vel.is_some(), bp.has_velocity);
+        assert!(
+            (hint.world_from_model.to_homogeneous() - bp.world_from_model.to_homogeneous()).norm()
+                < 1e-9
+        );
+    }
+
+    #[test]
+    fn deliver_new_bodies_records_stream_overlap_before_swap() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let mut own = RadioHands::default();
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let mut biases = BiasMemory {
+            file: track::biases::BiasFile::default(),
+            keys: [None, None],
+            saved_verified: [None, None],
+            logged_verified: [None, None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+        let mut installed_gen = [0u32; 2];
+        let dir = socket_dir::SocketDir::new();
+        let path = dir.path().join("overlap-swap.rec");
+        d.rec.start(&path, 1).unwrap();
+        let make = |dx: f32, gen: u32| {
+            let model = vec![engine::LedEntry {
+                pos: [dx, 0.0, 0.0],
+                dir: [0.0, 0.0, 1.0],
+            }];
+            let leds = vec![calib::capture::Led {
+                pos: nalgebra::Vector3::new(dx as f64, 0.0, 0.0),
+                dir: nalgebra::Vector3::z(),
+            }];
+            BodyChange::Install(Box::new(NewBody {
+                hand: HAND_LEFT,
+                device_id: calib::DEVICE_LEFT,
+                calibration_gen: gen,
+                model,
+                leds,
+                imu: track::factory::Imu::from(nalgebra::Vector3::zeros()),
+            }))
+        };
+
+        // Initial install with overlap=false writes only LED_MODEL.
+        link.bodies.lock().unwrap().push(make(0.01, 1));
+        deliver_new_bodies(&d, &link.bodies, [false; 2], |change, recorded| {
+            apply_body_change(
+                &d,
+                &link,
+                &mut own,
+                &mut pipe,
+                &mut biases,
+                &mut installed_gen,
+                change,
+                recorded,
+            );
+        });
+        // Overlap swap writes STREAM_OVERLAP(left, true) BEFORE the replacement LED_MODEL.
+        pipe.set_overlap(HAND_LEFT, true);
+        link.bodies.lock().unwrap().push(make(0.03, 2));
+        deliver_new_bodies(&d, &link.bodies, [true, false], |change, recorded| {
+            apply_body_change(
+                &d,
+                &link,
+                &mut own,
+                &mut pipe,
+                &mut biases,
+                &mut installed_gen,
+                change,
+                recorded,
+            );
+        });
+        // Overlap clearing emits STREAM_OVERLAP(left, false).
+        record_stream_overlap(&d, HAND_LEFT, false);
+        d.rec.stop();
+
+        let mut reader = recorder::Reader::open(&path).unwrap();
+        let records: Vec<_> = reader.by_ref().collect();
+        assert_eq!(reader.error(), None);
+        let types: Vec<u16> = records.iter().map(|r| r.rtype).collect();
+        assert_eq!(
+            types,
+            vec![
+                recorder::LED_MODEL,
+                recorder::STREAM_OVERLAP,
+                recorder::LED_MODEL,
+                recorder::STREAM_OVERLAP,
+            ]
+        );
+        assert_eq!(
+            recorder::decode_stream_overlap(&records[1].payload),
+            Some((HAND_LEFT, true))
+        );
+        assert_eq!(
+            recorder::decode_stream_overlap(&records[3].payload),
+            Some((HAND_LEFT, false))
+        );
+    }
+
+    #[test]
+    fn returning_controller_seeds_from_updated_in_memory_biases() {
+        use pipeline::HMD_SENSORS_REPORT;
+
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let mut own = RadioHands::default();
+        let mut installed_gen = [0u32; 2];
+        let leds_a = test_touch_leds();
+        let mut leds_b = leds_a.clone();
+        leds_b[0].pos.x += 0.005;
+        let key_a = track::biases::key(HAND_LEFT, &leds_a);
+        let make_body = |leds: &[calib::capture::Led], gen: u32| {
+            BodyChange::Install(Box::new(NewBody {
+                hand: HAND_LEFT,
+                device_id: calib::DEVICE_LEFT,
+                calibration_gen: gen,
+                model: Vec::new(),
+                leds: leds.to_vec(),
+                imu: track::factory::Imu::from(nalgebra::Vector3::zeros()),
+            }))
+        };
+
+        // Part 1: newly verified bias on controller A persists across A -> B -> A without disk reload.
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let mut biases = BiasMemory {
+            file: track::biases::BiasFile::default(),
+            keys: [None, None],
+            saved_verified: [None, None],
+            logged_verified: [None, None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_a, 1),
+            recorder::ModelRecord::None,
+        );
+        let learned = nalgebra::Vector3::new(0.0, 1.85, 0.0);
+        pipe.seed_verified_accel(HAND_LEFT, learned);
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_b, 2),
+            recorder::ModelRecord::None,
+        );
+        assert_eq!(pipe.verified_accel_bias(HAND_LEFT), None);
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_a, 3),
+            recorder::ModelRecord::None,
+        );
+        assert_eq!(pipe.verified_accel_bias(HAND_LEFT), Some(learned));
+
+        // Part 2: an invalidated startup verified bias on A must not be resurrected across A -> B -> A.
+        let stale = [3.0, 0.0, 0.0];
+        let mut file = track::biases::BiasFile::default();
+        file.controllers.insert(
+            key_a.clone(),
+            track::biases::Entry {
+                gyro: [0.0, 0.0, 0.0],
+                accel: stale,
+                verified_accel: Some(stale),
+                updated_unix_s: 100,
+            },
+        );
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let target = nalgebra::Vector3::new(0.0, 1.0, 0.0);
+        let cam0_pose = test_look_at(nalgebra::Vector3::new(-2.0, 2.3, 1.8), target, true);
+        let cam1_pose = test_look_at(nalgebra::Vector3::new(2.0, 2.3, 1.8), target, false);
+        let cam_model = test_camera_model();
+        pipe.sensor("CAM0", cam_model, cam0_pose);
+        pipe.sensor("CAM1", cam_model, cam1_pose);
+        let mut biases = BiasMemory {
+            file,
+            keys: [None, None],
+            saved_verified: [None, None],
+            logged_verified: [None, None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_a, 1),
+            recorder::ModelRecord::None,
+        );
+        assert_eq!(
+            pipe.verified_accel_bias(HAND_LEFT),
+            Some(nalgebra::Vector3::from(stale))
+        );
+
+        let pose = nalgebra::Isometry3::translation(0.0, 1.0, 0.0);
+        let make_frame = |serial: &str, cam_pose: &nalgebra::Isometry3<f64>, exp_ns: u64| {
+            let cam_from_obj = cam_pose.inverse() * pose;
+            let blobs: Vec<engine::Blob> = leds_a
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let pc = cam_from_obj * nalgebra::Point3::from(l.pos);
+                    if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm() < 0.3 {
+                        return None;
+                    }
+                    let uv = cam_model.project(&pc.coords)?;
+                    Some(engine::Blob {
+                        x: uv.x as f32,
+                        y: uv.y as f32,
+                        width: 3,
+                        height: 3,
+                        area: 9,
+                        led_id: (calib::DEVICE_LEFT << 8) | i as i32,
+                    })
+                })
+                .collect();
+            let mut serial_bytes = [0 as std::ffi::c_char; 32];
+            for (dst, b) in serial_bytes.iter_mut().zip(serial.bytes()) {
+                *dst = b as std::ffi::c_char;
+            }
+            let mut info = engine::FrameInfo {
+                serial: serial_bytes,
+                frame_start_host_ns: exp_ns,
+                exposure_valid: 1,
+                exposure_count: 1,
+                exposure_hmd_ts: (exp_ns / 1000) as u32,
+                n_devices: 1,
+                ..Default::default()
+            };
+            let (o, q) = calib::iso_to_xyzw(&cam_from_obj);
+            info.devices[0].device_id = calib::DEVICE_LEFT;
+            info.devices[0].match_flags = calib::capture::MATCH_GOOD | calib::capture::MATCH_STRONG;
+            info.devices[0].pose_valid = 1;
+            info.devices[0].cam_orient = o;
+            info.devices[0].cam_pos = q;
+            (info, blobs)
+        };
+
+        let mut cur_t = 1_000_000_000u64;
+        let mut next_frame = cur_t + 200_000_000;
+        for _ in 0..3000 {
+            cur_t += 2_000_000;
+            let mut raw = [0u8; 64];
+            raw[0] = HMD_SENSORS_REPORT;
+            raw[8..12].copy_from_slice(&((cur_t / 1000) as u32).to_le_bytes());
+            pipe.hmd_report(cur_t, &raw);
+            pipe.imu(
+                HAND_LEFT,
+                cur_t,
+                cur_t,
+                nalgebra::Vector3::zeros(),
+                nalgebra::Vector3::new(0.0, 9.80665, 0.0),
+            );
+            if cur_t >= next_frame {
+                let (info0, blobs0) = make_frame("CAM0", &cam0_pose, cur_t - 4_000_000);
+                let (info1, blobs1) = make_frame("CAM1", &cam1_pose, cur_t - 4_000_000);
+                pipe.frame(&info0, &blobs0);
+                pipe.frame(&info1, &blobs1);
+                next_frame += 20_000_000;
+                if pipe.accel_bias_invalidated(HAND_LEFT) {
+                    break;
+                }
+            }
+        }
+        assert!(pipe.accel_bias_invalidated(HAND_LEFT));
+        assert_eq!(pipe.verified_accel_bias(HAND_LEFT), None);
+
+        // Pre-overlap transition records A's invalidation even if B arrives during overlap.
+        biases.record_hand(&pipe, HAND_LEFT);
+        pipe.set_overlap(HAND_LEFT, true);
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_b, 2),
+            recorder::ModelRecord::None,
+        );
+        pipe.set_overlap(HAND_LEFT, false);
+        apply_body_change(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut biases,
+            &mut installed_gen,
+            make_body(&leds_a, 3),
+            recorder::ModelRecord::None,
+        );
+        assert_eq!(
+            pipe.verified_accel_bias(HAND_LEFT),
+            None,
+            "invalidated startup verified accel bias must not be resurrected when controller A returns"
+        );
+        assert_eq!(biases.file.controllers[&key_a].verified_accel, None);
+    }
+
+    #[test]
+    fn refresh_radio_hands_coalesces_single_cam_and_publishes_stereo_immediately() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        link.hands.request(HAND_LEFT);
+        assert!(!link.hands.engine_publishes(HAND_LEFT));
+        assert!(link.hands.radio_publishes(HAND_LEFT));
+
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let mut watch = None;
+        let mut sensors = RadioSensors {
+            revision: 0,
+            reposing: Reposing::start(),
+            watch: &mut watch,
+        };
+
+        let t0 = 20_000_000_000u64;
+        let c = engine::Controller {
+            device_id: calib::DEVICE_LEFT,
+            calibrated: true,
+            device_time_ns: 1_000_000,
+            received_host_ns: t0,
+            ..Default::default()
+        };
+        let mut own = RadioHands::default();
+        own.newest[HAND_LEFT] = Some(c);
+        own.last_publish[HAND_LEFT] = t0;
+        *link.engine_view.lock().unwrap() = [Some(c), None];
+
+        d.stream_overlap[HAND_LEFT].store(true, Ordering::Release);
+        d.overlap_bridges[HAND_LEFT]
+            .lock()
+            .unwrap()
+            .note_live_pose(t0, nalgebra::Isometry3::translation(0.0, 1.0, 0.0));
+
+        // Exposure 1: single camera arrives during a quiet gap; publication coalesces for 5 ms.
+        let exp1 = t0 + 45_000_000;
+        let t_cam1 = t0 + 46_000_000;
+        assert_eq!(
+            d.overlap_bridges[HAND_LEFT]
+                .lock()
+                .unwrap()
+                .observe_candidate(
+                    true,
+                    false,
+                    cv1touch::track::overlap_bridge::OpticalCandidate::from_pose(
+                        exp1,
+                        nalgebra::Isometry3::translation(0.02, 1.0, 0.0),
+                        0,
+                        8,
+                    ),
+                    None,
+                    t_cam1,
+                ),
+            cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
+        );
+        own.last_publish[HAND_LEFT] = t0 + 40_000_000;
+        assert!(!refresh_radio_hands_with_bridge(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut sensors,
+            [1, 0],
+            || t_cam1,
+            |_| {},
+        ));
+        assert_eq!(own.bridge_pending_since[HAND_LEFT], t_cam1);
+        let coalesce_at = t_cam1 + cv1touch::track::overlap_bridge::BRIDGE_SINGLE_CAM_COALESCE_NS;
+        assert_eq!(
+            radio_deadline(
+                &link.hands,
+                &own,
+                &PreviewHub::default(),
+                t_cam1,
+                [u64::MAX; 3]
+            ),
+            coalesce_at
+        );
+
+        // Once the 5 ms coalesce window expires, the single-camera bridge pose publishes.
+        assert!(refresh_radio_hands_with_bridge(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut sensors,
+            [0, 0],
+            || coalesce_at,
+            |_| {},
+        ));
+        assert_eq!(own.bridge_pending_since[HAND_LEFT], 0);
+        assert_eq!(d.shm.hand(HAND_LEFT).unwrap().sample_host_ns, exp1);
+
+        // Exposure 2: second camera arrives 1 ms after the first (stereo fused) -> immediate publish.
+        let exp2 = t0 + 62_000_000;
+        let t_stereo = t0 + 64_000_000;
+        for cam in [0usize, 1usize] {
+            assert_eq!(
+                d.overlap_bridges[HAND_LEFT]
+                    .lock()
+                    .unwrap()
+                    .observe_candidate(
+                        true,
+                        false,
+                        cv1touch::track::overlap_bridge::OpticalCandidate::from_pose(
+                            exp2,
+                            nalgebra::Isometry3::translation(0.03, 1.0, 0.0),
+                            cam,
+                            8,
+                        ),
+                        None,
+                        t_stereo,
+                    ),
+                cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
+            );
+        }
+        assert!(refresh_radio_hands_with_bridge(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut sensors,
+            [2, 0],
+            || t_stereo,
+            |_| {},
+        ));
+        assert_eq!(own.bridge_pending_since[HAND_LEFT], 0);
+        assert_eq!(d.shm.hand(HAND_LEFT).unwrap().sample_host_ns, exp2);
     }
 }

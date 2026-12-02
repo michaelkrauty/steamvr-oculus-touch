@@ -32,7 +32,8 @@ typedef enum {
 } rift_sensor_feature_cmd;
 
 typedef enum {
-	RIFT_HMD_RADIO_READ_FLASH_CONTROL =	0x0a
+	RIFT_HMD_RADIO_READ_FLASH_CONTROL =	0x0a,
+	RIFT_HMD_RADIO_IDLE_TIMEOUT_CONTROL =	0x18,
 } rift_hmd_radio_read_cmd;
 
 typedef enum {
@@ -241,6 +242,27 @@ typedef struct rift_hmd_s rift_hmd_t;
 typedef struct rift_device_priv_s rift_device_priv;
 typedef struct rift_touch_controller_s rift_touch_controller_t;
 
+/* cv1touch: one hand's radio messages as one MCU clock: its newest timestamp, the host time it
+ * arrived and its recent rotation (rift-cv1touch-touch.h). host_ns 0: none seen; since_ns:
+ * the host time of its first message. */
+typedef struct {
+	uint32_t ts, sig;
+	uint64_t host_ns, since_ns, moving_since_ns, moved_ns, still_since_ns, dominant_since_ns;
+	double gyro_ema;
+	uint8_t buttons;
+	bool have_buttons;
+} rift_cv1touch_stream;
+
+/* One classified message in the hand's duplicate-copy ring, so a trailing reader's copy of an
+ * identical HID report matches the leading reader's decision without accepting a second
+ * controller whose MCU clock happens to trail the selected one. */
+#define CV1TOUCH_COPY_RING 256
+typedef struct {
+	uint64_t seq;
+	uint32_t ts, sig, gen;
+	uint8_t stream, readers; /* readers bitmask: bit 0 engine, bit 1 fast decoder */
+} rift_cv1touch_seen;
+
 struct rift_device_priv_s {
 	ohmd_device base;
 	int id;
@@ -282,6 +304,45 @@ struct rift_touch_controller_s {
 	/* Snapshot of the factory calibration identity, owned by this controller. */
 	uint8_t cv1touch_calibration_hash[16];
 	rift_touch_calibration calibration;
+	/* Staged calibration for wake-time re-check swaps; never mutates active calibration in place. */
+	rift_touch_calibration cv1touch_staging_calibration;
+	/* Atomic generation incremented on every calibration install/swap; 0 while uncalibrated. */
+	uint32_t cv1touch_calibration_gen;
+	/* Blocking lock protecting calibration publication/copy on initial load and rare swaps
+	 * (steady-state radio decoding checks cv1touch_calibration_gen lock-free). */
+	ohmd_mutex *cv1touch_calibration_lock;
+	bool cv1touch_was_asleep;
+	bool cv1touch_recheck_pending;
+	uint64_t cv1touch_last_active_ns;
+	uint64_t cv1touch_last_recheck_ns;
+	uint64_t cv1touch_last_verified_ns;
+	/* The hand's stream selector, shared by both readers under cv1touch_calibration_lock and
+	 * kept in the engine's controller: the selected stream, its generation (0 before the first)
+	 * and whether its controller has yet to confirm the calibration in use. */
+	rift_cv1touch_stream cv1touch_streams[2];
+	uint8_t cv1touch_selected;
+	uint32_t cv1touch_stream_gen;
+	bool cv1touch_unverified;
+	rift_cv1touch_seen cv1touch_seen[CV1TOUCH_COPY_RING];
+	uint16_t cv1touch_seen_head;
+	uint64_t cv1touch_seen_seq;
+	uint64_t cv1touch_reader_seq[2], cv1touch_reader_host_ns[2];
+	bool cv1touch_decoder_closed;
+	/* Bumped on every new generation or slot ambiguity change (another stream appearing);
+	 * a calibration read confirms the controller only if this did not change while it ran. */
+	uint32_t cv1touch_select_seq, cv1touch_verify_seq;
+	/* The previous generation's confirmed hash, if it was confirmed, and when a third stream was
+	 * last heard: until then a hash read during an overlap cannot tell the units apart. */
+	uint8_t cv1touch_parked_hash[16];
+	bool cv1touch_parked_known;
+	uint64_t cv1touch_crowded_ns;
+	/* Engine only: the read in progress is one an overlap allows (update_touch_calibration). */
+	bool cv1touch_overlap_read;
+	/* Per reader: the generation its timing belongs to; the engine's latched overlap and the
+	 * selected stream's battery percentage (-1 unknown). */
+	uint32_t cv1touch_reader_gen;
+	bool cv1touch_overlap;
+	int16_t cv1touch_battery;
 
 	bool time_valid;
 	uint32_t last_timestamp;
@@ -305,6 +366,20 @@ struct rift_touch_controller_s {
 
 	/* Haptics test tracking */
 	rift_haptic_state haptic_state;
+	/* Engine only: the hand's idle-timeout management (rift.c, check_idle_timeout). */
+	struct {
+		bool verify; /* a controller may still hold the short timeout: read it */
+		bool short_outstanding, logged, found_short, warned;
+		uint64_t short_ns; /* when the short value last reached the hand */
+		uint64_t win_start, clean_ns; /* message-rate windows of the selected stream */
+		uint32_t win_count, clean_count;
+		uint32_t normal; /* the timeout the controllers normally use */
+		uint8_t seq, step; /* sequence running and its command kind */
+		bool pending, got_success;
+		uint32_t value, reads[2];
+		int read_idx, fails, rounds;
+		uint64_t next_ns;
+	} idle;
 };
 
 #define RIFT_RADIO_REPORT_ID			0x0c
@@ -341,6 +416,7 @@ typedef struct {
 #define RIFT_TOUCH_CONTROLLER_ADC_TRIGGER	0x03
 #define RIFT_TOUCH_CONTROLLER_ADC_A_X		0x04
 #define RIFT_TOUCH_CONTROLLER_ADC_REST		0x08
+#define RIFT_TOUCH_CONTROLLER_ADC_BATTERY	0x21
 
 #define RIFT_TOUCH_CONTROLLER_HAPTIC_COUNTER	0x23
 

@@ -6,10 +6,49 @@
  * the previous message's timestamp, the first with its own less 2 ms), empty messages, the factory
  * calibration, and state kept apart from the engine's. */
 #include <string.h>
+#include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 #include "omath.c"
 #include "rift-cv1touch-touch.h"
 #include "test_util.h"
+
+#ifdef _WIN32
+ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx)
+{
+	(void)ctx;
+	CRITICAL_SECTION *m = calloc(1, sizeof *m);
+	CHECK(m != NULL);
+	InitializeCriticalSection(m);
+	return (ohmd_mutex *)m;
+}
+void ohmd_destroy_mutex(ohmd_mutex *m)
+{
+	DeleteCriticalSection((CRITICAL_SECTION *)m);
+	free(m);
+}
+void ohmd_lock_mutex(ohmd_mutex *m) { EnterCriticalSection((CRITICAL_SECTION *)m); }
+void ohmd_unlock_mutex(ohmd_mutex *m) { LeaveCriticalSection((CRITICAL_SECTION *)m); }
+#else
+ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx)
+{
+	(void)ctx;
+	pthread_mutex_t *m = calloc(1, sizeof *m);
+	CHECK(m != NULL && pthread_mutex_init(m, NULL) == 0);
+	return (ohmd_mutex *)m;
+}
+void ohmd_destroy_mutex(ohmd_mutex *m)
+{
+	CHECK(pthread_mutex_destroy((pthread_mutex_t *)m) == 0);
+	free(m);
+}
+void ohmd_lock_mutex(ohmd_mutex *m) { CHECK(pthread_mutex_lock((pthread_mutex_t *)m) == 0); }
+void ohmd_unlock_mutex(ohmd_mutex *m) { CHECK(pthread_mutex_unlock((pthread_mutex_t *)m) == 0); }
+#endif
 
 static pkt_rift_radio_message touch_msg(uint32_t timestamp, int16_t accel_x, int16_t gyro_z, uint8_t buttons)
 {
@@ -53,17 +92,16 @@ static void times_samples_like_the_engine(void)
 	calibrated(&t);
 	pkt_rift_radio_message a = touch_msg(1000000, 0, 0, 0), b = touch_msg(1002000, 0, 0, 0), c = touch_msg(1004100, 0, 0, 0);
 
-	/* the first sample: its own timestamp less 2 ms */
+	/* each sample keeps its own MCU timestamp so gaps do not shift samples backwards */
 	cv1touch_sample_time ta = touch_sample_time(&t, &a);
-	CHECK(ta.dt == 2000 && ta.device_ts == 998000);
-	CHECK(ta.device_ns == rift_device_time_next(0, 0, 998000));
-	/* then each one is stamped with the previous message's timestamp */
+	CHECK(ta.dt == 2000 && ta.device_ts == 1000000);
+	CHECK(ta.device_ns == rift_device_time_next(0, 0, 1000000));
 	cv1touch_sample_time tb = touch_sample_time(&t, &b);
-	CHECK(tb.dt == 2000 && tb.device_ts == 1000000);
+	CHECK(tb.dt == 2000 && tb.device_ts == 1002000);
 	CHECK(tb.device_ns == ta.device_ns + 2000000);
 	cv1touch_sample_time tc = touch_sample_time(&t, &c);
-	CHECK(tc.dt == 2100 && tc.device_ts == 1002000);
-	CHECK(tc.device_ns == tb.device_ns + 2000000);
+	CHECK(tc.dt == 2100 && tc.device_ts == 1004100);
+	CHECK(tc.device_ns == tb.device_ns + 2100000);
 }
 
 static void an_empty_message_carries_only_the_buttons(void)
@@ -86,7 +124,7 @@ static void decodes_the_imu_sample_and_times(void)
 	pkt_rift_radio_message m = touch_msg(500000, 1024, 16384, 0x1);
 	CHECK(touch_decode_sample(NULL, &t, &m, 777, &out));
 	CHECK(out.calibrated && out.device_id == 2 && out.received_host_ns == 777);
-	CHECK(out.device_time_ns == rift_device_time_next(0, 0, 498000));
+	CHECK(out.device_time_ns == rift_device_time_next(0, 0, 500000));
 	CHECK(out.buttons == 0x1);
 	CHECK_NEAR(out.imu_accel[0], OHMD_GRAVITY_EARTH / 2, 1e-4); /* 1024 of 2048 per g */
 	CHECK_NEAR(out.imu_accel[2], OHMD_GRAVITY_EARTH, 1e-4);
@@ -175,9 +213,9 @@ static void decoded_report_gap_keeps_elapsed_time_and_sample_lag(void)
 	uint64_t filter_ns = 0;
 	uint32_t filter_ts = 0;
 	/* Two normal reports, 2499 missing nominal 2 ms reports, then normal again.
-	 * The previous-message stamp delays the 5 s sample gap until report 3. */
+	 * Report 3 immediately exposes the 5 s sample gap on its own MCU timestamp. */
 	const uint32_t messages[] = {1000000, 1002000, 6002000, 6004000, 6006000};
-	const uint32_t samples[] = {998000, 1000000, 1002000, 6002000, 6004000};
+	const uint32_t samples[] = {1000000, 1002000, 6002000, 6004000, 6006000};
 	for (unsigned i = 0; i < sizeof messages / sizeof messages[0]; i++) {
 		pkt_rift_radio_message m = touch_msg(messages[i], 0, 0, 0);
 		ohmd_cv1touch_controller out;
@@ -193,8 +231,64 @@ static void decoded_report_gap_keeps_elapsed_time_and_sample_lag(void)
 	}
 }
 
+static void decoder_generation_swap_resets_timestamp_and_clears_leds(void)
+{
+	ohmd_context *ctx = ohmd_ctx_create();
+	CHECK(ctx != NULL);
+	rift_touch_controller_t engine, dec;
+	calibrated(&engine);
+	engine.have_calibration = false;
+	engine.cv1touch_calibration_lock = ohmd_create_mutex(ctx);
+	CHECK(engine.cv1touch_calibration_lock != NULL);
+	memset(&dec, 0, sizeof dec);
+	dec.base.id = engine.base.id;
+	rift_led dummy_led = {0};
+	engine.calibration.leds.points = &dummy_led;
+	engine.calibration.leds.num_points = 1;
+
+	/* Uncalibrated engine produces no decoder calibration yet. */
+	CHECK(!touch_sync_decoder_calibration(&dec, &engine));
+
+	/* Initial publication via the production helper. */
+	uint8_t hash1[16] = {1};
+	touch_publish_calibration(&engine, NULL, hash1, NULL);
+	CHECK(engine.cv1touch_calibration_gen == 1);
+	CHECK(touch_sync_decoder_calibration(&dec, &engine));
+	CHECK(dec.have_calibration && dec.cv1touch_calibration_gen == 1);
+	CHECK(dec.calibration.leds.points == NULL && dec.calibration.leds.num_points == 0);
+
+	ohmd_cv1touch_controller out;
+	pkt_rift_radio_message a = touch_msg(1000000, 0, 0, 0);
+	CHECK(touch_decode_sample(NULL, &dec, &a, 100, &out));
+	CHECK(dec.time_valid && out.device_time_ns == rift_device_time_next(0, 0, 1000000));
+
+	/* Swap controller on engine: staged calibration replaces active under mutex. */
+	rift_touch_calibration staged = engine.calibration;
+	staged.accel_offset.x = 1.5f;
+	rift_led dummy_led2 = {0};
+	staged.leds.points = &dummy_led2;
+	staged.leds.num_points = 1;
+	rift_leds old_leds = {0};
+	uint8_t hash2[16] = {2};
+	touch_publish_calibration(&engine, &staged, hash2, &old_leds);
+	CHECK(old_leds.points == &dummy_led && old_leds.num_points == 1);
+	CHECK(engine.cv1touch_calibration_gen == 2);
+	CHECK(touch_sync_decoder_calibration(&dec, &engine));
+	CHECK(dec.cv1touch_calibration_gen == 2 && !dec.time_valid);
+	CHECK(dec.calibration.leds.points == NULL && dec.calibration.leds.num_points == 0);
+
+	/* New controller has an unrelated timestamp; reset avoids a bogus dt jump */
+	pkt_rift_radio_message b = touch_msg(50000, 0, 0, 0);
+	CHECK(touch_decode_sample(NULL, &dec, &b, 200, &out));
+	CHECK(out.device_time_ns == rift_device_time_next(0, 0, 50000));
+	CHECK_NEAR(out.imu_accel[0], -1.5f, 1e-4);
+	ohmd_destroy_mutex(engine.cv1touch_calibration_lock);
+	ohmd_ctx_destroy(ctx);
+}
+
 int main(void)
 {
+	decoder_generation_swap_resets_timestamp_and_clears_leds();
 	decoded_report_gap_keeps_elapsed_time_and_sample_lag();
 	activity_follows_decoding_on_each_reader();
 	times_samples_like_the_engine();

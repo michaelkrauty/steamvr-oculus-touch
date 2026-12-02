@@ -148,6 +148,49 @@ pub fn imu(dir: &Path, leds: &[Led]) -> Option<Imu> {
     None
 }
 
+/// The unique 32 lowercase hex identity from the cached configuration in `dir` whose LED positions
+/// match `leds` to within half a millimetre. Returns `None` if multiple distinct cached
+/// identities match, so an ambiguous recording is never tagged with the wrong controller.
+pub fn identity(dir: &Path, leds: &[Led]) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut matched: Option<String> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name
+            .strip_prefix("rift-touch-config-")
+            .and_then(|s| s.strip_suffix(".bin"))
+        else {
+            continue;
+        };
+        if id.len() != 32
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Some((points, _)) = parse(&String::from_utf8_lossy(&bytes)) else {
+            continue;
+        };
+        if points.len() == leds.len()
+            && points
+                .iter()
+                .zip(leds)
+                .all(|(p, l)| (p - l.pos).norm() < 5e-4)
+        {
+            match &matched {
+                None => matched = Some(id.to_string()),
+                Some(prev) if prev == id => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    matched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +279,34 @@ mod tests {
             }
         }
         assert!(parse(&config(&leds, [0.0; 3]).replace(GYRO, "[1.0, 0.0]")).is_none());
+    }
+
+    #[test]
+    fn identity_requires_a_unique_geometry_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pts = [[-0.03, -0.008, -0.011], [-0.02, 0.01, 0.0]];
+        let leds: Vec<Led> = pts
+            .iter()
+            .map(|&p| Led {
+                pos: Vector3::new(p[0], p[1], p[2]),
+                dir: Vector3::new(0.0, 1.0, 0.0),
+            })
+            .collect();
+        let id1 = "a".repeat(32);
+        let id2 = "b".repeat(32);
+        std::fs::write(
+            dir.join(format!("rift-touch-config-{id1}.bin")),
+            config(&pts, [0.0; 3]),
+        )
+        .unwrap();
+        assert_eq!(identity(dir, &leds), Some(id1));
+        // Adding a second distinct controller within the 0.5 mm tolerance makes the match ambiguous.
+        std::fs::write(
+            dir.join(format!("rift-touch-config-{id2}.bin")),
+            config(&pts, [0.0; 3]),
+        )
+        .unwrap();
+        assert_eq!(identity(dir, &leds), None);
     }
 }

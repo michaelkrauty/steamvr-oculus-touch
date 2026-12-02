@@ -53,7 +53,7 @@ test_device_clock = executable('test_device_clock', 'test_device_clock.c',
 test('device_clock', test_device_clock)
 test_radio_decode = executable('test_radio_decode', 'test_radio_decode.c',
   c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift'), '-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include')],
-  dependencies: [openhmd_dep], link_args: libm)
+  dependencies: [openhmd_dep, threads_dep], link_args: libm)
 test('radio_decode', test_radio_decode)
 test_uvc_layout = executable('test_uvc_layout', 'test_uvc_layout.c',
   c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift' / 'sensor')])
@@ -286,6 +286,7 @@ test('touch_calibration_drain_slow', test_touch_calibration, args: ['drain_slow'
 test('touch_calibration_drain_notice', test_touch_calibration, args: ['drain_notice'])
 test('touch_calibration_wake', test_touch_calibration, args: ['wake'])
 test('touch_calibration_wake_reason', test_touch_calibration, args: ['wake_reason'])
+test('touch_calibration_hotswap', test_touch_calibration, args: ['hotswap'])
 test('touch_calibration_ops', test_touch_calibration, args: ['ops'])
 
 # Cache I/O failures reach the caller without making valid controller calibration unusable.
