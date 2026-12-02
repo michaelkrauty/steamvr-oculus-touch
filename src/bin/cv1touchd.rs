@@ -16368,8 +16368,8 @@ mod tests {
         let s = 1_000_000_000u64;
         let lines = daemon_log::capture(|| {
             for (hand, ts, pct, expected) in [
-                (HAND_LEFT, 1 * s, 87, [87, -1]),
-                (HAND_RIGHT, 1 * s, 50, [87, 50]),
+                (HAND_LEFT, s, 87, [87, -1]),
+                (HAND_RIGHT, s, 50, [87, 50]),
                 // small sag within debounce window updates atomic status without logging
                 (HAND_LEFT, 10 * s, 86, [86, 50]),
                 (HAND_LEFT, 20 * s, 87, [87, 50]),
