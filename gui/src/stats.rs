@@ -30,6 +30,10 @@ fn tip(key: &str) -> &'static str {
         "Bias x, y, z" => "The estimated accelerometer error along each of the controller's axes, in m/s².",
         "Verified bias" => "Whether this controller's accelerometer error has been confirmed and saved for later sessions, or is still being learned.",
         // Sensors.
+        "Detail" => "Why this sensor is not active.",
+        "Failure kind" => "The reported reason the sensor stream failed to start.",
+        "Error code" => "The error code reported when starting the sensor.",
+        "OS error" => "The operating system error reported when starting the sensor.",
         "Serial" => "The sensor's serial number, as printed on it and used in its calibration.",
         "Video" => "How the sensor sends video: raw is uncompressed, on a USB 3 port; jpeg is compressed, on a USB 2 port, and is decoded before tracking. The alt setting is the USB bandwidth mode its video uses.",
         "Frame rate" => "Video frames a second received from the sensor. All sensors should show the same steady rate; a lower one or 0 means its video is dropping.",
@@ -367,6 +371,47 @@ pub(super) fn tab(ui: &mut Ui, view: &View) {
         {
             sensor_stats(ui, snap, status, config, i, sensor);
         }
+        let active_count = status["sensors"].as_array().map_or(0, Vec::len);
+        for (i, sensor) in model::inactive_sensors(status).iter().enumerate() {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    dot(ui, sensor.level);
+                    ui.label(RichText::new(format!("Sensor {}", active_count + i + 1)).strong());
+                    ui.label(RichText::new(sensor.label).color(color(ui, sensor.level)));
+                })
+                .response
+                .on_hover_text(&sensor.detail);
+                let mut rows = vec![
+                    ("Serial", sensor.serial.to_owned()),
+                    ("Detail", sensor.detail.clone()),
+                ];
+                if let Some(fit) = config.sensor(sensor.serial) {
+                    rows.push((
+                        "Calibration fit",
+                        format!(
+                            "{} px over {} views",
+                            num(&fit["rms_px"], 3),
+                            num(&fit["observations"], 0)
+                        ),
+                    ));
+                }
+                if let Some(failure) = sensor.failure {
+                    rows.push((
+                        "Failure kind",
+                        failure["error_kind"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .to_owned(),
+                    ));
+                    for (field, name) in [("error_code", "Error code"), ("os_error", "OS error")] {
+                        if let Some(code) = failure[field].as_i64().filter(|code| *code != 0) {
+                            rows.push((name, code.to_string()));
+                        }
+                    }
+                }
+                kv(ui, &rows);
+            });
+        }
     } else {
         card(ui, |ui| {
             ui.label(RichText::new("No live status from the daemon.").weak());
@@ -606,6 +651,10 @@ mod tests {
             "Logging",
             "Pending dropped",
             "searched",
+            "Detail",
+            "Failure kind",
+            "Error code",
+            "OS error",
         ] {
             assert!(plain(tip(key)), "{key}");
         }

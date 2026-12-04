@@ -1156,7 +1156,8 @@ fn sensors_card(ui: &mut Ui, snap: &Snapshot, status: &Value) {
     card(ui, |ui| {
         title(ui, "Sensors");
         let sensors = status["sensors"].as_array().cloned().unwrap_or_default();
-        if sensors.is_empty() {
+        let inactive = model::inactive_sensors(status);
+        if sensors.is_empty() && inactive.is_empty() {
             ui.label(RichText::new("No sensors found. Check that they are plugged in.").weak());
             return;
         }
@@ -1196,6 +1197,20 @@ fn sensors_card(ui: &mut Ui, snap: &Snapshot, status: &Value) {
                             ui.label(weak("no checks yet"));
                         }
                     }
+                    ui.end_row();
+                }
+                for (i, sensor) in inactive.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        dot(ui, sensor.level);
+                        ui.label(format!("Sensor {}", sensors.len() + i + 1));
+                        ui.label(weak(short_serial(sensor.serial)));
+                    }).response.on_hover_text(format!("Serial {}", sensor.serial));
+                    ui.label(RichText::new(sensor.label).color(color(ui, sensor.level)))
+                        .on_hover_text(&sensor.detail);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(mono(format!("{:>9}", "–")));
+                    });
+                    ui.label(weak("–"));
                     ui.end_row();
                 }
             });
@@ -1353,6 +1368,42 @@ mod tests {
     use super::*;
     use crate::client::StatusError;
     use serde_json::json;
+
+    #[test]
+    fn sensors_card_shows_inactive_and_active_rows() {
+        for (status, expected) in [
+            (
+                json!({"sensor_hotplug":{"pending":[{"serial":"TEST0001","state":"waiting_usb"}]}}),
+                vec!["Sensor 1", "Waiting for USB"],
+            ),
+            (
+                json!({"sensor_streams":[{"serial":"TEST0001","error_kind":"sensor_init"}]}),
+                vec!["Sensor 1", "Init failed"],
+            ),
+            (
+                json!({"sensors":[{"serial":"TEST0001"}],"sensor_streams":[{"serial":"TEST0002","error_kind":"other"}]}),
+                vec!["Sensor 1", "Sensor 2", "Start failed"],
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                sensors_card(ui, &Snapshot::default(), &status)
+            });
+            let texts: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            out.textures_delta.clear();
+            for text in expected {
+                assert!(texts.iter().any(|t| t == text), "missing {text}: {texts:?}");
+            }
+            assert!(!texts.iter().any(|t| t.contains("No sensors found")));
+        }
+    }
 
     #[test]
     fn subtitle_includes_version_in_every_state() {
