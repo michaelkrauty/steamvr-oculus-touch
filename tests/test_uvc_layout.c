@@ -1,31 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 michaelkrauty
 
-/* A sensor stream's isochronous transfers cover two frames' worth of packets: the USB thread can
- * stall that long (125 us per packet) before the controller runs out of queued transfers and every
- * sensor loses video at once. At most 32 packets a transfer, as upstream laid them out. */
 #include "uvc-layout.h"
 #include "test_util.h"
 
-int main(void)
+static void check_layout(int frame, int packet, bool compressed, bool whole_ms,
+                         int expected_n, int expected_per)
 {
 	int n, per;
-	/* CV1 sensor, raw 1280x960 over USB 3: 75 packets a frame, 3 transfers of 25 a frame */
-	uvc_transfer_layout(1280 * 960, 16384, false, &n, &per);
-	CHECK(per == 25 && n == 6);
-	/* CV1 sensor over USB 2 (JPEG, 2 KB packets): 600 packets a frame */
-	uvc_transfer_layout(1280 * 960, 2048, false, &n, &per);
-	CHECK(per <= 32 && n * per >= 2 * 600 - 2 * 19);
-	/* DK2 sensor 752x480: 118 packets a frame */
-	uvc_transfer_layout(752 * 480, 3060, false, &n, &per);
-	CHECK(per <= 32 && n == 8 && per == 29);
-	/* Windows: libusb's WinUSB backend takes whole 1 ms frames (8 packets), still two frames' worth */
-	uvc_transfer_layout(1280 * 960, 16384, true, &n, &per);
-	CHECK(per == 32 && n == 5);
-	uvc_transfer_layout(1280 * 960, 2048, true, &n, &per);
-	CHECK(per % 8 == 0 && per <= 32 && n * per >= 2 * 600);
-	uvc_transfer_layout(752 * 480, 3060, true, &n, &per);
-	CHECK(per % 8 == 0 && per <= 32 && n * per >= 2 * 118);
+	uvc_transfer_layout(frame, packet, compressed, whole_ms, &n, &per);
+	CHECK(n == expected_n && per == expected_per);
+	CHECK(n * per >= (compressed ? UVC_COMPRESSED_QUEUED_PACKETS :
+		2 * ((frame + packet - 1) / packet)));
+	if (whole_ms) CHECK(per % 8 == 0);
+	else CHECK(per * packet <= (compressed ? 32 * 1024 : UVC_LINUX_MAX_TRANSFER_BYTES));
+}
+
+int main(void)
+{
+	check_layout(1280 * 960, 16384, false, false, 20, 8);
+	check_layout(1280 * 960, 2048, true, false, 16, 16);
+	check_layout(752 * 480, 3060, false, false, 8, 30);
+	check_layout(1280 * 960, 16384, false, true, 5, 32);
+	check_layout(1280 * 960, 2048, true, true, 8, 32);
+	check_layout(752 * 480, 3060, false, true, 8, 32);
 	puts("test_uvc_layout: ok");
 	return 0;
 }

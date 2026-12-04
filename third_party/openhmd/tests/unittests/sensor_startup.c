@@ -1,6 +1,7 @@
 /* Unit Tests - sensor startup retry loops */
 
 #include <errno.h>
+#include <libusb.h>
 #include <string.h>
 #include "tests.h"
 #include "drv_oculus_rift/sensor/startup-wait.h"
@@ -14,6 +15,7 @@ typedef struct {
 	int error;        /* transport error to return, 0 for none */
 	uint16_t idle_val;
 	int idle_reads;   /* reads returning idle_val before streaming */
+	int transient_reads;
 } fake;
 
 static void fake_sleep(void *ctx, unsigned ms)
@@ -82,6 +84,8 @@ static int fake_read(void *ctx, uint16_t reg, uint16_t *val)
 	fake *f = ctx;
 	TAssert(reg == 0x301a);
 	f->calls++;
+	if (f->transient_reads && f->calls <= f->transient_reads)
+		return f->calls == 1 ? -EIO : LIBUSB_ERROR_TIMEOUT;
 	if (f->error)
 		return f->error;
 	*val = f->calls <= f->idle_reads ? f->idle_val : 0x10dc;
@@ -113,4 +117,15 @@ void test_ar0134_wait_streaming_read_error()
 	uint16_t val = 0x2406;
 	TAssert(rift_sensor_ar0134_wait_streaming(fake_read, fake_sleep, &f, 2500, 10, &val) == -1);
 	TAssert(val == 0 && f.calls == 1 && f.sleeps == 0);
+}
+
+void test_ar0134_wait_streaming_transient()
+{
+	uint16_t val;
+	fake f = { .transient_reads = 2 };
+	TAssert(rift_sensor_ar0134_wait_streaming(fake_read, fake_sleep, &f, 20, 10, &val) == 0);
+	TAssert(f.calls == 3 && f.sleeps == 2);
+	fake persistent = { .error = -EIO };
+	TAssert(rift_sensor_ar0134_wait_streaming(fake_read, fake_sleep, &persistent, 20, 10, &val) == -EIO);
+	TAssert(persistent.calls == 3 && persistent.sleeps == 2);
 }

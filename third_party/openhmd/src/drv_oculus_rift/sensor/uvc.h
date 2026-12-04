@@ -116,7 +116,7 @@ int rift_sensor_uvc_get_cur(libusb_device_handle *devh, uint8_t interface, uint8
 		uint8_t selector, void *data, uint16_t wLength);
 
 int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx, libusb_context *usb_ctx, libusb_device_handle *devh,
-		struct libusb_device_descriptor *desc,
+		struct libusb_device_descriptor *desc, bool usb2_mode,
 		rift_sensor_uvc_stream *stream);
 int rift_sensor_uvc_stream_clear (rift_sensor_uvc_stream *stream);
 

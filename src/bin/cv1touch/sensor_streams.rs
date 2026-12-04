@@ -240,6 +240,7 @@ fn stream_failure(current: &serde_json::Value, serial: &str) -> Option<String> {
     })?;
     match stream["error_kind"].as_str()? {
         "likely_usb_bandwidth" => Some("most likely not enough USB bandwidth on this controller: plug it into a different USB controller; the daemon tries to start it there".to_string()),
+        "likely_usb_memory" => Some(format!("USB memory allocation failed: free USB memory or, on Linux, check usbfs_memory_mb; unplug and reconnect the sensor; {USED_AGAIN}, or restart the daemon")),
         "sensor_init" => Some(format!(
             "its camera or radio did not respond while starting (error {}): unplug it and plug it back in; {USED_AGAIN}",
             stream["error_code"].as_i64().unwrap_or(0)
@@ -1962,9 +1963,24 @@ mod tests {
     }
 
     #[test]
+    fn usb_memory_diagnosis_explains_recovery() {
+        let current =
+            json!({"sensor_streams": [{"serial": "CAMERA1", "error_kind": "likely_usb_memory"}]});
+        let detail = stream_failure(&current, "CAMERA1").unwrap();
+        assert!(detail.contains("USB memory allocation failed"));
+        assert!(detail.contains("usbfs_memory_mb"));
+        assert!(detail.contains("daemon tries"));
+    }
+
+    #[test]
     fn hotplug_aware_stream_advice_says_the_daemon_uses_a_reconnected_sensor_again() {
         for connected in [false, true] {
-            for kind in [None, Some("likely_usb_bandwidth"), Some("other")] {
+            for kind in [
+                None,
+                Some("likely_usb_bandwidth"),
+                Some("likely_usb_memory"),
+                Some("other"),
+            ] {
                 let mut current = snapshot(&[("CAMERA1", 40)]);
                 current["calibrated_sensors"] = json!(["CAMERA1"]);
                 current["sensor_hotplug"] = json!({"pending": []});

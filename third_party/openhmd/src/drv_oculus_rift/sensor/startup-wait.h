@@ -27,7 +27,8 @@ int rift_sensor_esp770u_radio_retry(rift_sensor_radio_xfer_fn xfer,
 typedef int (*rift_sensor_reg_read_fn)(void *ctx, uint16_t reg, uint16_t *val);
 
 /* Polls AR0134 reset register 0x301a until the streaming bit (0x0004) is set.
- * Negative read errors are returned at once; -ETIMEDOUT after timeout_ms. */
+ * Transient read errors are retried; fatal errors return immediately. On timeout,
+ * return the last transient error or -ETIMEDOUT after an idle read. */
 int rift_sensor_ar0134_wait_streaming(rift_sensor_reg_read_fn read,
 		rift_sensor_sleep_ms_fn sleep_ms, void *ctx,
 		unsigned timeout_ms, unsigned interval_ms, uint16_t *val);

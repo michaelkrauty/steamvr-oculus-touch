@@ -53,6 +53,7 @@ int main()
 	Test(test_ar0134_wait_streaming);
 	Test(test_ar0134_wait_streaming_timeout);
 	Test(test_ar0134_wait_streaming_read_error);
+	Test(test_ar0134_wait_streaming_transient);
 	printf("\n");
 
 	printf("all a-ok\n");

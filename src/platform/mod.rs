@@ -959,6 +959,12 @@ pub mod usb {
 
     use super::os;
 
+    /// Whether the WinUSB interface is registered and active.
+    #[cfg_attr(unix, allow(dead_code))]
+    pub fn winusb_interface_active(id: &str, whole_device: bool) -> bool {
+        os::winusb_interface_active(id, whole_device)
+    }
+
     /// A USB device, or one of its interfaces, as the system lists it.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
     pub struct Node {

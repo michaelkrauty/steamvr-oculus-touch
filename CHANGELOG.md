@@ -4,6 +4,12 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+### Fixed
+
+- Improved sensor streaming on USB 2.0 with link-speed detection and transfer queue sizing, and capped Linux USB 3 transfer buffers to avoid allocation failures. Rift builds now require libjpeg.
+- Validate and retry AR0134 startup, retry transient USB hotplug errors, and report USB memory allocation failures with recovery advice.
+- On Windows, `cv1touch sensors` checks that WinUSB interfaces are active and repairs missing interface registrations.
+
 ## [0.8.0](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.0) - 2026-12-01
 
 ### Added

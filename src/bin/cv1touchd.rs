@@ -2661,6 +2661,9 @@ fn add_trouble(outcome: engine::AddOutcome, error_kind: &str, error_code: i32) -
         (engine::AddOutcome::NotFound, _, _) | (_, _, sensor_hotplug::LIBUSB_ERROR_NOT_FOUND) => {
             "its USB device was not there yet"
         }
+        (_, _, sensor_hotplug::LIBUSB_ERROR_IO) => "USB communication failed",
+        (_, _, sensor_hotplug::LIBUSB_ERROR_TIMEOUT) => "USB communication timed out",
+        (_, _, sensor_hotplug::LIBUSB_ERROR_PIPE) => "its USB connection stalled",
         (_, _, sensor_hotplug::LIBUSB_ERROR_BUSY) => "its USB device was busy",
         (_, _, sensor_hotplug::LIBUSB_ERROR_ACCESS) => "its USB device could not be opened yet",
         _ => "its USB device could not be opened",
@@ -2835,6 +2838,8 @@ fn service_sensors(
                         changed = true;
                         notes.push(if added.start.error_kind == "likely_usb_bandwidth" {
                             format!("sensor {serial}: its video could not start, most likely for lack of USB bandwidth on that USB controller ({times}). Plug it into a different USB port or controller; the daemon starts it there by itself.")
+                        } else if added.start.error_kind == "likely_usb_memory" {
+                            format!("sensor {serial}: USB memory allocation failed. Free USB memory; on Linux check usbfs_memory_mb. Unplug and reconnect the sensor or restart the daemon.")
                         } else if added.start.error_kind == "sensor_init" {
                             format!("sensor {serial}: its camera or radio did not respond while starting (error {}). Unplug it and plug it back in.", added.error_code)
                         } else if added.error_code == sensor_hotplug::LIBUSB_ERROR_NO_DEVICE {

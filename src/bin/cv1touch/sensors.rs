@@ -118,6 +118,10 @@ fn winusb(driver: &str) -> bool {
 }
 
 fn need(sensor: &Sensor) -> Need {
+    need_with(sensor, usb::winusb_interface_active)
+}
+
+fn need_with(sensor: &Sensor, interface_active: impl Fn(&str, bool) -> bool) -> Need {
     if sensor.interfaces.is_empty() {
         match sensor.device.driver.as_deref() {
             None => return Need::Waiting,
@@ -141,6 +145,11 @@ fn need(sensor: &Sensor) -> Need {
         Need::Driver
     } else if let Some(code) = nodes.iter().find_map(|n| n.problem) {
         Need::Problem(code)
+    } else if nodes
+        .iter()
+        .any(|n| !interface_active(&n.id, sensor.interfaces.is_empty()))
+    {
+        Need::Driver
     } else {
         Need::Nothing
     }
@@ -150,11 +159,18 @@ fn need(sensor: &Sensor) -> Need {
 /// on it yet. A sensor Windows is still setting up is left to Windows; one with a problem is
 /// not helped by installing again.
 fn to_install(sensor: &Sensor) -> Vec<&Node> {
-    match need(sensor) {
+    to_install_with(sensor, usb::winusb_interface_active)
+}
+
+fn to_install_with(sensor: &Sensor, interface_active: impl Fn(&str, bool) -> bool) -> Vec<&Node> {
+    match need_with(sensor, &interface_active) {
         Need::Driver | Need::OtherDriver(_) => sensor
             .nodes()
             .iter()
-            .filter(|n| !n.driver.as_deref().is_some_and(winusb))
+            .filter(|n| {
+                !n.driver.as_deref().is_some_and(winusb)
+                    || !interface_active(&n.id, sensor.interfaces.is_empty())
+            })
             .collect(),
         Need::Nothing | Need::Waiting | Need::Problem(_) => Vec::new(),
     }
@@ -162,11 +178,22 @@ fn to_install(sensor: &Sensor) -> Vec<&Node> {
 
 /// Whether the nodes `ids`, just given WinUSB, run with it now.
 fn on_winusb(sensors: &[Sensor], ids: &[&str]) -> bool {
-    let nodes: Vec<&Node> = sensors.iter().flat_map(Sensor::nodes).collect();
+    on_winusb_with(sensors, ids, usb::winusb_interface_active)
+}
+
+fn on_winusb_with(
+    sensors: &[Sensor],
+    ids: &[&str],
+    interface_active: impl Fn(&str, bool) -> bool,
+) -> bool {
     ids.iter().all(|id| {
-        nodes
-            .iter()
-            .any(|n| n.id == *id && n.driver.as_deref().is_some_and(winusb))
+        sensors.iter().any(|sensor| {
+            sensor.nodes().iter().any(|n| {
+                n.id == *id
+                    && n.driver.as_deref().is_some_and(winusb)
+                    && interface_active(&n.id, sensor.interfaces.is_empty())
+            })
+        })
     })
 }
 
@@ -573,6 +600,44 @@ mod tests {
 
     fn install_ids(sensor: &Sensor) -> Vec<String> {
         to_install(sensor).iter().map(|n| n.id.clone()).collect()
+    }
+
+    #[test]
+    fn winusb_requires_an_active_interface() {
+        for whole in [false, true] {
+            let sensor = if whole {
+                Sensor {
+                    device: node("CAMERA1", SENSOR, Some("WinUSB"), None),
+                    interfaces: vec![],
+                }
+            } else {
+                Sensor {
+                    device: node("CAMERA1", SENSOR, Some(COMPOSITE), None),
+                    interfaces: vec![node("INTERFACE1", SENSOR, Some("WinUSB"), Some("CAMERA1"))],
+                }
+            };
+            let id = sensor.nodes()[0].id.clone();
+            let check = |active| {
+                move |_: &str, actual: bool| {
+                    assert_eq!(actual, whole);
+                    active
+                }
+            };
+            assert_eq!(need_with(&sensor, check(false)), Need::Driver);
+            assert_eq!(to_install_with(&sensor, check(false)).len(), 1);
+            assert!(!on_winusb_with(
+                std::slice::from_ref(&sensor),
+                &[&id],
+                check(false)
+            ));
+            assert_eq!(need_with(&sensor, check(true)), Need::Nothing);
+            assert!(to_install_with(&sensor, check(true)).is_empty());
+            assert!(on_winusb_with(
+                std::slice::from_ref(&sensor),
+                &[&id],
+                check(true)
+            ));
+        }
     }
 
     #[test]

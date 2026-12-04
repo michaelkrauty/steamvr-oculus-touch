@@ -1888,6 +1888,10 @@ fn sensor_interface_present(id: &[u16], guid: u128) -> bool {
     }
 }
 
+pub fn winusb_interface_active(id: &str, whole_device: bool) -> bool {
+    sensor_interface(id, whole_device)
+}
+
 fn sensor_interface(id: &str, whole_device: bool) -> bool {
     if whole_device {
         let id = wide(id);

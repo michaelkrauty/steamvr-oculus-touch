@@ -13,6 +13,8 @@
 #include "test_util.h"
 
 static uint16_t usb_version;
+static int usb_speed;
+static bool expected_usb2;
 static int closes, callbacks, locks_destroyed;
 
 void *ohmd_allocfn(ohmd_context *ctx, const char *message, size_t size)
@@ -24,6 +26,8 @@ void ohmd_destroy_mutex(ohmd_mutex *mutex)
 
 libusb_device *LIBUSB_CALL libusb_get_device(libusb_device_handle *handle)
 { CHECK(handle == (void *)2); return (void *)3; }
+int LIBUSB_CALL libusb_get_device_speed(libusb_device *device)
+{ CHECK(device == (void *)3); return usb_speed; }
 int LIBUSB_CALL libusb_get_device_descriptor(libusb_device *device, struct libusb_device_descriptor *desc)
 {
     CHECK(device == (void *)3);
@@ -42,14 +46,15 @@ int LIBUSB_CALL libusb_wait_for_event(libusb_context *ctx, struct timeval *timeo
 { (void)ctx; (void)timeout; CHECK(false); return -1; }
 
 int fake_uvc_setup(ohmd_context *ctx, libusb_context *usb_ctx, libusb_device_handle *handle,
-        struct libusb_device_descriptor *desc, rift_sensor_uvc_stream *stream)
+        struct libusb_device_descriptor *desc, bool usb2, rift_sensor_uvc_stream *stream)
 {
     CHECK(handle == (void *)2 && usb_ctx == (void *)4);
+    CHECK(desc != NULL && usb2 == expected_usb2);
     stream->ohmd_ctx = ctx;
     stream->usb_ctx = usb_ctx;
     stream->devh = handle;
     /* A negotiated input format, not the public format or counter pointer. */
-    stream->format = desc->bcdUSB < 0x300 ? OHMD_VIDEO_FRAME_FORMAT_JPEG : OHMD_VIDEO_FRAME_FORMAT_GRAY8;
+    stream->format = usb2 ? OHMD_VIDEO_FRAME_FORMAT_JPEG : OHMD_VIDEO_FRAME_FORMAT_GRAY8;
     stream->width = stream->height = stream->stride = 128;
     stream->frame_size = 128 * 128;
     stream->frames_lock = (void *)1;
@@ -69,7 +74,7 @@ int rift_sensor_esp770u_flash_read(libusb_device_handle *handle, uint32_t addres
 int esp570_eeprom_read(libusb_device_handle *handle, uint16_t address, uint8_t *data, uint8_t size)
 { (void)handle; (void)address; (void)data; (void)size; CHECK(false); return -1; }
 int rift_sensor_ar0134_init(libusb_device_handle *handle, bool usb2)
-{ CHECK(handle == (void *)2 && usb2 == (usb_version < 0x300)); return 0; }
+{ CHECK(handle == (void *)2 && usb2 == expected_usb2); return 0; }
 int rift_sensor_esp770u_setup_radio(libusb_device_handle *handle, const uint8_t radio[5])
 { CHECK(handle == (void *)2 && radio != NULL); return 0; }
 int mt9v034_setup(libusb_device_handle *handle) { (void)handle; CHECK(false); return -1; }
@@ -90,16 +95,10 @@ static void feed(rift_sensor_uvc_stream *stream, int fid, uint32_t pts, bool err
 
 static void constructor_quality(bool jpeg)
 {
-    usb_version = jpeg ? 0x200 : 0x300;
+    expected_usb2 = jpeg;
     ohmd_context ctx = {0};
     const uint8_t radio[5] = {0};
     rift_sensor_device *device = rift_sensor_usb_new(&ctx, 0, "CAMERA1", (void *)4, (void *)2, radio, NULL);
-#if !HAVE_LIBJPEG
-    if (jpeg) {
-        CHECK(device == NULL && closes == 1 && locks_destroyed == 1);
-        return; /* Unsupported JPEG construction must unwind its device state. */
-    }
-#endif
     CHECK(device != NULL);
     rift_sensor_ctx sensor = {.dev = device};
     snprintf(sensor.serial_no, sizeof sensor.serial_no, "%s", "CAMERA1");
@@ -124,9 +123,15 @@ static void constructor_quality(bool jpeg)
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
-    if (!strcmp(argv[1], "raw")) constructor_quality(false);
-    else if (!strcmp(argv[1], "jpeg")) constructor_quality(true);
+    bool jpeg = false;
+    if (!strcmp(argv[1], "raw")) { usb_version = 0x300; usb_speed = LIBUSB_SPEED_SUPER; }
+    else if (!strcmp(argv[1], "jpeg")) { usb_version = 0x200; usb_speed = LIBUSB_SPEED_HIGH; jpeg = true; }
+    else if (!strcmp(argv[1], "high")) { usb_version = 0x300; usb_speed = LIBUSB_SPEED_HIGH; jpeg = true; }
+    else if (!strcmp(argv[1], "super")) { usb_version = 0x210; usb_speed = LIBUSB_SPEED_SUPER; }
+    else if (!strcmp(argv[1], "unknown-jpeg")) { usb_version = 0x210; usb_speed = LIBUSB_SPEED_UNKNOWN; jpeg = true; }
+    else if (!strcmp(argv[1], "unknown-raw")) { usb_version = 0x300; usb_speed = LIBUSB_SPEED_UNKNOWN; }
     else CHECK(false);
+    constructor_quality(jpeg);
     puts("test_sensor_usb_quality ok");
     return 0;
 }
