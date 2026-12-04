@@ -41,7 +41,7 @@ Spread the sensors across USB controllers. If a sensor's video keeps stopping, `
 
 ## Install
 
-Start SteamVR once so it writes where it is installed, quit it, then run `python3 scripts/install.py` from a clone of the `v0.8.0` tag or an extracted [v0.8.0 source archive](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.0). It installs:
+Start SteamVR once so it writes where it is installed, quit it, then run `python3 scripts/install.py` from a clone of the `v0.8.1` tag or an extracted [v0.8.1 source archive](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.1). It installs:
 
 | Location | Contents |
 | --- | --- |
@@ -173,7 +173,7 @@ Quit SteamVR, select the release, and run the installer again:
 
 ```sh
 git fetch origin --tags
-git checkout --detach v0.8.0
+git checkout --detach v0.8.1
 python3 scripts/install.py
 ```
 

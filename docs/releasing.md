@@ -13,7 +13,7 @@ A release is an annotated `vMAJOR.MINOR.PATCH` tag and a GitHub release. Linux s
 Tag the validated commit and push the tag. Never move a published tag.
 
 ```sh
-version=0.8.0
+version=0.8.1
 tag=v$version
 git tag -a "$tag" -m "$tag"
 git push origin "$tag"
