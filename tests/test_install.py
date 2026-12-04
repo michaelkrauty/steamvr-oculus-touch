@@ -908,6 +908,97 @@ class InstallTests(unittest.TestCase):
                 INSTALLER.install(args)
         self.assertFalse((self.prefix / "bin/cv1touch").exists())
 
+    def test_gui_install_desktop_and_uninstall(self):
+        gui_stub = self.bundle / "cv1touch-gui"
+        gui_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "root = Path(os.environ['FAKE_ROOT'])\n"
+            "with (root / 'gui-calls').open('a') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        )
+        gui_stub.chmod(0o755)
+        self.env["FAKE_ROOT"] = str(self.root)
+        installed = self.invoke()
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertTrue((self.prefix / "bin/cv1touch-gui").is_file())
+        self.assertIn("Installing desktop entry and icons... done", installed.stdout)
+        self.assertIn("open cv1touch from your application menu", installed.stdout)
+        record = json.loads((self.prefix / "lib/cv1touch/install-manifest.json").read_text())
+        self.assertIn("bin/cv1touch-gui", record["files"])
+        self.assertTrue(record["desktop"])
+        self.assertEqual(
+            [json.loads(line) for line in (self.root / "gui-calls").read_text().splitlines()],
+            [["--install-desktop"]],
+        )
+        # Refuses --uninstall --no-gui while managed desktop entry remains.
+        refused = self.invoke("--uninstall", "--no-gui")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("--no-gui", refused.stderr)
+        self.assertTrue((self.prefix / "bin/cv1touch-gui").is_file())
+        # Clean uninstall removes desktop entry and binary.
+        removed = self.invoke("--uninstall")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertFalse((self.prefix / "bin/cv1touch-gui").exists())
+        self.assertEqual(
+            [json.loads(line) for line in (self.root / "gui-calls").read_text().splitlines()],
+            [["--install-desktop"], ["--uninstall-desktop"]],
+        )
+
+    def test_no_gui_skips_gui_binary_and_desktop_entry(self):
+        (self.bundle / "cv1touch-gui").write_bytes(b"fake-gui")
+        installed = self.invoke("--no-gui")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertFalse((self.prefix / "bin/cv1touch-gui").exists())
+        self.assertNotIn("Installing desktop entry", installed.stdout)
+        record = json.loads((self.prefix / "lib/cv1touch/install-manifest.json").read_text())
+        self.assertNotIn("bin/cv1touch-gui", record["files"])
+        self.assertFalse(record.get("desktop"))
+
+    def test_unmanaged_gui_binary_is_not_overwritten(self):
+        (self.bundle / "cv1touch-gui").write_bytes(b"fake-gui")
+        existing = self.prefix / "bin/cv1touch-gui"
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"user-built-gui")
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(existing.read_bytes(), b"user-built-gui")
+        self.assertIn("refusing to replace an unmanaged or modified file", result.stderr)
+
+    def test_rustc_version_parsing_and_skip_below_1_95(self):
+        self.assertEqual(INSTALLER.parse_rustc_version("rustc 1.95.0 (abcdef 2026-04-01)"), (1, 95))
+        self.assertEqual(INSTALLER.parse_rustc_version("rustc 1.85.0 (4d91de4e4 2025-02-17)"), (1, 85))
+        self.assertEqual(INSTALLER.parse_rustc_version("rustc 1.96.0-nightly (1234 2026-05-01)"), (1, 96))
+        self.assertIsNone(INSTALLER.parse_rustc_version("not rustc"))
+        staging = self.root / "staging"
+        staging.mkdir()
+        args = mock.Mock(no_gui=False, no_build=False, target_dir=None)
+        status = {}
+        stderr = io.StringIO()
+        with mock.patch.object(INSTALLER, "rustc_version", return_value=(1, 85)), redirect_stderr(stderr):
+            INSTALLER.stage_gui(args, staging, status=status)
+        self.assertEqual(status, {"gui_skipped_rust": (1, 85)})
+        self.assertFalse((staging / "cv1touch-gui").exists())
+        self.assertIn("requires Rust 1.95+", stderr.getvalue())
+        steps = "\n".join(INSTALLER.next_steps(
+            self.prefix, False, path=str(self.prefix / "bin"),
+            rule_dirs=[], usable=lambda: True, gui=False, gui_skipped_rust=(1, 85),
+        ))
+        self.assertIn("Rust 1.95+ is required", steps)
+        self.assertIn("cv1touch setup", steps)
+
+    def test_no_build_stages_prebuilt_gui_when_present(self):
+        target = self.root / "target"
+        release = target / "release"
+        release.mkdir(parents=True)
+        (release / "cv1touch-gui").write_bytes(b"prebuilt-gui")
+        staging = self.root / "staging"
+        staging.mkdir()
+        args = mock.Mock(no_gui=False, no_build=True, target_dir=target)
+        INSTALLER.stage_gui(args, staging)
+        self.assertEqual((staging / "cv1touch-gui").read_bytes(), b"prebuilt-gui")
+
 
 if __name__ == "__main__":
     unittest.main()

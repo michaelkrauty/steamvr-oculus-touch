@@ -4,6 +4,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+### Changed
+
+- On Linux, `scripts/install.py` now builds and installs `cv1touch-gui` along with its desktop entry and icons by default (pass `--no-gui` for a headless install, or use Rust 1.85–1.94 which automatically skips the GUI with a notice).
+
 ## [0.8.1](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.1) - 2026-12-04
 
 ### Fixed

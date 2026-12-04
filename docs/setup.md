@@ -4,7 +4,7 @@ This guide covers Linux. For Windows, see [cv1touch on Windows](windows.md); the
 
 ## Build dependencies
 
-You need Rust 1.85 or newer, Meson 1.3 or newer and Python 3.9 or newer. If your distribution's Rust is older, install it with [rustup](https://www.rust-lang.org/tools/install). The OpenVR headers and the modified OpenHMD engine are vendored.
+You need Rust 1.95 or newer for the default install with the desktop app (or Rust 1.85 or newer with `--no-gui`), Meson 1.3 or newer and Python 3.9 or newer. If your distribution's Rust is older, install it with [rustup](https://www.rust-lang.org/tools/install). The OpenVR headers and the modified OpenHMD engine are vendored.
 
 Debian or Ubuntu:
 
@@ -45,9 +45,10 @@ Start SteamVR once so it writes where it is installed, quit it, then run `python
 
 | Location | Contents |
 | --- | --- |
-| `~/.local/bin/cv1touch`, `cv1touchd` | Command-line tool and daemon |
+| `~/.local/bin/cv1touch`, `cv1touchd`, `cv1touch-gui` | Command-line tool, daemon and desktop app |
 | `~/.local/lib/cv1touch` | Engine library, driver package, install manifest |
 | `$XDG_DATA_HOME/cv1touch/steamvr/cv1touch` | The driver SteamVR loads (default `~/.local/share`) |
+| `$XDG_DATA_HOME/applications/cv1touch-gui.desktop`, `icons/hicolor/*/apps/cv1touch-gui.png` | Desktop menu entry and icons |
 | `$XDG_CONFIG_HOME/systemd/user/cv1touchd.service` | User service (default `~/.config`) |
 
 It also turns on SteamVR's `activateMultipleDrivers` setting, keeping a backup of the previous settings. It refuses to overwrite files it did not install or that were changed since.
@@ -55,6 +56,7 @@ It also turns on SteamVR's `activateMultipleDrivers` setting, keeping a backup o
 Options (`python3 scripts/install.py --help`):
 
 - `--prefix PATH`: install the binaries and library somewhere other than `~/.local`.
+- `--no-gui`: do not build or install the desktop app (`cv1touch-gui`) or its desktop entry.
 - `--no-service`: do not install or restart the systemd user service.
 - `--no-steamvr`: do not register the SteamVR driver.
 - `--no-build`, `--target-dir PATH`: reuse an existing release build.
@@ -67,7 +69,9 @@ The driver's input profile is built at install time from SteamVR's own Oculus To
 
 ## Pair controllers
 
-Each controller must be paired to your CV1 headset; ones bought with the headset usually are. `cv1touch pair` checks and pairs them with no Oculus software. Stop the daemon first, since pairing uses the headset's radio:
+Each controller must be paired to your CV1 headset; ones bought with the headset usually are. Open **cv1touch** and choose **Settings → Pair controllers** (or **Pair controllers** from the tray menu) to check and pair them with no Oculus software — it stops and restarts the daemon for you.
+
+From the command line, stop the daemon first since pairing uses the headset's radio:
 
 ```sh
 cv1touch stop
@@ -80,7 +84,7 @@ systemctl --user start cv1touchd
 
 ## Guided setup
 
-Wake both controllers and make sure the daemon is running, then:
+Wake both controllers, open **cv1touch** from your application menu (or run `cv1touch-gui --open`), and choose **Set up…**. From the command line, make sure the daemon is running and run:
 
 ```sh
 cv1touch setup
