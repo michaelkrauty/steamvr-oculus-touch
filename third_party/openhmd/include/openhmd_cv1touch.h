@@ -361,6 +361,9 @@ typedef struct ohmd_cv1touch_sensor_added {
 	uint64_t lifetime;                 /* STARTED: the object's callback lifetime; else 0 */
 } ohmd_cv1touch_sensor_added;          /* 88 bytes */
 
+/* Flags for ohmd_cv1touch_add_sensor_with_flags. */
+#define OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB 1u
+
 /* Asks the worker to open and start the sensor serial at attachment `key`. SYSFS keys (Linux) must
  * match the device's pinned directory inode, or the add is STALE without opening it. WINDOWS keys
  * are matched by serial among Rift Sensors no open sensor holds, and recorded as given. pose: the
@@ -369,6 +372,12 @@ typedef struct ohmd_cv1touch_sensor_added {
  * starting, -1 on invalid arguments or when the worker cannot start. Engine thread only. */
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_add_sensor(ohmd_device *device, const char *serial,
 	const ohmd_cv1touch_sensor_attachment *key, const ohmd_cv1touch_sensor_pose *pose);
+/* As ohmd_cv1touch_add_sensor, with optional OHMD_CV1TOUCH_SENSOR_ADD_* flags.
+ * OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB requests a libusb_reset_device before claiming interfaces
+ * and starting the stream (after verifying serial identity). Unknown flags return -1. */
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_add_sensor_with_flags(ohmd_device *device,
+	const char *serial, const ohmd_cv1touch_sensor_attachment *key,
+	const ohmd_cv1touch_sensor_pose *pose, uint32_t flags);
 /* Takes up to max finished adds, in the order they finished. A STARTED sensor joins the roster
  * here, given every controller the engine tracks; a duplicate of an open serial is freed instead
  * and returned REJECTED. Retired sensors of that serial still in the roster are released first.

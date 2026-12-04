@@ -26,10 +26,26 @@ pub const STALL_WINDOW_NS: u64 = 3_000_000_000;
 /// Minimum damaged frames within one window (with zero usable images) needed to prove the sensor's
 /// bridge or decoder pipeline is wedged rather than temporarily waiting on 2.4 GHz exposure sync.
 pub const STALL_DAMAGED_MIN: u64 = 30;
+/// Sustained silence window (zero usable and zero damaged frames) while peer sensors keep
+/// delivering frames. Long enough that brief 2.4 GHz radio-sync dropouts and cold USB-reset
+/// startups recover on their own without disturbing peers.
+pub const SILENT_STALL_WINDOW_NS: u64 = 20_000_000_000;
+/// Minimum usable frames observed on at least one peer sensor during a silent window to confirm
+/// the headset's exposure sync stayed active throughout.
+pub const SILENT_PEER_FRAMES_MIN: u64 = 250;
+/// If no peer sensor delivers a frame for this long, assume headset sync paused and reset the
+/// silent stall timer instead of blaming an individual sensor.
+pub const SILENT_PEER_GAP_NS: u64 = 2_000_000_000;
 /// Maximum automatic close-and-reopen recoveries per USB attachment before marking it wedged.
 pub const STALL_RECOVERIES: u32 = 2;
 /// Backoffs before each automatic reopen (attempt 1, then attempt 2).
 pub const STALL_BACKOFF_NS: [u64; 2] = [1_000_000_000, 5_000_000_000];
+/// Continuous clean streaming duration that clears a sensor's stall-recovery budget so an
+/// intermittent glitch hours later still heals automatically while rapid failures remain bounded.
+pub const STALL_BUDGET_RESET_NS: u64 = 300_000_000_000;
+/// Minimum clean frames delivered during [`STALL_BUDGET_RESET_NS`] before clearing a sensor's
+/// recovery budget, so idle time across a suspend or headset-off pause never resets the budget.
+pub const STALL_BUDGET_RESET_FRAMES: u64 = 5_000;
 /// Clean usable frames needed to clear a previously wedged sensor if it recovers on its own.
 const WEDGED_CLEAR_FRAMES: u64 = 5;
 
@@ -143,6 +159,9 @@ pub struct Monitor {
     /// Live adds that found no device, or one in use: serial -> (attachment, tries so far, not
     /// before).
     retry: BTreeMap<String, (String, u32, u64)>,
+    /// Next live add for this attachment should reset its USB device first (one-shot stall
+    /// recovery): serial -> attachment.
+    reset_on_add: BTreeMap<String, String>,
     /// Live adds that failed for good: serial -> (attachment, the reason with what to do).
     add_failed: BTreeMap<String, (String, String)>,
     /// Attachments the running engine could not be asked to add: they wait for its next start.
@@ -274,6 +293,7 @@ impl Monitor {
             adding: BTreeMap::new(),
             fresh: BTreeSet::new(),
             retry: BTreeMap::new(),
+            reset_on_add: BTreeMap::new(),
             add_failed: BTreeMap::new(),
             refused: BTreeMap::new(),
             seen: BTreeMap::new(),
@@ -531,6 +551,7 @@ impl Monitor {
         self.adding.clear();
         self.fresh.clear();
         self.retry.clear();
+        self.reset_on_add.clear();
         self.add_failed.clear();
         self.refused.clear();
         self.opening = true;
@@ -602,6 +623,7 @@ impl Monitor {
         self.adding.clear();
         self.fresh.clear();
         self.retry.clear();
+        self.reset_on_add.clear();
         self.add_failed.clear();
         self.refused.clear();
     }
@@ -626,6 +648,15 @@ impl Monitor {
     /// The sensors the running engine is to add now, each marked as being added, its attempt
     /// spent. A detached serial waits until the engine has released its old object (`released`).
     pub fn take_adds(&mut self, now: u64) -> Vec<Sensor> {
+        self.take_adds_with_reset(now)
+            .into_iter()
+            .map(|(sensor, _)| sensor)
+            .collect()
+    }
+
+    /// As [`Self::take_adds`], pairing each sensor with whether this add is a stall recovery that
+    /// should reset the USB device before claiming interfaces.
+    pub fn take_adds_with_reset(&mut self, now: u64) -> Vec<(Sensor, bool)> {
         if !self.running || self.scan_error.is_some() {
             return Vec::new();
         }
@@ -635,13 +666,19 @@ impl Monitor {
             .filter(|(serial, sensor)| self.wants_add(serial, sensor, now))
             .map(|(serial, sensor)| (serial.clone(), sensor.clone()))
             .collect();
-        for (serial, sensor) in &due {
+        let mut out = Vec::with_capacity(due.len());
+        for (serial, sensor) in due {
             self.attempted
                 .insert(serial.clone(), sensor.attachment.clone());
             self.adding
                 .insert(serial.clone(), sensor.attachment.clone());
+            let reset_usb = self
+                .reset_on_add
+                .remove(&serial)
+                .is_some_and(|a| a == sensor.attachment);
+            out.push((sensor, reset_usb));
         }
-        due.into_iter().map(|(_, sensor)| sensor).collect()
+        out
     }
 
     /// A removal or replacement has settled. A retry, a failed add or a refusal for an
@@ -659,6 +696,9 @@ impl Monitor {
             .is_some_and(|(attachment, ..)| unlisted(attachment))
         {
             self.retry.remove(serial);
+        }
+        if self.reset_on_add.get(serial).is_some_and(unlisted) {
+            self.reset_on_add.remove(serial);
         }
         if self
             .add_failed
@@ -701,6 +741,10 @@ impl Monitor {
             .retry
             .iter()
             .all(|(serial, (attachment, _, _))| listed(serial, attachment))
+            && self
+                .reset_on_add
+                .iter()
+                .all(|(serial, attachment)| listed(serial, attachment))
             && self
                 .add_failed
                 .iter()
@@ -1173,6 +1217,8 @@ impl Monitor {
             return None;
         }
         self.retire(&id);
+        self.reset_on_add
+            .insert(id.clone(), sensor.attachment.clone());
         self.retry
             .insert(id, (sensor.attachment, 0, now.saturating_add(backoff_ns)));
         Some(Change {
@@ -1238,6 +1284,11 @@ struct StallWindow {
     dropped0: u64,
     last_received: u64,
     last_dropped: u64,
+    silent_start_ns: Option<u64>,
+    silent_peer_frames: u64,
+    last_peer_frame_ns: Option<u64>,
+    healthy_since_ns: Option<u64>,
+    healthy_frames: u64,
     clean_since_wedged: u64,
 }
 
@@ -1252,9 +1303,15 @@ pub struct StreamWatch {
 }
 
 fn wedged_detail(serial: &str, damaged: u64) -> String {
-    format!(
-        "Its camera stopped sending usable images ({damaged} damaged, 0 good) and restarting it did not help. Unplug this sensor ({serial}) and plug it back in."
-    )
+    if damaged > 0 {
+        format!(
+            "Its camera stopped sending usable images ({damaged} damaged, 0 good) and resetting it did not help. Unplug this sensor ({serial}) and plug it back in."
+        )
+    } else {
+        format!(
+            "Its camera stopped sending images and resetting it did not help. Unplug this sensor ({serial}) and plug it back in."
+        )
+    }
 }
 
 impl StreamWatch {
@@ -1321,11 +1378,16 @@ impl StreamWatch {
 
     /// Feed live video counters for all currently open sensors and return any stall verdicts.
     ///
-    /// Only sustained damaged-only traffic (`0` usable images and at least [`STALL_DAMAGED_MIN`]
-    /// damaged images in [`STALL_WINDOW_NS`]) triggers recovery or a wedged verdict. Pure silence
-    /// (`0` usable and `0` damaged) can be a temporary 2.4 GHz radio exposure-sync dropout that
-    /// recovers on its own; closing and reopening a sensor resets its radio and disturbs peer USB
-    /// streams sharing the host controller.
+    /// Triggers recovery or a wedged verdict on either:
+    /// - sustained damaged-only traffic (`0` usable images and at least [`STALL_DAMAGED_MIN`]
+    ///   damaged images in [`STALL_WINDOW_NS`]), or
+    /// - sustained silence (`0` usable images for [`SILENT_STALL_WINDOW_NS`]) while at least one
+    ///   peer sensor stays steadily active ([`SILENT_PEER_FRAMES_MIN`] frames with no peer pause
+    ///   exceeding [`SILENT_PEER_GAP_NS`]).
+    ///
+    /// Brief radio-sync dropouts recover on their own before [`SILENT_STALL_WINDOW_NS`], and
+    /// [`STALL_BUDGET_RESET_NS`] of clean streaming clears a sensor's per-attachment recovery
+    /// budget.
     pub fn observe(&mut self, now: u64, samples: &[StreamSample]) -> Vec<StreamVerdict> {
         let mut active_ids = BTreeSet::new();
         for sample in samples {
@@ -1335,9 +1397,30 @@ impl StreamWatch {
         }
         self.windows.retain(|id, _| active_ids.contains(id));
 
+        let recv_deltas: Vec<u64> = samples
+            .iter()
+            .map(|sample| {
+                let id = sensor_identity(&sample.serial);
+                self.windows
+                    .get(&id)
+                    .filter(|w| {
+                        sample.frames_received >= w.last_received
+                            && sample.frames_dropped >= w.last_dropped
+                    })
+                    .map_or(0, |w| sample.frames_received - w.last_received)
+            })
+            .collect();
+
         let mut verdicts = Vec::new();
-        for sample in samples {
+        for (idx, sample) in samples.iter().enumerate() {
             let id = sensor_identity(&sample.serial);
+            let peer_max_delta = recv_deltas
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != idx)
+                .map(|(_, d)| *d)
+                .max()
+                .unwrap_or(0);
             let reset = self.windows.get(&id).is_none_or(|w| {
                 sample.frames_received < w.last_received || sample.frames_dropped < w.last_dropped
             });
@@ -1352,6 +1435,11 @@ impl StreamWatch {
                         dropped0: sample.frames_dropped,
                         last_received: sample.frames_received,
                         last_dropped: sample.frames_dropped,
+                        silent_start_ns: None,
+                        silent_peer_frames: 0,
+                        last_peer_frame_ns: None,
+                        healthy_since_ns: None,
+                        healthy_frames: 0,
                         clean_since_wedged: 0,
                     },
                 );
@@ -1369,6 +1457,9 @@ impl StreamWatch {
                 w.window_ns = now;
                 w.received0 = sample.frames_received;
                 w.dropped0 = sample.frames_dropped;
+                w.silent_start_ns = None;
+                w.silent_peer_frames = 0;
+                w.last_peer_frame_ns = None;
                 match self.health.get(&id) {
                     Some(StreamHealth::Recovering { .. }) if d_drop_step == 0 => {
                         self.health.remove(&id);
@@ -1386,7 +1477,25 @@ impl StreamWatch {
                     }
                     _ => {}
                 }
+                if d_drop_step == 0 {
+                    let since = *w.healthy_since_ns.get_or_insert(now);
+                    w.healthy_frames = w.healthy_frames.saturating_add(d_recv_step);
+                    if now.saturating_sub(since) >= STALL_BUDGET_RESET_NS
+                        && w.healthy_frames >= STALL_BUDGET_RESET_FRAMES
+                    {
+                        self.budgets.remove(&id);
+                        w.healthy_since_ns = Some(now);
+                        w.healthy_frames = 0;
+                    }
+                } else {
+                    w.healthy_since_ns = None;
+                    w.healthy_frames = 0;
+                }
                 continue;
+            }
+            if d_drop_step > 0 {
+                w.healthy_since_ns = None;
+                w.healthy_frames = 0;
             }
             if !w.grace_done {
                 if now.saturating_sub(w.opened_ns) >= STALL_GRACE_NS {
@@ -1395,44 +1504,90 @@ impl StreamWatch {
                 w.window_ns = now;
                 w.received0 = sample.frames_received;
                 w.dropped0 = sample.frames_dropped;
+                w.silent_start_ns = None;
+                w.silent_peer_frames = 0;
+                w.last_peer_frame_ns = None;
                 continue;
             }
-            if now.saturating_sub(w.window_ns) < STALL_WINDOW_NS {
-                continue;
+            let peer_gap = w
+                .last_peer_frame_ns
+                .is_some_and(|last| now.saturating_sub(last) >= SILENT_PEER_GAP_NS);
+            if peer_gap {
+                w.silent_start_ns = None;
+                w.silent_peer_frames = 0;
+                w.last_peer_frame_ns = None;
             }
-            let d_recv = sample.frames_received.saturating_sub(w.received0);
-            let d_drop = sample.frames_dropped.saturating_sub(w.dropped0);
-            let stalled = d_recv == 0 && d_drop >= STALL_DAMAGED_MIN;
-            if !stalled || matches!(self.health.get(&id), Some(StreamHealth::Wedged { .. })) {
+            if peer_max_delta > 0 {
+                let start = *w.silent_start_ns.get_or_insert(now);
+                if !peer_gap {
+                    w.silent_peer_frames = w.silent_peer_frames.saturating_add(peer_max_delta);
+                }
+                w.last_peer_frame_ns = Some(now);
+                if now.saturating_sub(start) >= SILENT_PEER_GAP_NS {
+                    w.healthy_since_ns = None;
+                    w.healthy_frames = 0;
+                }
+            }
+
+            let mut stall_damaged: Option<u64> = None;
+            if now.saturating_sub(w.window_ns) >= STALL_WINDOW_NS {
+                let d_recv = sample.frames_received.saturating_sub(w.received0);
+                let d_drop = sample.frames_dropped.saturating_sub(w.dropped0);
+                if d_recv == 0 && d_drop >= STALL_DAMAGED_MIN {
+                    stall_damaged = Some(d_drop);
+                } else {
+                    w.window_ns = now;
+                    w.received0 = sample.frames_received;
+                    w.dropped0 = sample.frames_dropped;
+                }
+            }
+            if stall_damaged.is_none()
+                && w.silent_start_ns
+                    .is_some_and(|start| now.saturating_sub(start) >= SILENT_STALL_WINDOW_NS)
+                && w.silent_peer_frames >= SILENT_PEER_FRAMES_MIN
+                && w.last_peer_frame_ns
+                    .is_some_and(|last| now.saturating_sub(last) < SILENT_PEER_GAP_NS)
+            {
+                stall_damaged = Some(0);
+            }
+            let Some(damaged) = stall_damaged else {
+                continue;
+            };
+            if matches!(self.health.get(&id), Some(StreamHealth::Wedged { .. })) {
                 w.window_ns = now;
                 w.received0 = sample.frames_received;
                 w.dropped0 = sample.frames_dropped;
+                w.silent_start_ns = None;
+                w.silent_peer_frames = 0;
+                w.last_peer_frame_ns = None;
                 continue;
             }
             let used = self.budgets.get(&id).map_or(0, |(_, n)| *n);
             if used < STALL_RECOVERIES {
                 let attempt = used + 1;
                 let backoff_ns = STALL_BACKOFF_NS[(attempt - 1) as usize];
+                let detail = if damaged > 0 {
+                    format!(
+                        "No usable images arrived; resetting and restarting this sensor (attempt {attempt} of {STALL_RECOVERIES})."
+                    )
+                } else {
+                    format!(
+                        "No images arrived; resetting and restarting this sensor (attempt {attempt} of {STALL_RECOVERIES})."
+                    )
+                };
                 self.budgets
                     .insert(id.clone(), (sample.attachment.clone(), attempt));
-                self.health.insert(
-                    id.clone(),
-                    StreamHealth::Recovering {
-                        attempt,
-                        detail: format!(
-                            "No usable images arrived; restarting this sensor (attempt {attempt} of {STALL_RECOVERIES})."
-                        ),
-                    },
-                );
+                self.health
+                    .insert(id.clone(), StreamHealth::Recovering { attempt, detail });
                 self.windows.remove(&id);
                 verdicts.push(StreamVerdict::Recover {
                     serial: sample.serial.clone(),
                     attempt,
                     backoff_ns,
-                    damaged: d_drop,
+                    damaged,
                 });
             } else {
-                let detail = wedged_detail(&sample.serial, d_drop);
+                let detail = wedged_detail(&sample.serial, damaged);
                 self.health.insert(
                     id.clone(),
                     StreamHealth::Wedged {
@@ -1442,9 +1597,12 @@ impl StreamWatch {
                 w.window_ns = now;
                 w.received0 = sample.frames_received;
                 w.dropped0 = sample.frames_dropped;
+                w.silent_start_ns = None;
+                w.silent_peer_frames = 0;
+                w.last_peer_frame_ns = None;
                 verdicts.push(StreamVerdict::Wedged {
                     serial: sample.serial.clone(),
-                    damaged: d_drop,
+                    damaged,
                     detail,
                 });
             }
@@ -3564,7 +3722,7 @@ mod tests {
     }
 
     #[test]
-    fn silent_radio_sync_dropout_among_streaming_peers_does_not_recover_or_wedge() {
+    fn brief_silent_radio_sync_dropout_does_not_recover_or_wedge() {
         let mut watch = StreamWatch::default();
         let s = |a_recv: u64, b_recv: u64| {
             vec![
@@ -3572,26 +3730,166 @@ mod tests {
                 sample("SENSORBRAVO", "port-b-1", b_recv, 0),
             ]
         };
-        // Slow initial radio sync (0 received, 0 damaged) while a peer streams: no reopen or wedge.
-        for step in 0..=20u64 {
+        // Slow initial radio sync (15 s silent after open) while a peer streams: no reopen or wedge.
+        for step in 0..=15u64 {
             let t = step * 1_000_000_000;
             assert!(watch.observe(t, &s(0, step * 52)).is_empty());
         }
         assert!(watch.health("SENSORALPHA").is_none());
 
-        // Alpha acquires sync and streams, then drops radio sync for 60 s with zero damaged frames.
-        let mut t = 21_000_000_000u64;
+        // Alpha acquires sync and streams, then drops radio sync for 12 s before recovering on its own.
+        let mut t = 16_000_000_000u64;
         for step in 1..=5u64 {
-            assert!(watch.observe(t, &s(step * 52, (20 + step) * 52)).is_empty());
+            assert!(watch.observe(t, &s(step * 52, (15 + step) * 52)).is_empty());
             t += 1_000_000_000;
         }
         let frozen = 5 * 52;
-        for step in 0..60u64 {
-            assert!(watch.observe(t, &s(frozen, (26 + step) * 52)).is_empty());
+        for step in 0..12u64 {
+            assert!(watch.observe(t, &s(frozen, (21 + step) * 52)).is_empty());
+            t += 1_000_000_000;
+        }
+        // Resumes before SILENT_STALL_WINDOW_NS expires.
+        assert!(watch.observe(t, &s(frozen + 52, 34 * 52)).is_empty());
+        assert!(watch.health("SENSORALPHA").is_none());
+        assert!(watch.health("SENSORBRAVO").is_none());
+    }
+
+    #[test]
+    fn sustained_silent_stall_among_streaming_peers_recovers_then_wedges() {
+        let mut watch = StreamWatch::default();
+        let mut t = 0u64;
+        let mut peer_frames = 0u64;
+        let s = |a_recv: u64, b_recv: u64| {
+            vec![
+                sample("SENSORALPHA", "port-a-1", a_recv, 0),
+                sample("SENSORBRAVO", "port-b-1", b_recv, 0),
+            ]
+        };
+        for attempt in 1..=STALL_RECOVERIES {
+            // Open and pass grace (5 s) + silent window (20 s) while Bravo streams steadily.
+            let mut fired = Vec::new();
+            for step in 0..=26u64 {
+                fired = watch.observe(t, &s(0, peer_frames));
+                if !fired.is_empty() {
+                    assert!(
+                        step >= 25,
+                        "must wait grace + silent window, fired at step {step}"
+                    );
+                    break;
+                }
+                t += 1_000_000_000;
+                peer_frames += 52;
+            }
+            assert_eq!(
+                fired,
+                vec![StreamVerdict::Recover {
+                    serial: "SENSORALPHA".into(),
+                    attempt,
+                    backoff_ns: STALL_BACKOFF_NS[(attempt - 1) as usize],
+                    damaged: 0,
+                }]
+            );
+            assert_eq!(
+                watch.health("SENSORALPHA").map(StreamHealth::state),
+                Some("recovering")
+            );
+            // Closed during recovery backoff; Bravo keeps streaming.
+            t += STALL_BACKOFF_NS[(attempt - 1) as usize];
+            peer_frames += 52;
+            assert!(watch
+                .observe(t, &[sample("SENSORBRAVO", "port-b-1", peer_frames, 0)])
+                .is_empty());
+            t += 1_000_000_000;
+            peer_frames += 52;
+        }
+        // Third sustained silent stall exhausts the budget and marks Alpha wedged.
+        let mut wedged = Vec::new();
+        for _ in 0..=27u64 {
+            wedged = watch.observe(t, &s(0, peer_frames));
+            if !wedged.is_empty() {
+                break;
+            }
+            t += 1_000_000_000;
+            peer_frames += 52;
+        }
+        assert!(matches!(
+            wedged.as_slice(),
+            [StreamVerdict::Wedged {
+                serial,
+                damaged: 0,
+                detail,
+            }] if serial == "SENSORALPHA" && detail.contains("resetting it did not help")
+        ));
+        assert_eq!(
+            watch.health("SENSORALPHA").map(StreamHealth::state),
+            Some("wedged")
+        );
+    }
+
+    #[test]
+    fn silent_stall_timer_resets_when_headset_sync_pauses() {
+        let mut watch = StreamWatch::default();
+        let mut t = 0u64;
+        let mut peer = 0u64;
+        let s = |a: u64, b: u64| {
+            vec![
+                sample("SENSORALPHA", "port-a-1", a, 0),
+                sample("SENSORBRAVO", "port-b-1", b, 0),
+            ]
+        };
+        // Pass grace while Bravo streams, then 10 s silent.
+        for _ in 0..16 {
+            assert!(watch.observe(t, &s(0, peer)).is_empty());
+            t += 1_000_000_000;
+            peer += 52;
+        }
+        // Headset sync pauses for 5 s: neither sensor receives frames -> silent timer resets.
+        for _ in 0..5 {
+            assert!(watch.observe(t, &s(0, peer)).is_empty());
+            t += 1_000_000_000;
+        }
+        // Sync resumes for 15 s (< 20 s silent window): must NOT carry over earlier 10 s.
+        for _ in 0..15 {
+            peer += 52;
+            assert!(watch.observe(t, &s(0, peer)).is_empty());
             t += 1_000_000_000;
         }
         assert!(watch.health("SENSORALPHA").is_none());
-        assert!(watch.health("SENSORBRAVO").is_none());
+    }
+
+    #[test]
+    fn clean_streaming_resets_stall_recovery_budget() {
+        let mut watch = StreamWatch::default();
+        let mut t = 0u64;
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        t += STALL_GRACE_NS;
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        t += STALL_WINDOW_NS;
+        assert!(matches!(
+            watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 100)])
+                .as_slice(),
+            [StreamVerdict::Recover { attempt: 1, .. }]
+        ));
+        // Reopens and streams cleanly for STALL_BUDGET_RESET_NS (5 min).
+        t += STALL_BACKOFF_NS[0];
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        let mut frames = 0u64;
+        for _ in 0..=(STALL_BUDGET_RESET_NS / 10_000_000_000) {
+            t += 10_000_000_000;
+            frames += 520;
+            assert!(watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", frames, 0)])
+                .is_empty());
+        }
+        // A new stall later starts back at attempt 1, not attempt 2.
+        t += STALL_WINDOW_NS;
+        assert!(matches!(
+            watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", frames, 100)])
+                .as_slice(),
+            [StreamVerdict::Recover { attempt: 1, .. }]
+        ));
     }
 
     #[test]
@@ -3782,8 +4080,106 @@ mod tests {
         m.released(&a.serial);
         assert!(m.take_adds(now + STALL_BACKOFF_NS[0] - 1).is_empty());
         assert_eq!(
-            m.take_adds(now + STALL_BACKOFF_NS[0]),
-            std::slice::from_ref(&a)
+            m.take_adds_with_reset(now + STALL_BACKOFF_NS[0]),
+            vec![(a.clone(), true)]
         );
+        // A transient retry of the same add does not reset USB a second time.
+        let retry_at = now + STALL_BACKOFF_NS[0];
+        assert_eq!(
+            m.add_finished(
+                &a.serial,
+                &a.attachment,
+                AddOutcome::OpenFailed,
+                "",
+                LIBUSB_ERROR_BUSY,
+                retry_at
+            ),
+            AddVerdict::Retry { attempt: 1 }
+        );
+        assert_eq!(
+            m.take_adds_with_reset(retry_at + ADD_RETRY_NS),
+            vec![(a, false)]
+        );
+    }
+
+    #[test]
+    fn silent_stall_timer_resets_across_long_observation_gap() {
+        let mut watch = StreamWatch::default();
+        let mut t = 0u64;
+        watch.observe(
+            t,
+            &[
+                sample("SENSORALPHA", "port-a-1", 0, 0),
+                sample("SENSORBRAVO", "port-b-1", 0, 0),
+            ],
+        );
+        t += STALL_GRACE_NS;
+        watch.observe(
+            t,
+            &[
+                sample("SENSORALPHA", "port-a-1", 0, 0),
+                sample("SENSORBRAVO", "port-b-1", 10, 0),
+            ],
+        );
+        // Peer advances once so Alpha's silent window starts.
+        t += 1_000_000_000;
+        assert!(watch
+            .observe(
+                t,
+                &[
+                    sample("SENSORALPHA", "port-a-1", 0, 0),
+                    sample("SENSORBRAVO", "port-b-1", 62, 0),
+                ]
+            )
+            .is_empty());
+        // A long observation gap (e.g. suspend/resume) jumps past SILENT_STALL_WINDOW_NS with
+        // accumulated peer frames: must reset the silent window rather than immediately recovering.
+        t += SILENT_STALL_WINDOW_NS + SILENT_PEER_GAP_NS;
+        assert!(watch
+            .observe(
+                t,
+                &[
+                    sample("SENSORALPHA", "port-a-1", 0, 0),
+                    sample(
+                        "SENSORBRAVO",
+                        "port-b-1",
+                        62 + SILENT_PEER_FRAMES_MIN + 100,
+                        0
+                    ),
+                ]
+            )
+            .is_empty());
+        assert!(watch.health("SENSORALPHA").is_none());
+    }
+
+    #[test]
+    fn idle_gap_with_few_frames_does_not_reset_recovery_budget() {
+        let mut watch = StreamWatch::default();
+        let mut t = 0u64;
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        t += STALL_GRACE_NS;
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        t += STALL_WINDOW_NS;
+        assert!(matches!(
+            watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 100)])
+                .as_slice(),
+            [StreamVerdict::Recover { attempt: 1, .. }]
+        ));
+        // Reopens, delivers 10 frames, then sits idle for > STALL_BUDGET_RESET_NS, then 10 more.
+        t += STALL_BACKOFF_NS[0];
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        t += 1_000_000_000;
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 10, 0)]);
+        t += STALL_BUDGET_RESET_NS + 1_000_000_000;
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 20, 0)]);
+        // Stalling again still counts as attempt 2 because too few clean frames arrived.
+        t += STALL_WINDOW_NS;
+        assert!(matches!(
+            watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", 20, 120)])
+                .as_slice(),
+            [StreamVerdict::Recover { attempt: 2, .. }]
+        ));
     }
 }
