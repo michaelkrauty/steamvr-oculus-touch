@@ -14,4 +14,4 @@ body:
     id: evidence
     attributes:
       label: Setup and logs (optional)
-      description: OS, cv1touch version, headset, or relevant output from `cv1touch doctor` / `cv1touch status` (or **Save report** in the app). Remove personal paths or serial numbers before posting.
+      description: OS, cv1touch version, headset, or output from `cv1touch doctor` / `cv1touch status` (or **Save report** in the app).
