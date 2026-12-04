@@ -662,10 +662,53 @@ fn is_user_seg_byte(b: u8) -> bool {
             | b')'
             | b']'
             | b'}'
+            | b'('
+            | b'['
+            | b'{'
             | b';'
+            | b'='
             | b'>'
             | b'<'
     )
+}
+
+/// Finds the end of a user-directory name starting at `seg_start`.
+/// When a matching path separator (`sep`) follows within a reasonable directory-name span (e.g.
+/// `C:\Users\Alice Smith\AppData` or `/Users/Alice Smith/Library`), spaces inside the directory
+/// name are included; otherwise scanning stops at the first whitespace or delimiter.
+fn scan_user_segment(bytes: &[u8], seg_start: usize, sep: u8) -> usize {
+    let mut simple_end = seg_start;
+    while simple_end < bytes.len() && is_user_seg_byte(bytes[simple_end]) {
+        simple_end += 1;
+    }
+    if bytes.get(simple_end) != Some(&b' ') {
+        return simple_end;
+    }
+    let mut j = simple_end;
+    let mut spaces = 0usize;
+    let limit = (seg_start + 64).min(bytes.len());
+    while j < limit {
+        let b = bytes[j];
+        if b == sep {
+            if j > seg_start && bytes[j - 1] != b' ' {
+                return j;
+            }
+            return simple_end;
+        }
+        if b == b' ' {
+            spaces += 1;
+            if spaces > 3 {
+                return simple_end;
+            }
+            j += 1;
+            continue;
+        }
+        if !is_user_seg_byte(b) {
+            return simple_end;
+        }
+        j += 1;
+    }
+    simple_end
 }
 
 fn is_builtin_user_dir(seg: &str) -> bool {
@@ -689,10 +732,7 @@ fn redact_generic_user_paths(input: &str) -> String {
             for prefix in ["/home/", "/Users/"] {
                 if input[i..].starts_with(prefix) {
                     let seg_start = i + prefix.len();
-                    let mut seg_end = seg_start;
-                    while seg_end < bytes.len() && is_user_seg_byte(bytes[seg_end]) {
-                        seg_end += 1;
-                    }
+                    let seg_end = scan_user_segment(bytes, seg_start, b'/');
                     let seg = &input[seg_start..seg_end];
                     if !seg.is_empty() && !is_builtin_user_dir(seg) {
                         out.push_str(prefix);
@@ -726,11 +766,13 @@ fn redact_generic_user_paths(input: &str) -> String {
                 };
                 if let Some(prefix_len) = matched_sep {
                     let full_prefix = &input[i..i + 2 + prefix_len];
+                    let sep = if rest.as_bytes()[0] == b'/' {
+                        b'/'
+                    } else {
+                        b'\\'
+                    };
                     let seg_start = i + 2 + prefix_len;
-                    let mut seg_end = seg_start;
-                    while seg_end < bytes.len() && is_user_seg_byte(bytes[seg_end]) {
-                        seg_end += 1;
-                    }
+                    let seg_end = scan_user_segment(bytes, seg_start, sep);
                     let seg = &input[seg_start..seg_end];
                     if !seg.is_empty() && !is_builtin_user_dir(seg) {
                         out.push_str(full_prefix);
@@ -984,7 +1026,7 @@ fn parse_ipv4_at(bytes: &[u8], start: usize) -> Option<(usize, [u8; 4])> {
     }
     let mut octets = [0u8; 4];
     let mut i = start;
-    for octet in &mut octets {
+    for (idx, octet) in octets.iter_mut().enumerate() {
         let dstart = i;
         while i < bytes.len() && bytes[i].is_ascii_digit() && i - dstart < 4 {
             i += 1;
@@ -998,21 +1040,18 @@ fn parse_ipv4_at(bytes: &[u8], start: usize) -> Option<(usize, [u8; 4])> {
             return None;
         }
         *octet = val as u8;
-        if bytes.get(i) == Some(&b'.') {
+        if idx < 3 {
+            if bytes.get(i) != Some(&b'.') {
+                return None;
+            }
             i += 1;
-        } else {
-            break;
         }
     }
-    // Verify we consumed all four octets (i.e. three dots between four valid octets).
-    let span = &bytes[start..i];
-    if span.iter().filter(|&&b| b == b'.').count() != 3 || span.ends_with(b".") {
-        return None;
-    }
-    if bytes
-        .get(i)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_'))
-    {
+    if bytes.get(i).is_some_and(|b| {
+        b.is_ascii_alphanumeric()
+            || *b == b'_'
+            || (*b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+    }) {
         return None;
     }
     Some((i, octets))
@@ -1771,5 +1810,45 @@ mod tests {
         );
         assert!(!redacted.contains("192.168.1.42"));
         assert!(redacted.contains("version 2.8.1.0"));
+    }
+
+    #[test]
+    fn redacts_usernames_with_spaces_and_sentence_ending_ipv4() {
+        let input = concat!(
+            r"C:\Users\Alice Smith\AppData\Local\Steam and ",
+            r"C:\\Users\\Bob Jones\\file and ",
+            "/Users/Carol Lee/Library and ",
+            r"C:\Users\Default User\AppData and ",
+            "path /home/dan and /home/eve/cfg\n",
+            "Connected to 192.168.1.42. Not 1.2.3.4.5.\n",
+        );
+        let homes: Vec<String> = Vec::new();
+        let redactor = Redactor::discover(&homes, &[input]);
+        let out = redactor.redact_str(input, false);
+        assert!(
+            out.contains(r"C:\Users\<USER>\AppData\Local\Steam"),
+            "{out}"
+        );
+        assert!(out.contains(r"C:\\Users\\<USER>\\file"), "{out}");
+        assert!(out.contains("/Users/<USER>/Library"), "{out}");
+        assert!(out.contains(r"C:\Users\Default User\AppData"), "{out}");
+        assert!(
+            out.contains("path /home/<USER> and /home/<USER>/cfg"),
+            "{out}"
+        );
+        assert!(out.contains("Connected to <IP>. Not 1.2.3.4.5."), "{out}");
+        for leaked in [
+            "Alice",
+            "Smith",
+            "Bob",
+            "Jones",
+            "Carol",
+            "Lee",
+            "dan",
+            "eve",
+            "192.168.1.42",
+        ] {
+            assert!(!out.contains(leaked), "leaked {leaked} in {out}");
+        }
     }
 }
