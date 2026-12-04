@@ -42,7 +42,7 @@ Open **cv1touch** from the Start menu, or click the tray icon, to see the status
 | **Save report** | Saves one zip file with logs, settings and calibration and shows where it went. Nothing is uploaded. |
 | **Start daemon**, **Restart daemon**, **Stop daemon** | Manage the daemon by hand. The window and tray menu show the actions that apply. |
 
-A report contains your room's calibration, and its logs can contain device serial numbers, your user folder name and network addresses. Review it before posting it publicly.
+Home paths, device serial numbers, hostnames, and network addresses are redacted automatically; the report still contains your room's sensor calibration.
 
 The command-line tools are in `%LOCALAPPDATA%\Programs\cv1touch\bin`. `cv1touch sensors` shows whether each sensor has WinUSB; `cv1touch sensors remove` takes it off. Settings and calibration are in `%LOCALAPPDATA%\cv1touch`, and the daemon's log is `%LOCALAPPDATA%\cv1touch\state\logs\cv1touchd.log`.
 
@@ -61,7 +61,7 @@ Run `cv1touch sensors` to confirm every sensor reports ready.
 
 To revert manually in **Device Manager**, right-click each **Rift Sensor** interface under **Universal Serial Bus devices**, choose **Uninstall device**, and unplug and reconnect the sensor.
 
-[Zadig](https://zadig.akeo.ie/) can also perform steps 2–4 automatically (enable **Options → List All Devices**, select each `2833 0211` Rift Sensor entry, and replace its driver with **WinUSB**; `cv1touch sensors remove` only removes drivers using cv1touch's GUID above, so revert Zadig-installed sensors through Device Manager).
+[Zadig](https://zadig.akeo.ie/) can also perform steps 2–4 automatically (enable **Options → List All Devices**, select each `2833 0211` Rift Sensor entry, and replace its driver with **WinUSB**; `cv1touch sensors remove` only removes drivers using cv1touch's GUID above, so revert Zadig-installed sensors through Device Manager with **Attempt to remove the driver for this device** or **Delete the driver software for this device** checked so Windows does not rebind Zadig's cached driver package when you reconnect the sensor).
 
 ## Uninstall
 

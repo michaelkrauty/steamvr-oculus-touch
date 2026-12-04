@@ -7,8 +7,8 @@
 //! and SteamVR's logs (their ends), cv1touch's settings and calibration with its record of headset
 //! alignments, and the radio's traffic
 //! around the controllers' last dropouts (`cv1touch::flight`). Nothing else: no other recordings,
-//! nothing outside cv1touch's and SteamVR's files (SteamVR's log names the other VR devices, the
-//! user's folder and the network addresses: `CONTENTS` says so).
+//! nothing outside cv1touch's and SteamVR's files. Home paths, device serial numbers, journal
+//! hostnames and network addresses are redacted automatically from text entries.
 
 use super::*;
 use cv1touch::calendar::Utc;
@@ -403,10 +403,718 @@ fn save<W>(
     written
 }
 
+/// Binary flight recordings (`*.rec`) contain only radio HID packets and haptics commands, no text.
+fn is_binary_entry(name: &str) -> bool {
+    name.ends_with(".rec")
+}
+
+/// Local home directory candidates used for exact path redaction.
+fn local_home_dirs() -> Vec<String> {
+    let mut homes = Vec::new();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(value) = std::env::var(var) {
+            push_home_dir(&mut homes, &value);
+        }
+    }
+    if let Some(desktop) = platform::dirs::desktop() {
+        if let Some(parent) = desktop.parent() {
+            if parent.parent().is_some() {
+                push_home_dir(&mut homes, &parent.to_string_lossy());
+            }
+        }
+    }
+    homes
+}
+
+fn push_home_dir(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    // Ignore filesystem roots like "/" or "C:".
+    if trimmed.len() < 2
+        || (trimmed.len() == 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return;
+    }
+    if !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+struct HomePattern {
+    needle: String,
+    case_insensitive: bool,
+}
+
+/// Redacts personal paths, hardware serials (with consistent per-report aliases), journal
+/// hostnames, and network addresses from all text entries of a diagnostic report.
+struct Redactor {
+    home_patterns: Vec<HomePattern>,
+    /// `(uppercase_serial, alias)`, sorted longest-serial-first.
+    serials: Vec<(String, String)>,
+}
+
+impl Redactor {
+    fn discover(home_dirs: &[String], texts: &[&str]) -> Self {
+        let mut home_patterns: Vec<HomePattern> = Vec::new();
+        for dir in home_dirs {
+            let trimmed = dir.trim().trim_end_matches(['/', '\\']);
+            if trimmed.len() < 2 {
+                continue;
+            }
+            let win_style = trimmed.as_bytes().get(1) == Some(&b':') || trimmed.contains('\\');
+            let mut variants = vec![trimmed.to_string()];
+            if trimmed.contains('\\') {
+                variants.push(trimmed.replace('\\', "/"));
+                variants.push(trimmed.replace('\\', "\\\\"));
+            }
+            for v in variants {
+                if !home_patterns
+                    .iter()
+                    .any(|p| p.needle == v && p.case_insensitive == win_style)
+                {
+                    home_patterns.push(HomePattern {
+                        needle: v,
+                        case_insensitive: win_style,
+                    });
+                }
+            }
+        }
+        home_patterns.sort_by(|a, b| {
+            b.needle
+                .len()
+                .cmp(&a.needle.len())
+                .then_with(|| a.needle.cmp(&b.needle))
+        });
+
+        let mut found = std::collections::BTreeSet::new();
+        for text in texts {
+            collect_serials(text, &mut found);
+        }
+        let mut sensor_n = 0usize;
+        let mut hmd_n = 0usize;
+        let mut lhb_n = 0usize;
+        let mut lhr_n = 0usize;
+        let mut device_n = 0usize;
+        let mut serials: Vec<(String, String)> = found
+            .into_iter()
+            .map(|upper| {
+                let alias = if upper.starts_with("WMTD") {
+                    sensor_n += 1;
+                    format!("SENSOR-{sensor_n}")
+                } else if upper.starts_with("WMHD") {
+                    hmd_n += 1;
+                    format!("HMD-{hmd_n}")
+                } else if upper.starts_with("LHB-") {
+                    lhb_n += 1;
+                    format!("LHB-{lhb_n}")
+                } else if upper.starts_with("LHR-") {
+                    lhr_n += 1;
+                    format!("LHR-{lhr_n}")
+                } else {
+                    device_n += 1;
+                    format!("DEVICE-{device_n}")
+                };
+                (upper, alias)
+            })
+            .collect();
+        serials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+        Self {
+            home_patterns,
+            serials,
+        }
+    }
+
+    fn redact_str(&self, input: &str, is_journal: bool) -> String {
+        let mut s = if is_journal {
+            redact_journal_hostnames(input)
+        } else {
+            input.to_string()
+        };
+        for pat in &self.home_patterns {
+            s = replace_home_path(&s, &pat.needle, pat.case_insensitive);
+        }
+        s = redact_generic_user_paths(&s);
+        for (serial_upper, alias) in &self.serials {
+            s = replace_serial(&s, serial_upper, alias);
+        }
+        s = redact_network_addresses(&s);
+        s
+    }
+
+    fn redact_bytes(&self, bytes: &[u8], is_journal: bool) -> Vec<u8> {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return self.redact_str(text, is_journal).into_bytes();
+        }
+        let mut out = Vec::with_capacity(bytes.len());
+        for chunk in bytes.utf8_chunks() {
+            if !chunk.valid().is_empty() {
+                out.extend_from_slice(self.redact_str(chunk.valid(), is_journal).as_bytes());
+            }
+            out.extend_from_slice(chunk.invalid());
+        }
+        out
+    }
+}
+
+fn redact_report(
+    summary: &mut String,
+    files: &mut [(String, Vec<u8>, SystemTime)],
+    homes: &[String],
+) {
+    let mut owned_texts: Vec<String> = Vec::new();
+    for (name, data, _) in files.iter() {
+        if is_binary_entry(name) {
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(data) {
+            owned_texts.push(text.to_string());
+        } else {
+            owned_texts.push(String::from_utf8_lossy(data).into_owned());
+        }
+    }
+    let mut refs: Vec<&str> = Vec::with_capacity(owned_texts.len() + 1);
+    refs.push(summary.as_str());
+    for t in &owned_texts {
+        refs.push(t.as_str());
+    }
+    let redactor = Redactor::discover(homes, &refs);
+    *summary = redactor.redact_str(summary, false);
+    for (name, data, _) in files.iter_mut() {
+        if is_binary_entry(name) {
+            continue;
+        }
+        let is_journal = name == "logs/journal.txt";
+        *data = redactor.redact_bytes(data, is_journal);
+    }
+}
+
+fn is_path_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn replace_home_path(input: &str, needle: &str, case_insensitive: bool) -> String {
+    if needle.is_empty() || input.len() < needle.len() {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let nbytes = needle.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + nbytes.len() <= bytes.len() {
+            let slice = &bytes[i..i + nbytes.len()];
+            let matched = if case_insensitive {
+                slice.eq_ignore_ascii_case(nbytes)
+            } else {
+                slice == nbytes
+            };
+            let next_ok = bytes
+                .get(i + nbytes.len())
+                .is_none_or(|&b| !is_path_name_byte(b));
+            if matched && next_ok {
+                out.push_str("<HOME>");
+                i += nbytes.len();
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_user_seg_byte(b: u8) -> bool {
+    !matches!(
+        b,
+        b'/' | b'\\'
+            | b'"'
+            | b'\''
+            | b'\r'
+            | b'\n'
+            | b'\t'
+            | b' '
+            | b':'
+            | b','
+            | b')'
+            | b']'
+            | b'}'
+            | b';'
+            | b'>'
+            | b'<'
+    )
+}
+
+fn is_builtin_user_dir(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "public" | "default" | "default user" | "all users" | "shared" | "<user>" | "<home>"
+    )
+}
+
+/// Redacts generic Unix (`/home/<user>`, `/Users/<user>`) and Windows (`C:\Users\<user>`,
+/// `C:\\Users\\<user>`, `C:/Users/<user>`) user folder prefixes.
+fn redact_generic_user_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !is_path_name_byte(bytes[i - 1]);
+        if prev_ok {
+            let mut matched_unix = false;
+            for prefix in ["/home/", "/Users/"] {
+                if input[i..].starts_with(prefix) {
+                    let seg_start = i + prefix.len();
+                    let mut seg_end = seg_start;
+                    while seg_end < bytes.len() && is_user_seg_byte(bytes[seg_end]) {
+                        seg_end += 1;
+                    }
+                    let seg = &input[seg_start..seg_end];
+                    if !seg.is_empty() && !is_builtin_user_dir(seg) {
+                        out.push_str(prefix);
+                        out.push_str("<USER>");
+                        i = seg_end;
+                        matched_unix = true;
+                        break;
+                    }
+                }
+            }
+            if matched_unix {
+                continue;
+            }
+            if i < bytes.len() && bytes[i].is_ascii_alphabetic() && bytes.get(i + 1) == Some(&b':')
+            {
+                let rest = &input[i + 2..];
+                let matched_sep = if rest.len() >= 9
+                    && rest.as_bytes()[0..2] == *b"\\\\"
+                    && rest.as_bytes()[2..7].eq_ignore_ascii_case(b"users")
+                    && rest.as_bytes()[7..9] == *b"\\\\"
+                {
+                    Some(9)
+                } else if rest.len() >= 7
+                    && rest.as_bytes()[1..6].eq_ignore_ascii_case(b"users")
+                    && ((rest.as_bytes()[0] == b'\\' && rest.as_bytes()[6] == b'\\')
+                        || (rest.as_bytes()[0] == b'/' && rest.as_bytes()[6] == b'/'))
+                {
+                    Some(7)
+                } else {
+                    None
+                };
+                if let Some(prefix_len) = matched_sep {
+                    let full_prefix = &input[i..i + 2 + prefix_len];
+                    let seg_start = i + 2 + prefix_len;
+                    let mut seg_end = seg_start;
+                    while seg_end < bytes.len() && is_user_seg_byte(bytes[seg_end]) {
+                        seg_end += 1;
+                    }
+                    let seg = &input[seg_start..seg_end];
+                    if !seg.is_empty() && !is_builtin_user_dir(seg) {
+                        out.push_str(full_prefix);
+                        out.push_str("<USER>");
+                        i = seg_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Redacts the machine hostname field on `journalctl -o short-iso-precise` lines:
+/// `YYYY-MM-DDTHH:MM:SS... <hostname> <rest>`.
+fn redact_journal_hostnames(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for segment in input.split_inclusive('\n') {
+        let (line, eol) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        if is_iso_timestamp_prefix(line) {
+            if let Some(sp1) = line.find(' ') {
+                let after_ts = &line[sp1 + 1..];
+                if let Some(sp2) = after_ts.find(' ') {
+                    if sp2 > 0 && !after_ts[sp2 + 1..].is_empty() {
+                        out.push_str(&line[..sp1 + 1]);
+                        out.push_str("<HOST>");
+                        out.push_str(&after_ts[sp2..]);
+                        out.push_str(eol);
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(segment);
+    }
+    out
+}
+
+fn is_iso_timestamp_prefix(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() >= 19
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'T'
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit)
+}
+
+fn is_known_fixed_id(token: &str) -> bool {
+    let upper = token.to_ascii_uppercase();
+    upper.starts_with("CV1T-")
+        || upper.starts_with("SENSOR-")
+        || upper.starts_with("HMD-")
+        || upper.starts_with("DEVICE-")
+        || (upper.starts_with("LHB-")
+            && upper[4..].bytes().all(|b| b.is_ascii_digit())
+            && upper.len() <= 7)
+        || (upper.starts_with("LHR-")
+            && upper[4..].bytes().all(|b| b.is_ascii_digit())
+            && upper.len() <= 7)
+}
+
+fn is_oculus_serial(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 12
+        && b.len() <= 20
+        && b[0] == b'W'
+        && b[1] == b'M'
+        && b[2].is_ascii_uppercase()
+        && b[3].is_ascii_uppercase()
+        && b[4..]
+            .iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && b[4..].iter().filter(|c| c.is_ascii_digit()).count() >= 2
+}
+
+fn is_lighthouse_serial(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 10
+        && b.len() <= 20
+        && (b[..4].eq_ignore_ascii_case(b"LHB-") || b[..4].eq_ignore_ascii_case(b"LHR-"))
+        && b[4..].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn maybe_record_serial(
+    tok: &str,
+    require_digit: bool,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    if tok.len() < 6
+        || tok.len() > 64
+        || is_known_fixed_id(tok)
+        || (require_digit && !tok.bytes().any(|b| b.is_ascii_digit()))
+        || !tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return;
+    }
+    out.insert(tok.to_ascii_uppercase());
+}
+
+fn collect_serials(text: &str, out: &mut std::collections::BTreeSet<String>) {
+    // 1. Recognised hardware serial formats anywhere on token boundaries.
+    for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+        if is_oculus_serial(tok) || is_lighthouse_serial(tok) {
+            maybe_record_serial(tok, false, out);
+        }
+    }
+    // 2. Structured JSON string fields ("serial", "reference", "tracking_base").
+    let bytes = text.as_bytes();
+    for key in ["\"serial\"", "\"reference\"", "\"tracking_base\""] {
+        let mut search = 0;
+        while let Some(pos) = text[search..].find(key) {
+            let mut j = search + pos + key.len();
+            while bytes.get(j).is_some_and(|b| b.is_ascii_whitespace()) {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b':') {
+                j += 1;
+                while bytes.get(j).is_some_and(|b| b.is_ascii_whitespace()) {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    let start = j + 1;
+                    let mut end = start;
+                    while bytes
+                        .get(end)
+                        .is_some_and(|&b| b != b'"' && b != b'\\' && b != b'\n')
+                    {
+                        end += 1;
+                    }
+                    if bytes.get(end) == Some(&b'"') {
+                        maybe_record_serial(
+                            &text[start..end],
+                            !is_lighthouse_serial(&text[start..end]),
+                            out,
+                        );
+                    }
+                }
+            }
+            search = search + pos + key.len();
+        }
+    }
+    // 3. Log phrases like "serial number '80CF...'" or "SerialNumber: ...".
+    let lower = text.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
+    for marker in [
+        "serial number ",
+        "serial_number=",
+        "serialnumber:",
+        "serialnumber=",
+        "serial=",
+    ] {
+        let mut search = 0;
+        while let Some(pos) = lower[search..].find(marker) {
+            let mut j = search + pos + marker.len();
+            while lbytes
+                .get(j)
+                .is_some_and(|&b| b == b' ' || b == b'\t' || b == b':' || b == b'=')
+            {
+                j += 1;
+            }
+            if lbytes.get(j).is_some_and(|&b| b == b'\'' || b == b'"') {
+                j += 1;
+            }
+            let start = j;
+            while bytes
+                .get(j)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            {
+                j += 1;
+            }
+            if j > start {
+                maybe_record_serial(&text[start..j], !is_lighthouse_serial(&text[start..j]), out);
+            }
+            search = search + pos + marker.len();
+        }
+    }
+}
+
+fn replace_serial(input: &str, serial_upper: &str, alias: &str) -> String {
+    let n = serial_upper.len();
+    if n == 0 || input.len() < n {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let needle = serial_upper.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + n <= bytes.len() && bytes[i..i + n].eq_ignore_ascii_case(needle) {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let next_ok = bytes.get(i + n).is_none_or(|b| !b.is_ascii_alphanumeric());
+            if prev_ok && next_ok {
+                out.push_str(alias);
+                i += n;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn preceded_by_version_word(text: &str, pos: usize) -> bool {
+    let before = text[..pos].trim_end_matches([' ', '\t', '=', ':']);
+    let lower = before.to_ascii_lowercase();
+    [
+        "version", "ver", "build", "driver", "openvr", "steamvr", "sdk",
+    ]
+    .iter()
+    .any(|w| {
+        lower.ends_with(w)
+            && lower
+                .len()
+                .checked_sub(w.len() + 1)
+                .is_none_or(|k| !lower.as_bytes()[k].is_ascii_alphanumeric())
+    })
+}
+
+fn parse_ipv4_at(bytes: &[u8], start: usize) -> Option<(usize, [u8; 4])> {
+    if start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || matches!(bytes[start - 1], b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    let mut i = start;
+    for octet in &mut octets {
+        let dstart = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() && i - dstart < 4 {
+            i += 1;
+        }
+        let len = i - dstart;
+        if len == 0 || len > 3 || (len > 1 && bytes[dstart] == b'0') {
+            return None;
+        }
+        let val: u16 = std::str::from_utf8(&bytes[dstart..i]).ok()?.parse().ok()?;
+        if val > 255 {
+            return None;
+        }
+        *octet = val as u8;
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    // Verify we consumed all four octets (i.e. three dots between four valid octets).
+    let span = &bytes[start..i];
+    if span.iter().filter(|&&b| b == b'.').count() != 3 || span.ends_with(b".") {
+        return None;
+    }
+    if bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_'))
+    {
+        return None;
+    }
+    Some((i, octets))
+}
+
+fn parse_mac_at(bytes: &[u8], start: usize) -> Option<usize> {
+    if start + 17 > bytes.len() {
+        return None;
+    }
+    if start > 0 && (bytes[start - 1].is_ascii_hexdigit() || bytes[start - 1] == b':') {
+        return None;
+    }
+    for g in 0..6 {
+        let off = start + g * 3;
+        if !bytes[off].is_ascii_hexdigit() || !bytes[off + 1].is_ascii_hexdigit() {
+            return None;
+        }
+        if g < 5 && bytes[off + 2] != b':' {
+            return None;
+        }
+    }
+    let end = start + 17;
+    if bytes
+        .get(end)
+        .is_some_and(|b| b.is_ascii_hexdigit() || *b == b':')
+    {
+        return None;
+    }
+    let span = &bytes[start..end];
+    if span.eq_ignore_ascii_case(b"00:00:00:00:00:00")
+        || span.eq_ignore_ascii_case(b"ff:ff:ff:ff:ff:ff")
+    {
+        return None;
+    }
+    Some(end)
+}
+
+fn parse_ipv6_at(bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        return None;
+    }
+    let mut end = start;
+    let mut colons = 0usize;
+    while end < bytes.len() && (bytes[end].is_ascii_hexdigit() || matches!(bytes[end], b':' | b'.'))
+    {
+        if bytes[end] == b':' {
+            colons += 1;
+        }
+        end += 1;
+    }
+    if colons < 2 {
+        return None;
+    }
+    // Trim a trailing single colon that belongs to surrounding punctuation (e.g. "fe80::1: ok").
+    if end > start + 1 && bytes[end - 1] == b':' && bytes[end - 2] != b':' {
+        end -= 1;
+        colons -= 1;
+    }
+    if colons < 2 {
+        return None;
+    }
+    let addr_end = end;
+    let mut total_end = addr_end;
+    if bytes.get(total_end) == Some(&b'%') {
+        let mut z = total_end + 1;
+        while bytes
+            .get(z)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
+        {
+            z += 1;
+        }
+        if z > total_end + 1 {
+            total_end = z;
+        }
+    }
+    if bytes
+        .get(total_end)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return None;
+    }
+    let addr_str = std::str::from_utf8(&bytes[start..addr_end]).ok()?;
+    let addr: std::net::Ipv6Addr = addr_str.parse().ok()?;
+    if addr.is_loopback() || addr.is_unspecified() {
+        return None;
+    }
+    let in_brackets = start > 0 && bytes[start - 1] == b'[' && bytes.get(total_end) == Some(&b']');
+    // Guard against two-colon hex-only C++ scopes like `dead::beef`.
+    if colons < 3 && !in_brackets && !addr_str.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(total_end)
+}
+
+fn redact_network_addresses(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = parse_mac_at(bytes, i) {
+            out.push_str("<MAC>");
+            i = end;
+            continue;
+        }
+        if let Some(end) = parse_ipv6_at(bytes, i) {
+            out.push_str("<IP>");
+            i = end;
+            continue;
+        }
+        if bytes[i].is_ascii_digit() {
+            if let Some((end, octets)) = parse_ipv4_at(bytes, i) {
+                if octets[0] != 0 && octets[0] != 127 && !preceded_by_version_word(input, i) {
+                    out.push_str("<IP>");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// The report as a zip file at `path`, which must not exist yet: created readable by this user
 /// only (on Windows, as the folder's files are), as the files it copies are.
 fn write(path: &Path, created: SystemTime, report: &mut Report) -> io::Result<()> {
-    let summary = summary(created, report);
+    let mut summary = summary(created, report);
+    let homes = local_home_dirs();
+    redact_report(&mut summary, &mut report.files, &homes);
     save(path, platform::fs::create_private, |file| {
         let mut zip = ZipWriter::new(io::BufWriter::new(file));
         zip.add("report.txt", summary.as_bytes(), created)?;
@@ -445,10 +1153,10 @@ const CONTENTS: &str = concat!(
     "It holds:\n",
     "- cv1touch's logs, settings and calibration, and its saved headset alignments (the ",
     "calibration says where your sensors stand in your room);\n",
-    "- SteamVR's log, which also names your other VR devices, your user folder and your ",
-    "network addresses;\n",
+    "- SteamVR's log (which also names your other VR devices);\n",
     "- the Oculus devices plugged in, and your system's version;\n",
     "- what the controllers' radio sent around their last dropouts (no sensor images).\n",
+    "Home paths, device serial numbers, hostnames, and network addresses are redacted automatically.\n",
     "Nothing else: no other tracking logs, and no other files."
 );
 
@@ -860,5 +1568,144 @@ mod tests {
         let at = std::time::UNIX_EPOCH + Duration::from_secs(1_791_997_503);
         let name = default_name(at);
         assert_eq!(name, "cv1touch-report-2026-10-14-170503-UTC.zip");
+    }
+
+    #[test]
+    fn redact_report_scrubs_paths_serials_hostnames_and_network_addresses() {
+        let homes = vec!["/home/alice".to_string(), r"C:\Users\Alice".to_string()];
+        let mut summary = concat!(
+            "cv1touch 0.8.1 (shm ABI 3)\n",
+            "System: Windows 10.0.22631.4317\n",
+            "  ok calibration: /home/alice/.config/cv1touch/calibration.json\n",
+            "  ok sensor_streams: WMTD000A000002 is active; WMTD000A000001 is active\n",
+            "  2833:0211  Rift Sensor  (driver: WINUSB)  USB\\VID_2833&PID_0211\\WMTD000A000002\n",
+            "  2833:0211  interface 00  (driver: usbfs)  1-5.2.3.1:1.0\n",
+            "  other path: /home/alice_other/keep and /home/bob/data and C:\\Users\\Public\\docs\n",
+            "  win path: C:\\Users\\Alice\\AppData\\Local\\cv1touch and C:\\\\Users\\\\Bob\\\\file\n",
+            "  mac path: /Users/carol/Library\n",
+        )
+        .to_string();
+        let now = SystemTime::UNIX_EPOCH;
+        let mut files = vec![
+            (
+                "config/calibration.json".to_string(),
+                br#"{"sensors":[{"serial":"WMTD000A000001"},{"serial":"WMTD000A000002"}]}"#
+                    .to_vec(),
+                now,
+            ),
+            (
+                "config/registration.json".to_string(),
+                br#"{"reference":"LHR-A1B2C3D4","tracking_base":"LHB-11223344","stations":[{"serial":"LHB-11223344"}]}"#
+                    .to_vec(),
+                now,
+            ),
+            (
+                "logs/journal.txt".to_string(),
+                b"2026-12-04T16:00:00.123456-0700 workbox cv1touchd[42]: sensor WMTD000A000002 ready\nfixture: untouched line\n"
+                    .to_vec(),
+                now,
+            ),
+            (
+                "steamvr/vrserver.txt".to_string(),
+                concat!(
+                    "Fri Dec 04 2026 15:45:08.379695 [Info] - SVLDataLinkTransferUDP::Init 192.168.1.42 dev eno1\n",
+                    "local 127.0.0.1 and 0.0.0.0 and ::1 and version 2.8.1.0 and dead::beef\n",
+                    "ipv6 fe80::1a2b:3c4d%eno1 and [2001:db8::5] and mac aa:bb:cc:dd:ee:ff\n",
+                    "serial number 'CV1T-LEFT' and serial number 'CV1T-RIGHT' and serial number '80CF1234ABCD99'\n",
+                    "base 'LHB-11223344' hmd 'LHR-a1b2c3d4' oculus WMHD9988776655\n",
+                )
+                .as_bytes()
+                .to_vec(),
+                now,
+            ),
+            (
+                "state/dropout-1003-right.rec".to_string(),
+                b"CV1TREC\0/home/alice WMTD000A000002 192.168.1.42".to_vec(),
+                now,
+            ),
+        ];
+
+        redact_report(&mut summary, &mut files, &homes);
+
+        assert!(
+            summary.contains("<HOME>/.config/cv1touch/calibration.json"),
+            "{summary}"
+        );
+        assert!(summary.contains("/home/<USER>/keep"), "{summary}");
+        assert!(summary.contains("/home/<USER>/data"), "{summary}");
+        assert!(summary.contains(r"C:\Users\Public\docs"), "{summary}");
+        assert!(
+            summary.contains(r"<HOME>\AppData\Local\cv1touch"),
+            "{summary}"
+        );
+        assert!(summary.contains(r"C:\\Users\\<USER>\\file"), "{summary}");
+        assert!(summary.contains("/Users/<USER>/Library"), "{summary}");
+        assert!(
+            !summary.contains("alice") && !summary.contains("Alice") && !summary.contains("bob")
+        );
+        assert!(summary.contains("cv1touch 0.8.1"), "{summary}");
+        assert!(summary.contains("Windows 10.0.22631.4317"), "{summary}");
+        assert!(summary.contains("1-5.2.3.1:1.0"), "{summary}");
+        assert!(
+            summary.contains("SENSOR-2 is active; SENSOR-1 is active"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(r"USB\VID_2833&PID_0211\SENSOR-2"),
+            "{summary}"
+        );
+        let cal = std::str::from_utf8(&files[0].1).unwrap();
+        assert_eq!(
+            cal,
+            r#"{"sensors":[{"serial":"SENSOR-1"},{"serial":"SENSOR-2"}]}"#
+        );
+        let reg = std::str::from_utf8(&files[1].1).unwrap();
+        assert_eq!(
+            reg,
+            r#"{"reference":"LHR-1","tracking_base":"LHB-1","stations":[{"serial":"LHB-1"}]}"#
+        );
+        let journal = std::str::from_utf8(&files[2].1).unwrap();
+        assert_eq!(
+            journal,
+            "2026-12-04T16:00:00.123456-0700 <HOST> cv1touchd[42]: sensor SENSOR-2 ready\nfixture: untouched line\n"
+        );
+        let vr = std::str::from_utf8(&files[3].1).unwrap();
+        assert!(
+            vr.contains("SVLDataLinkTransferUDP::Init <IP> dev eno1"),
+            "{vr}"
+        );
+        assert!(
+            vr.contains("local 127.0.0.1 and 0.0.0.0 and ::1 and version 2.8.1.0 and dead::beef"),
+            "{vr}"
+        );
+        assert!(vr.contains("ipv6 <IP> and [<IP>] and mac <MAC>"), "{vr}");
+        assert!(vr.contains("serial number 'CV1T-LEFT' and serial number 'CV1T-RIGHT' and serial number 'DEVICE-1'"), "{vr}");
+        assert!(vr.contains("base 'LHB-1' hmd 'LHR-1' oculus HMD-1"), "{vr}");
+        for secret in [
+            "WMTD000A000002",
+            "WMTD000A000001",
+            "WMHD9988776655",
+            "LHB-11223344",
+            "LHR-A1B2C3D4",
+            "80CF1234ABCD99",
+            "192.168.1.42",
+            "fe80::1a2b:3c4d",
+            "2001:db8::5",
+            "aa:bb:cc:dd:ee:ff",
+            "workbox",
+        ] {
+            assert!(
+                !summary.contains(secret)
+                    && !cal.contains(secret)
+                    && !reg.contains(secret)
+                    && !journal.contains(secret)
+                    && !vr.contains(secret),
+                "leaked {secret}"
+            );
+        }
+        assert_eq!(
+            files[4].1,
+            b"CV1TREC\0/home/alice WMTD000A000002 192.168.1.42"
+        );
     }
 }
