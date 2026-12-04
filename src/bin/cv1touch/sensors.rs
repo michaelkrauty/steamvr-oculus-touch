@@ -177,10 +177,12 @@ fn to_install_with(sensor: &Sensor, interface_active: impl Fn(&str, bool) -> boo
 }
 
 /// Whether the nodes `ids`, just given WinUSB, run with it now.
+#[cfg_attr(unix, allow(dead_code))]
 fn on_winusb(sensors: &[Sensor], ids: &[&str]) -> bool {
     on_winusb_with(sensors, ids, usb::winusb_interface_active)
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 fn on_winusb_with(
     sensors: &[Sensor],
     ids: &[&str],
@@ -277,13 +279,27 @@ fn report(sensors: &[Sensor]) -> bool {
 /// `doctor`'s verdict on the sensors plugged in: whether all run with WinUSB, and what to do.
 #[cfg_attr(unix, allow(dead_code))]
 fn summary(sensors: &[Sensor]) -> (bool, String) {
+    summary_with(sensors, usb::winusb_interface_active)
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn summary_with(
+    sensors: &[Sensor],
+    interface_active: impl Fn(&str, bool) -> bool,
+) -> (bool, String) {
     if sensors.is_empty() {
         return (false, "No Rift sensors are plugged in.".to_string());
     }
-    let installable = sensors.iter().filter(|s| !to_install(s).is_empty()).count();
+    let installable = sensors
+        .iter()
+        .filter(|s| !to_install_with(s, &interface_active).is_empty())
+        .count();
     let other = sensors
         .iter()
-        .filter(|s| need(s) != Need::Nothing && to_install(s).is_empty())
+        .filter(|s| {
+            need_with(s, &interface_active) != Need::Nothing
+                && to_install_with(s, &interface_active).is_empty()
+        })
         .count();
     let mut parts = Vec::new();
     if installable > 0 {
@@ -598,8 +614,15 @@ mod tests {
             .collect()
     }
 
+    fn ready(_id: &str, _whole: bool) -> bool {
+        true
+    }
+
     fn install_ids(sensor: &Sensor) -> Vec<String> {
-        to_install(sensor).iter().map(|n| n.id.clone()).collect()
+        to_install_with(sensor, ready)
+            .iter()
+            .map(|n| n.id.clone())
+            .collect()
     }
 
     #[test]
@@ -668,7 +691,7 @@ mod tests {
         let needs = |drivers| {
             sensors(&windows(drivers))
                 .iter()
-                .map(need)
+                .map(|s| need_with(s, ready))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -701,7 +724,7 @@ mod tests {
         // a problem Windows reports with a node that has its driver
         let mut nodes = windows([Some("WinUSB"); 4]);
         nodes[2].problem = Some(43);
-        assert_eq!(need(&sensors(&nodes)[0]), Need::Problem(43));
+        assert_eq!(need_with(&sensors(&nodes)[0], ready), Need::Problem(43));
     }
 
     /// While Windows lists no interfaces, the sensor itself is the node. With no driver, or only
@@ -711,24 +734,24 @@ mod tests {
     #[test]
     fn a_sensor_without_interfaces_is_judged_by_itself() {
         let alone = |driver| sensors(&[node(SENSOR_A, SENSOR, driver, None)]);
-        assert_eq!(need(&alone(None)[0]), Need::Waiting);
-        assert!(to_install(&alone(None)[0]).is_empty());
+        assert_eq!(need_with(&alone(None)[0], ready), Need::Waiting);
+        assert!(to_install_with(&alone(None)[0], ready).is_empty());
         let composite = alone(Some(COMPOSITE));
-        assert_eq!(need(&composite[0]), Need::Waiting);
-        assert!(to_install(&composite[0]).is_empty());
+        assert_eq!(need_with(&composite[0], ready), Need::Waiting);
+        assert!(to_install_with(&composite[0], ready).is_empty());
         let mut stuck = alone(Some(COMPOSITE));
         stuck[0].device.problem = Some(10);
-        assert_eq!(need(&stuck[0]), Need::Problem(10));
-        assert!(to_install(&stuck[0]).is_empty());
+        assert_eq!(need_with(&stuck[0], ready), Need::Problem(10));
+        assert!(to_install_with(&stuck[0], ready).is_empty());
         let taken = alone(Some("ocusbvid"));
         assert_eq!(
-            need(&taken[0]),
+            need_with(&taken[0], ready),
             Need::OtherDriver(["ocusbvid".to_string()].into())
         );
         assert_eq!(install_ids(&taken[0]), [SENSOR_A]);
         let done = alone(Some("WinUSB"));
-        assert_eq!(need(&done[0]), Need::Nothing);
-        assert!(to_install(&done[0]).is_empty());
+        assert_eq!(need_with(&done[0], ready), Need::Nothing);
+        assert!(to_install_with(&done[0], ready).is_empty());
         assert_eq!(
             ids(&ours(&done, |_| true)),
             [("WMTD300D2001AB".to_string(), SENSOR_A.to_string())]
@@ -746,10 +769,10 @@ mod tests {
             Some("WinUSB"),
         ]));
         assert_eq!(install_ids(&found[0]), [A0, A1]);
-        assert!(to_install(&found[1]).is_empty());
+        assert!(to_install_with(&found[1], ready).is_empty());
         let mut nodes = windows([Some("WinUSB"); 4]);
         nodes[1].problem = Some(10);
-        assert!(to_install(&sensors(&nodes)[0]).is_empty());
+        assert!(to_install_with(&sensors(&nodes)[0], ready).is_empty());
     }
 
     /// An install is done when the nodes it gave WinUSB run with it, whatever the other sensors
@@ -762,9 +785,13 @@ mod tests {
             None,
             Some("WinUSB"),
         ]));
-        assert!(on_winusb(&found, &[A0, A1]));
-        assert!(!on_winusb(&found, &[A0, B0]));
-        assert!(!on_winusb(&found, &["USB\\VID_2833&PID_0211&MI_00\\gone"]));
+        assert!(on_winusb_with(&found, &[A0, A1], ready));
+        assert!(!on_winusb_with(&found, &[A0, B0], ready));
+        assert!(!on_winusb_with(
+            &found,
+            &["USB\\VID_2833&PID_0211&MI_00\\gone"],
+            ready
+        ));
         assert_eq!(
             (
                 outcome(true, false),
@@ -816,13 +843,20 @@ mod tests {
     #[test]
     fn doctor_says_what_to_run() {
         assert_eq!(
-            summary(&[]),
+            summary_with(&[], ready),
             (false, "No Rift sensors are plugged in.".to_string())
         );
         let all = sensors(&windows([Some("WinUSB"); 4]));
         assert_eq!(
-            summary(&all),
+            summary_with(&all, ready),
             (true, "2 sensor(s) run with WinUSB".to_string())
+        );
+        assert_eq!(
+            summary_with(&all, |_, _| false),
+            (
+                false,
+                "2 sensor(s) need WinUSB: run cv1touch sensors install".to_string()
+            )
         );
         let one = sensors(&windows([
             Some("WinUSB"),
@@ -831,7 +865,7 @@ mod tests {
             Some("WinUSB"),
         ]));
         assert_eq!(
-            summary(&one),
+            summary_with(&one, ready),
             (
                 false,
                 "1 sensor(s) need WinUSB: run cv1touch sensors install".to_string()
@@ -845,7 +879,7 @@ mod tests {
             None,
         ));
         assert_eq!(
-            summary(&sensors(&nodes)),
+            summary_with(&sensors(&nodes), ready),
             (
                 false,
                 "1 sensor(s) need WinUSB: run cv1touch sensors install; 1 sensor(s) are not \

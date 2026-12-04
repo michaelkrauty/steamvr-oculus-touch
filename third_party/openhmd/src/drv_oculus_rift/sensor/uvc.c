@@ -731,7 +731,7 @@ static int stream_start_failed(rift_sensor_uvc_stream *stream, int code, int os_
 		.error_code = code,
 		.os_error = os_error,
 	};
-	if (code == LIBUSB_ERROR_NO_MEM || code == -ENOMEM)
+	if (code == LIBUSB_ERROR_NO_MEM)
 		stream->start_status.error_kind = OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_MEMORY;
 #ifdef __linux__
 	if (os_error == ENOMEM)
@@ -830,7 +830,7 @@ int rift_sensor_uvc_stream_start(rift_sensor_uvc_stream *stream, uint8_t min_fra
     libusb_unlock_event_waiters(stream->usb_ctx);
 	return 0;
 allocation_failed:
-	stream_start_failed(stream, -ENOMEM, ENOMEM);
+	stream_start_failed(stream, LIBUSB_ERROR_NO_MEM, ENOMEM);
 	rift_sensor_uvc_stream_stop(stream);
 	return -ENOMEM;
 }

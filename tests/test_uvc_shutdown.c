@@ -181,7 +181,7 @@ static void startup_allocation_failures(void)
         allocation_count = 0; fail_allocation = fail;
         CHECK(rift_sensor_uvc_stream_start(&s, 5, NULL, NULL) == -ENOMEM);
         CHECK(s.start_status.error_kind == OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_MEMORY);
-        CHECK(s.start_status.error_code == -ENOMEM && s.start_status.os_error == ENOMEM);
+        CHECK(s.start_status.error_code == LIBUSB_ERROR_NO_MEM && s.start_status.os_error == ENOMEM);
         CHECK(!s.video_running && s.active_transfers == 0);
         CHECK(rift_sensor_uvc_stream_clear(&s) == 0);
         CHECK(!s.alloced_frames && !s.free_frames);
@@ -538,8 +538,8 @@ int main(int argc, char **argv)
 	struct rift_sensor_uvc_stream classification = {0};
 	stream_start_failed(&classification, LIBUSB_ERROR_NO_MEM, 0);
 	CHECK(classification.start_status.error_kind == OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_MEMORY);
-	stream_start_failed(&classification, -ENOMEM, 0);
-	CHECK(classification.start_status.error_kind == OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_MEMORY);
+	stream_start_failed(&classification, LIBUSB_ERROR_NOT_SUPPORTED, 0);
+	CHECK(classification.start_status.error_kind == OHMD_CV1TOUCH_STREAM_ERROR_OTHER);
 #ifdef __linux__
 	stream_start_failed(&classification, LIBUSB_ERROR_OTHER, ENOMEM);
 	CHECK(classification.start_status.error_kind == OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_MEMORY);
