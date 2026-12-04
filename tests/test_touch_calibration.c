@@ -372,19 +372,22 @@ int hid_get_feature_report(hid_device *handle, unsigned char *data, size_t lengt
 	if (simulate_flash && data[0] == RIFT_CMD_RADIO_READ_DATA) {
 		data_fetches++;
 		if (last_haptic) return (int)length;
-		size_t size = strlen(radio_json);
 		if (flash_offset == 0x1bf0) {
 			hash_reads++;
 			memcpy(data + 7, flash_hash, sizeof flash_hash);
-		} else if (flash_offset == 0) {
-			flash_headers++;
-			data[7] = 1;
-			data[9] = size & 0xff;
-			data[10] = size >> 8;
-			memcpy(data + 11, radio_json, size < 16 ? size : 16);
 		} else {
-			CHECK(flash_offset >= 20 && (size_t)(flash_offset - 4 + flash_length) <= size);
-			memcpy(data + 7, radio_json + flash_offset - 4, flash_length);
+			CHECK(radio_json != NULL);
+			size_t size = strlen(radio_json);
+			if (flash_offset == 0) {
+				flash_headers++;
+				data[7] = 1;
+				data[9] = size & 0xff;
+				data[10] = size >> 8;
+				memcpy(data + 11, radio_json, size < 16 ? size : 16);
+			} else {
+				CHECK(flash_offset >= 20 && (size_t)(flash_offset - 4 + flash_length) <= size);
+				memcpy(data + 7, radio_json + flash_offset - 4, flash_length);
+			}
 		}
 	}
 	return (int)length;

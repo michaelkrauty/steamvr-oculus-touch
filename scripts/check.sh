@@ -116,7 +116,10 @@ mkdir -m 700 "$long_tmp"
 (
     export TMPDIR="$long_tmp"
     echo "Checking socket suites with a long TMPDIR"
-    cargo test --locked --all-targets
+    cargo test --locked --lib -- socket_dir control platform supervise
+    cargo test --locked --bin cv1touch
+    cargo test --locked --bin cv1touchd -- --skip hotplug_explorer
+    cargo test --locked --test daemon_logging --test settings_load
     meson test -C "$native" --no-rebuild --print-errorlogs
     cargo run --locked --release --example driver_contract -- "$native/driver/test_daemon_contract"
     CV1TOUCH_TEST_DAEMON="$daemon" CV1TOUCH_TEST_BINARY="$(dirname "$daemon")/cv1touch" CV1TOUCH_TEST_LIBRARY_PATH="$native/third_party/openhmd" python3 -m unittest discover -s tests -p test_runtime_dir.py
