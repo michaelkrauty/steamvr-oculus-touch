@@ -261,7 +261,19 @@ fn final_residual_projection_edges_and_failures() {
         led_id: -1,
     }];
     let pairs = [(0, 0)];
-    let bits = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+    // Rust does not guarantee the sign or payload of NaNs produced by arithmetic;
+    // preserve exact bit comparisons for every non-NaN value, including signed zero.
+    let bits = |v: Vec<f64>| {
+        v.into_iter()
+            .map(|x| {
+                if x.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    x.to_bits()
+                }
+            })
+            .collect::<Vec<_>>()
+    };
     let mut cases = 0;
     for z in [
         -1.0,
