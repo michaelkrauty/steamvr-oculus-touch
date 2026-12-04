@@ -23,6 +23,13 @@ LICENSE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "third_party/ope
 
 OCULUS_USB_VENDOR = "2833"
 GUI_MIN_RUST = (1, 95)
+# Must match gui/src/desktop.rs (`files()`).
+DESKTOP_FILES = (
+    "icons/hicolor/32x32/apps/cv1touch-gui.png",
+    "icons/hicolor/64x64/apps/cv1touch-gui.png",
+    "icons/hicolor/128x128/apps/cv1touch-gui.png",
+    "applications/cv1touch-gui.desktop",
+)
 
 # Directories udev reads rules from, local administrator's first.
 UDEV_RULE_DIRS = (Path("/etc/udev/rules.d"), Path("/run/udev/rules.d"), Path("/usr/lib/udev/rules.d"), Path("/lib/udev/rules.d"))
@@ -54,6 +61,24 @@ def xdg(name, fallback):
     # As cv1touch resolves it: a relative value is ignored.
     value = os.environ.get(name)
     return Path(value) if value and Path(value).is_absolute() else Path(os.environ.get("HOME", "")) / fallback
+
+
+def desktop_paths():
+    data = xdg("XDG_DATA_HOME", ".local/share")
+    return [data / relative for relative in DESKTOP_FILES]
+
+
+def refresh_desktop_caches():
+    data = xdg("XDG_DATA_HOME", ".local/share")
+    for command in (
+        ["gtk-update-icon-cache", "-f", "-t", str(data / "icons/hicolor")],
+        ["update-desktop-database", str(data / "applications")],
+        ["kbuildsycoca6"],
+    ):
+        try:
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
 
 
 def steamvr_runtime():
@@ -345,6 +370,7 @@ def install(args):
         bundle = artifacts(args, Path(temporary), status=gui_status)
         no_gui = getattr(args, "no_gui", False)
         has_gui = not no_gui and (bundle / "cv1touch-gui").is_file()
+        previous_desktop = previous.get("desktop_files", {})
         with stage(f"Installing in {prefix}"):
             names = ["cv1touch", "cv1touchd", "driver_cv1touch.so", "driver.vrdrivermanifest"]
             libraries = sorted(p for p in bundle.glob("libopenhmd.so*") if p.is_file())
@@ -370,6 +396,13 @@ def install(args):
                     if not expected or destination.is_symlink() or digest(destination) != expected:
                         raise RuntimeError(f"refusing to replace an unmanaged or modified file: {destination}; "
                                                "move it aside or delete it, then run the installer again")
+            if has_gui:
+                for path in desktop_paths():
+                    if path.exists() or path.is_symlink():
+                        expected = previous_desktop.get(str(path))
+                        if not expected or path.is_symlink() or digest(path) != expected:
+                            raise RuntimeError(f"refusing to replace an unmanaged or modified desktop file: {path}; "
+                                               "move it aside, delete it, or pass --no-gui")
             # Validate the registered copy before committing any prefix/service changes. Legacy
             # adoption must compare against the trusted OLD source assets, not the upgrade payload.
             legacy_args = []
@@ -403,6 +436,7 @@ def install(args):
                 "files": managed,
                 "steamvr": previous.get("steamvr", False),
                 "desktop": previous.get("desktop", False),
+                "desktop_files": dict(previous_desktop),
             }
             # A failed/partial CLI attempt cannot establish ownership. Keep cleanup tools
             # until a retry succeeds, including when publication after CLI success fails.
@@ -429,12 +463,23 @@ def install(args):
             record.pop("steamvr_pending", None)
             write_manifest(prefix, record)
         if has_gui:
-            # Record desktop ownership before invoking --install-desktop so a partial failure can
-            # still be cleaned up cleanly by --uninstall (which ignores missing desktop files).
-            record["desktop"] = True
-            write_manifest(prefix, record)
             with stage("Installing desktop entry and icons"):
-                run([prefix / "bin/cv1touch-gui", "--install-desktop"])
+                try:
+                    run([prefix / "bin/cv1touch-gui", "--install-desktop"])
+                except BaseException:
+                    # Clean up any newly written files from an interrupted install-desktop run.
+                    for path in desktop_paths():
+                        if str(path) not in previous_desktop and not path.is_symlink():
+                            path.unlink(missing_ok=True)
+                    raise
+            written = {
+                str(path): digest(path)
+                for path in desktop_paths()
+                if path.is_file() and not path.is_symlink()
+            }
+            record["desktop"] = True
+            record["desktop_files"] = written
+            write_manifest(prefix, record)
     if not args.no_service:
         with stage("Restarting the cv1touchd service" if previous.get("service") else "Starting the cv1touchd service"):
             run(["systemctl", "--user", "daemon-reload"])
@@ -561,12 +606,21 @@ def uninstall(args):
     if skipped:
         raise RuntimeError(f"managed integrations remain; installation unchanged; omit {' and '.join(skipped)} to uninstall")
     if record.get("desktop") and not getattr(args, "no_gui", False):
-        gui_bin = owned_destination(prefix, "bin/cv1touch-gui")
-        expected_gui = record["files"].get("bin/cv1touch-gui")
-        if not gui_bin.is_file() or gui_bin.is_symlink() or (expected_gui and digest(gui_bin) != expected_gui):
-            raise RuntimeError(f"cannot remove desktop entry: {gui_bin} is missing or changed; reinstall or run cv1touch-gui --uninstall-desktop")
-        run([gui_bin, "--uninstall-desktop"])
+        kept_desktop = {}
+        for raw_path, expected in record.get("desktop_files", {}).items():
+            path = Path(raw_path)
+            if path.is_symlink() or (path.exists() and digest(path) != expected):
+                kept_desktop[raw_path] = expected
+                print(f"Keeping modified desktop file: {path}", file=sys.stderr)
+            else:
+                path.unlink(missing_ok=True)
+        refresh_desktop_caches()
+        if kept_desktop:
+            record["desktop_files"] = kept_desktop
+            write_manifest(prefix, record)
+            raise RuntimeError("modified desktop files remain; installation manifest retained")
         record["desktop"] = False
+        record.pop("desktop_files", None)
         write_manifest(prefix, record)
     if record.get("steamvr") and not args.no_steamvr:
         run([prefix / "bin/cv1touch", "steamvr", "uninstall"])

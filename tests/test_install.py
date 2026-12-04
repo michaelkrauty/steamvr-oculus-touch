@@ -909,17 +909,29 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.prefix / "bin/cv1touch").exists())
 
     def test_gui_install_desktop_and_uninstall(self):
+        # Keep DESKTOP_FILES in sync with gui/src/desktop.rs.
+        desktop_rs = (INSTALLER.ROOT / "gui/src/desktop.rs").read_text()
+        self.assertIn("const SIZES: [usize; 3] = [32, 64, 128];", desktop_rs)
+        self.assertIn('applications/{APP_ID}.desktop', desktop_rs)
         gui_stub = self.bundle / "cv1touch-gui"
         gui_stub.write_text(
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
             "from pathlib import Path\n"
             "root = Path(os.environ['FAKE_ROOT'])\n"
+            "data = Path(os.environ['XDG_DATA_HOME'])\n"
             "with (root / 'gui-calls').open('a') as f:\n"
             "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if '--install-desktop' in sys.argv:\n"
+            "    for rel in ('icons/hicolor/32x32/apps/cv1touch-gui.png', 'icons/hicolor/64x64/apps/cv1touch-gui.png',\n"
+            "                'icons/hicolor/128x128/apps/cv1touch-gui.png', 'applications/cv1touch-gui.desktop'):\n"
+            "        p = data / rel\n"
+            "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        p.write_text(f'managed:{rel}\\n')\n"
         )
         gui_stub.chmod(0o755)
-        self.env["FAKE_ROOT"] = str(self.root)
+        data_home = self.root / "data"
+        self.env.update(FAKE_ROOT=str(self.root), XDG_DATA_HOME=str(data_home))
         installed = self.invoke()
         self.assertEqual(installed.returncode, 0, installed.stderr)
         self.assertTrue((self.prefix / "bin/cv1touch-gui").is_file())
@@ -928,6 +940,9 @@ class InstallTests(unittest.TestCase):
         record = json.loads((self.prefix / "lib/cv1touch/install-manifest.json").read_text())
         self.assertIn("bin/cv1touch-gui", record["files"])
         self.assertTrue(record["desktop"])
+        self.assertEqual(len(record["desktop_files"]), 4)
+        desktop_entry = data_home / "applications/cv1touch-gui.desktop"
+        self.assertTrue(desktop_entry.is_file())
         self.assertEqual(
             [json.loads(line) for line in (self.root / "gui-calls").read_text().splitlines()],
             [["--install-desktop"]],
@@ -937,14 +952,60 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 1)
         self.assertIn("--no-gui", refused.stderr)
         self.assertTrue((self.prefix / "bin/cv1touch-gui").is_file())
-        # Clean uninstall removes desktop entry and binary.
+        # Clean uninstall removes all tracked desktop files and binary without invoking stub.
         removed = self.invoke("--uninstall")
         self.assertEqual(removed.returncode, 0, removed.stderr)
         self.assertFalse((self.prefix / "bin/cv1touch-gui").exists())
+        self.assertFalse(desktop_entry.exists())
+        for rel in INSTALLER.DESKTOP_FILES:
+            self.assertFalse((data_home / rel).exists(), rel)
         self.assertEqual(
             [json.loads(line) for line in (self.root / "gui-calls").read_text().splitlines()],
-            [["--install-desktop"], ["--uninstall-desktop"]],
+            [["--install-desktop"]],
         )
+
+    def test_unmanaged_and_modified_desktop_files_are_preserved(self):
+        gui_stub = self.bundle / "cv1touch-gui"
+        gui_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "data = Path(os.environ['XDG_DATA_HOME'])\n"
+            "if '--install-desktop' in sys.argv:\n"
+            "    for rel in ('icons/hicolor/32x32/apps/cv1touch-gui.png', 'icons/hicolor/64x64/apps/cv1touch-gui.png',\n"
+            "                'icons/hicolor/128x128/apps/cv1touch-gui.png', 'applications/cv1touch-gui.desktop'):\n"
+            "        p = data / rel\n"
+            "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        p.write_text(f'managed:{rel}\\n')\n"
+        )
+        gui_stub.chmod(0o755)
+        data_home = self.root / "data"
+        self.env["XDG_DATA_HOME"] = str(data_home)
+        desktop_entry = data_home / "applications/cv1touch-gui.desktop"
+        desktop_entry.parent.mkdir(parents=True)
+        desktop_entry.write_text("user custom desktop entry\n")
+        # Unmanaged existing desktop entry blocks install before modifying prefix.
+        blocked = self.invoke()
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("refusing to replace an unmanaged or modified desktop file", blocked.stderr)
+        self.assertEqual(desktop_entry.read_text(), "user custom desktop entry\n")
+        self.assertFalse((self.prefix / "bin/cv1touch").exists())
+        # After removing the unmanaged file, install succeeds and records digests.
+        desktop_entry.unlink()
+        self.assertEqual(self.invoke().returncode, 0)
+        # Modifying the managed desktop entry blocks upgrade and is preserved on uninstall.
+        desktop_entry.write_text("user edited desktop entry\n")
+        upgrade_blocked = self.invoke()
+        self.assertEqual(upgrade_blocked.returncode, 1)
+        self.assertIn("refusing to replace an unmanaged or modified desktop file", upgrade_blocked.stderr)
+        self.assertEqual(desktop_entry.read_text(), "user edited desktop entry\n")
+        uninstall_blocked = self.invoke("--uninstall")
+        self.assertEqual(uninstall_blocked.returncode, 1)
+        self.assertIn("Keeping modified desktop file", uninstall_blocked.stderr)
+        self.assertEqual(desktop_entry.read_text(), "user edited desktop entry\n")
+        # The unmodified icons were removed while the customized desktop entry and manifest stay.
+        self.assertFalse((data_home / "icons/hicolor/32x32/apps/cv1touch-gui.png").exists())
+        self.assertTrue((self.prefix / "lib/cv1touch/install-manifest.json").exists())
 
     def test_no_gui_skips_gui_binary_and_desktop_entry(self):
         (self.bundle / "cv1touch-gui").write_bytes(b"fake-gui")
