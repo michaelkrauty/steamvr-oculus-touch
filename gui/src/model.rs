@@ -162,6 +162,130 @@ pub enum Level {
     Quiet,
 }
 
+/// A connected sensor that is not currently active.
+pub struct PendingSensorRow<'a> {
+    pub serial: &'a str,
+    pub label: &'static str,
+    pub detail: String,
+    pub level: Level,
+    pub failure: Option<&'a Value>,
+}
+
+pub fn inactive_sensors(status: &Value) -> Vec<PendingSensorRow<'_>> {
+    let active = status["sensors"].as_array().into_iter().flatten();
+    let mut seen: Vec<&str> = active.filter_map(|s| s["serial"].as_str()).collect();
+    let failures: Vec<&Value> = status["sensor_streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["error_kind"].as_str().is_some_and(|kind| kind != "none"))
+        .collect();
+    let mut rows = Vec::new();
+    for pending in status["sensor_hotplug"]["pending"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(serial) = pending["serial"].as_str() else {
+            continue;
+        };
+        if seen.iter().any(|s| s.eq_ignore_ascii_case(serial)) {
+            continue;
+        }
+        seen.push(serial);
+        let (label, fallback, level) = match pending["state"].as_str().unwrap_or("") {
+            "waiting_usb" => (
+                "Waiting for USB",
+                "Waiting for the USB device and its permissions to become ready.",
+                Level::Warning,
+            ),
+            "checking_usb" => (
+                "Checking USB",
+                "Checking whether the USB device is ready.",
+                Level::Warning,
+            ),
+            "waiting_headset" => (
+                "Waiting for headset",
+                "Waiting for the headset before opening the sensor.",
+                Level::Warning,
+            ),
+            "opening" => (
+                "Starting",
+                "Opening the sensor and starting its stream.",
+                Level::Warning,
+            ),
+            "waiting_engine_start" => (
+                "Restart needed",
+                "Waiting for the next engine start or restart.",
+                Level::Warning,
+            ),
+            "open_failed" => (
+                "Open failed",
+                "The sensor could not be opened after retries.",
+                Level::Bad,
+            ),
+            "waiting_replug" => (
+                "Replug",
+                "The USB device went away; unplug and replug the sensor.",
+                Level::Bad,
+            ),
+            _ => ("Pending", "The sensor is waiting to start.", Level::Warning),
+        };
+        let detail = pending["detail"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback)
+            .to_owned();
+        let failure = failures.iter().copied().find(|s| {
+            s["serial"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(serial))
+        });
+        rows.push(PendingSensorRow {
+            serial,
+            label,
+            detail,
+            level,
+            failure,
+        });
+    }
+    for failure in failures {
+        let Some(serial) = failure["serial"].as_str() else {
+            continue;
+        };
+        if seen.iter().any(|s| s.eq_ignore_ascii_case(serial)) {
+            continue;
+        }
+        seen.push(serial);
+        let (label, explanation) = match failure["error_kind"].as_str().unwrap_or("") {
+            "likely_usb_bandwidth" => (
+                "USB bandwidth",
+                "The sensor could not start, possibly because USB bandwidth is exhausted.",
+            ),
+            "likely_usb_memory" => (
+                "USB memory",
+                "The sensor could not start, possibly because USB memory is exhausted.",
+            ),
+            "sensor_init" => ("Init failed", "The sensor could not initialize."),
+            _ => ("Start failed", "The sensor stream could not start."),
+        };
+        let mut detail = explanation.to_owned();
+        for (field, name) in [("error_code", "Error code"), ("os_error", "OS error")] {
+            if let Some(code) = failure[field].as_i64().filter(|code| *code != 0) {
+                detail.push_str(&format!(" {name}: {code}."));
+            }
+        }
+        rows.push(PendingSensorRow {
+            serial,
+            label,
+            detail,
+            level: Level::Bad,
+            failure: Some(failure),
+        });
+    }
+    rows
+}
+
 /// A sensor's state: a short label, what it means, and its level.
 pub fn sensor(
     value: &Value,
@@ -285,6 +409,49 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
+    #[test]
+    fn inactive_pending_states_and_details() {
+        for (state, label, level) in [
+            ("waiting_usb", "Waiting for USB", Level::Warning),
+            ("checking_usb", "Checking USB", Level::Warning),
+            ("waiting_headset", "Waiting for headset", Level::Warning),
+            ("opening", "Starting", Level::Warning),
+            ("waiting_engine_start", "Restart needed", Level::Warning),
+            ("open_failed", "Open failed", Level::Bad),
+            ("waiting_replug", "Replug", Level::Bad),
+            ("future", "Pending", Level::Warning),
+        ] {
+            let status = serde_json::json!({"sensor_hotplug":{"pending":[{"serial":"TEST0001","state":state,"detail":"Live detail"}]}});
+            let rows = inactive_sensors(&status);
+            assert_eq!(
+                (rows[0].label, rows[0].level, rows[0].detail.as_str()),
+                (label, level, "Live detail")
+            );
+        }
+    }
+
+    #[test]
+    fn inactive_failures_and_precedence() {
+        for (kind, label) in [
+            ("likely_usb_bandwidth", "USB bandwidth"),
+            ("likely_usb_memory", "USB memory"),
+            ("sensor_init", "Init failed"),
+            ("other", "Start failed"),
+            ("future", "Start failed"),
+        ] {
+            let status = serde_json::json!({"sensor_streams":[{"serial":"TEST0001","error_kind":kind,"error_code":-1,"os_error":12}, {"serial":"TEST0002","error_kind":"none"}]});
+            let rows = inactive_sensors(&status);
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].label, rows[0].level), (label, Level::Bad));
+            assert!(rows[0].detail.contains("-1") && rows[0].detail.contains("12"));
+        }
+        let status = serde_json::json!({"sensors":[{"serial":"TEST0001"}], "sensor_hotplug":{"pending":[{"serial":"test0001"},{"serial":"TEST0002","state":"opening"}]}, "sensor_streams":[{"serial":"TeSt0001","error_kind":"other"},{"serial":"test0002","error_kind":"sensor_init"}]});
+        let rows = inactive_sensors(&status);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Starting");
+        assert_eq!(rows[0].failure.unwrap()["error_kind"], "sensor_init");
+    }
+
     #[test]
     fn rates_follow_identity_generation_and_counter_type() {
         let mut snap = Snapshot::default();
