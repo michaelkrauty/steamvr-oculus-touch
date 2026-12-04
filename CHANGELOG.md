@@ -4,6 +4,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+### Added
+
+- Right Touch controller's Oculus button now visibly depresses on the VR controller render model when pressed, matching the other face buttons and the left Menu button.
+
 ## [0.8.1](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.1) - 2026-12-04
 
 ### Fixed

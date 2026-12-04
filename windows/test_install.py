@@ -196,6 +196,12 @@ def main(installer, work):
                        "input_source": {"/input/a": {"type": "button", "side": "right", "click": True}},
                        "default_bindings": []}
             (resources / "touch_profile.json").write_text(json.dumps(profile))
+            rm_dir = runtime / "resources/rendermodels/oculus_cv1_controller_right"
+            rm_dir.mkdir(parents=True, exist_ok=True)
+            (rm_dir / "oculus_cv1_controller_right.json").write_text(json.dumps({
+                "components": {"home_button": {"filename": "oculus_cv1_controller_right_button_home.obj"}}
+            }))
+            (rm_dir / "oculus_cv1_controller_right_button_home.obj").write_text("v 0 0 0\n")
             (runtime / "bin/win64").mkdir(parents=True, exist_ok=True)
             compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
             source = work / "register.cs"
@@ -217,6 +223,8 @@ def main(installer, work):
             made = json.loads((package / "resources/input/touch_profile.json").read_text())
             assert made["controller_type"] == "cv1touch_touch"
             assert made["compatibility_mode_controller_type"] == "oculus_touch"
+            rm_made = json.loads((package / "resources/rendermodels/oculus_cv1_controller_right/oculus_cv1_controller_right.json").read_text())
+            assert rm_made["components"]["home_button"]["motion"]["pressed_path"] == "/input/home/click"
             run([tool, "steamvr", "check"], env=env)
             run([tool, "steamvr", "install"], env=env)  # replace an existing managed directory
             run([tool, "steamvr", "uninstall"], env=env)

@@ -69,6 +69,17 @@ class DriverPackageTests(unittest.TestCase):
         self.steamvr_input.mkdir(parents=True)
         (self.steamvr_input / "touch_profile.json").write_text(STEAMVR_PROFILE)
         (self.steamvr_input / "example_dashboard.json").write_text('{"bindings": {}}')
+        self.steamvr_rendermodel = self.root / "steamvr/resources/rendermodels/oculus_cv1_controller_right"
+        self.steamvr_rendermodel.mkdir(parents=True)
+        (self.steamvr_rendermodel / "oculus_cv1_controller_right.json").write_text(json.dumps({
+            "components": {
+                "home_button": {
+                    "filename": "oculus_cv1_controller_right_button_home.obj",
+                    "component_local": {"origin": [0.00371, 0.00408, 0.06298], "rotate_xyz": [50.6, 0.0, 0.0]},
+                }
+            }
+        }, indent=4) + "\n")
+        (self.steamvr_rendermodel / "oculus_cv1_controller_right_button_home.obj").write_text("v 0 0 0\n")
 
     def cli(self, *args, success=True):
         result = subprocess.run([BINARY, "steamvr", *args], env=self.env, cwd=self.root, capture_output=True, text=True)
@@ -110,6 +121,18 @@ class DriverPackageTests(unittest.TestCase):
         names = json.loads((self.package / "resources/localization/localization.json").read_text())
         self.assertEqual(names, [{"language_tag": "en_US", "cv1touch_touch": "Oculus Touch (cv1touch)",
                                   "/input/home": "Oculus Button", "/input/thumbrest": "Thumbrest"}])
+        rm = json.loads((self.package / "resources/rendermodels/oculus_cv1_controller_right/oculus_cv1_controller_right.json").read_text())
+        self.assertEqual(rm["components"]["home_button"]["motion"], {
+            "type": "translate",
+            "controller_button": -1,
+            "pressed_path": "/input/home/click",
+            "value_mapping": [0.0, 0.00085],
+            "axis": [0.0, -0.635, 0.773],
+        })
+        self.assertEqual(
+            (self.package / "resources/rendermodels/oculus_cv1_controller_right/oculus_cv1_controller_right_button_home.obj").read_text(),
+            "v 0 0 0\n",
+        )
         self.assertTrue(self.doctor_profile_check()["ok"])
         self.cli("uninstall")
         self.assertFalse(self.package.exists())

@@ -183,8 +183,11 @@ const DRIVER_INPUT: &str = "resources/input";
 /// The driver's names for its controller type and inputs, which SteamVR reads from
 /// `{cv1touch}/localization/localization.json`.
 const DRIVER_LOCALIZATION: &str = "resources/localization/localization.json";
+/// The driver's derived render models, which SteamVR names `{cv1touch}<model>`.
+const DRIVER_RENDERMODELS: &str = "resources/rendermodels";
 /// The directories of the package's resources, which an ownership record of version 2 may own.
-const DRIVER_RESOURCE_DIRS: [&str; 2] = [DRIVER_INPUT, "resources/localization"];
+const DRIVER_RESOURCE_DIRS: [&str; 3] =
+    [DRIVER_INPUT, "resources/localization", DRIVER_RENDERMODELS];
 
 /// The controllers' SteamVR controller type, `CV1T_CONTROLLER_TYPE` in common/cv1touch_steamvr.h,
 /// which the driver sets. SteamVR keeps one input profile per controller type, the first it loads,
@@ -211,6 +214,27 @@ pub const HOME_NAME: &str = "Oculus Button";
 const TOUCH_PROFILE: &str = "drivers/oculus/resources/input/touch_profile.json";
 /// The derived profile, `{cv1touch}/input/touch_profile.json` to SteamVR.
 const DRIVER_PROFILE: &str = "resources/input/touch_profile.json";
+/// SteamVR's right CV1 Touch render model directory, which the driver's `{cv1touch}oculus_cv1_controller_right`
+/// model is derived from so `home_button` physically depresses on `/input/home/click`.
+const RIGHT_RENDERMODEL_DIR: &str = "resources/rendermodels/oculus_cv1_controller_right";
+const RIGHT_RENDERMODEL_JSON: &str = "oculus_cv1_controller_right.json";
+/// The derived right CV1 Touch render model JSON, `{cv1touch}oculus_cv1_controller_right` to SteamVR.
+const DRIVER_RIGHT_RENDERMODEL: &str =
+    "resources/rendermodels/oculus_cv1_controller_right/oculus_cv1_controller_right.json";
+/// Translation motion added to `home_button` on SteamVR's right CV1 render model: matches the
+/// 50.6° faceplate press axis and 0.85 mm travel of `a_button`, `b_button`, and the left
+/// controller's `enter_button`. SteamVR's render model loader requires `controller_button` to be
+/// present to mark a button component non-static; `-1` avoids aliasing legacy `k_EButton_System`
+/// while `pressed_path` drives animation from `/input/home/click`.
+const HOME_BUTTON_MOTION: &str = concat!(
+    "\n            \"motion\": {\n",
+    "                \"type\": \"translate\",\n",
+    "                \"controller_button\": -1,\n",
+    "                \"pressed_path\": \"/input/home/click\",\n",
+    "                \"value_mapping\": [0.0, 0.00085],\n",
+    "                \"axis\": [0.0, -0.635, 0.773]\n",
+    "            }"
+);
 /// The right Touch's Oculus button, which SteamVR's profile leaves out: `/input/system` is
 /// SteamVR's dashboard button, which applications never see. "home" is the name SteamVR's CV1
 /// render model gives this button (`home_button`) and an OpenXR standard identifier. Its place
@@ -481,7 +505,8 @@ pub fn assemble_with_legacy(
     let record = ownership(built_so, manifest, resources)?;
     if !supported(&record) {
         return Err(
-            "driver resources must be files under resources/input or resources/localization".into(),
+            "driver resources must be files under resources/input, resources/localization or resources/rendermodels"
+                .into(),
         );
     }
     check_driver(dir, legacy)?;
@@ -566,6 +591,13 @@ pub fn touch_profile(runtime: &Path) -> PathBuf {
     runtime.join(TOUCH_PROFILE)
 }
 
+/// SteamVR's right Rift CV1 controller render model definition in `runtime`.
+pub fn right_rendermodel_json(runtime: &Path) -> PathBuf {
+    runtime
+        .join(RIGHT_RENDERMODEL_DIR)
+        .join(RIGHT_RENDERMODEL_JSON)
+}
+
 /// The driver package's input resources, made from the Oculus Touch profile of the SteamVR
 /// installation `runtime` (cv1touch ships none of SteamVR's files): that profile made over into
 /// [`CONTROLLER_TYPE`]'s, with the right Oculus button ([`driver_profile`]); the names SteamVR's
@@ -626,7 +658,109 @@ fn derive_resources_with(runtime: &Path, reinstall: &str) -> Result<DriverResour
             }
         }
     }
+    resources.extend(derive_right_rendermodel(runtime, reinstall)?);
     Ok(resources)
+}
+
+/// Derives `{cv1touch}oculus_cv1_controller_right` from SteamVR's installed right CV1 render
+/// model directory so `home_button` depresses when `/input/home/click` is pressed.
+fn derive_right_rendermodel(runtime: &Path, reinstall: &str) -> Result<DriverResources, String> {
+    let src_dir = runtime.join(RIGHT_RENDERMODEL_DIR);
+    let json_path = src_dir.join(RIGHT_RENDERMODEL_JSON);
+    let text = match std::fs::read_to_string(&json_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !steamvr_present(runtime) {
+                return Err(steamvr_not_found(runtime, reinstall));
+            }
+            return Err(format!(
+                "SteamVR's Rift CV1 right controller render model is missing ({}), and cv1touch's model is made from it: install SteamVR, or have Steam verify SteamVR's files (its Properties, Installed Files); then {reinstall}",
+                json_path.display()
+            ));
+        }
+        Err(e) => return Err(format!("{}: {e}", json_path.display())),
+    };
+    let derived =
+        driver_right_rendermodel(&text).map_err(|e| format!("{}: {e}", json_path.display()))?;
+    let mut resources = vec![(DRIVER_RIGHT_RENDERMODEL.to_string(), derived.into_bytes())];
+    let mut assets = Vec::new();
+    for entry in std::fs::read_dir(&src_dir).map_err(|e| format!("{}: {e}", src_dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", src_dir.display()))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+        if !kind.is_file() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name == RIGHT_RENDERMODEL_JSON || !plain_relative(&name) {
+            continue;
+        }
+        assets.push(name);
+    }
+    assets.sort();
+    for name in assets {
+        let path = src_dir.join(&name);
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        resources.push((format!("{RIGHT_RENDERMODEL_DIR}/{name}"), bytes));
+    }
+    Ok(resources)
+}
+
+/// Adds translation motion to `components.home_button` in SteamVR's `oculus_cv1_controller_right.json`
+/// when SteamVR leaves it static, preserving all other bytes and line endings.
+fn driver_right_rendermodel(text: &str) -> Result<String, String> {
+    let original: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?;
+    let components = original
+        .get("components")
+        .and_then(|v| v.as_object())
+        .ok_or("it has no components object")?;
+    let home = components
+        .get("home_button")
+        .and_then(|v| v.as_object())
+        .ok_or("it has no home_button component")?;
+    if let Some(existing) = home.get("motion") {
+        if existing.is_object() {
+            return Ok(text.to_string());
+        }
+        return Err("home_button.motion is not an object".into());
+    }
+
+    let top_members = members(text)?;
+    let comp_member = top_members
+        .iter()
+        .find(|m| m.key == "components")
+        .ok_or("it has no components object")?;
+    let comp_text = &text[comp_member.value.clone()];
+    let comp_members = members(comp_text)?;
+    let home_member = comp_members
+        .iter()
+        .find(|m| m.key == "home_button")
+        .ok_or("it has no home_button component")?;
+    let insert_at = comp_member.value.start + home_member.value.start + 1;
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let separator = if home.is_empty() { "" } else { "," };
+    let entry = HOME_BUTTON_MOTION.replace('\n', newline) + separator;
+    let mut derived = text.to_string();
+    derived.insert_str(insert_at, &entry);
+
+    let motion: serde_json::Value =
+        serde_json::from_str::<serde_json::Value>(&format!("{{{HOME_BUTTON_MOTION}}}"))
+            .map_err(|e| format!("could not build home_button motion: {e}"))?["motion"]
+            .clone();
+    let mut expected = original;
+    expected["components"]["home_button"]
+        .as_object_mut()
+        .ok_or("it has no home_button component")?
+        .insert("motion".into(), motion);
+    let made: Result<serde_json::Value, _> = serde_json::from_str(&derived);
+    if made.ok().as_ref() != Some(&expected) {
+        return Err("could not make cv1touch's right controller render model from it".into());
+    }
+    Ok(derived)
 }
 
 /// The names SteamVR's binding pages show for the controller type and the right Oculus button,
@@ -914,6 +1048,16 @@ pub fn check_input_profile(dir: &Path, runtime: &Path) -> Result<PathBuf, String
             (
                 "an older cv1touch installed the SteamVR driver",
                 "cv1touch changed since the SteamVR driver was installed",
+            )
+        } else if name == DRIVER_RIGHT_RENDERMODEL {
+            (
+                "an older cv1touch installed the SteamVR driver",
+                "SteamVR's Rift CV1 right controller render model, or cv1touch, changed since the SteamVR driver was installed",
+            )
+        } else if Path::new(&name).starts_with(DRIVER_RENDERMODELS) {
+            (
+                "SteamVR's Rift CV1 right controller render model has it and the installed driver does not",
+                "SteamVR's Rift CV1 right controller render model changed since the SteamVR driver was installed",
             )
         } else {
             (
@@ -1401,8 +1545,29 @@ mod tests {
             b"example bindings",
         )
         .unwrap();
+        let rm_json = right_rendermodel_json(&runtime);
+        std::fs::create_dir_all(rm_json.parent().unwrap()).unwrap();
+        std::fs::write(&rm_json, FIXTURE_RIGHT_RENDERMODEL).unwrap();
+        std::fs::write(
+            rm_json.with_file_name("oculus_cv1_controller_right_button_home.obj"),
+            b"v 0 0 0\n",
+        )
+        .unwrap();
         runtime
     }
+
+    const FIXTURE_RIGHT_RENDERMODEL: &str = r#"{
+    "components": {
+        "home_button": {
+            "filename": "oculus_cv1_controller_right_button_home.obj",
+            "component_local" : {
+                "origin": [0.00371, 0.00408, 0.06298],
+                "rotate_xyz" : [50.6,0.0,0.0]
+            }
+        }
+    }
+}
+"#;
 
     fn fixture_payload(d: &Path) -> (PathBuf, PathBuf) {
         std::fs::write(d.join("lib.so"), b"ELF").unwrap();
@@ -1422,7 +1587,9 @@ mod tests {
             [
                 DRIVER_PROFILE,
                 DRIVER_LOCALIZATION,
-                "resources/input/example_bindings.json"
+                "resources/input/example_bindings.json",
+                DRIVER_RIGHT_RENDERMODEL,
+                "resources/rendermodels/oculus_cv1_controller_right/oculus_cv1_controller_right_button_home.obj",
             ]
         );
         let text = std::str::from_utf8(&resources[0].1).unwrap();
@@ -1567,7 +1734,12 @@ mod tests {
                 .iter()
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>(),
-            [DRIVER_PROFILE, DRIVER_LOCALIZATION]
+            [
+                DRIVER_PROFILE,
+                DRIVER_LOCALIZATION,
+                DRIVER_RIGHT_RENDERMODEL,
+                "resources/rendermodels/oculus_cv1_controller_right/oculus_cv1_controller_right_button_home.obj",
+            ]
         );
         let profile = std::str::from_utf8(&resources[0].1).unwrap();
         assert!(profile.contains("example_bindings.json"), "{profile}");
@@ -1736,7 +1908,7 @@ mod tests {
         }
         let record: DriverOwnership =
             serde_json::from_slice(&std::fs::read(package.join(OWNERSHIP_FILE)).unwrap()).unwrap();
-        assert_eq!((record.version, record.files.len()), (2, 5));
+        assert_eq!((record.version, record.files.len()), (2, 7));
         check_driver(&package, None).unwrap();
         // an edited profile or names, and an unknown file beside them, are kept, and block
         // upgrade and removal
@@ -1767,11 +1939,49 @@ mod tests {
             "resources/other/extra.json",
             "resources/input/../../extra.json",
             "resources/localization/../../extra.json",
+            "resources/rendermodels/../../extra.json",
         ] {
             let extra = [(name.to_string(), b"x".to_vec())];
             assert!(assemble_with_legacy(&so, &manifest, &extra, &package, None).is_err());
             assert!(!package.exists());
         }
+    }
+
+    #[test]
+    fn right_rendermodel_adds_home_button_motion_and_preserves_existing_motion() {
+        let derived = driver_right_rendermodel(FIXTURE_RIGHT_RENDERMODEL).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&derived).unwrap();
+        assert_eq!(
+            parsed["components"]["home_button"]["motion"],
+            serde_json::json!({
+                "type": "translate",
+                "controller_button": -1,
+                "pressed_path": "/input/home/click",
+                "value_mapping": [0.0, 0.00085],
+                "axis": [0.0, -0.635, 0.773]
+            })
+        );
+        // CRLF line endings are preserved.
+        let crlf = FIXTURE_RIGHT_RENDERMODEL.replace('\n', "\r\n");
+        let derived_crlf = driver_right_rendermodel(&crlf).unwrap();
+        assert_eq!(
+            derived_crlf.matches('\n').count(),
+            derived_crlf.matches("\r\n").count()
+        );
+        // An upstream render model that already defines home_button.motion is left untouched.
+        let upstream = r#"{"components":{"home_button":{"filename":"h.obj","motion":{"type":"translate","pressed_path":"/input/home/click"}}}}"#;
+        assert_eq!(driver_right_rendermodel(upstream).unwrap(), upstream);
+        // Missing render model fails with actionable SteamVR verification advice.
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = fixture_runtime(tmp.path());
+        std::fs::remove_file(right_rendermodel_json(&runtime)).unwrap();
+        let e = derive_resources(&runtime).unwrap_err();
+        assert!(
+            e.contains("right controller render model is missing")
+                && e.contains("verify SteamVR's files")
+                && e.ends_with(REINSTALL),
+            "{e}"
+        );
     }
 
     #[test]
