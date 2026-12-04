@@ -70,7 +70,10 @@ jobs:
               raise SystemExit(0)
 
           def is_doc_or_non_linux(path):
-              if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/", "windows/")):
+              if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/")):
+                  return True
+              # finish_setup.rs embeds windows/installer/cv1touch.iss in a unit test.
+              if path.startswith("windows/") and path != "windows/installer/cv1touch.iss":
                   return True
               if path in (
                   "CITATION.cff",

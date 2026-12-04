@@ -83,7 +83,7 @@ jobs:
               raise SystemExit(0)
 
           def is_doc_or_linux_only(path):
-              if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/")):
+              if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/", "systemd/", "udev/")):
                   return True
               if path in (
                   "CITATION.cff",
@@ -112,20 +112,18 @@ jobs:
               elif path.startswith("gui/"):
                   gui = True
                   installer = True
-              elif path.startswith("windows/installer/"):
-                  installer = True
-              elif path.startswith("windows/"):
-                  code = True
-                  installer = True
-              elif path.startswith(("driver/", "third_party/openvr/", "examples/")):
-                  driver = True
-                  installer = True
-              elif path in ("Cargo.toml", "Cargo.lock", "meson.build", "src/shm.rs", "src/control.rs") or path.startswith("common/"):
-                  code = True
-                  driver = True
+              elif path in (
+                  "windows/bundle.ps1",
+                  "windows/check_bundle.py",
+                  "windows/test_standard_user.ps1",
+                  "windows/test_install.py",
+              ):
                   installer = True
               elif not is_doc_or_linux_only(path):
+                  # Any core Rust, native, driver, example, or installer-script change can
+                  # affect the cross-language driver contract tests or embedded Rust tests.
                   code = True
+                  driver = True
                   installer = True
 
           set_out(code, driver, gui, installer)
