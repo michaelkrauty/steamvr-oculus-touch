@@ -674,8 +674,8 @@ impl Monitor {
                 .insert(serial.clone(), sensor.attachment.clone());
             let reset_usb = self
                 .reset_on_add
-                .remove(&serial)
-                .is_some_and(|a| a == sensor.attachment);
+                .get(&serial)
+                .is_some_and(|a| *a == sensor.attachment);
             out.push((sensor, reset_usb));
         }
         out
@@ -802,9 +802,16 @@ impl Monitor {
             || (outcome == AddOutcome::StartFailed
                 && error_kind == "sensor_init"
                 && error_code != LIBUSB_ERROR_NO_DEVICE);
+        // Failures before `libusb_reset_device` can even run preserve a pending USB reset request
+        // across transient retries; once a reset was attempted (including re-enumeration
+        // `NOT_FOUND` or a post-reset start failure), do not reset the device a second time.
+        let failed_before_reset = matches!(outcome, AddOutcome::NotFound | AddOutcome::Stale)
+            || (outcome == AddOutcome::OpenFailed
+                && matches!(error_code, LIBUSB_ERROR_ACCESS | LIBUSB_ERROR_BUSY));
         match outcome {
             AddOutcome::Started => {
                 self.retry.remove(&serial);
+                self.reset_on_add.remove(&serial);
                 // a recovered attachment is open again: losing it again is a removal to report
                 self.gone_seen.remove(&serial);
                 self.in_use.insert(serial.clone(), None);
@@ -815,10 +822,12 @@ impl Monitor {
             // any other (`native_gone`); not tried again before the next attachment.
             AddOutcome::StartFailed if !transient => {
                 self.retry.remove(&serial);
+                self.reset_on_add.remove(&serial);
                 AddVerdict::Done
             }
             AddOutcome::OpenFailed if error_code == LIBUSB_ERROR_NO_DEVICE => {
                 self.retry.remove(&serial);
+                self.reset_on_add.remove(&serial);
                 self.native_gone(&serial)
                     .map_or(AddVerdict::Done, AddVerdict::Gone)
             }
@@ -829,10 +838,14 @@ impl Monitor {
                 };
                 if tries > ADD_RETRIES {
                     self.retry.remove(&serial);
+                    self.reset_on_add.remove(&serial);
                     let detail = add_failure_detail(outcome, error_kind, error_code);
                     self.add_failed
                         .insert(serial, (attachment.to_string(), detail.clone()));
                     return AddVerdict::Failed(detail);
+                }
+                if !failed_before_reset {
+                    self.reset_on_add.remove(&serial);
                 }
                 self.retry.insert(
                     serial.clone(),
@@ -843,6 +856,7 @@ impl Monitor {
             }
             _ => {
                 self.retry.remove(&serial);
+                self.reset_on_add.remove(&serial);
                 let detail = add_failure_detail(outcome, error_kind, error_code);
                 self.add_failed
                     .insert(serial, (attachment.to_string(), detail.clone()));
@@ -856,6 +870,7 @@ impl Monitor {
         let serial = sensor_identity(serial);
         if self.adding.get(&serial).map(String::as_str) == Some(attachment) {
             self.adding.remove(&serial);
+            self.reset_on_add.remove(&serial);
             self.in_use.entry(serial.clone()).or_insert(None);
             self.fresh.insert(serial);
         }
@@ -866,6 +881,7 @@ impl Monitor {
         let serial = sensor_identity(serial);
         if self.adding.get(&serial).map(String::as_str) == Some(attachment) {
             self.adding.remove(&serial);
+            self.reset_on_add.remove(&serial);
             self.refused.insert(serial, attachment.to_string());
         }
     }
@@ -1287,6 +1303,7 @@ struct StallWindow {
     silent_start_ns: Option<u64>,
     silent_peer_frames: u64,
     last_peer_frame_ns: Option<u64>,
+    last_frame_ns: Option<u64>,
     healthy_since_ns: Option<u64>,
     healthy_frames: u64,
     clean_since_wedged: u64,
@@ -1438,6 +1455,7 @@ impl StreamWatch {
                         silent_start_ns: None,
                         silent_peer_frames: 0,
                         last_peer_frame_ns: None,
+                        last_frame_ns: None,
                         healthy_since_ns: None,
                         healthy_frames: 0,
                         clean_since_wedged: 0,
@@ -1454,6 +1472,13 @@ impl StreamWatch {
                 if now.saturating_sub(w.opened_ns) >= STALL_GRACE_NS {
                     w.grace_done = true;
                 }
+                if w.last_frame_ns
+                    .is_some_and(|last| now.saturating_sub(last) >= SILENT_PEER_GAP_NS)
+                {
+                    w.healthy_since_ns = None;
+                    w.healthy_frames = 0;
+                }
+                w.last_frame_ns = Some(now);
                 w.window_ns = now;
                 w.received0 = sample.frames_received;
                 w.dropped0 = sample.frames_dropped;
@@ -1494,6 +1519,12 @@ impl StreamWatch {
                 continue;
             }
             if d_drop_step > 0 {
+                w.healthy_since_ns = None;
+                w.healthy_frames = 0;
+            }
+            if w.last_frame_ns
+                .is_some_and(|last| now.saturating_sub(last) >= SILENT_PEER_GAP_NS)
+            {
                 w.healthy_since_ns = None;
                 w.healthy_frames = 0;
             }
@@ -3875,9 +3906,9 @@ mod tests {
         t += STALL_BACKOFF_NS[0];
         watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
         let mut frames = 0u64;
-        for _ in 0..=(STALL_BUDGET_RESET_NS / 10_000_000_000) {
-            t += 10_000_000_000;
-            frames += 520;
+        for _ in 0..=(STALL_BUDGET_RESET_NS / 1_000_000_000) {
+            t += 1_000_000_000;
+            frames += 52;
             assert!(watch
                 .observe(t, &[sample("SENSORALPHA", "port-a-1", frames, 0)])
                 .is_empty());
@@ -4083,7 +4114,7 @@ mod tests {
             m.take_adds_with_reset(now + STALL_BACKOFF_NS[0]),
             vec![(a.clone(), true)]
         );
-        // A transient retry of the same add does not reset USB a second time.
+        // A transient failure before libusb_reset_device (e.g. BUSY on open) preserves the reset.
         let retry_at = now + STALL_BACKOFF_NS[0];
         assert_eq!(
             m.add_finished(
@@ -4098,8 +4129,73 @@ mod tests {
         );
         assert_eq!(
             m.take_adds_with_reset(retry_at + ADD_RETRY_NS),
+            vec![(a.clone(), true)]
+        );
+        // Once a reset was attempted (e.g. NOT_FOUND from re-enumeration), retries do not reset again.
+        let retry2_at = retry_at + ADD_RETRY_NS;
+        assert_eq!(
+            m.add_finished(
+                &a.serial,
+                &a.attachment,
+                AddOutcome::OpenFailed,
+                "",
+                LIBUSB_ERROR_NOT_FOUND,
+                retry2_at
+            ),
+            AddVerdict::Retry { attempt: 2 }
+        );
+        assert_eq!(
+            m.take_adds_with_reset(retry2_at + ADD_RETRY_NS),
             vec![(a, false)]
         );
+    }
+
+    #[test]
+    fn headset_off_pause_resets_clean_streaming_budget_timer() {
+        let mut watch = StreamWatch::default();
+        let mut t = 0u64;
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        t += STALL_GRACE_NS;
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        t += STALL_WINDOW_NS;
+        assert!(matches!(
+            watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 100)])
+                .as_slice(),
+            [StreamVerdict::Recover { attempt: 1, .. }]
+        ));
+        // Reopens and streams cleanly for 110 s (> STALL_BUDGET_RESET_FRAMES, < 5 min).
+        t += STALL_BACKOFF_NS[0];
+        watch.observe(t, &[sample("SENSORALPHA", "port-a-1", 0, 0)]);
+        let mut frames = 0u64;
+        for _ in 0..110u64 {
+            t += 1_000_000_000;
+            frames += 52;
+            assert!(watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", frames, 0)])
+                .is_empty());
+        }
+        // Headset turns off for > 5 minutes (all sensors silent, no peers active).
+        for _ in 0..=10u64 {
+            t += 30_000_000_000;
+            assert!(watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", frames, 0)])
+                .is_empty());
+        }
+        // Headset resumes with clean frames: the pause must have reset the healthy timer, so
+        // recovery budget stays at 1.
+        t += 1_000_000_000;
+        frames += 52;
+        assert!(watch
+            .observe(t, &[sample("SENSORALPHA", "port-a-1", frames, 0)])
+            .is_empty());
+        t += STALL_WINDOW_NS;
+        assert!(matches!(
+            watch
+                .observe(t, &[sample("SENSORALPHA", "port-a-1", frames, 100)])
+                .as_slice(),
+            [StreamVerdict::Recover { attempt: 2, .. }]
+        ));
     }
 
     #[test]
