@@ -48,16 +48,20 @@ The command-line tools are in `%LOCALAPPDATA%\Programs\cv1touch\bin`. `cv1touch 
 
 ## Manual sensor driver installation
 
-If you prefer not to run cv1touch's elevated sensor driver step, you can bind Windows' WinUSB driver to each Rift sensor yourself using [Zadig](https://zadig.akeo.ie/):
+If you prefer not to run cv1touch's elevated `cv1touch sensors install` step, you can bind Microsoft's built-in WinUSB driver (`winusb.inf`) to each sensor using Windows' own tools:
 
 1. Plug in every Rift sensor and close any Oculus or Meta PC software.
-2. Open Zadig, open **Options**, and enable **List All Devices**. Leave **Ignore Hubs or Composite Parents** enabled.
-3. In the device list, select each **Rift Sensor** entry with USB ID `2833` / `0211` (Windows shows either one grouped interface or separate `Interface 0` and `Interface 1` entries per sensor), set the target driver to **WinUSB**, and choose **Replace Driver** (or **Install Driver**). Repeat for every `2833 0211` entry.
-4. Run `cv1touch-setup-<version>.exe` (or, if already installed after declining the permission prompt, open **cv1touch** and choose **Finish driver & SteamVR setup** in **Settings**). When every connected sensor already has an active WinUSB interface, `cv1touch sensors install` skips the administrator prompt.
+2. Open **Device Manager** (run as administrator) and find each **Rift Sensor** interface (`VID_2833&PID_0211` under **Properties → Details → Hardware Ids**). Depending on Windows, each sensor appears as one grouped interface (`MI_00`) or two interfaces (`MI_00` and `MI_01`) under **Universal Serial Bus devices**, **Cameras**, **Imaging devices**, or **Other devices**.
+3. For each interface, right-click → **Update driver** → **Browse my computer for drivers** → **Let me pick from a list of available drivers on my computer** → **Universal Serial Bus devices** → **WinUsb Device** → **WinUsb Device**, and confirm the warning.
+4. Register a WinUSB device interface GUID on each composite interface so libusb can open it (Device Manager does not create this value on its own). Open **Registry Editor** (`regedit`) as administrator, locate each `VID_2833&PID_0211&MI_*` key under `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\USB\`, open its instance's `Device Parameters` subkey, and add a **Multi-String Value** (`REG_MULTI_SZ`) named `DeviceInterfaceGUIDs` set to `{00CFBFC2-E6AB-4A1F-98D6-1E197D3841CC}`.
+5. Unplug and reconnect each sensor (or disable and re-enable it in Device Manager) so Windows activates the WinUSB interface.
+6. Run `cv1touch-setup-<version>.exe` (or, if already installed after declining the prompt, open **cv1touch** and choose **Finish driver & SteamVR setup** in **Settings**). When every sensor already has an active WinUSB interface, `cv1touch sensors install` skips the administrator prompt.
 
-Run `cv1touch sensors` to confirm every sensor is ready.
+Run `cv1touch sensors` to confirm every sensor reports ready.
 
-`cv1touch sensors remove` only removes WinUSB drivers installed by cv1touch. To revert a sensor configured with Zadig, open **Device Manager**, right-click its **Rift Sensor** entry under **Universal Serial Bus devices**, choose **Uninstall device** (checking **Attempt to remove the driver for this device** if shown), then unplug and reconnect the sensor.
+To revert manually in **Device Manager**, right-click each **Rift Sensor** interface under **Universal Serial Bus devices**, choose **Uninstall device**, and unplug and reconnect the sensor.
+
+[Zadig](https://zadig.akeo.ie/) can also perform steps 2–4 automatically (enable **Options → List All Devices**, select each `2833 0211` Rift Sensor entry, and replace its driver with **WinUSB**; `cv1touch sensors remove` only removes drivers using cv1touch's GUID above, so revert Zadig-installed sensors through Device Manager).
 
 ## Uninstall
 

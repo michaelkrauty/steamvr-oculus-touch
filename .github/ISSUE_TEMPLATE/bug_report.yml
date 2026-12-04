@@ -13,5 +13,5 @@ body:
   - type: textarea
     id: evidence
     attributes:
-      label: Setup and logs (optional)
-      description: OS, cv1touch version, headset, or output from `cv1touch doctor` / `cv1touch status` (or **Save report** in the app).
+      label: Report and details (optional)
+      description: Attach the zip from **Save report** in the app (or run `cv1touch report`). Add anything else helpful here (OS, headset, etc.).
