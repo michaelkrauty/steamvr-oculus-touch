@@ -4,6 +4,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+### Changed
+
+- Reduced idle CPU usage on USB 2.0 (JPEG) sensors by validating idle frames with lightweight 1/8-scale JPEG entropy decoding and skipping blob/pose analysis while no controller or sensor view needs images, and sped up active JPEG decoding by reading scanlines in batches.
+
 ## [0.8.1](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.1) - 2026-12-04
 
 ### Fixed

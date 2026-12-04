@@ -150,7 +150,7 @@ foreach scenario : ['layout', 'capture-guard']
 endforeach
 foreach scenario : ['jpeg', 'jpeg-corrupt', 'jpeg-padding', 'jpeg-extraneous', 'jpeg-extraneous-header',
                       'jpeg-truncated', 'jpeg-missing-eoi', 'jpeg-bad-code', 'jpeg-resync', 'jpeg-warning-codes',
-                      'jpeg-summary', 'jpeg-embedded-eoi', 'jpeg-progression', 'jpeg-counters']
+                      'jpeg-summary', 'jpeg-embedded-eoi', 'jpeg-progression', 'jpeg-counters', 'jpeg-idle-validate']
     test('sensor_frame_' + scenario.underscorify(), test_sensor_frame_quality, args: [scenario])
 endforeach
 # Constructor-installed format and counters, with the actual packet assembler.

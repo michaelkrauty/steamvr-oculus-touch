@@ -458,6 +458,57 @@ static void jpeg_counters(void)
 	free(data);
 }
 
+static void jpeg_idle_validate(void)
+{
+	ohmd_context ctx = {0};
+	ohmd_monotonic_init(&ctx);
+	rift_sensor_device dev = {0};
+	dev.calib.width = dev.calib.height = 128;
+	dev.cv1touch_video_format = OHMD_CV1TOUCH_VIDEO_JPEG;
+	rift_sensor_ctx sensor = { .ohmd_ctx = &ctx, .dev = &dev };
+	unsigned long size = 0;
+	unsigned char *data = encode_image(&size, 0);
+	ohmd_video_frame input = { .format = OHMD_VIDEO_FRAME_FORMAT_JPEG,
+		.width = 128, .height = 128, .stride = 128, .data = data,
+		.data_size = size, .data_block_size = size, .cv1touch_idle = true,
+		.releasefn = count_release };
+	rift_sensor_analysis_frame frame = { .vframe = &input };
+	releases = 0;
+
+	/* Valid idle JPEG increments frames_decoded without allocating a GRAY8 frame or analysing. */
+	CHECK(!init_frame_analyse(&sensor, &frame, RIFT_MAX_TRACKED_DEVICES));
+	CHECK(dev.cv1touch_frames_decoded == 1 && dev.cv1touch_frames_dropped == 0);
+	CHECK(frame.vframe == &input && releases == 0);
+
+	/* Truncated idle JPEG is caught by validation and counted as dropped. */
+	input.data_size = size / 2;
+	CHECK(!init_frame_analyse(&sensor, &frame, RIFT_MAX_TRACKED_DEVICES));
+	CHECK(dev.cv1touch_frames_decoded == 1 && dev.cv1touch_frames_dropped == 1);
+	CHECK(frame.vframe == &input && releases == 0);
+
+	/* Decodable idle JPEG with mismatched camera layout is dropped, not counted decoded. */
+	input.data_size = size;
+	dev.calib.width = 127;
+	CHECK(!init_frame_analyse(&sensor, &frame, RIFT_MAX_TRACKED_DEVICES));
+	CHECK(dev.cv1touch_frames_decoded == 1 && dev.cv1touch_frames_dropped == 2);
+	dev.calib.width = 128;
+
+	/* First active frame after idle resets back to full 1:1 GRAY8 decode and preserves after_idle. */
+	input.cv1touch_idle = false;
+	input.cv1touch_after_idle = true;
+	frame.vframe = &input;
+	CHECK(init_frame_analyse(&sensor, &frame, RIFT_MAX_TRACKED_DEVICES));
+	CHECK(dev.cv1touch_frames_decoded == 2 && dev.cv1touch_frames_dropped == 2);
+	CHECK(frame.vframe != &input && releases == 1);
+	CHECK(frame.vframe->format == OHMD_VIDEO_FRAME_FORMAT_GRAY8);
+	CHECK(frame.vframe->width == 128 && frame.vframe->height == 128 && frame.vframe->stride == 128);
+	CHECK(frame.vframe->cv1touch_after_idle && !frame.vframe->cv1touch_idle);
+	ohmd_video_frame_release(frame.vframe);
+
+	ohmd_jpeg_decoder_free(sensor.jpeg_decoder);
+	free(data);
+}
+
 static void jpeg_summary(void)
 {
 	ohmd_context ctx = {0};
@@ -553,6 +604,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(argv[1], "jpeg-warning-codes")) jpeg_warning_codes();
 	else if (!strcmp(argv[1], "jpeg-summary")) jpeg_summary();
 	else if (!strcmp(argv[1], "jpeg-counters")) jpeg_counters();
+	else if (!strcmp(argv[1], "jpeg-idle-validate")) jpeg_idle_validate();
 	else if (!strcmp(argv[1], "jpeg-embedded-eoi")) jpeg_embedded_eoi();
 	else if (!strcmp(argv[1], "jpeg-progression")) jpeg_edit(PROGRESSION);
 #endif
