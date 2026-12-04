@@ -60,5 +60,6 @@ void test_esp770u_radio_retry_usb_error();
 void test_ar0134_wait_streaming();
 void test_ar0134_wait_streaming_timeout();
 void test_ar0134_wait_streaming_read_error();
+void test_ar0134_wait_streaming_transient();
 
 #endif

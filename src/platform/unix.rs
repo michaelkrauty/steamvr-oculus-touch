@@ -2273,3 +2273,8 @@ mod container_control_tests {
         assert_eq!(feature_ioctl(0x06, 4), 0xc004_4806 as libc::Ioctl);
     }
 }
+
+#[cfg_attr(unix, allow(dead_code))]
+pub fn winusb_interface_active(_id: &str, _whole_device: bool) -> bool {
+    true
+}

@@ -23,9 +23,10 @@ static int ar0134_read_reg(libusb_device_handle *dev, uint16_t reg, uint16_t *va
 	ret = rift_sensor_uvc_get_cur(dev, 0, XU_ENTITY, SENSOR_REG_SEL, buf, 3);
 	if (ret < 0)
 		return ret;
-	if (buf[0] != 0x86)
-		ohmd_log_fprintf(stderr, "%s(0x%x): %02x %02x %02x\n", __func__,
-			reg, buf[0], buf[1], buf[2]);
+	if (ret < 3 || buf[0] != 0x86) {
+		ohmd_log_fprintf(stderr, "%s(0x%x): invalid reply (%d bytes)\n", __func__, reg, ret);
+		return -EIO;
+	}
 	*val = (buf[2] << 8) | buf[1];
 	return ret;
 }
@@ -41,12 +42,13 @@ static int ar0134_write_reg(libusb_device_handle *dev, uint16_t reg, uint16_t va
 	ret = rift_sensor_uvc_get_cur(dev, 0, XU_ENTITY, SENSOR_REG_SEL, buf, sizeof buf);
 	if (ret < 0)
 		return ret;
-	if (buf[0] != 0x06 || buf[1] != 0x20 ||
+	if (ret < 6 || buf[0] != 0x06 || buf[1] != 0x20 ||
 	    buf[2] != (reg >> 8) || buf[3] != (reg & 0xff) ||
-	    buf[4] != (val >> 8) || buf[5] != (val & 0xff))
-		ohmd_log_fprintf(stderr, "%s(0x%04x, 0x%04x): %02x %02x %02x %02x %02x %02x\n",
-			__func__, reg, val, buf[0], buf[1], buf[2], buf[3],
-			buf[4], buf[5]);
+	    buf[4] != (val >> 8) || buf[5] != (val & 0xff)) {
+		ohmd_log_fprintf(stderr, "%s(0x%04x, 0x%04x): invalid reply (%d bytes)\n",
+			__func__, reg, val, ret);
+		return -EIO;
+	}
 	return ret;
 }
 
@@ -64,7 +66,7 @@ static void ar0134_sleep_ms(void *ctx, unsigned ms)
 /* Sensor setup after stream start */
 int rift_sensor_ar0134_init(libusb_device_handle *devh, bool usb2_mode)
 {
-	uint16_t val;
+	uint16_t val = 0;
 	int ret;
 
 #if 0
@@ -82,6 +84,8 @@ int rift_sensor_ar0134_init(libusb_device_handle *devh, bool usb2_mode)
 	/* Read chip version and revision number registers */
 	for (int i = 0; i < 10; i++) {
 		ret = ar0134_read_reg(devh, 0x3000, &val);
+		if (ret == LIBUSB_ERROR_NO_DEVICE || ret == LIBUSB_ERROR_ACCESS)
+			break;
 		if (ret < 0 || val != 0x2406) {
 			ohmd_sleep(0.005); /* 5ms sleep between retries */
 			continue;

@@ -31,7 +31,8 @@ dep_hidapi = dependency(hidapi, required: true)
 dep_threads = dependency('threads')
 dep_libusb = dependency('libusb-1.0', required: true)
 
-dep_jpeg = dependency('libjpeg', required: false)
+_drivers = get_option('drivers')
+dep_jpeg = dependency('libjpeg', required: _drivers.contains('rift'))
 
 deps = [
 	dep_libm,
@@ -114,7 +115,6 @@ if dep_jpeg.found()
 	sources += [ 'src/drv_oculus_rift/ohmd-jpeg.c' ]
 endif
 
-_drivers = get_option('drivers')
 
 if _drivers.contains('rift')
 	sources += [
@@ -358,7 +358,7 @@ if get_option('tests')
 		c_args: publish_c_args,
 		include_directories: include_directories('./include', './src'),
 		link_with: [openhmd_lib],
-		dependencies: [dep_libm, dep_threads]
+		dependencies: [dep_libm, dep_threads, dep_libusb]
 	)
 
 	test('unittests', unittests)

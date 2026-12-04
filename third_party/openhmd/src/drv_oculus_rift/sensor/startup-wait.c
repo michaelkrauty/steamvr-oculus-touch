@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <libusb.h>
 
 #include "../../log-output.h"
 #include "startup-wait.h"
@@ -52,16 +53,21 @@ int rift_sensor_ar0134_wait_streaming(rift_sensor_reg_read_fn read,
 		unsigned timeout_ms, unsigned interval_ms, uint16_t *val)
 {
 	unsigned waited = 0;
+	int last_error = -ETIMEDOUT;
 	*val = 0;
 
 	for (;;) {
 		int ret = read(ctx, 0x301a, val);
-		if (ret < 0)
-			return ret;
-		if (*val & 0x0004)
-			return 0;
+		if (ret < 0) {
+			if (ret != -EIO && ret != -ETIMEDOUT && ret != LIBUSB_ERROR_TIMEOUT)
+				return ret;
+			last_error = ret;
+		} else {
+			if (*val & 0x0004) return 0;
+			last_error = -ETIMEDOUT;
+		}
 		if (waited >= timeout_ms || interval_ms == 0)
-			return -ETIMEDOUT;
+			return last_error;
 		unsigned step = interval_ms > timeout_ms - waited ? timeout_ms - waited : interval_ms;
 		sleep_ms(ctx, step);
 		waited += step;

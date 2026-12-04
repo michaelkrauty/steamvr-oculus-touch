@@ -18,19 +18,30 @@
 #define UVC_WHOLE_MS_TRANSFERS false
 #endif
 
-/* At most 32 packets a transfer, as many transfers as a frame needs that way, times
- * UVC_QUEUED_FRAMES. With whole_ms, 32-packet transfers (4 ms) covering UVC_QUEUED_FRAMES frames. */
-static inline void uvc_transfer_layout(int frame_size, int packet_size, bool whole_ms, int *num_transfers, int *packets_per_transfer)
+#define UVC_COMPRESSED_QUEUED_PACKETS 256
+#define UVC_LINUX_MAX_TRANSFER_BYTES (128 * 1024)
+
+static inline void uvc_transfer_layout(int frame_size, int packet_size, bool compressed,
+        bool whole_ms, int *num_transfers, int *packets_per_transfer)
 {
-	int packets = (frame_size + packet_size - 1) / packet_size;
+	int packets = compressed ? UVC_COMPRESSED_QUEUED_PACKETS :
+		(frame_size + packet_size - 1) / packet_size;
 	if (whole_ms) {
 		*packets_per_transfer = 32;
-		*num_transfers = (packets * UVC_QUEUED_FRAMES + 31) / 32;
+		*num_transfers = ((compressed ? packets : packets * UVC_QUEUED_FRAMES) + 31) / 32;
 		return;
 	}
-	int per_frame = (packets + 31) / 32;
-	*packets_per_transfer = packets / per_frame;
-	*num_transfers = per_frame * UVC_QUEUED_FRAMES;
+	int max_packets = (compressed ? 32 * 1024 : UVC_LINUX_MAX_TRANSFER_BYTES) / packet_size;
+	if (max_packets > 32) max_packets = 32;
+	if (max_packets < 1) max_packets = 1;
+	if (compressed) {
+		*packets_per_transfer = max_packets;
+		*num_transfers = (packets + max_packets - 1) / max_packets;
+	} else {
+		int per_frame = (packets + max_packets - 1) / max_packets;
+		*packets_per_transfer = (packets + per_frame - 1) / per_frame;
+		*num_transfers = per_frame * UVC_QUEUED_FRAMES;
+	}
 }
 
 #endif

@@ -95,8 +95,8 @@ int rift_sensor_uvc_set_cur(libusb_device_handle *dev, uint8_t interface, uint8_
 	ret = libusb_control_transfer(dev, bmRequestType, bRequest, wValue,
 			wIndex, data, wLength, timeout);
 	if (ret < 0) {
-		ohmd_log_fprintf(stderr, "failed to transfer SET CUR %u %u: %d %d %m\n",
-			entity, selector, ret, errno);
+		ohmd_log_fprintf(stderr, "failed to transfer SET CUR %u %u: %s (%d)\n",
+			entity, selector, libusb_error_name(ret), ret);
 	}
 	return ret;
 }
@@ -115,8 +115,8 @@ int rift_sensor_uvc_get_cur(libusb_device_handle *dev, uint8_t interface, uint8_
 	ret = libusb_control_transfer(dev, bmRequestType, bRequest, wValue,
 			wIndex, data, wLength, timeout);
 	if (ret < 0) {
-		ohmd_log_fprintf(stderr, "failed to transfer GET CUR %u %u: %d %d %m\n",
-			entity, selector, ret, errno);
+		ohmd_log_fprintf(stderr, "failed to transfer GET CUR %u %u: %s (%d)\n",
+			entity, selector, libusb_error_name(ret), ret);
 	}
 	return ret;
 }
@@ -551,7 +551,7 @@ static void iso_transfer_cb(struct libusb_transfer *transfer)
 
 int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 		libusb_context *usb_ctx, libusb_device_handle *devh,
-		struct libusb_device_descriptor *desc,
+		struct libusb_device_descriptor *desc, bool is_usb2,
 		struct rift_sensor_uvc_stream *stream)
 {
 	int ret;
@@ -589,7 +589,6 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 		return ret;
 	}
 
-	bool is_usb2 = (desc->bcdUSB < 0x300);
 
 	struct uvc_probe_commit_control control = {
 		.bFormatIndex = 1,
@@ -600,7 +599,7 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 	case DK2_PID:
 		control.dwFrameInterval = __cpu_to_le32(166666);
 		control.dwMaxVideoFrameSize = __cpu_to_le32(752 * 480);
-		control.dwMaxPayloadTransferSize = __cpu_to_le16(3000);
+		control.dwMaxPayloadTransferSize = __cpu_to_le32(3000);
 
 		stream->stride = 752;
 		stream->width = 752;
@@ -630,16 +629,17 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 
 		control.dwFrameInterval = __cpu_to_le32(192000);
 		control.dwMaxVideoFrameSize = __cpu_to_le32(RIFT_SENSOR_FRAME_SIZE);
-		control.dwMaxPayloadTransferSize = __cpu_to_le16(packet_size);
+		control.dwMaxPayloadTransferSize = __cpu_to_le32(packet_size);
 		control.dwClockFrequency = __cpu_to_le32(RIFT_SENSOR_CLOCK_FREQ);
 
 		stream->stride = RIFT_SENSOR_WIDTH;
 		stream->width = RIFT_SENSOR_WIDTH;
 		stream->height = RIFT_SENSOR_HEIGHT;
 
-		if (rift_sensor_esp770u_init_regs(devh) < 0) {
+		ret = rift_sensor_esp770u_init_regs(devh);
+		if (ret < 0) {
 			LOGE("Failed to init CV1 sensor");
-			return -1;
+			return ret;
 		}
 		break;
 	default:
@@ -679,7 +679,7 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 	stream->alt_setting = alt_setting;
 	stream->frame_size = stream->stride * stream->height;
 
-	uvc_transfer_layout(stream->frame_size, packet_size, UVC_WHOLE_MS_TRANSFERS, &stream->num_transfers, &num_packets);
+	uvc_transfer_layout(stream->frame_size, packet_size, stream->format == OHMD_VIDEO_FRAME_FORMAT_JPEG, UVC_WHOLE_MS_TRANSFERS, &stream->num_transfers, &num_packets);
 
 	stream->transfer = ohmd_alloc(ohmd_ctx, stream->num_transfers * sizeof(*stream->transfer));
 	if (!stream->transfer)
@@ -731,7 +731,11 @@ static int stream_start_failed(rift_sensor_uvc_stream *stream, int code, int os_
 		.error_code = code,
 		.os_error = os_error,
 	};
+	if (code == LIBUSB_ERROR_NO_MEM)
+		stream->start_status.error_kind = OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_MEMORY;
 #ifdef __linux__
+	if (os_error == ENOMEM)
+		stream->start_status.error_kind = OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_MEMORY;
 	/* libusb v1.0.30's Linux SETINTERFACE and SUBMITURB paths log
 	 * ENOSPC at ERROR before returning OTHER or IO. We never set a libusb
 	 * log level, but LIBUSB_DEBUG can enable it. ENABLE_DEBUG_LOGGING
@@ -743,7 +747,7 @@ static int stream_start_failed(rift_sensor_uvc_stream *stream, int code, int os_
 	 * bandwidth cause, never proof (core.c/linux_usbfs.c).
 	 * A fallback can use failure at full bandwidth followed by success at
 	 * a lower setting as a measured basis for a stronger diagnosis. */
-	if (os_error == ENOSPC)
+	if (os_error == ENOSPC && stream->start_status.error_kind != OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_MEMORY)
 		stream->start_status.error_kind = OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_BANDWIDTH;
 #endif
 	return code;
@@ -826,7 +830,7 @@ int rift_sensor_uvc_stream_start(rift_sensor_uvc_stream *stream, uint8_t min_fra
     libusb_unlock_event_waiters(stream->usb_ctx);
 	return 0;
 allocation_failed:
-	stream_start_failed(stream, -ENOMEM, ENOMEM);
+	stream_start_failed(stream, LIBUSB_ERROR_NO_MEM, ENOMEM);
 	rift_sensor_uvc_stream_stop(stream);
 	return -ENOMEM;
 }

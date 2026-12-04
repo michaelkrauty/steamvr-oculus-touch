@@ -158,6 +158,15 @@ rift_sensor_read_calibration(rift_sensor_usb_device *dev)
 	return 0;
 }
 
+static bool sensor_usb2_mode(libusb_device *device, uint16_t bcd_usb)
+{
+	int speed = libusb_get_device_speed(device);
+	if (speed >= LIBUSB_SPEED_SUPER) return false;
+	if (speed == LIBUSB_SPEED_LOW || speed == LIBUSB_SPEED_FULL || speed == LIBUSB_SPEED_HIGH)
+		return true;
+	return bcd_usb < 0x300;
+}
+
 rift_sensor_device *rift_sensor_usb_new (ohmd_context* ohmd_ctx, int id, const char *serial_no,
 	libusb_context *usb_ctx, libusb_device_handle *usb_devh, const uint8_t hmd_radio_id[5], int *error_code)
 {
@@ -193,13 +202,13 @@ rift_sensor_device *rift_sensor_usb_new (ohmd_context* ohmd_ctx, int id, const c
 	strcpy ((char *) dev->serial_no, (char *) serial_no);
 	dev->usb_devh = usb_devh;
 	dev->usb_pid = desc.idProduct;
-	dev->usb2_mode = (desc.bcdUSB < 0x300);
+	dev->usb2_mode = sensor_usb2_mode(usb_dev, desc.bcdUSB);
 
 	ohmd_log_printf ("Opened Rift Sensor %d w/ Serial %s. Connecting to Radio address 0x%02x%02x%02x%02x%02x\n",
 		id, serial_no, hmd_radio_id[0], hmd_radio_id[1], hmd_radio_id[2], hmd_radio_id[3], hmd_radio_id[4]);
 
 	dev->uvc_stream.sensor_id = id;
-	ret = rift_sensor_uvc_stream_setup (ohmd_ctx, usb_ctx, dev->usb_devh, &desc, &dev->uvc_stream);
+	ret = rift_sensor_uvc_stream_setup (ohmd_ctx, usb_ctx, dev->usb_devh, &desc, dev->usb2_mode, &dev->uvc_stream);
 	ASSERT_MSG(ret >= 0, fail, "could not prepare for streaming\n");
 	dev->base.cv1touch_video_format = dev->uvc_stream.format == OHMD_VIDEO_FRAME_FORMAT_JPEG ?
 		OHMD_CV1TOUCH_VIDEO_JPEG : OHMD_CV1TOUCH_VIDEO_RAW;

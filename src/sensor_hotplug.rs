@@ -34,6 +34,9 @@ pub const STALL_BACKOFF_NS: [u64; 2] = [1_000_000_000, 5_000_000_000];
 const WEDGED_CLEAR_FRAMES: u64 = 5;
 
 /// libusb's error codes a live add can end with.
+pub const LIBUSB_ERROR_IO: i32 = -1;
+pub const LIBUSB_ERROR_TIMEOUT: i32 = -7;
+pub const LIBUSB_ERROR_PIPE: i32 = -9;
 pub const LIBUSB_ERROR_ACCESS: i32 = -3;
 pub const LIBUSB_ERROR_NO_DEVICE: i32 = -4;
 pub const LIBUSB_ERROR_NOT_FOUND: i32 = -5;
@@ -196,6 +199,9 @@ pub fn add_failure_detail(
             "Its USB connection kept dropping while the engine opened it. Check its cable, then {replug}."
             )
         }
+        (_, _, LIBUSB_ERROR_IO) => format!("USB communication kept failing after retries. Check the cable, then {replug}."),
+        (_, _, LIBUSB_ERROR_TIMEOUT) => format!("USB communication kept timing out after retries. Check the cable, then {replug}."),
+        (_, _, LIBUSB_ERROR_PIPE) => format!("The USB connection kept stalling after retries. Check the cable, then {replug}."),
         (_, _, LIBUSB_ERROR_BUSY) => format!(
             "Another program or driver is using this sensor's USB device. Close it, then {replug}."
         ),
@@ -742,7 +748,12 @@ impl Monitor {
             || (outcome == AddOutcome::OpenFailed
                 && matches!(
                     error_code,
-                    LIBUSB_ERROR_ACCESS | LIBUSB_ERROR_BUSY | LIBUSB_ERROR_NOT_FOUND
+                    LIBUSB_ERROR_ACCESS
+                        | LIBUSB_ERROR_BUSY
+                        | LIBUSB_ERROR_NOT_FOUND
+                        | LIBUSB_ERROR_IO
+                        | LIBUSB_ERROR_TIMEOUT
+                        | LIBUSB_ERROR_PIPE
                 ))
             || (outcome == AddOutcome::StartFailed
                 && error_kind == "sensor_init"
@@ -1680,6 +1691,9 @@ mod tests {
     fn hotplug_transient_open_failures_are_retried_three_times() {
         for (outcome, code) in [
             (AddOutcome::OpenFailed, LIBUSB_ERROR_BUSY),
+            (AddOutcome::OpenFailed, LIBUSB_ERROR_IO),
+            (AddOutcome::OpenFailed, LIBUSB_ERROR_TIMEOUT),
+            (AddOutcome::OpenFailed, LIBUSB_ERROR_PIPE),
             (AddOutcome::OpenFailed, LIBUSB_ERROR_ACCESS),
             (AddOutcome::OpenFailed, LIBUSB_ERROR_NOT_FOUND),
             (AddOutcome::NotFound, 0),

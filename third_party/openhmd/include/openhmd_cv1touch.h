@@ -73,6 +73,7 @@ typedef struct ohmd_cv1touch_controller {
 #define OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_BANDWIDTH 1u
 #define OHMD_CV1TOUCH_STREAM_ERROR_OTHER 2u
 #define OHMD_CV1TOUCH_STREAM_ERROR_SENSOR_INIT 3u /* sensor or radio setup failed after stream start */
+#define OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_MEMORY 4u
 
 #define OHMD_CV1TOUCH_ATTACHMENT_UNKNOWN 0u
 #define OHMD_CV1TOUCH_ATTACHMENT_USB 1u /* legacy location only; not an incarnation */
