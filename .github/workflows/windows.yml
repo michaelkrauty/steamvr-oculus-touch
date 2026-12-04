@@ -11,9 +11,131 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      is_tag: ${{ steps.filter.outputs.is_tag }}
+      code: ${{ steps.filter.outputs.code }}
+      driver: ${{ steps.filter.outputs.driver }}
+      gui: ${{ steps.filter.outputs.gui }}
+      installer: ${{ steps.filter.outputs.installer }}
+      rust_matrix: ${{ steps.filter.outputs.rust_matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Release and bundle metadata tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -m unittest discover -s tests -p test_release.py
+          python3 -m unittest discover -s tests -p test_windows_bundle.py
+      - name: Detect changed areas
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          is_tag = os.environ["REF"].startswith("refs/tags/v")
+
+          def set_out(code, driver, gui, installer):
+              # Tags ship only the stable release build; PRs and main also check MSRV 1.85.0 when core code changes.
+              rusts = ["stable"] if (is_tag or not code) else ["1.85.0", "stable"]
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"is_tag={'true' if is_tag else 'false'}\n")
+                  f.write(f"code={'true' if code else 'false'}\n")
+                  f.write(f"driver={'true' if driver else 'false'}\n")
+                  f.write(f"gui={'true' if gui else 'false'}\n")
+                  f.write(f"installer={'true' if installer else 'false'}\n")
+                  f.write(f"rust_matrix={json.dumps(rusts)}\n")
+              print(f"detected: is_tag={is_tag} code={code} driver={driver} gui={gui} installer={installer} rusts={rusts}")
+
+          event = os.environ["EVENT_NAME"]
+          if is_tag or event == "workflow_dispatch":
+              set_out(True, True, True, True)
+              raise SystemExit(0)
+
+          if event == "pull_request":
+              diff_range = f"{os.environ['BASE_SHA']}...HEAD"
+          else:
+              before = os.environ.get("BEFORE_SHA", "")
+              if not before or set(before) == {"0"}:
+                  set_out(True, True, True, True)
+                  raise SystemExit(0)
+              diff_range = f"{before}..{os.environ['HEAD_SHA']}"
+
+          p = subprocess.run(["git", "diff", "--name-only", diff_range], capture_output=True, text=True)
+          if p.returncode != 0:
+              set_out(True, True, True, True)
+              raise SystemExit(0)
+
+          files = [line.strip() for line in p.stdout.splitlines() if line.strip()]
+          if not files:
+              set_out(False, False, False, False)
+              raise SystemExit(0)
+
+          def is_doc_or_linux_only(path):
+              if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/")):
+                  return True
+              if path in (
+                  "CITATION.cff",
+                  ".gitignore",
+                  ".github/workflows/ci.yml",
+                  "scripts/install.py",
+                  "scripts/check.sh",
+                  "tests/test_install.py",
+              ):
+                  return True
+              if path.startswith(".github/PULL_REQUEST_TEMPLATE"):
+                  return True
+              if path.endswith(".md") and "/" not in path and path != "THIRD_PARTY_NOTICES.md":
+                  return True
+              return False
+
+          code = False
+          driver = False
+          gui = False
+          installer = False
+          for path in files:
+              if path == ".github/workflows/windows.yml":
+                  code = driver = gui = installer = True
+              elif path in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):
+                  installer = True
+              elif path.startswith("gui/"):
+                  gui = True
+                  installer = True
+              elif path.startswith("windows/installer/"):
+                  installer = True
+              elif path.startswith("windows/"):
+                  code = True
+                  installer = True
+              elif path.startswith(("driver/", "third_party/openvr/", "examples/")):
+                  driver = True
+                  installer = True
+              elif path in ("Cargo.toml", "Cargo.lock", "meson.build", "src/shm.rs", "src/control.rs") or path.startswith("common/"):
+                  code = True
+                  driver = True
+                  installer = True
+              elif not is_doc_or_linux_only(path):
+                  code = True
+                  installer = True
+
+          set_out(code, driver, gui, installer)
+          PY
+
   installer-script:
-    # Catch installer script errors without waiting for the native build queue. These
-    # placeholder payloads are never executed or uploaded; the installer job tests real files.
+    # Catch installer script errors without waiting for the native build. These placeholder
+    # payloads are never executed or uploaded; the installer job tests real files.
+    needs: changes
+    if: needs.changes.outputs.installer == 'true'
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
@@ -30,17 +152,21 @@ jobs:
           Copy-Item LICENSE, NOTICE, THIRD_PARTY_NOTICES.md $bundle
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DVersion=0.0.0 "/DBundle=$bundle" windows\installer\cv1touch.iss
           if ($LASTEXITCODE -ne 0) { throw 'Installer script did not compile' }
+
   library:
-    # The library without the native engine on GitHub's isolated Windows runners: the platform
-    # layer and the tracking, calibration and protocol code, on the oldest supported Rust too.
+    # The library without the native engine plus GUI checks and synthetic inbox WinUSB binding
+    # on a disposable Windows runner.
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.gui == 'true'
     runs-on: windows-2025
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        rust: ["1.85.0", stable]
+        rust: ${{ fromJson(needs.changes.outputs.rust_matrix) }}
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+      CARGO_INCREMENTAL: "0"
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,46 +174,66 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain for this job
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy
-      - name: Release metadata
-        run: |
-          python -m unittest discover -s tests -p test_release.py
-          if ($LASTEXITCODE -ne 0) { throw 'Release metadata does not match' }
-          python -m unittest discover -s tests -p test_windows_bundle.py
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            gui/target/
+          key: windows-library-${{ matrix.rust }}-${{ hashFiles('Cargo.lock', 'gui/Cargo.lock') }}
+          restore-keys: |
+            windows-library-${{ matrix.rust }}-
       - name: Lint
+        if: needs.changes.outputs.code == 'true'
         run: cargo clippy --locked --no-default-features --lib --tests -- -D warnings
       # the daemon and the tool need the engine to link, not to type-check
       - name: Lint the daemon and the tool
+        if: needs.changes.outputs.code == 'true'
         env:
           CV1TOUCH_CHECK_ONLY: "1"
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
+        if: needs.changes.outputs.code == 'true'
         run: cargo test --locked --no-default-features --lib
       - name: Lint the GUI
-        if: matrix.rust == 'stable'
+        if: matrix.rust == 'stable' && needs.changes.outputs.gui == 'true'
         run: cargo clippy --manifest-path gui/Cargo.toml --locked --all-targets -- -D warnings
       - name: Test the GUI
-        if: matrix.rust == 'stable'
+        if: matrix.rust == 'stable' && needs.changes.outputs.gui == 'true'
         run: cargo test --manifest-path gui/Cargo.toml --locked
       # Hosted, disposable runner only: a generated ROOT node, never a USB device. This
       # validates SetupAPI's real inbox-driver binding path, not USB transfers or UAC UI.
       - name: Inbox WinUSB driver binding without hardware
-        if: matrix.rust == 'stable'
+        if: matrix.rust == 'stable' && needs.changes.outputs.code == 'true'
         env:
           CV1TOUCH_TEST_ROOT_DEVICE: "1"
         run: cargo test --locked --no-default-features --lib platform::windows::driver_tests::inbox_winusb_binds_to_a_synthetic_device -- --ignored --exact --nocapture
+
   driver:
     # The SteamVR driver DLL (clang-cl, static runtime) and its tests, then the driver against the
     # daemon's own shared-memory and control code.
+    needs: changes
+    if: needs.changes.outputs.driver == 'true'
     runs-on: windows-2025
     timeout-minutes: 30
     env:
       CC: clang-cl
       CXX: clang-cl
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Cache LLVM 22
+        id: llvm-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\llvm-22
+          key: windows-llvm-22.1.8
       - name: Install LLVM 22
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
         run: |
           $installer = Join-Path $env:RUNNER_TEMP 'llvm-installer.exe'
           $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22'
@@ -95,13 +241,25 @@ jobs:
           if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c') { throw 'LLVM installer checksum mismatch' }
           $process = Start-Process -FilePath $installer -ArgumentList '/S', "/D=$llvm" -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "LLVM installer exit $($process.ExitCode)" }
+      - name: Configure LLVM 22 and meson
+        run: |
+          $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22'
+          Write-Host "Using clang-cl: $llvm\bin\clang-cl.exe"
           & "$llvm\bin\clang-cl.exe" --version
           if ($LASTEXITCODE -ne 0) { throw 'LLVM installation failed' }
           "LIBCLANG_PATH=$llvm\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-      - name: Install meson and ninja
-        run: |
+          "$llvm\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           python -m pip install --disable-pip-version-check "meson==1.8.2" "ninja==1.11.1.4"
-          "$env:RUNNER_TEMP\llvm-22\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: windows-driver-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            windows-driver-
       - name: Build
         run: |
           meson setup build-driver --vsenv
@@ -112,55 +270,91 @@ jobs:
         run: cargo run --locked --no-default-features --example driver_contract -- build-driver\driver\test_daemon_contract.exe
       - name: Native clock publication and pose contract
         run: cargo run --locked --no-default-features --example native_clock_pose -- build-driver\driver\test_native_clock_pose.exe
+
   engine:
-    # The native engine on the maintainer's persistent Windows runner, whose vcpkg binary cache
-    # caches dependencies between runs; Rust, LLVM, Python with meson and vcpkg are preinstalled.
-    # Fork PRs must pass GitHub's server-side approval gate before this job starts. These
-    # conditions select jobs; they cannot replace that repository setting. Pull requests only
-    # read the binary cache; pushes to main also write it.
-    if: >-
-      github.repository == 'michaelkrauty/steamvr-oculus-touch' &&
-      (
-        (github.event_name == 'pull_request' &&
-          (github.event.pull_request.head.repo.full_name != github.repository ||
-            (github.event.pull_request.user.login == 'michaelkrauty' && github.actor == 'michaelkrauty'))) ||
-        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.actor == 'michaelkrauty')
-      )
-    runs-on: [self-hosted, Windows, steamvr-oculus-touch]
-    timeout-minutes: 120
+    # Full Windows native engine + release bundle built in parallel on hosted windows-2025 runners.
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.gui == 'true' || needs.changes.outputs.installer == 'true' || needs.changes.outputs.is_tag == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
-        rust: ["1.85.0", stable]
+        rust: ${{ fromJson(needs.changes.outputs.rust_matrix) }}
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
-      RUSTUP_HOME: C:\rust\rustup
-      CARGO_HOME: C:\rust\cargo
+      CARGO_INCREMENTAL: "0"
       CV1TOUCH_DEPS: ${{ github.workspace }}\vcpkg_installed\x64-windows-cv1touch
-      VCPKG_BINARY_SOURCES: ${{ github.event_name == 'push' && 'clear;files,C:\vcpkg-cache,readwrite' || 'clear;files,C:\vcpkg-cache,read' }}
       VCPKG_DISABLE_METRICS: "1"
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Use the preinstalled tools
+      - name: Cache LLVM 22
+        id: llvm-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\llvm-22
+          key: windows-llvm-22.1.8
+      - name: Install LLVM 22
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
         run: |
-          "C:\Python312", "C:\Python312\Scripts", "C:\Program Files\LLVM\bin", "$env:CARGO_HOME\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-      - name: Verify the preinstalled tools
-        run: foreach ($tool in "meson", "ninja", "clang-cl", "rustup", "C:\vcpkg\vcpkg.exe") { (Get-Command $tool).Source }
-      - name: Install Rust toolchain for this job
-        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy
+          $installer = Join-Path $env:RUNNER_TEMP 'llvm-installer.exe'
+          $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22'
+          Invoke-WebRequest 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe' -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c') { throw 'LLVM installer checksum mismatch' }
+          $process = Start-Process -FilePath $installer -ArgumentList '/S', "/D=$llvm" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "LLVM installer exit $($process.ExitCode)" }
+      - name: Configure LLVM 22, meson and Rust
+        run: |
+          $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22'
+          Write-Host "Using clang-cl: $llvm\bin\clang-cl.exe"
+          & "$llvm\bin\clang-cl.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'LLVM installation failed' }
+          "LIBCLANG_PATH=$llvm\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$llvm\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          python -m pip install --disable-pip-version-check "meson==1.8.2" "ninja==1.11.1.4"
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy
+      - name: Cache vcpkg dependencies
+        id: vcpkg-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vcpkg_installed
+          key: windows-vcpkg-x64-${{ hashFiles('vcpkg.json', 'windows/triplets/**') }}
       - name: Dependencies
-        run: C:\vcpkg\vcpkg.exe install --x-manifest-root=. --overlay-triplets=windows\triplets --triplet x64-windows-cv1touch --x-install-root=vcpkg_installed
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: |
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git -C $vcpkgRoot rev-parse --verify "$baseline^{commit}" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            git -C $vcpkgRoot fetch origin $baseline
+            if ($LASTEXITCODE -ne 0) { git -C $vcpkgRoot fetch --unshallow origin }
+          }
+          & "$vcpkgRoot\vcpkg.exe" install --x-manifest-root=. --overlay-triplets=windows\triplets --triplet x64-windows-cv1touch --x-install-root=vcpkg_installed
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install exit $LASTEXITCODE" }
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            gui/target/
+          key: windows-engine-${{ matrix.rust }}-${{ hashFiles('Cargo.lock', 'gui/Cargo.lock', 'meson.build', 'third_party/openhmd/meson.build') }}
+          restore-keys: |
+            windows-engine-${{ matrix.rust }}-
       - name: Lint
+        if: needs.changes.outputs.code == 'true' || needs.changes.outputs.is_tag == 'true'
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
+        if: needs.changes.outputs.code == 'true' || needs.changes.outputs.is_tag == 'true'
         run: cargo test --locked --lib --bins
       - name: Engine tests
+        if: needs.changes.outputs.code == 'true' || needs.changes.outputs.is_tag == 'true'
         run: meson test -C (Get-Content target\debug\cv1touch-native-dir) --print-errorlogs
       - name: Rust clock publication and pose contract
+        if: needs.changes.outputs.code == 'true' || needs.changes.outputs.is_tag == 'true'
         run: python scripts/check_rust_clock.py (Join-Path (Get-Content target\debug\cv1touch-native-dir) 'driver\test_rust_clock_pose.exe')
       # What a release ships: the bundle the installer job packs.
       - name: Release build
@@ -179,12 +373,13 @@ jobs:
           path: target/bundle
           if-no-files-found: error
           retention-days: 14
+
   installer:
     # The installer, packed on GitHub's runner from the bundle the engine job built; Inno Setup
     # is preinstalled there. The runner has none of the build's libraries, so running the bundle
-    # and then installing and uninstalling it silently show that it is complete. Skipped with the
-    # engine job.
-    needs: engine
+    # and then installing and uninstalling it silently show that it is complete.
+    needs: [changes, engine]
+    if: needs.changes.outputs.installer == 'true'
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -231,6 +426,7 @@ jobs:
           path: target/installer/cv1touch-setup-*.exe
           if-no-files-found: error
           retention-days: 14
+
   release:
     # A tag v* attaches the installer to its release (a draft, if none exists yet). The only job
     # that may write to the repository, and it runs nothing it built.

@@ -10,62 +10,109 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  check:
-    # Fork PRs must pass GitHub's server-side approval gate before this job starts.
-    # These conditions select jobs; they cannot replace that repository setting.
-    if: >-
-      github.repository == 'michaelkrauty/steamvr-oculus-touch' &&
-      (
-        (github.event_name == 'pull_request' &&
-          (github.event.pull_request.head.repo.full_name != github.repository ||
-            (github.event.pull_request.user.login == 'michaelkrauty' && github.actor == 'michaelkrauty'))) ||
-        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.actor == 'michaelkrauty')
-      )
-    runs-on: [self-hosted, Linux, X64, steamvr-oculus-touch]
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        rust: ["1.85.0", stable]
-    env:
-      CARGO_BUILD_JOBS: "2"
-      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      gui: ${{ steps.filter.outputs.gui }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Verify preinstalled native dependencies
+      - name: Metadata and script tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          for tool in meson ninja clang pkg-config python3; do command -v "$tool"; done
-          pkg-config --exists hidapi-hidraw libusb-1.0 libjpeg libpipewire-0.3 libspa-0.2
-      - name: Install Rust toolchain for this job
+          python3 -m unittest discover -s tests -p test_release.py
+          python3 -m unittest discover -s tests -p test_windows_bundle.py
+          python3 -m unittest discover -s tests -p test_install.py
+      - name: Detect changed areas
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
-      - name: Formatting
-        if: matrix.rust == 'stable'
-        run: cargo fmt --all -- --check
-      - name: Build and test
-        run: scripts/check.sh
-      - name: Check the GUI
-        if: matrix.rust == 'stable'
-        run: |
-          cargo fmt --manifest-path gui/Cargo.toml -- --check
-          cargo clippy --manifest-path gui/Cargo.toml --locked --all-targets -- -D warnings
-          cargo test --manifest-path gui/Cargo.toml --locked
+          python3 - <<'PY'
+          import os, subprocess
 
-  check-hosted:
-    # Fork owners can run checks in their own repositories without a private runner.
-    if: github.repository != 'michaelkrauty/steamvr-oculus-touch'
+          def set_out(code, gui):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"code={'true' if code else 'false'}\n")
+                  f.write(f"gui={'true' if gui else 'false'}\n")
+              print(f"detected: code={code} gui={gui}")
+
+          event = os.environ["EVENT_NAME"]
+          if event == "workflow_dispatch":
+              set_out(True, True)
+              raise SystemExit(0)
+
+          if event == "pull_request":
+              diff_range = f"{os.environ['BASE_SHA']}...HEAD"
+          else:
+              before = os.environ.get("BEFORE_SHA", "")
+              if not before or set(before) == {"0"}:
+                  set_out(True, True)
+                  raise SystemExit(0)
+              diff_range = f"{before}..{os.environ['HEAD_SHA']}"
+
+          p = subprocess.run(["git", "diff", "--name-only", diff_range], capture_output=True, text=True)
+          if p.returncode != 0:
+              set_out(True, True)
+              raise SystemExit(0)
+
+          files = [line.strip() for line in p.stdout.splitlines() if line.strip()]
+          if not files:
+              set_out(False, False)
+              raise SystemExit(0)
+
+          def is_doc_or_non_linux(path):
+              if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/", "windows/")):
+                  return True
+              if path in (
+                  "CITATION.cff",
+                  "LICENSE",
+                  "NOTICE",
+                  ".gitignore",
+                  "vcpkg.json",
+                  ".github/workflows/windows.yml",
+              ):
+                  return True
+              if path.startswith(".github/PULL_REQUEST_TEMPLATE"):
+                  return True
+              if path.endswith(".md") and "/" not in path:
+                  return True
+              return False
+
+          code = False
+          gui = False
+          for path in files:
+              if path == ".github/workflows/ci.yml":
+                  code = True
+                  gui = True
+              elif path.startswith("gui/"):
+                  gui = True
+              elif not is_doc_or_non_linux(path):
+                  code = True
+
+          set_out(code, gui)
+          PY
+
+  check:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         rust: ["1.85.0", stable]
     env:
       CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,13 +122,48 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config meson ninja-build clang libclang-dev libhidapi-dev libusb-1.0-0-dev libjpeg-dev libpipewire-0.3-dev libspa-0.2-dev
       - name: Install Rust toolchain for this job
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: linux-cargo-${{ matrix.rust }}-${{ hashFiles('Cargo.lock', 'meson.build', 'third_party/openhmd/meson.build') }}
+          restore-keys: |
+            linux-cargo-${{ matrix.rust }}-
       - name: Formatting
         if: matrix.rust == 'stable'
         run: cargo fmt --all -- --check
       - name: Build and test
         run: scripts/check.sh
+
+  gui:
+    needs: changes
+    if: needs.changes.outputs.gui == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain for this job
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            gui/target/
+          key: linux-gui-${{ hashFiles('gui/Cargo.lock') }}
+          restore-keys: |
+            linux-gui-
       - name: Check the GUI
-        if: matrix.rust == 'stable'
         run: |
           cargo fmt --manifest-path gui/Cargo.toml -- --check
           cargo clippy --manifest-path gui/Cargo.toml --locked --all-targets -- -D warnings
@@ -91,11 +173,14 @@ jobs:
     # The Fedora build from the setup guide. Fedora's GCC does not build position-independent
     # executables by default; the compilers of the other jobs do, so only this job fails when
     # the native build depends on that default.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     container: fedora:44
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Install git for the checkout
         run: dnf -y install git
