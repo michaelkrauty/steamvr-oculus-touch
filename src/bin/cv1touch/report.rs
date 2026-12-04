@@ -416,23 +416,44 @@ fn local_home_dirs() -> Vec<String> {
             push_home_dir(&mut homes, &value);
         }
     }
+    // Only derive a home directory from `desktop()` when it actually points to a `Desktop` child
+    // (on Linux without a Desktop directory, `platform::dirs::desktop()` returns `$HOME` itself,
+    // whose parent would be `/home`).
     if let Some(desktop) = platform::dirs::desktop() {
-        if let Some(parent) = desktop.parent() {
-            if parent.parent().is_some() {
-                push_home_dir(&mut homes, &parent.to_string_lossy());
+        if desktop
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("desktop"))
+        {
+            if let Some(parent) = desktop.parent() {
+                if parent.parent().is_some() {
+                    push_home_dir(&mut homes, &parent.to_string_lossy());
+                }
             }
         }
     }
     homes
 }
 
+fn is_user_container_dir(trimmed: &str) -> bool {
+    if trimmed.eq_ignore_ascii_case("/home") || trimmed.eq_ignore_ascii_case("/users") {
+        return true;
+    }
+    let b = trimmed.as_bytes();
+    b.len() == 8
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/')
+        && b[3..8].eq_ignore_ascii_case(b"users")
+}
+
 fn push_home_dir(out: &mut Vec<String>, raw: &str) {
     let trimmed = raw.trim().trim_end_matches(['/', '\\']);
-    // Ignore filesystem roots like "/" or "C:".
+    // Ignore filesystem roots ("/", "C:") and top-level user containers ("/home", "/Users", "C:\Users").
     if trimmed.len() < 2
         || (trimmed.len() == 2
             && trimmed.as_bytes()[0].is_ascii_alphabetic()
             && trimmed.as_bytes()[1] == b':')
+        || is_user_container_dir(trimmed)
     {
         return;
     }
@@ -931,19 +952,27 @@ fn replace_serial(input: &str, serial_upper: &str, alias: &str) -> String {
 }
 
 fn preceded_by_version_word(text: &str, pos: usize) -> bool {
-    let before = text[..pos].trim_end_matches([' ', '\t', '=', ':']);
-    let lower = before.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut end = pos;
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t' | b'=' | b':') {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+        start -= 1;
+    }
+    let word = &bytes[start..end];
     [
-        "version", "ver", "build", "driver", "openvr", "steamvr", "sdk",
+        b"version".as_slice(),
+        b"ver",
+        b"build",
+        b"driver",
+        b"openvr",
+        b"steamvr",
+        b"sdk",
     ]
     .iter()
-    .any(|w| {
-        lower.ends_with(w)
-            && lower
-                .len()
-                .checked_sub(w.len() + 1)
-                .is_none_or(|k| !lower.as_bytes()[k].is_ascii_alphanumeric())
-    })
+    .any(|w| word.eq_ignore_ascii_case(w))
 }
 
 fn parse_ipv4_at(bytes: &[u8], start: usize) -> Option<(usize, [u8; 4])> {
@@ -1707,5 +1736,40 @@ mod tests {
             files[4].1,
             b"CV1TREC\0/home/alice WMTD000A000002 192.168.1.42"
         );
+    }
+
+    #[test]
+    fn push_home_dir_ignores_roots_and_user_containers() {
+        let mut homes = Vec::new();
+        for ignored in [
+            "/",
+            "C:\\",
+            "/home",
+            "/home/",
+            "/Users",
+            r"C:\Users",
+            "C:/Users",
+        ] {
+            push_home_dir(&mut homes, ignored);
+        }
+        assert!(homes.is_empty(), "{homes:?}");
+        push_home_dir(&mut homes, "/home/alice/");
+        assert_eq!(homes, ["/home/alice"]);
+    }
+
+    #[test]
+    fn network_redaction_scales_linearly_with_many_addresses() {
+        // 5000 IP-bearing lines should complete in a tiny fraction of a second without quadratic scans.
+        let line = "SVLDataLinkTransferUDP::Init 192.168.1.42 dev eno1 version 2.8.1.0\n";
+        let big = line.repeat(5000);
+        let start = std::time::Instant::now();
+        let redacted = redact_network_addresses(&big);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert!(!redacted.contains("192.168.1.42"));
+        assert!(redacted.contains("version 2.8.1.0"));
     }
 }
