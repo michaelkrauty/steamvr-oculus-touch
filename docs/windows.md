@@ -24,7 +24,7 @@ If a step could not be done, the installer says what to do, such as plugging in 
 
 ## Set up
 
-If your controllers are not paired to your CV1 headset yet, open **cv1touch** from the Start menu and choose **Settings → Pair controllers** first. Then choose **Set up cv1touch now** at the end of installation, or **Set up…** in **cv1touch**, to calibrate and align your Touch controllers. The setup wizard walks you through every step from start to finish (see [guided setup](setup.md#guided-setup) for stage details). Allow 10 to 20 minutes and room to move, and keep the sensors fixed afterwards.
+Choose **Set up cv1touch now** at the end of installation, or open **cv1touch** from the Start menu and choose **Set up…**, to calibrate and align your Touch controllers. If your controllers are not paired to your CV1 headset yet, finish installation without running setup, open **cv1touch**, and choose **Settings → Pair controllers** before choosing **Set up…**. Guided setup walks you through every stage from start to finish (see [guided setup](setup.md#guided-setup) for details). Allow 10 to 20 minutes and room to move, and keep the sensors fixed afterwards.
 
 Until setup is complete, the status window shows that setup is still needed. That is expected.
 
@@ -39,7 +39,7 @@ Open **cv1touch** from the Start menu, or click the tray icon, to see the status
 | **Set up…** | Runs the setup guide and lists the stages you can redo. |
 | **Pair controllers** in **Settings** | Pairs Touch controllers to your CV1 headset (stops and restarts the daemon automatically). |
 | **Sensor views** | Shows live infrared images from each sensor with detected LED blobs. |
-| **Align controllers to headset (15 s)…** in **Settings** | Redoes headset alignment for a new headset or when the controllers are away from your hands. |
+| **Align controllers to headset (15 s)…** in **Settings** | Redoes headset alignment for a new headset or when the controllers are offset from your hands. |
 | **Overview** and **Stats** | See what needs attention in Overview and all diagnostic checks in Stats. |
 | **Finish driver & SteamVR setup** in **Settings** | Installs the sensor driver and registers with SteamVR again. Use it if the installer could not finish, or if the input profile is out of date after a SteamVR update. |
 | **Save report** | Saves one zip file with logs, settings and calibration and shows where it went. Nothing is uploaded. |

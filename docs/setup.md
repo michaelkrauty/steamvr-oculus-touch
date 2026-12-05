@@ -15,7 +15,7 @@ sudo apt install build-essential pkg-config meson ninja-build clang libclang-dev
 Arch Linux:
 
 ```sh
-sudo pacman -S --needed base-devel rust meson ninja clang hidapi libusb libjpeg-turbo pipewire glib2 gstreamer gst-plugins-base python procps-ng
+sudo pacman -S --needed base-devel rust meson ninja clang hidapi libusb libjpeg-turbo pipewire python procps-ng
 ```
 
 Fedora:
@@ -69,7 +69,7 @@ The driver's input profile is built at install time from SteamVR's own Oculus To
 
 ## Pair controllers
 
-Each controller must be paired to your CV1 headset; ones bought with the headset usually are. Open **cv1touch** and choose **Settings → Pair controllers** (or **Pair controllers…** from the tray menu) to check and pair them — it stops and restarts the daemon for you.
+Each controller must be paired to your CV1 headset; ones bought with the headset usually are. Open **cv1touch** and choose **Settings → Pair controllers** (or **Pair controllers…** from the tray menu) to check and pair them. It stops and restarts the daemon for you.
 
 From the command line, stop the daemon first since pairing uses the headset's radio:
 
@@ -80,7 +80,11 @@ cv1touch pair
 systemctl --user start cv1touchd
 ```
 
-`--check` shows what is paired and changes nothing (add `--json` for machine-readable output); wake each controller first (press any button). `cv1touch pair` restarts the headset in pairing mode and lists each controller that asks to be paired; to make one ask, hold Menu (☰) and Y on the left controller, or the Oculus button and B on the right one, until its light blinks. Pairing writes the headset's radio address into the controller without unpairing any previous controller, so several controllers for one hand can stay paired to the same headset. Two of them answer in the same radio slot and drown each other out while both are awake, so cv1touchd has the one you set down fall asleep within a few seconds; until it does, the one you picked up tracks poorly and misses button presses. A controller set down this way keeps falling asleep after a second of stillness until cv1touchd next sees it wake or its battery is taken out. `--listen` lists the controllers that ask without pairing any, and `--normal` returns a headset left in pairing mode back to normal mode. The headset returns to normal mode at the end, or on Ctrl+C, and every run saves what was paired before and after in `$XDG_STATE_HOME/cv1touch/pairing/` (on Windows, `%LOCALAPPDATA%\cv1touch\pairing\`).
+`--check` shows what is paired and changes nothing (add `--json` for machine-readable output); wake each controller first (press any button). `cv1touch pair` restarts the headset in pairing mode and lists each controller that asks to be paired; to make one ask, hold Menu (☰) and Y on the left controller, or the Oculus button and B on the right one, until its light blinks.
+
+Pairing writes the headset's radio address into the controller without unpairing any previous controller, so several controllers for one hand can stay paired to the same headset. Two of them answer in the same radio slot and drown each other out while both are awake, so cv1touchd has the one you set down fall asleep within a few seconds; until it does, the one you picked up tracks poorly and misses button presses. A controller set down this way keeps falling asleep after a second of stillness until cv1touchd next sees it wake or its battery is taken out.
+
+`--listen` lists the controllers that ask without pairing any, and `--normal` returns a headset left in pairing mode back to normal mode. The headset returns to normal mode at the end, or on Ctrl+C, and every run saves what was paired before and after in `$XDG_STATE_HOME/cv1touch/pairing/` (on Windows, `%LOCALAPPDATA%\cv1touch\state\pairing\`).
 
 ## Guided setup
 
@@ -112,9 +116,9 @@ Other forms:
 - `cv1touch setup --redo STAGE` redoes `sensors`, `floor`, `model`, `buttons` or `headset`. Once setup is complete, plain `cv1touch setup` also offers each stage by number. Redoing Sensor positions also requires Headset alignment again.
 - `cv1touch setup --redo headset --quick` is a 15-second alignment for a new headset or when the headset's tracking has moved: controllers anywhere on the headset, then look down and up, tilt toward each shoulder and look over each shoulder.
 
-A stage saved before you used the guide shows as "saved earlier, not verified". Press `k` to keep it only if tracking already looks right; otherwise redo it.
+A stage saved before you used the guide shows as "saved earlier, not verified". Choose **Keep saved** (or press `k` in the terminal) only if tracking already looks right; otherwise redo it.
 
-Headset alignment measures the base station SteamVR tracks the headset from. When SteamVR sees more than one station, the driver sets SteamVR's `driver_lighthouse.primarybasestation` to that station from the next SteamVR start, and removes the setting when SteamVR closes. It never changes a value you set. To turn this off, run `cv1touch pin-base-station off` (or add `"pin_base_station": false` to `~/.config/cv1touch/settings.json`); `cv1touch pin-base-station on` turns it back on.
+Headset alignment measures the base station SteamVR tracks the headset from. When SteamVR sees more than one station, the driver sets SteamVR's `driver_lighthouse.primarybasestation` to that station from the next SteamVR start, and removes the setting when SteamVR closes. It never changes a value you set. To turn this off, run `cv1touch pin-base-station off`; `cv1touch pin-base-station on` turns it back on.
 
 ### Headsets without base stations
 
@@ -199,4 +203,4 @@ This unregisters the driver, removes the service and the files the installer own
 
 ## Sensor viewer
 
-Open **Sensor views** in **cv1touch** (or run `cv1touch-gui --sensors`) for live infrared views with blob labels — no extra dependencies needed. For a standalone viewer without the desktop app, `tools/sensor-view` (`--annotated` labels the blobs) needs GStreamer: `gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-x` on Debian or Ubuntu, or `gst-plugin-pipewire gst-plugins-base gst-plugins-good` on Arch.
+Open **Sensor views** in **cv1touch** (or run `cv1touch-gui --sensors`) for live infrared views with blob labels; no extra dependencies needed. For a standalone viewer without the desktop app, `tools/sensor-view` (`--annotated` labels the blobs) needs GStreamer: `gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-x` on Debian or Ubuntu, or `gst-plugin-pipewire gst-plugins-base gst-plugins-good` on Arch.

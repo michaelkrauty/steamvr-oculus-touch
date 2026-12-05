@@ -245,7 +245,7 @@ pub fn place_sensor(
         }
     }
     if seen.len() < 50 {
-        return Err(format!("only {} labelled LED sightings", seen.len()));
+        return Err(format!("only {} labeled LED sightings", seen.len()));
     }
     let offered = seen.len();
     let reproj = |cfw: &Isometry3<f64>, s: &(Vector3<f64>, Vector2<f64>, Vector3<f64>)| -> f64 {
@@ -288,10 +288,10 @@ pub fn place_sensor(
             best = Some((inl, cfw));
         }
     }
-    let (mut inl, mut cfw) = best.ok_or("no pose fits the labelled sightings")?;
+    let (mut inl, mut cfw) = best.ok_or("no pose fits the labeled sightings")?;
     if inl.len() < 30 {
         return Err(format!(
-            "the best pose explains only {} of {} labelled sightings",
+            "the best pose explains only {} of {} labeled sightings",
             inl.len(),
             offered
         ));

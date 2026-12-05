@@ -140,8 +140,8 @@ impl Fix {
     fn label(self) -> &'static str {
         match self {
             Self::StartDaemon => "Start daemon",
-            Self::FinishWindowsSetup => "Finish Windows setup",
-            Self::OpenSetup => "Open setup",
+            Self::FinishWindowsSetup => "Finish driver & SteamVR setup",
+            Self::OpenSetup => "Set up…",
             Self::LineUpHeadset => "Align controllers to headset (15 s)",
             Self::CalibrateSensors => "Calibrate sensors",
         }
@@ -306,7 +306,10 @@ enum Done {
 
 fn finish_notice(finish: &Finish) -> (Level, String) {
     match (&finish.error, finish.remaining.first()) {
-        (Some(error), _) => (Level::Bad, format!("Finish Windows setup failed: {error}")),
+        (Some(error), _) => (
+            Level::Bad,
+            format!("Driver & SteamVR setup failed: {error}"),
+        ),
         (None, Some(first)) => (
             if finish.reboot_needed && finish.remaining.len() == 1 {
                 Level::Warning
@@ -315,8 +318,11 @@ fn finish_notice(finish: &Finish) -> (Level, String) {
             },
             first.clone(),
         ),
-        (None, None) if finish.ok => (Level::Good, "Windows setup finished.".into()),
-        (None, None) => (Level::Bad, "Finish Windows setup did not complete.".into()),
+        (None, None) if finish.ok => (Level::Good, "Driver & SteamVR setup finished.".into()),
+        (None, None) => (
+            Level::Bad,
+            "Driver & SteamVR setup did not complete.".into(),
+        ),
     }
 }
 
@@ -483,7 +489,7 @@ impl App {
             Action::FinishSetup => {
                 if self.local.finish != Some(None) {
                     self.local.finish = Some(None);
-                    self.notice = Some((Level::Quiet, "Finishing Windows setup…".into()));
+                    self.notice = Some((Level::Quiet, "Finishing driver & SteamVR setup…".into()));
                     self.background(actions::finish_setup, Done::Finish, ctx);
                 }
                 Ok(())
@@ -702,7 +708,7 @@ fn alignment_warnings(status: &Value) -> Vec<(&'static str, String)> {
     if alignment["headset"] == "other" {
         out.push((
             "Other headset",
-            "SteamVR uses another headset than the one cv1touch was aligned with. Run setup to redo the headset stage.".to_owned(),
+            "SteamVR is using a different headset than the one cv1touch was aligned with. Run Align controllers to headset to realign.".to_owned(),
         ));
     } else if alignment["headset"] == "universe_changed" {
         out.push((
@@ -713,7 +719,7 @@ fn alignment_warnings(status: &Value) -> Vec<(&'static str, String)> {
     if let Some(base) = alignment["unmeasured_base"].as_str() {
         out.push((
             "Base not measured",
-            format!("SteamVR tracks against base station {base}, which the headset alignment did not measure. Run setup to redo the headset stage."),
+            format!("SteamVR is tracking from base station {base}, which Headset alignment did not measure. Run Align controllers to headset to measure it."),
         ));
     }
     if let Some(base) = alignment["base_pin"]["waiting_for"].as_str() {
@@ -807,9 +813,9 @@ fn subtitle(view: &View) -> String {
                 if sensors == 1 { "" } else { "s" }
             )
         }
-        (None, Daemon::Stopped) => "cv1touchd is not running".to_owned(),
-        (None, Daemon::Running) => "cv1touchd is not answering".to_owned(),
-        (None, _) => "Looking for cv1touchd".to_owned(),
+        (None, Daemon::Stopped) => "Daemon stopped".to_owned(),
+        (None, Daemon::Running) => "Daemon not answering".to_owned(),
+        (None, _) => "Looking for daemon".to_owned(),
     };
     format!("{VERSION} · {state}")
 }
@@ -842,7 +848,7 @@ fn report_banner(ui: &mut Ui, report: &ReportState, action: &mut Option<Action>)
                     if let ReportState::Saved(saved) = report {
                         label.on_hover_text(saved.path.display().to_string());
                         ui.label(weak(
-                            "Review before sharing — contains calibration and logs.",
+                            "Contains calibration and logs; review before sharing.",
                         ))
                         .on_hover_text(&saved.notice);
                     }
@@ -916,7 +922,7 @@ fn footer(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
                 (
                     "Set up…",
                     Action::Setup(Request::default()),
-                    "Open the guided setup: place the sensors, level the floor, fit the controller model, calibrate the buttons and line up the headset.",
+                    "Open the guided setup: Sensor positions, Floor level, Controller model, Buttons and sticks, and Headset alignment.",
                     true,
                 ),
                 (
@@ -1050,7 +1056,7 @@ fn controller_card(ui: &mut Ui, snap: &Snapshot, hand: &Value, i: usize) {
             }
             if let Some(loss) = hand["radio_lost_percent"].as_f64().filter(|_| !asleep) {
                 let text = RichText::new(format!("{loss:.1}% loss")).small();
-                ui.label(if loss > 10.0 {
+                ui.label(if loss > 20.0 {
                     text.color(color(ui, Level::Warning))
                 } else {
                     text.weak()
@@ -1265,7 +1271,7 @@ fn calibration_card(ui: &mut Ui, view: &View) {
                 (Some((median, n)), _) => {
                     let stats = &config.calibration.as_ref().unwrap()["stats"];
                     chip(ui, Level::Good, "Sensors", &format!("{median:.2} px"), format!(
-                        "Room calibration of {n} sensors: median reprojection error {median:.2} px.\nGravity spread {:.2}°, {} samples.",
+                        "Room calibration of {n} sensors: median LED fit error {median:.2} px.\nGravity spread {:.2}°, {} samples.",
                         stats["gravity_spread_deg"].as_f64().unwrap_or(f64::NAN),
                         stats["samples"],
                     ));
@@ -1280,10 +1286,15 @@ fn calibration_card(ui: &mut Ui, view: &View) {
                     let r = config.registration.as_ref().unwrap();
                     let measured = r["measured"].as_array().map_or(0, Vec::len);
                     let stations = r["stations"].as_array().map_or(0, Vec::len);
-                    chip(ui, Level::Good, "Headset", &format!("{mm:.1} mm · {deg:.1}°"), format!(
-                        "Headset alignment: {mm:.1} mm and {deg:.1}° RMS over {} pairs, against {} tracking.\n{measured} of {stations} base stations measured.",
-                        r["pairs"], r["reference_system"].as_str().unwrap_or("SteamVR"),
-                    ));
+                    let mut tip = format!(
+                        "Headset alignment: {mm:.1} mm and {deg:.1}° RMS over {} pairs ({} tracking).",
+                        r["pairs"],
+                        r["reference_system"].as_str().unwrap_or("SteamVR"),
+                    );
+                    if stations > 0 {
+                        tip.push_str(&format!("\n{measured} of {stations} base stations measured."));
+                    }
+                    chip(ui, Level::Good, "Headset", &format!("{mm:.1} mm · {deg:.1}°"), tip);
                 }
                 (None, Some(true)) => chip(ui, Level::Good, "Headset", "Aligned", "cv1touch is aligned with SteamVR's headset tracking.".into()),
                 (None, _) => chip(ui, Level::Warning, "Headset", "Not aligned", "Run setup to align cv1touch with the headset.".into()),
@@ -1424,11 +1435,11 @@ mod tests {
         let mut snap = Snapshot::default();
         assert_eq!(
             make(&snap, Daemon::Checking),
-            format!("{VERSION} · Looking for cv1touchd")
+            format!("{VERSION} · Looking for daemon")
         );
         assert_eq!(
             make(&snap, Daemon::Stopped),
-            format!("{VERSION} · cv1touchd is not running")
+            format!("{VERSION} · Daemon stopped")
         );
         assert_eq!(
             make(&snap, Daemon::Busy(ServiceAction::Restart)),

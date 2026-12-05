@@ -377,7 +377,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         usual = self.root / ".steam/steam/steamapps/common/SteamVR"
         self.assertIn(f"SteamVR was not found at {usual}: install it from Steam; if it is installed, start it once", result.stderr)
-        self.assertIn("run `python3 scripts/install.py` again", result.stderr)
+        self.assertIn("run python3 scripts/install.py again", result.stderr)
         calls = [json.loads(line)[0] for line in (self.root / "calls").read_text().splitlines()]
         self.assertEqual(calls, ["pgrep"])
         self.assertFalse((self.prefix / "bin").exists())

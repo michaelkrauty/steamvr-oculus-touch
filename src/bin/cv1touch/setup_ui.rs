@@ -370,9 +370,9 @@ pub(super) fn headset_base_plan(
         return "Your headset is not tracked by base stations, so there is none to measure.".into();
     }
     match base {
-        Some(b) if measured(b) => format!("SteamVR tracks the headset from base station {b}, which an earlier recording measured.\nThis recording measures it again."),
-        Some(b) => format!("SteamVR tracks the headset from base station {b}, which no recording has measured yet.\nThis recording measures it."),
-        None => "SteamVR's log names no base station it tracks the headset from, so this recording may measure none.".into(),
+        Some(b) if measured(b) => format!("SteamVR tracks the headset from base station {b}, which an earlier alignment measured.\nThis alignment measures it again."),
+        Some(b) => format!("SteamVR tracks the headset from base station {b}, which no alignment has measured yet.\nThis alignment measures it."),
+        None => "SteamVR's log names no base station it tracks the headset from, so this alignment may measure none.".into(),
     }
 }
 
@@ -399,11 +399,11 @@ pub(super) fn pin_plan(reg: &Registration, keys: base_pin::Keys, enabled: bool) 
     }
     let b = base_pin::serial(want.pin);
     let which = if reg.tracking_base.as_deref() == Some(b.as_str()) {
-        "this recording"
+        "this alignment"
     } else {
-        "an earlier recording"
+        "an earlier alignment"
     };
-    Some(format!("From its next start, SteamVR tracks your headset from base station {b}, which {which} measured.\nIf that base station is ever off, `cv1touch status` says what to do."))
+    Some(format!("From its next start, SteamVR tracks your headset from base station {b}, which {which} measured.\nIf that base station is ever off, cv1touch will tell you how to switch to another one."))
 }
 
 /// After a headset registration `reg` is written: the base station its recording measured, and
@@ -411,8 +411,8 @@ pub(super) fn pin_plan(reg: &Registration, keys: base_pin::Keys, enabled: bool) 
 /// `Registration::station_map`).
 pub(super) fn station_summary(reg: &Registration, map: &BTreeMap<String, StationWorld>) -> String {
     let mut lines = vec![match &reg.tracking_base {
-        Some(b) => format!("This recording measured base station {b}. Base stations now:"),
-        None => "This recording measured no base station. Base stations now:".into(),
+        Some(b) => format!("This alignment measured base station {b}. Base stations now:"),
+        None => "This alignment measured no base station. Base stations now:".into(),
     }];
     let serials: BTreeSet<&String> = reg
         .stations
@@ -422,13 +422,13 @@ pub(super) fn station_summary(reg: &Registration, map: &BTreeMap<String, Station
         .collect();
     for serial in serials {
         let how = if reg.tracking_base.as_ref() == Some(serial) {
-            "measured by this recording"
+            "measured by this alignment"
         } else if reg.measured.iter().any(|m| &m.serial == serial) {
-            "measured by an earlier recording"
+            "measured by an earlier alignment"
         } else {
             match map.get(serial).map(|w| w.placement) {
                 Some(Placement::Layouts(_)) => "placed by SteamVR's layouts",
-                Some(_) => "placed where SteamVR had it during this recording",
+                Some(_) => "placed where SteamVR had it during this alignment",
                 None => "not placed",
             }
         };
@@ -756,9 +756,9 @@ mod tests {
         ]);
         assert_eq!(
             station_summary(&reg, &map),
-            "This recording measured base station LHB-A. Base stations now:\n  \
-             LHB-A: measured by this recording\n  \
-             LHB-B: measured by an earlier recording\n  \
+            "This alignment measured base station LHB-A. Base stations now:\n  \
+             LHB-A: measured by this alignment\n  \
+             LHB-B: measured by an earlier alignment\n  \
              LHB-C: placed by SteamVR's layouts\n  \
              LHB-D: not placed"
         );
@@ -768,8 +768,8 @@ mod tests {
         let map = BTreeMap::from([("LHB-A".to_string(), placed(Placement::Fit))]);
         assert_eq!(
             station_summary(&reg, &map),
-            "This recording measured no base station. Base stations now:\n  \
-             LHB-A: placed where SteamVR had it during this recording\n  \
+            "This alignment measured no base station. Base stations now:\n  \
+             LHB-A: placed where SteamVR had it during this alignment\n  \
              LHB-C: not placed\n  \
              LHB-D: not placed"
         );
@@ -794,17 +794,17 @@ mod tests {
         }];
         assert_eq!(
             headset_base_plan(Some("LHB-A"), Some(&reg), true),
-            "SteamVR tracks the headset from base station LHB-A, which an earlier recording measured.\nThis recording measures it again."
+            "SteamVR tracks the headset from base station LHB-A, which an earlier alignment measured.\nThis alignment measures it again."
         );
         for plan in [
             headset_base_plan(Some("LHB-B"), Some(&reg), true),
             headset_base_plan(Some("LHB-B"), None, true),
         ] {
-            assert_eq!(plan, "SteamVR tracks the headset from base station LHB-B, which no recording has measured yet.\nThis recording measures it.");
+            assert_eq!(plan, "SteamVR tracks the headset from base station LHB-B, which no alignment has measured yet.\nThis alignment measures it.");
         }
         assert_eq!(
             headset_base_plan(None, Some(&reg), true),
-            "SteamVR's log names no base station it tracks the headset from, so this recording may measure none."
+            "SteamVR's log names no base station it tracks the headset from, so this alignment may measure none."
         );
         for base in [None, Some("LHB-A")] {
             assert_eq!(
@@ -836,7 +836,7 @@ mod tests {
         let none = base_pin::Keys::default();
         assert_eq!(
             pin_plan(&reg, none, true).as_deref(),
-            Some("From its next start, SteamVR tracks your headset from base station LHB-0000000A, which this recording measured.\nIf that base station is ever off, `cv1touch status` says what to do.")
+            Some("From its next start, SteamVR tracks your headset from base station LHB-0000000A, which this alignment measured.\nIf that base station is ever off, cv1touch will tell you how to switch to another one.")
         );
         assert_eq!(pin_plan(&reg, none, false), None, "turned off");
         let users = base_pin::Keys { pin: 11, ..none };

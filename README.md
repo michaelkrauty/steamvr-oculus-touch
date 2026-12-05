@@ -38,7 +38,7 @@ The installer builds `cv1touch`, `cv1touchd` and `cv1touch-gui` from source, ins
 
 ## Setup
 
-Open **cv1touch** from the Start menu (Windows) or application menu (Linux) — or run `cv1touch-gui --open`:
+Open **cv1touch** from the Start menu (Windows) or application menu (Linux), or run `cv1touch-gui --open`:
 
 1. If your controllers are not paired to the CV1 headset yet, open **Settings → Pair controllers** to pair them.
 2. Choose **Set up…** to calibrate and align your Touch controllers. The setup wizard walks you through every step from start to finish and remembers completed stages.

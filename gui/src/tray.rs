@@ -561,7 +561,7 @@ mod linux {
                         t.action_message = Some(format!("Could not open pairing: {error}"));
                     }
                 }),
-                item("Save diagnostic report…", true, |t| {
+                item("Save diagnostic report", true, |t| {
                     t.action_message = Some("Saving diagnostic report…".into());
                     let updates = t.action_updates.clone();
                     save_report(move |line| {
