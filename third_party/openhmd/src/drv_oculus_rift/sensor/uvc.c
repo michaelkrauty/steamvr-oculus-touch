@@ -221,8 +221,13 @@ static void deliver_frame(struct rift_sensor_uvc_stream *stream)
 	uint64_t start_ts = stream->cur_frame->start_ts;
 
 	stream->cur_frame->data_size = stream->frame_collected;
-	stream->cur_frame->cv1touch_after_idle = stream->idle_gap;
-	stream->idle_gap = false;
+	stream->cur_frame->cv1touch_idle = stream->jpeg_idle;
+	if (stream->jpeg_idle) {
+		stream->cur_frame->cv1touch_after_idle = false;
+	} else {
+		stream->cur_frame->cv1touch_after_idle = stream->idle_gap;
+		stream->idle_gap = false;
+	}
 	if (stream->frame_cb) {
 		stream->frame_cb(stream, stream->cur_frame, stream->frame_cb_data);
 		stream->cur_frame = NULL;
@@ -356,14 +361,16 @@ void process_payload(struct rift_sensor_uvc_stream *stream, unsigned char *paylo
 		stream->frame_collected = 0;
 		stream->skip_frame = skip;
 		/* Decided once per image, so a change never splits one. JPEG decoding is the
-		 * proof of a USB 2 stream's video, so those images are always wanted. */
-		stream->idle = !skip && stream->wanted_cb && stream->format != OHMD_VIDEO_FRAME_FORMAT_JPEG &&
-			!stream->wanted_cb(stream->wanted_data);
+		 * proof of a USB 2 stream's video, so idle JPEG images still reach the decoder
+		 * for lightweight validation without running blob/pose analysis. */
+		bool unwanted = !skip && stream->wanted_cb && !stream->wanted_cb(stream->wanted_data);
+		stream->idle = unwanted && stream->format != OHMD_VIDEO_FRAME_FORMAT_JPEG;
+		stream->jpeg_idle = unwanted && stream->format == OHMD_VIDEO_FRAME_FORMAT_JPEG;
 		if (stream->idle && stream->cur_frame) {
 			rift_sensor_uvc_stream_release_frame(stream->cur_frame, stream);
 			stream->cur_frame = NULL;
 		}
-		stream->idle_gap |= stream->idle;
+		stream->idle_gap |= stream->idle || stream->jpeg_idle;
 		stream->frame_delivered = false;
 		stream->jpeg_header_offset = 0;
 		stream->jpeg_scan_started = false;
@@ -780,7 +787,7 @@ int rift_sensor_uvc_stream_start(rift_sensor_uvc_stream *stream, uint8_t min_fra
 	stream->have_boundary = false;
 	stream->skip_frame = true;
 	stream->frame_delivered = stream->reject_next_frame = false;
-	stream->idle = stream->idle_gap = false;
+	stream->idle = stream->jpeg_idle = stream->idle_gap = false;
 	stream->frame_collected = 0;
 	stream->jpeg_header_offset = 0;
 	stream->jpeg_scan_started = false;

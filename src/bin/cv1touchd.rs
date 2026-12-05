@@ -2600,6 +2600,16 @@ trait LiveSensors {
         attachment: &str,
         pose: Option<&engine::SensorPose>,
     ) -> Result<bool, String>;
+    fn add_sensor_with_reset(
+        &self,
+        serial: &str,
+        attachment: &str,
+        pose: Option<&engine::SensorPose>,
+        reset_usb: bool,
+    ) -> Result<bool, String> {
+        let _ = reset_usb;
+        self.add_sensor(serial, attachment, pose)
+    }
     fn poll_sensor_adds(&self) -> Vec<engine::SensorAdded>;
     fn release_sensor(&self, serial: &str) -> Result<(), String>;
     fn forget_sensor_stream(&self, serial: &str) -> Result<(), String>;
@@ -2614,6 +2624,15 @@ impl LiveSensors for Engine {
         pose: Option<&engine::SensorPose>,
     ) -> Result<bool, String> {
         Engine::add_sensor(self, serial, attachment, pose)
+    }
+    fn add_sensor_with_reset(
+        &self,
+        serial: &str,
+        attachment: &str,
+        pose: Option<&engine::SensorPose>,
+        reset_usb: bool,
+    ) -> Result<bool, String> {
+        Engine::add_sensor_with_reset(self, serial, attachment, pose, reset_usb)
     }
     fn poll_sensor_adds(&self) -> Vec<engine::SensorAdded> {
         Engine::poll_sensor_adds(self)
@@ -2718,13 +2737,18 @@ fn service_sensors(
             for serial in &detached {
                 watch.released(serial);
             }
-            let adds = watch.take_adds(now);
+            let adds = watch.take_adds_with_reset(now);
             state.retry_at = watch.next_retry();
             adds
         };
-        for sensor in adds {
+        for (sensor, reset_usb) in adds {
             let pose = modes::calibrated_pose(&d.opts.lock().unwrap(), &sensor.serial).cloned();
-            match e.add_sensor(&sensor.serial, &sensor.attachment, pose.as_ref()) {
+            match e.add_sensor_with_reset(
+                &sensor.serial,
+                &sensor.attachment,
+                pose.as_ref(),
+                reset_usb,
+            ) {
                 Ok(true) => {
                     d.rec
                         .write_boundary(recorder::SENSOR_ADDED, now, &[sensor.serial.as_bytes()]);
@@ -3243,11 +3267,19 @@ fn check_sensor_stalls(
                 if let Some(retire) = retired {
                     retirements.push(retire);
                     recovered = true;
-                    notes.push(format!(
-                        "sensor {serial}: no usable images for {} s (received 0, damaged {damaged}); restarting it (attempt {attempt} of {})",
-                        sensor_hotplug::STALL_WINDOW_NS / 1_000_000_000,
-                        sensor_hotplug::STALL_RECOVERIES
-                    ));
+                    if damaged > 0 {
+                        notes.push(format!(
+                            "sensor {serial}: no usable images for {} s (received 0, damaged {damaged}); resetting USB and restarting it (attempt {attempt} of {})",
+                            sensor_hotplug::STALL_WINDOW_NS / 1_000_000_000,
+                            sensor_hotplug::STALL_RECOVERIES
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "sensor {serial}: no images for {} s while other sensors are streaming; resetting USB and restarting it (attempt {attempt} of {})",
+                            sensor_hotplug::SILENT_STALL_WINDOW_NS / 1_000_000_000,
+                            sensor_hotplug::STALL_RECOVERIES
+                        ));
+                    }
                 } else {
                     d.sensor_health.lock().unwrap().cancel_recovery(&serial);
                 }
@@ -13323,6 +13355,7 @@ mod tests {
     struct FakeLive<'a> {
         d: &'a Daemon,
         asked: Mutex<Vec<(String, String, Option<engine::SensorPose>)>>,
+        asked_reset: Mutex<Vec<bool>>,
         answer: Mutex<Result<bool, String>>,
         finished: Mutex<Vec<engine::SensorAdded>>,
         released: Mutex<Vec<String>>,
@@ -13340,6 +13373,7 @@ mod tests {
             FakeLive {
                 d,
                 asked: Mutex::new(Vec::new()),
+                asked_reset: Mutex::new(Vec::new()),
                 answer: Mutex::new(Ok(true)),
                 finished: Mutex::new(Vec::new()),
                 released: Mutex::new(Vec::new()),
@@ -13412,6 +13446,15 @@ mod tests {
             attachment: &str,
             pose: Option<&engine::SensorPose>,
         ) -> Result<bool, String> {
+            self.add_sensor_with_reset(serial, attachment, pose, false)
+        }
+        fn add_sensor_with_reset(
+            &self,
+            serial: &str,
+            attachment: &str,
+            pose: Option<&engine::SensorPose>,
+            reset_usb: bool,
+        ) -> Result<bool, String> {
             if self.require_release_before_add {
                 assert!(
                     self.released.lock().unwrap().iter().any(|s| s == serial),
@@ -13425,6 +13468,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((serial.into(), attachment.into(), pose.cloned()));
+            self.asked_reset.lock().unwrap().push(reset_usb);
             self.answer.lock().unwrap().clone()
         }
         fn poll_sensor_adds(&self) -> Vec<engine::SensorAdded> {
@@ -26132,6 +26176,7 @@ mod tests {
         fake.finish(&b.serial, &b.attachment, engine::AddOutcome::Started, 0);
         service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
         fake.asked.lock().unwrap().clear();
+        fake.asked_reset.lock().unwrap().clear();
         fake.released.lock().unwrap().clear();
 
         let snap = |a_recv: u64, a_drop: u64, b_recv: u64| {
@@ -26207,6 +26252,7 @@ mod tests {
             asked[0].2.as_ref().map(|p| (p.orient, p.pos)),
             Some((pose.orient, pose.pos))
         );
+        assert_eq!(*fake.asked_reset.lock().unwrap(), vec![true]);
         drop(asked);
 
         // While recovering, status JSON surfaces stream_health only for SENSORALPHA.
@@ -26225,10 +26271,10 @@ mod tests {
         assert!(list[1].get("stream_health").is_none());
     }
 
-    /// A sensor that goes quiet with zero damaged images while peers stream (a temporary 2.4 GHz
-    /// radio exposure-sync dropout) is neither released nor marked wedged.
+    /// A brief silent radio-sync dropout is left undisturbed; a sustained silent stall while peers
+    /// keep streaming retires only the silent sensor and re-adds it with a USB device reset.
     #[test]
-    fn silent_radio_sync_dropout_is_not_reopened_or_marked_wedged() {
+    fn silent_stall_waits_past_brief_dropout_then_resets_only_stalled_sensor() {
         let d = live_daemon(vec![]);
         let a = live_sensor("SENSORALPHA", 7);
         let b = live_sensor("SENSORBRAVO", 8);
@@ -26241,9 +26287,12 @@ mod tests {
             Ok(vec![a.clone(), b.clone()]),
         );
         service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        assert_eq!(*fake.asked_reset.lock().unwrap(), vec![false, false]);
         fake.finish(&a.serial, &a.attachment, engine::AddOutcome::Started, 0);
         fake.finish(&b.serial, &b.attachment, engine::AddOutcome::Started, 0);
         service_sensors(&d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.asked.lock().unwrap().clear();
+        fake.asked_reset.lock().unwrap().clear();
         fake.released.lock().unwrap().clear();
 
         let quality = vec![
@@ -26261,7 +26310,9 @@ mod tests {
             },
         ];
         let t0 = 10 * sensor_hotplug::DEBOUNCE_NS;
-        for step in 0..=30u64 {
+        let mut trigger_t = None;
+        for step in 0..=27u64 {
+            let now = t0 + step * 1_000_000_000;
             let video = vec![
                 engine::SensorVideo {
                     serial: a.serial.clone(),
@@ -26272,16 +26323,32 @@ mod tests {
                     frames_received: step * 52,
                 },
             ];
-            assert!(!check_sensor_stalls(
-                &d,
-                &video,
-                &quality,
-                t0 + step * 1_000_000_000
-            ));
+            if check_sensor_stalls(&d, &video, &quality, now) {
+                assert!(
+                    step >= 25,
+                    "must ignore brief silent dropouts (step {step})"
+                );
+                trigger_t = Some(now);
+                break;
+            }
         }
-        service_sensors(&d, &fake, true, &mut state, t0 + 30_000_000_000);
-        assert!(fake.released.lock().unwrap().is_empty());
-        assert!(d.sensor_health.lock().unwrap().health(&a.serial).is_none());
+        let trigger_t = trigger_t.expect("sustained silent stall should trigger recovery");
+        service_sensors(&d, &fake, true, &mut state, trigger_t);
+        assert_eq!(*fake.released.lock().unwrap(), vec![a.serial.clone()]);
+        let readd_t = trigger_t + sensor_hotplug::STALL_BACKOFF_NS[0];
+        service_sensors(&d, &fake, true, &mut state, readd_t);
+        let asked = fake.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, a.serial);
+        assert_eq!(*fake.asked_reset.lock().unwrap(), vec![true]);
+        assert_eq!(
+            d.sensor_health
+                .lock()
+                .unwrap()
+                .health(&a.serial)
+                .map(sensor_hotplug::StreamHealth::state),
+            Some("recovering")
+        );
     }
 
     /// A `sensor_init` live-add failure is retried with the transient backoff instead of giving up
