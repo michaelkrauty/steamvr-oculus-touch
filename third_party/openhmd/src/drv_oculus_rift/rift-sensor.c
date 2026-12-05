@@ -45,6 +45,12 @@
 
 #define QUEUE_SIZE (NUM_CAPTURE_BUFFERS+1)
 
+#if HAVE_LIBJPEG
+#define JPEG_IDLE_STARTUP_FULL 5u
+#define JPEG_IDLE_SAMPLE_STRIDE 50u
+#define JPEG_IDLE_SUSPECT_FRAMES 150u
+#endif
+
 typedef struct rift_sensor_frame_queue rift_sensor_frame_queue;
 
 struct rift_sensor_frame_queue {
@@ -70,6 +76,10 @@ struct rift_sensor_ctx_s
 	 * most every 10 s. Fast analysis thread only. */
 	uint32_t jpeg_failed, jpeg_warned;
 	uint64_t jpeg_window_start;
+	/* Adaptive idle JPEG validation state. Fast analysis thread only. */
+	bool jpeg_idle_inited;
+	uint32_t jpeg_idle_tier1_streak;
+	uint32_t jpeg_idle_full_remaining;
 
 	blobwatch* bw;
 	rift_pose_finder pf;
@@ -79,6 +89,7 @@ struct rift_sensor_ctx_s
 	uint64_t cv1touch_frames_received;
 	uint32_t cv1touch_pose_fixes[3];
 	bool images_unwanted; /* atomic, defaults to wanted */
+	bool image_demand_active; /* atomic snapshot of locked internal image demand */
 	bool idle_gap; /* sensor_lock: carry the mark past any rejected or reclaimed frame */
 
 	ohmd_mutex *sensor_lock;
@@ -192,6 +203,7 @@ static rift_sensor_analysis_frame *REWIND_QUEUE(rift_sensor_frame_queue *q) {
 }
 
 static void end_inspection_identity(rift_sensor_ctx *sensor, int device_id, uint32_t state);
+static void update_image_demand_locked(rift_sensor_ctx *sensor);
 
 static void clear_device_sensor_state_locked(rift_sensor_ctx *sensor, int device_id)
 {
@@ -202,10 +214,11 @@ static void clear_device_sensor_state_locked(rift_sensor_ctx *sensor, int device
 	sensor->pf.inspection_pose_mask &= ~bit;
 	memset(&sensor->pf.inspection_candidate[device_id], 0, sizeof sensor->pf.inspection_candidate[device_id]);
 	memset(&sensor->pf.inspection_identity[device_id], 0, sizeof sensor->pf.inspection_identity[device_id]);
-	sensor->pending_candidate &= ~bit;
-	sensor->pending_label_updates &= ~bit;
+	__atomic_store_n(&sensor->pending_candidate, sensor->pending_candidate & ~bit, __ATOMIC_RELAXED);
+	__atomic_store_n(&sensor->pending_label_updates, sensor->pending_label_updates & ~bit, __ATOMIC_RELAXED);
 	sensor->pending_label_pose &= ~bit;
-	sensor->pending_label_revoke &= ~bit;
+	__atomic_store_n(&sensor->pending_label_revoke, sensor->pending_label_revoke & ~bit, __ATOMIC_RELAXED);
+	update_image_demand_locked(sensor);
 }
 
 bool
@@ -246,7 +259,8 @@ rift_sensor_pause_for_model_swap(rift_sensor_ctx *sensor, int device_id)
 		return;
 	}
 	__atomic_store_n(&sensor->search_cancelled, true, __ATOMIC_RELAXED);
-	sensor->model_swap_hold = true;
+	__atomic_store_n(&sensor->model_swap_hold, true, __ATOMIC_RELAXED);
+	update_image_demand_locked(sensor);
 	if (sensor->fast_analysis_q_cond)
 		ohmd_cond_signal(sensor->fast_analysis_q_cond);
 	while (!sensor->model_swap_parked && !sensor->shutdown) {
@@ -276,7 +290,8 @@ void
 rift_sensor_resume_after_model_swap(rift_sensor_ctx *sensor)
 {
 	ohmd_lock_mutex(sensor->sensor_lock);
-	sensor->model_swap_hold = false;
+	__atomic_store_n(&sensor->model_swap_hold, false, __ATOMIC_RELAXED);
+	update_image_demand_locked(sensor);
 	sensor->model_swap_parked = false;
 	if (!sensor->have_pending_pose && !sensor->pending_clear)
 		__atomic_store_n(&sensor->search_cancelled, sensor->retired, __ATOMIC_RELAXED);
@@ -607,7 +622,9 @@ static void apply_pending_labels(rift_sensor_ctx *sensor)
 			if (revoke & (1u << id))
 				end_inspection_identity(sensor, id, OHMD_CV1TOUCH_IDENTITY_ENDED);
 		}
-		sensor->pending_candidate = sensor->pending_label_updates = sensor->pending_label_pose = 0;
+		__atomic_store_n(&sensor->pending_candidate, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&sensor->pending_label_updates, 0, __ATOMIC_RELAXED);
+		sensor->pending_label_pose = 0;
 	}
 	for (int id = 0; id < RIFT_MAX_TRACKED_DEVICES; id++) {
 		if ((sensor->pending_label_updates & sensor->pf.inspection_mask & (1u << id)) &&
@@ -617,7 +634,8 @@ static void apply_pending_labels(rift_sensor_ctx *sensor)
 			/* A jump after capture cannot inherit the cold result's labels or prior. */
 			end_inspection_identity(sensor, id, OHMD_CV1TOUCH_IDENTITY_ENDED);
 			revoke |= 1u << id;
-			sensor->pending_label_updates &= ~(1u << id);
+			__atomic_store_n(&sensor->pending_label_updates,
+				sensor->pending_label_updates & ~(1u << id), __ATOMIC_RELAXED);
 			sensor->pending_label_pose &= ~(1u << id);
 			sensor->pf.inspection_identity[id].first_ns = 0;
 			sensor->pf.inspection_identity[id].validated = false;
@@ -639,7 +657,11 @@ static void apply_pending_labels(rift_sensor_ctx *sensor)
 					&sensor->label_world_pose[id], &sensor->label_cam_pose[id]);
 		}
 	}
-	sensor->pending_candidate = sensor->pending_label_revoke = sensor->pending_label_updates = sensor->pending_label_pose = 0;
+	__atomic_store_n(&sensor->pending_candidate, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&sensor->pending_label_revoke, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&sensor->pending_label_updates, 0, __ATOMIC_RELAXED);
+	sensor->pending_label_pose = 0;
+	update_image_demand_locked(sensor);
 }
 
 /* Only the fast worker changes the pose finder, between its own frames and long searches. */
@@ -673,7 +695,7 @@ static void apply_pending_pose(rift_sensor_ctx *sensor)
 	/* Placement extends this inspection. The already identified tracks remain subject to
 	 * the same continuity checks; newly requested hands must identify themselves. */
 	uint32_t keep = sensor->pending_inspection_extension ? sensor->pf.inspection_mask : 0;
-	sensor->pf.inspection_mask = sensor->pending_inspection;
+	__atomic_store_n(&sensor->pf.inspection_mask, sensor->pending_inspection, __ATOMIC_RELAXED);
 	sensor->pf.inspection_pose_mask &= keep;
 	for (int id = 0; id < RIFT_MAX_TRACKED_DEVICES; id++) {
 		if (!(keep & (1u << id))) {
@@ -689,9 +711,10 @@ static void apply_pending_pose(rift_sensor_ctx *sensor)
 		rift_pose_finder_set_camera_pose(&sensor->pf, &sensor->pending_pose);
 		LOGI("Sensor %d (%s) uses a new pose", sensor->id, sensor->serial_no);
 	}
-	sensor->have_pending_pose = false;
-	sensor->pending_clear = false;
+	__atomic_store_n(&sensor->have_pending_pose, false, __ATOMIC_RELAXED);
+	__atomic_store_n(&sensor->pending_clear, false, __ATOMIC_RELAXED);
 	sensor->pending_inspection_extension = false;
+	update_image_demand_locked(sensor);
 	/* A retired sensor still acknowledges the pose, but starts no new search. */
 	__atomic_store_n(&sensor->search_cancelled, sensor->retired, __ATOMIC_RELAXED);
 }
@@ -710,6 +733,13 @@ static bool pending_image_work(const rift_sensor_ctx *sensor)
 		sensor->model_swap_hold;
 }
 
+static void update_image_demand_locked(rift_sensor_ctx *sensor)
+{
+	bool active = pending_image_work(sensor) || sensor->pf.inspection_mask ||
+		sensor->long_analysis_busy;
+	__atomic_store_n(&sensor->image_demand_active, active, __ATOMIC_RELEASE);
+}
+
 static bool sensor_images_wanted(void *data)
 {
 	rift_sensor_ctx *sensor = data;
@@ -720,12 +750,23 @@ static bool sensor_images_wanted(void *data)
 		ohmd_pw_video_stream_connected(sensor->debug_vid))
 		return true;
 
-	ohmd_lock_mutex(sensor->sensor_lock);
-	bool wanted = pending_image_work(sensor) || sensor->pf.inspection_mask ||
-		sensor->long_analysis_busy || (sensor->accept_from_ns != 0 &&
-			sensor->accept_from_ns > ohmd_monotonic_get(sensor->ohmd_ctx));
-	ohmd_unlock_mutex(sensor->sensor_lock);
-	return wanted;
+	/* Lock-free fast path: writers update image_demand_active under sensor_lock
+	 * across every multi-field handoff so concurrent transitions never expose a
+	 * transient all-zero gap, while individual atomic loads also observe fields
+	 * mutated directly by unit tests. */
+	if (__atomic_load_n(&sensor->image_demand_active, __ATOMIC_ACQUIRE))
+		return true;
+	if (__atomic_load_n(&sensor->have_pending_pose, __ATOMIC_RELAXED) ||
+		__atomic_load_n(&sensor->pending_clear, __ATOMIC_RELAXED) ||
+		__atomic_load_n(&sensor->pending_candidate, __ATOMIC_RELAXED) ||
+		__atomic_load_n(&sensor->pending_label_updates, __ATOMIC_RELAXED) ||
+		__atomic_load_n(&sensor->pending_label_revoke, __ATOMIC_RELAXED) ||
+		__atomic_load_n(&sensor->model_swap_hold, __ATOMIC_RELAXED) ||
+		__atomic_load_n(&sensor->pf.inspection_mask, __ATOMIC_RELAXED) ||
+		__atomic_load_n(&sensor->long_analysis_busy, __ATOMIC_RELAXED))
+		return true;
+	uint64_t accept_from_ns = __atomic_load_n(&sensor->accept_from_ns, __ATOMIC_RELAXED);
+	return accept_from_ns != 0 && accept_from_ns > ohmd_monotonic_get(sensor->ohmd_ctx);
 }
 
 void rift_sensor_set_images_wanted(rift_sensor_ctx *sensor, bool wanted)
@@ -735,7 +776,8 @@ void rift_sensor_set_images_wanted(rift_sensor_ctx *sensor, bool wanted)
 
 static void long_analysis_finished(rift_sensor_ctx *sensor)
 {
-	sensor->long_analysis_busy = false;
+	__atomic_store_n(&sensor->long_analysis_busy, false, __ATOMIC_RELAXED);
+	update_image_demand_locked(sensor);
 	if (pending_image_work(sensor) && sensor->fast_analysis_q_cond)
 		ohmd_cond_signal(sensor->fast_analysis_q_cond);
 }
@@ -771,6 +813,10 @@ rift_sensor_new(ohmd_context* ohmd_ctx, int id, const char *serial_no,
 	sensor_ctx->tracker = tracker;
 
 	sensor_ctx->long_analysis_busy = false;
+#if HAVE_LIBJPEG
+	sensor_ctx->jpeg_idle_inited = true;
+	sensor_ctx->jpeg_idle_full_remaining = JPEG_IDLE_STARTUP_FULL;
+#endif
 
 	sensor_ctx->sensor_lock = ohmd_create_mutex(ohmd_ctx);
 	if (!sensor_ctx->sensor_lock) goto fail;
@@ -981,7 +1027,8 @@ static unsigned int long_analysis_thread(void *arg)
 	rift_sensor_analysis_frame *frame = get_latest_long_analysis_frame(ctx);
 	while (!ctx->shutdown) {
 			if (frame != NULL) {
-				ctx->long_analysis_busy = true;
+				__atomic_store_n(&ctx->long_analysis_busy, true, __ATOMIC_RELAXED);
+				update_image_demand_locked(ctx);
 				ohmd_unlock_mutex (ctx->sensor_lock);
 
 				frame->long_analysis_start_ts = ohmd_monotonic_get(ctx->ohmd_ctx);
@@ -1089,6 +1136,47 @@ static bool validate_frame(rift_sensor_ctx *sensor, rift_sensor_analysis_frame *
 	note_jpeg_decode(sensor, vframe->start_ts, valid);
 	return valid;
 }
+
+static bool validate_idle_jpeg_frame(rift_sensor_ctx *sensor, rift_sensor_analysis_frame *frame)
+{
+	if (!valid_jpeg_layout(sensor->dev, frame->vframe)) {
+		sensor->jpeg_idle_inited = true;
+		sensor->jpeg_idle_tier1_streak = 0;
+		sensor->jpeg_idle_full_remaining = JPEG_IDLE_SUSPECT_FRAMES;
+		return false;
+	}
+
+	if (!sensor->jpeg_idle_inited) {
+		sensor->jpeg_idle_inited = true;
+		sensor->jpeg_idle_tier1_streak = 0;
+		sensor->jpeg_idle_full_remaining = JPEG_IDLE_STARTUP_FULL;
+	}
+
+	bool run_full = sensor->jpeg_idle_full_remaining > 0 ||
+		sensor->jpeg_idle_tier1_streak >= JPEG_IDLE_SAMPLE_STRIDE - 1u;
+
+	if (!run_full) {
+		if (ohmd_jpeg_decoder_validate_structure(frame->vframe)) {
+			sensor->jpeg_idle_tier1_streak++;
+			return true;
+		}
+		/* Tier 1 failed or saw a non-baseline stream: run Tier 2 immediately for
+		 * exact libjpeg acceptance/rejection and log summaries, and stay vigilant. */
+		sensor->jpeg_idle_tier1_streak = 0;
+		sensor->jpeg_idle_full_remaining = JPEG_IDLE_SUSPECT_FRAMES;
+		return validate_frame(sensor, frame);
+	}
+
+	sensor->jpeg_idle_tier1_streak = 0;
+	bool valid = validate_frame(sensor, frame);
+	if (!valid || (sensor->jpeg_decoder != NULL &&
+			ohmd_jpeg_decoder_warnings(sensor->jpeg_decoder) > 0)) {
+		sensor->jpeg_idle_full_remaining = JPEG_IDLE_SUSPECT_FRAMES;
+	} else if (sensor->jpeg_idle_full_remaining > 0) {
+		sensor->jpeg_idle_full_remaining--;
+	}
+	return valid;
+}
 #endif
 
 /* attached: the sensor's device count when the frame was taken for analysis. A device the tracker
@@ -1111,7 +1199,7 @@ static bool init_frame_analyse(rift_sensor_ctx *sensor, rift_sensor_analysis_fra
 	bool jpeg = frame->vframe->format == OHMD_VIDEO_FRAME_FORMAT_JPEG;
 	if (jpeg && frame->vframe->cv1touch_idle) {
 #if HAVE_LIBJPEG
-		if (validate_frame(sensor, frame) && valid_jpeg_layout(sensor->dev, frame->vframe))
+		if (validate_idle_jpeg_frame(sensor, frame))
 			__atomic_fetch_add(&sensor->dev->cv1touch_frames_decoded, 1, __ATOMIC_RELAXED);
 		else
 			__atomic_fetch_add(&sensor->dev->cv1touch_frames_dropped, 1, __ATOMIC_RELAXED);
@@ -1137,16 +1225,40 @@ static bool init_frame_analyse(rift_sensor_ctx *sensor, rift_sensor_analysis_fra
 
 #if HAVE_LIBJPEG
 	if (!decode_frame(sensor, frame)) {
+		if (jpeg) {
+			sensor->jpeg_idle_inited = true;
+			sensor->jpeg_idle_tier1_streak = 0;
+			sensor->jpeg_idle_full_remaining = JPEG_IDLE_SUSPECT_FRAMES;
+		}
 		__atomic_fetch_add(&sensor->dev->cv1touch_frames_dropped, 1, __ATOMIC_RELAXED);
 		return false;
 	}
 #endif
 	if (!valid_raw_frame(sensor->dev, frame->vframe)) {
+#if HAVE_LIBJPEG
+		if (jpeg) {
+			sensor->jpeg_idle_inited = true;
+			sensor->jpeg_idle_tier1_streak = 0;
+			sensor->jpeg_idle_full_remaining = JPEG_IDLE_SUSPECT_FRAMES;
+		}
+#endif
 		__atomic_fetch_add(&sensor->dev->cv1touch_frames_dropped, 1, __ATOMIC_RELAXED);
 		return false;
 	}
-	if (jpeg)
+	if (jpeg) {
+#if HAVE_LIBJPEG
+		sensor->jpeg_idle_inited = true;
+		sensor->jpeg_idle_tier1_streak = 0;
+		if (sensor->jpeg_decoder != NULL &&
+				ohmd_jpeg_decoder_warnings(sensor->jpeg_decoder) > 0)
+			sensor->jpeg_idle_full_remaining = JPEG_IDLE_SUSPECT_FRAMES;
+		else if (sensor->jpeg_idle_full_remaining > JPEG_IDLE_STARTUP_FULL)
+			sensor->jpeg_idle_full_remaining--;
+		else
+			sensor->jpeg_idle_full_remaining = JPEG_IDLE_STARTUP_FULL;
+#endif
 		__atomic_fetch_add(&sensor->dev->cv1touch_frames_decoded, 1, __ATOMIC_RELAXED);
+	}
 	return true;
 }
 
@@ -1267,8 +1379,10 @@ static bool handle_found_pose (rift_sensor_ctx *sensor_ctx,
 		rift_correspondence_verdict correspondence = rift_pose_finder_check_inspection_blobs(&sensor_ctx->pf, dev->id, frame);
 		if (correspondence == RIFT_CORRESPONDENCE_BROKEN) {
 			end_inspection_identity(sensor_ctx, dev->id, OHMD_CV1TOUCH_IDENTITY_ENDED);
-			sensor_ctx->pending_label_revoke |= 1u << dev->id;
-			sensor_ctx->pending_label_updates &= ~(1u << dev->id);
+			__atomic_store_n(&sensor_ctx->pending_label_revoke,
+				sensor_ctx->pending_label_revoke | (1u << dev->id), __ATOMIC_RELAXED);
+			__atomic_store_n(&sensor_ctx->pending_label_updates,
+				sensor_ctx->pending_label_updates & ~(1u << dev->id), __ATOMIC_RELAXED);
 			sensor_ctx->pending_label_pose &= ~(1u << dev->id);
 		}
 		if (correspondence == RIFT_CORRESPONDENCE_UNRELATED)
@@ -1292,7 +1406,8 @@ static bool handle_found_pose (rift_sensor_ctx *sensor_ctx,
 	if (judgeable)
 		score->match_flags |= OHMD_CV1TOUCH_MATCH_INSPECTION_MOTION;
 	if (ret) {
-		sensor_ctx->pending_candidate &= ~(1u << dev->id);
+		__atomic_store_n(&sensor_ctx->pending_candidate,
+			sensor_ctx->pending_candidate & ~(1u << dev->id), __ATOMIC_RELAXED);
 		frame->rejected_inspection_mask &= ~(1u << dev->id);
 		if (inspected) score->match_flags |= OHMD_CV1TOUCH_MATCH_INSPECTION_IDENTITY;
 		else if (dev->id >= 0 && dev->id < 3)
@@ -1301,7 +1416,8 @@ static bool handle_found_pose (rift_sensor_ctx *sensor_ctx,
 			sensor_ctx->label_updates[dev->id] = *frame->bwobs;
 			sensor_ctx->candidate_epoch[dev->id] = frame->inspection_epoch;
 			memcpy(sensor_ctx->candidate_tracks[dev->id], frame->inspection_tracks, sizeof frame->inspection_tracks);
-			sensor_ctx->pending_label_updates |= 1u << dev->id;
+			__atomic_store_n(&sensor_ctx->pending_label_updates,
+				sensor_ctx->pending_label_updates | (1u << dev->id), __ATOMIC_RELAXED);
 			if (inspected) {
 				sensor_ctx->label_world_pose[dev->id] = frame->exposure_info.devices[slot].capture_pose;
 				sensor_ctx->label_cam_pose[dev->id] = frame->capture_state[slot].final_cam_pose;
@@ -1316,8 +1432,10 @@ static bool handle_found_pose (rift_sensor_ctx *sensor_ctx,
 			blobwatch_update_labels(sensor_ctx->bw, frame->bwobs, dev->id);
 			/* Anything still queued for this device came from an older, detached exposure:
 			 * it must neither overwrite nor revoke these labels at the next fast frame. */
-			sensor_ctx->pending_label_revoke &= ~(1u << dev->id);
-			sensor_ctx->pending_label_updates &= ~(1u << dev->id);
+			__atomic_store_n(&sensor_ctx->pending_label_revoke,
+				sensor_ctx->pending_label_revoke & ~(1u << dev->id), __ATOMIC_RELAXED);
+			__atomic_store_n(&sensor_ctx->pending_label_updates,
+				sensor_ctx->pending_label_updates & ~(1u << dev->id), __ATOMIC_RELAXED);
 			sensor_ctx->pending_label_pose &= ~(1u << dev->id);
 		}
 	} else {
@@ -1330,7 +1448,8 @@ static bool handle_found_pose (rift_sensor_ctx *sensor_ctx,
 			sensor_ctx->label_cam_pose[dev->id] = frame->capture_state[slot].final_cam_pose;
 			sensor_ctx->candidate_epoch[dev->id] = frame->inspection_epoch;
 			memcpy(sensor_ctx->candidate_tracks[dev->id], frame->inspection_tracks, sizeof frame->inspection_tracks);
-			sensor_ctx->pending_candidate |= 1u << dev->id;
+			__atomic_store_n(&sensor_ctx->pending_candidate,
+				sensor_ctx->pending_candidate | (1u << dev->id), __ATOMIC_RELAXED);
 		}
 		/* A fast observation is blobwatch's live last frame. UNKNOWN suppresses output,
 		 * but must preserve its trusted labels until a confirmed revocation. */
@@ -1343,13 +1462,17 @@ static bool handle_found_pose (rift_sensor_ctx *sensor_ctx,
 			/* Only a contradicted identity revokes. A late search, a still hand or a single
 			 * outlier is no evidence against newer validated labels. */
 			if (identity == RIFT_IDENTITY_CONTRADICTS) {
-				sensor_ctx->pending_candidate &= ~(1u << dev->id);
-				sensor_ctx->pending_label_revoke |= 1u << dev->id;
-				sensor_ctx->pending_label_updates &= ~(1u << dev->id);
+				__atomic_store_n(&sensor_ctx->pending_candidate,
+					sensor_ctx->pending_candidate & ~(1u << dev->id), __ATOMIC_RELAXED);
+				__atomic_store_n(&sensor_ctx->pending_label_revoke,
+					sensor_ctx->pending_label_revoke | (1u << dev->id), __ATOMIC_RELAXED);
+				__atomic_store_n(&sensor_ctx->pending_label_updates,
+					sensor_ctx->pending_label_updates & ~(1u << dev->id), __ATOMIC_RELAXED);
 				sensor_ctx->pending_label_pose &= ~(1u << dev->id);
 			}
 		}
 	}
+	update_image_demand_locked(sensor_ctx);
 	ohmd_unlock_mutex(sensor_ctx->sensor_lock);
 
 	rift_tracked_device_frame_release(dev, &frame->exposure_info);
@@ -1385,7 +1508,7 @@ bool rift_sensor_retired(rift_sensor_ctx *sensor)
 void rift_sensor_accept_frames_from(rift_sensor_ctx *sensor, uint64_t start_ns)
 {
 	ohmd_lock_mutex(sensor->sensor_lock);
-	sensor->accept_from_ns = start_ns;
+	__atomic_store_n(&sensor->accept_from_ns, start_ns, __ATOMIC_RELAXED);
 	ohmd_unlock_mutex(sensor->sensor_lock);
 }
 
@@ -1409,10 +1532,11 @@ bool rift_sensor_set_cv1touch_pose(rift_sensor_ctx *sensor, const ohmd_cv1touch_
 	__atomic_store_n(&sensor->search_cancelled, true, __ATOMIC_RELAXED);
 	__atomic_store_n(&sensor->search_deadline, 0, __ATOMIC_RELAXED);
 	sensor->pending_pose = fixed;
-	sensor->have_pending_pose = true;
-	sensor->pending_clear = false;
+	__atomic_store_n(&sensor->have_pending_pose, true, __ATOMIC_RELAXED);
+	__atomic_store_n(&sensor->pending_clear, false, __ATOMIC_RELAXED);
 	sensor->pending_inspection_extension = false;
 	sensor->pending_inspection = 0;
+	update_image_demand_locked(sensor);
 	if (sensor->fast_analysis_q_cond) ohmd_cond_signal(sensor->fast_analysis_q_cond);
 	ohmd_unlock_mutex(sensor->sensor_lock);
 	return true;
@@ -1434,9 +1558,10 @@ bool rift_sensor_clear_cv1touch_pose(rift_sensor_ctx *sensor, const char *serial
 	uint64_t deadline = timeout_ns ? ohmd_monotonic_get(sensor->ohmd_ctx) +
 		ohmd_monotonic_conv(timeout_ns, 1000000000, ohmd_monotonic_per_sec(sensor->ohmd_ctx)) : 0;
 	__atomic_store_n(&sensor->search_deadline, deadline, __ATOMIC_RELAXED);
-	sensor->pending_clear = true;
+	__atomic_store_n(&sensor->pending_clear, true, __ATOMIC_RELAXED);
 	sensor->pending_inspection = inspection_mask;
-	sensor->have_pending_pose = false;
+	__atomic_store_n(&sensor->have_pending_pose, false, __ATOMIC_RELAXED);
+	update_image_demand_locked(sensor);
 	if (sensor->fast_analysis_q_cond) ohmd_cond_signal(sensor->fast_analysis_q_cond);
 	ohmd_unlock_mutex(sensor->sensor_lock);
 	return true;

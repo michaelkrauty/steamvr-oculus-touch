@@ -4,6 +4,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+### Changed
+
+- Reduced idle CPU usage on USB 2.0 JPEG sensors with two-tier adaptive idle validation (per-frame JPEG structure, restart-marker, and EOI scanning with periodic 1/8-scale full entropy validation and immediate escalation on errors or warnings) and a lock-free atomic fast path for sensor image-demand checks on the USB thread.
+
 ## [0.8.2](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.2) - 2026-12-04
 
 ### Added
