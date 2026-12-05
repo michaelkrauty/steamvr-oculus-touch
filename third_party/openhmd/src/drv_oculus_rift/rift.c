@@ -1075,6 +1075,10 @@ static void update_hmd(rift_hmd_t *priv)
 		}
 	}
 
+	/* cv1touch: measure the 5 ms drain cap from after the blocking radio wait so a 20 ms idle
+	 * wait drains the queued HMD reports in one pass instead of breaking after the oldest one. */
+	uint64_t drain_start = ohmd_monotonic_get(priv->ctx);
+
 	// Read all the messages from the device.
 	do {
 		int size;
@@ -1124,7 +1128,7 @@ static void update_hmd(rift_hmd_t *priv)
 		/* Don't loop for more than 5ms, or the app doesn't get a chance to draw anything */
 		if (got_a_msg) {
 			uint64_t now = ohmd_monotonic_get(priv->ctx);
-			if (now - start > 5000000)
+			if (now - drain_start > 5000000)
 				break;
 		}
 	} while(got_a_msg);
