@@ -12,7 +12,7 @@ cd steamvr-oculus-touch
 scripts/check.sh
 ```
 
-`scripts/check.sh` runs the Python release and installer tests, rustfmt, Clippy, the Rust tests, the native Meson tests and the driver contract tests, then repeats the socket tests with a long `TMPDIR`. On Linux it also audits the tests that abort on purpose. CI runs it with Rust 1.85.0 and stable. For Windows builds, see [building on Windows](docs/building-windows.md).
+`scripts/check.sh` runs the Python release and installer tests, rustfmt, Clippy, the Rust tests, the native Meson tests and the driver contract tests, then repeats the socket tests with a long `TMPDIR`. On Linux it also audits the tests that abort on purpose. CI runs it with Rust 1.85.0 and stable. If you changed `gui/`, also run `cargo fmt --manifest-path gui/Cargo.toml -- --check`, `cargo clippy --manifest-path gui/Cargo.toml --locked --all-targets -- -D warnings` and `cargo test --manifest-path gui/Cargo.toml --locked` (Rust 1.95+). For Windows builds, see [building on Windows](docs/building-windows.md).
 
 ## Tests
 
@@ -32,7 +32,7 @@ scripts/check.sh
 
 ## CI for forks
 
-Pull requests from forks run on a self-hosted runner only after the maintainer approves each revision; a pending approval is not a passing check. You can also enable Actions on your fork to run the same checks on GitHub-hosted runners.
+Pull requests from first-time contributors wait for maintainer approval before GitHub Actions runs; a pending approval is not a passing check. You can also enable Actions on your fork to run the same checks there.
 
 Workflows run only on `push`, `pull_request` and `workflow_dispatch`. Do not add triggers such as `pull_request_target`, `workflow_run` or `issue_comment` that would run contributor code without approval.
 

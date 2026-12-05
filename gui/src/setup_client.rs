@@ -683,7 +683,7 @@ pub(crate) mod tests {
     pub const INPUTS: &str = r#"{"event":"progress","stage":"buttons","phase":"inputs","elapsed_s":null,"total_s":null,"detail":"triggers","metrics":{"left":{"connected":true,"trigger":0.62,"grip":0.0,"stick":[0.01,-0.03]},"right":{"connected":true,"trigger":0.91,"grip":0.05,"stick":[0.4,0.55]},"in_position":false}}"#;
     pub const SOLVE: &str = r#"{"event":"progress","stage":"sensors","phase":"solve","elapsed_s":null,"total_s":null,"detail":"Working out where the sensors are","metrics":{}}"#;
     pub const STAGE_DONE: &str =
-        r#"{"event":"stage_done","stage":"floor","summary":"floor levelled: 0.4° correction"}"#;
+        r#"{"event":"stage_done","stage":"floor","summary":"floor leveled: 0.4° correction"}"#;
     pub const STAGE_FAILED: &str = r#"{"event":"stage_failed","stage":"headset","error":"the left controller slid on the headset (it turned 4°); your previous calibration is unchanged","slipped":true}"#;
     pub const RETRY: &str = r#"{"event":"prompt","id":"retry","stage":"headset","message":"Headset alignment did not finish.","choices":["retry","unwatched","skip","quit"],"accepts_controller_button":false}"#;
     pub const REJECTED: &str = r#"{"event":"rejected","command":"run nothing","error":"no stage nothing: sensors, floor, model, buttons or headset"}"#;
@@ -759,7 +759,7 @@ pub(crate) mod tests {
             parse_event(STAGE_DONE).unwrap(),
             Some(Event::StageDone {
                 stage: "floor".into(),
-                summary: "floor levelled: 0.4° correction".into()
+                summary: "floor leveled: 0.4° correction".into()
             })
         );
         assert!(matches!(

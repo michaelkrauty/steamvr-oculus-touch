@@ -4,6 +4,15 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+### Changed
+
+- Standardized GUI, CLI, and documentation wording in plain American English, aligned button and stage labels across windows and docs, removed raw internal identifiers and markdown backticks from plain-text output, and fixed documentation drift (Windows pairing-log path, Arch Linux build dependencies, CI descriptions, and input calibration options).
+
+### Fixed
+
+- Guided setup in `cv1touch-gui` (`setup --events`) no longer duplicates each stage's full instructions into follow-up status and prompt cards.
+- Aligned the GUI radio-loss warning threshold and tooltip to 20% to match `cv1touch status`, omitted the "0 of 0 base stations measured" tooltip line for non-Lighthouse headsets, and formatted CLI backup paths cleanly without Rust debug syntax.
+
 ## [0.8.2](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.2) - 2026-12-04
 
 ### Added

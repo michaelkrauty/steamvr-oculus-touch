@@ -88,7 +88,7 @@ class ReportTests(unittest.TestCase):
         for section in ("Checks (cv1touch doctor)", "Oculus USB devices (vendor 2833)", "Programs",
                         "Daemon status", "Setup (cv1touch setup --check --json)"):
             self.assertIn(section, summary)
-        self.assertIn("FAIL daemon: cv1touchd isn't running. Start it with systemctl --user start cv1touchd.",
+        self.assertIn("FAIL daemon: cv1touchd isn't running. Choose Start daemon in cv1touch (or run systemctl --user start cv1touchd).",
                       summary)
         self.assertNotIn("skipped: daemon isn't running", summary)  # the daemon being down is the one cause given
         self.assertIn("cv1touchd: not answering", summary)

@@ -2674,7 +2674,7 @@ impl Default for LiveSensorState {
 fn add_trouble(outcome: engine::AddOutcome, error_kind: &str, error_code: i32) -> &'static str {
     match (outcome, error_kind, error_code) {
         (engine::AddOutcome::StartFailed, "sensor_init", _) => {
-            "its camera or radio did not respond while starting"
+            "the sensor or its radio did not respond while starting"
         }
         (engine::AddOutcome::Stale, _, _) => "another USB connection took its place",
         (engine::AddOutcome::NotFound, _, _) | (_, _, sensor_hotplug::LIBUSB_ERROR_NOT_FOUND) => {
@@ -2865,7 +2865,7 @@ fn service_sensors(
                         } else if added.start.error_kind == "likely_usb_memory" {
                             format!("sensor {serial}: USB memory allocation failed. Free USB memory; on Linux check usbfs_memory_mb. Unplug and reconnect the sensor or restart the daemon.")
                         } else if added.start.error_kind == "sensor_init" {
-                            format!("sensor {serial}: its camera or radio did not respond while starting (error {}). Unplug it and plug it back in.", added.error_code)
+                            format!("sensor {serial}: the sensor or its radio did not respond while starting (error {}). Unplug it and plug it back in.", added.error_code)
                         } else if added.error_code == sensor_hotplug::LIBUSB_ERROR_NO_DEVICE {
                             format!("sensor {serial}: its USB device went away while its video started")
                         } else {
@@ -3188,7 +3188,7 @@ fn reconcile_engine_sensors(
     }
     for serial in change.retry_init {
         log!(
-            "sensor {serial}: its camera or radio did not respond while starting; trying again in {} s",
+            "sensor {serial}: the sensor or its radio did not respond while starting; trying again in {} s",
             sensor_hotplug::ADD_RETRY_NS / 1_000_000_000
         );
     }
@@ -22321,7 +22321,7 @@ mod tests {
             "a recording file was created after shutdown finished: {reply}"
         );
         assert!(
-            reply.starts_with("err ") && reply.contains("cancelled"),
+            reply.starts_with("err ") && reply.contains("canceled"),
             "{reply}"
         );
     }

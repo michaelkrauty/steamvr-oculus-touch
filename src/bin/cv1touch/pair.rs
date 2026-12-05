@@ -42,7 +42,7 @@ const RADIO_INTERFACE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long pairing mode listens when nobody ends it.
 const LISTEN_LIMIT: Duration = Duration::from_secs(180);
 
-const HOW_TO_ASK: &str = "To make a controller ask to be paired, hold these until its light blinks:
+const HOW_TO_ASK: &str = "To put a controller in pairing mode, hold these until its light blinks:
   left controller:   Menu (☰) and Y
   right controller:  Oculus button and B
 Keep every other controller asleep or remove its battery: pairing writes this headset's radio
@@ -102,12 +102,12 @@ fn daemon_is_running() -> bool {
 
 fn stop_daemon_hint() -> &'static str {
     if cfg!(windows) {
-        "cv1touchd is running and uses the headset's radio; stop it first with `cv1touch stop` \
+        "cv1touchd is running and uses the headset's radio; stop it first with cv1touch stop \
          (or Stop daemon in the tray app), then start it again afterwards"
     } else {
-        "cv1touchd is running and uses the headset's radio; stop it first with `cv1touch stop` \
-         (or `systemctl --user stop cv1touchd`), then start it again afterwards with \
-         `systemctl --user start cv1touchd`"
+        "cv1touchd is running and uses the headset's radio; stop it first with cv1touch stop \
+         (or systemctl --user stop cv1touchd), then start it again afterwards with \
+         systemctl --user start cv1touchd"
     }
 }
 
@@ -152,7 +152,7 @@ fn reboot(mut dev: FeatureDevice, mode: BootMode) -> Result<FeatureDevice, Strin
     }
     Err(
         "the headset did not come back after rebooting: unplug its USB cable, plug it back in, \
-         then run `cv1touch pair --check`"
+         then check pairing again (or run cv1touch pair --check)"
             .into(),
     )
 }
@@ -349,7 +349,7 @@ fn work(mode: Mode) -> Result<(), String> {
     if matches!(mode, Mode::Check { .. }) {
         if before.boot_mode != "normal" {
             println!(
-                "The headset is not in normal mode: run `cv1touch pair --normal` to return it to \
+                "The headset is not in normal mode: run cv1touch pair --normal to return it to \
                  normal mode."
             );
         }
@@ -386,7 +386,9 @@ fn work(mode: Mode) -> Result<(), String> {
     };
     let mut guard = BackToNormal(Some(dev));
     let mut radio = open_radio()?;
-    human_action("Pairing mode is on. Ask with each controller now; press Enter when done.");
+    human_action(
+        "Pairing mode is on. Put each controller in pairing mode now; press Enter when done.",
+    );
     let mut paired = Vec::new();
     let result = listen(&mut radio, LISTEN_LIMIT, |b| {
         println!("{}", describe(b, &before.headset));
@@ -413,7 +415,9 @@ fn work(mode: Mode) -> Result<(), String> {
                 let dev = guard.0.as_mut().ok_or("the headset is gone")?;
                 pairing::pair(dev, b, headset_address)
                     .map_err(|e| format!("pairing the {} failed: {e}", b.device.name()))?;
-                println!("  paired (ask with another controller, or press Enter when done)");
+                println!(
+                    "  paired (put another controller in pairing mode, or press Enter when done)"
+                );
                 current_slots.insert(b.device.code(), b.address);
                 paired.push(b.clone());
                 Ok(true)
@@ -427,9 +431,14 @@ fn work(mode: Mode) -> Result<(), String> {
     let mut dev = reboot(dev, BootMode::Normal)?;
     result?;
     if !paired.is_empty() {
-        human_action(
-            "Press a button on the paired controller(s) to wake them, then press Enter to verify.",
-        );
+        let (noun, pron) = if paired.len() == 1 {
+            ("controller", "it")
+        } else {
+            ("controllers", "them")
+        };
+        human_action(&format!(
+            "Press a button on the paired {noun} to wake {pron}, then press Enter to verify."
+        ));
         let _ = read_prompt_line();
     }
     let after = read_record(&mut dev)?;

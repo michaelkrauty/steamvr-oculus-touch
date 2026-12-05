@@ -167,16 +167,16 @@ pub fn draw(ui: &mut Ui, feed: &Feed, textures: &Textures, settings: &mut Settin
                 .inner_margin(egui::Margin::same(10)),
         )
         .show(ui, |ui| match feed {
-            Feed::Connecting => message(ui, "Connecting to cv1touchd…", ""),
+            Feed::Connecting => message(ui, "Connecting to the daemon…", ""),
             Feed::Failed(PreviewError::DaemonStopped) => message(
                 ui,
-                "cv1touch daemon is not running.",
+                "The daemon is not running.",
                 "Start it from the status window or the tray menu.",
             ),
             Feed::Failed(PreviewError::UnsupportedDaemon) => message(
                 ui,
                 "The running daemon does not support live sensor views yet.",
-                "Restart or update cv1touchd.",
+                "Restart or update the daemon.",
             ),
             Feed::Failed(PreviewError::Other(error)) => {
                 message(ui, "Could not show the sensor views.", error)

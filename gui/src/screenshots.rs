@@ -242,7 +242,7 @@ fn scenario(name: &str) -> Scene {
             status["alignment"]["headset"] = json!("other");
             status["sensors"][2]["pose"] = json!({"state": "moved", "since_ns": 1, "attempts": 2});
             status["sensors"][3]["agreement"]["median_px"] = json!(0.48);
-            status["hands"][1]["radio_lost_percent"] = json!(14.2);
+            status["hands"][1]["radio_lost_percent"] = json!(24.2);
             snap.doctor.as_mut().unwrap()["checks"][3] = json!({"name": "sensor_streams", "ok": true,
                 "detail": "warning: Sensor 3 shares a USB 2 controller with the headset; move it to another port so its video does not drop frames."});
             snap.doctor.as_mut().unwrap()["checks"][6] = json!({"name": "steamvr_driver", "ok": true,
@@ -302,7 +302,7 @@ const SCENARIOS: [(&str, &[&str]); 8] = [
         "overview-report-saved",
         &[
             "Saved cv1touch-report-2026-11-25-232800-UTC.zip (1.4 MB)",
-            "Review before sharing — contains calibration and logs.",
+            "Contains calibration and logs; review before sharing.",
             "Open folder",
             "×",
         ],
@@ -327,7 +327,7 @@ const SCENARIOS: [(&str, &[&str]); 8] = [
             "Align controllers to headset (15 s)",
             "Other headset",
             "Moved",
-            "14.2% loss",
+            "24.2% loss",
         ],
     ),
     ("overview-daemon-down", &["Daemon stopped", "Start daemon"]),
@@ -338,7 +338,7 @@ const SCENARIOS: [(&str, &[&str]); 8] = [
     (
         "stats-playing",
         &[
-            "wrong_locks",
+            "Wrong locks",
             "Verified, 0.040 m/s²",
             "Gravity spread",
             "alt setting 2",
@@ -947,7 +947,7 @@ fn sensor_view_screenshots_show_the_grid_zoom_and_every_empty_state() {
         (
             Feed::Failed(PreviewError::DaemonStopped),
             Some("sensors-offline"),
-            "cv1touch daemon is not running.",
+            "The daemon is not running.",
         ),
         (
             Feed::Failed(PreviewError::UnsupportedDaemon),
@@ -959,7 +959,7 @@ fn sensor_view_screenshots_show_the_grid_zoom_and_every_empty_state() {
             None,
             "No sensors detected.",
         ),
-        (Feed::Connecting, None, "Connecting to cv1touchd…"),
+        (Feed::Connecting, None, "Connecting to the daemon…"),
         (blobs_only, None, "1 sensor active"),
     ] {
         let (pixels, dims, _, labels) =
@@ -1133,7 +1133,7 @@ fn setup_scenes() -> Vec<(
             "setup-headset-progress",
             guide(&[STATE, MENU, HEADSET_START, COUNTDOWN, HEADSET_CAPTURE]),
             &[
-                "Logging",
+                "Motion progress",
                 "512° of 660°",
                 "95° of 660°",
                 "22° of 15°",
@@ -1180,7 +1180,7 @@ fn setup_scenes() -> Vec<(
         (
             "setup-done",
             guide(&[STATE, MENU, STAGE_DONE, DONE]),
-            &["Setup complete — ready to play!", "Floor: floor levelled: 0.4° correction", "Close"],
+            &["Setup complete. Ready to play!", "Floor: floor leveled: 0.4° correction", "Close"],
             &["Cancel", "Continue setup"],
         ),
         (

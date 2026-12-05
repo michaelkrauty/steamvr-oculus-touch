@@ -72,6 +72,12 @@ fn human_action(message: &str) {
     }
 }
 
+fn backup_note(backup: &Option<PathBuf>) -> String {
+    backup
+        .as_ref()
+        .map_or(String::new(), |b| format!(" (previous: {})", b.display()))
+}
+
 /// Every command by its first word, with its usage. `cv1touch help expert`
 /// lists them all and `cv1touch COMMAND --help` shows one command's lines.
 const COMMANDS: &[(&str, &str)] = &[
@@ -135,9 +141,9 @@ fn user_help() -> String {
          \x20 cv1touch doctor        check the installation and say what to fix\n\
          \x20 cv1touch status        show the sensors and controllers, updated live\n\
          \x20 cv1touch input-test    check the buttons, triggers and sticks while SteamVR runs\n\
-         \x20 cv1touch tilt DEGREES  tilt the controllers for games that hold things at the wrong angle\n\
+         \x20 cv1touch tilt [DEGREES]  show or set controller tilt for games that hold things at the wrong angle\n\
          \x20 cv1touch report        save the logs and settings in one file, for someone helping you\n\
-         \x20 cv1touch stop          stop cv1touch's background program\n\
+         \x20 cv1touch stop          stop the cv1touch background daemon\n\
          {sensors}\n\
          To see how to use one of them: cv1touch COMMAND --help\n\
          To list every command, including those for experts: cv1touch help expert\n"
@@ -211,7 +217,8 @@ const DAEMON_NOT_RUNNING: &str = "cv1touchd isn't running";
 
 /// How to start the daemon.
 #[cfg(unix)]
-const START_DAEMON: &str = "Start it with systemctl --user start cv1touchd.";
+const START_DAEMON: &str =
+    "Choose Start daemon in cv1touch (or run systemctl --user start cv1touchd).";
 #[cfg(windows)]
 const START_DAEMON: &str = "Open cv1touch from the Start menu and choose Start daemon.";
 
@@ -430,7 +437,7 @@ fn stop() -> i32 {
                 println!("stopped");
                 0
             } else {
-                eprintln!("cv1touch: cv1touchd still runs 10 s after it was asked to stop");
+                eprintln!("cv1touch: cv1touchd is still running 10 s after being asked to stop");
                 STILL_RUNNING
             }
         }
@@ -541,13 +548,13 @@ fn doctor_checks() -> (Vec<DoctorCheck>, Option<serde_json::Value>) {
         ),
         (
             "registration",
-            "alignment with the headset",
+            "headset alignment",
             align::registration_path(),
             align::load_registration(&align::registration_path()).map(|_| ()),
         ),
         (
             "render_offsets",
-            "fit of the controller models",
+            "controller model alignment",
             align::render_path(),
             align::load_render(&align::render_path()).map(|_| ()),
         ),
@@ -607,7 +614,7 @@ fn daemon_checks(
 /// judges by (unlabelled blobs alone can only ask for an inspection).
 fn agreement_line(serial: &str, a: &track::tracker::CameraAgreement) -> String {
     format!(
-        "sensor {serial}: agrees with the others to {:.2} px median, offset {:.2} px ({} cross-checks); missed {} of {} frames with observed LEDs ({} of {} checks including unlabelled blobs)",
+        "sensor {serial}: agrees with the others to {:.2} px median, offset {:.2} px ({} cross-checks); missed {} of {} frames with observed LEDs ({} of {} checks including unlabeled blobs)",
         a.median_px,
         a.bias_px.norm(),
         a.samples,
@@ -681,10 +688,13 @@ fn sensor_poses_check(status: &serde_json::Value) -> (bool, String) {
         .map(|(serial, advice)| format!("sensor {serial} {}", advice.as_ref().unwrap().0))
         .collect();
     let others = if warned.is_empty() { "" } else { "other " };
-    parts.push(format!(
-        "{} {others}sensor(s) stand where calibrated",
-        sensors.len() - warned.len()
-    ));
+    let ok_count = sensors.len() - warned.len();
+    let (noun, verb) = if ok_count == 1 {
+        ("sensor", "stands")
+    } else {
+        ("sensors", "stand")
+    };
+    parts.push(format!("{ok_count} {others}{noun} {verb} where calibrated"));
     if !placed.is_empty() {
         parts.push(format!(
             "{} placed again since the daemon started",
@@ -781,7 +791,9 @@ fn setup_file_checks(
             Err(e) => checks.push((
                 name,
                 false,
-                format!("the {what} can't be used ({e}): run cv1touch setup to make it again"),
+                format!(
+                    "the {what} can't be used ({e}): open Set up… (or run cv1touch setup) to make it again"
+                ),
             )),
         }
     }
@@ -790,7 +802,7 @@ fn setup_file_checks(
             "setup",
             true,
             format!(
-                "todo: not set up yet (no {}): run cv1touch setup",
+                "todo: not set up yet (no {}): open Set up… (or run cv1touch setup)",
                 missing.join(", no ")
             ),
         ));
@@ -1412,9 +1424,14 @@ fn calibrate_solve_saved(rec: &Path, out: &Path, force: bool) -> Result<String, 
         let serials: Vec<String> = sol.sensors.iter().map(|s| s.serial.clone()).collect();
         let missing = file::missing_from(&previous, &serials);
         if !missing.is_empty() && !force {
+            let (noun, verb, pron) = if missing.len() == 1 {
+                ("sensor", "is", "it")
+            } else {
+                ("sensors", "are", "them")
+            };
             eprintln!(
-                "cv1touch: not installing: sensor(s) {} are in the current calibration but not in this capture (not open?). \
-                 Re-run with every sensor active, or add --force to drop them",
+                "cv1touch: not installing: {noun} {} {verb} in the current calibration but not in this capture (not open?). \
+                 Re-run with every sensor active, or add --force to drop {pron}",
                 missing.join(", ")
             );
             return Err(1);
@@ -1423,7 +1440,7 @@ fn calibrate_solve_saved(rec: &Path, out: &Path, force: bool) -> Result<String, 
     if let Err(e) = solve::check(&sol, &solve::Acceptance::default()) {
         if !force {
             eprintln!(
-                "cv1touch: not installing: {e} (re-run, or `calibrate solve {} --force`)",
+                "cv1touch: not installing: {e} (re-run, or calibrate solve {} --force)",
                 rec.display()
             );
             return Err(1);
@@ -2118,7 +2135,7 @@ fn steamvr_install(legacy: Option<(&Path, &Path)>) -> i32 {
             if !was_registered {
                 match Command::new(steamvr::vrpathreg()).arg("removedriver").arg(&dir).status() {
                     Ok(s) if s.success() => { eprintln!("cv1touch: rolled back new driver registration"); },
-                    result => eprintln!("cv1touch: registration rollback failed ({result:?}); run `cv1touch steamvr uninstall` after repairing SteamVR"),
+                    result => eprintln!("cv1touch: registration rollback failed ({result:?}); run cv1touch steamvr uninstall after repairing SteamVR"),
                 }
             }
             return 1;
@@ -2466,9 +2483,7 @@ impl InputPhase {
         .iter()
         .any(|v| !v.is_finite() || v.abs() > 4.0)
         {
-            return Err(
-                "raw input sample is outside the supported factory-coordinate range".into(),
-            );
+            return Err("controller sent an out-of-range input reading; retry calibration".into());
         }
         self.last_ns = sample.received_host_ns;
         self.samples.push(sample.clone());
@@ -2708,18 +2723,30 @@ impl InPosition {
     }
 }
 
+/// Concise prompt for `setup --events` during guided input calibration (so `step.guided()` is not
+/// duplicated between `status` and `prompt`).
+const INPUT_GATE_EVENTS_PROMPT: &str = "Put both hands in position, or click Measure now.";
+
+/// Prints `INPUTS_GUIDE` for terminal guided setup without repeating `stage_start.instructions` in
+/// `setup --events`.
+fn emit_inputs_guide() {
+    if !events::on() {
+        human_action(INPUTS_GUIDE);
+    }
+}
+
 /// Waits until both hands hold `step`'s position (or Enter, offered after a while for controls
 /// that never reach the expected travel).
 fn input_gate(step: CalStep) -> Result<(), String> {
     discard_typed_ahead();
-    events::prompt(step.id(), step.guided(), &["go", "quit"], false);
+    events::prompt(step.id(), INPUT_GATE_EVENTS_PROMPT, &["go", "quit"], false);
     let start = Instant::now();
     let mut gate = InPosition::default();
     let mut hinted = false;
     let mut ticker = events::Ticker::new(EVENT_PERIOD);
     loop {
         if interrupted() {
-            return Err("input calibration cancelled; no calibration saved".into());
+            return Err("input calibration canceled; no calibration saved".into());
         }
         match next_line(Duration::from_millis(30)) {
             Line::Closed => {
@@ -2783,7 +2810,7 @@ fn input_enter(prompt: &str) -> Result<(), String> {
     io::stdout().flush().map_err(|e| e.to_string())?;
     loop {
         if interrupted() {
-            return Err("input calibration cancelled; no calibration saved".into());
+            return Err("input calibration canceled; no calibration saved".into());
         }
         match next_line(Duration::from_millis(100)) {
             Line::Closed => {
@@ -2814,7 +2841,7 @@ fn collect_inputs(
     let mut ticker = events::Ticker::new(EVENT_PERIOD);
     while Instant::now() < deadline {
         if interrupted() {
-            return Err("input calibration cancelled; no calibration saved".into());
+            return Err("input calibration canceled; no calibration saved".into());
         }
         let tick = Instant::now();
         let raw = raw_inputs()?;
@@ -2993,7 +3020,7 @@ fn collect_inputs_single(
     let mut ticker = events::Ticker::new(EVENT_PERIOD);
     while Instant::now() < deadline {
         if interrupted() {
-            return Err("input calibration cancelled; no calibration saved".into());
+            return Err("input calibration canceled; no calibration saved".into());
         }
         let tick = Instant::now();
         let raw = raw_inputs()?;
@@ -3069,7 +3096,7 @@ fn calibrate_inputs_result_for_hand(
             return Err("calibrating a single hand requires an existing input calibration; run 'cv1touch calibrate inputs' with both hands first".into());
         }
         if guided {
-            human_action(INPUTS_GUIDE);
+            emit_inputs_guide();
         } else if let Some(h) = single_hand {
             let name = ["left", "right"][h];
             input_enter(&format!("Input calibration uses raw factory inputs. Wake the {name} controller.\nIt changes triggers, grips and sticks only; tracking and SteamVR can keep running."))?;
@@ -3160,7 +3187,7 @@ fn calibrate_inputs_result_for_hand(
             }
         }
         if interrupted() {
-            return Err("input calibration cancelled; no calibration saved".into());
+            return Err("input calibration canceled; no calibration saved".into());
         }
         if out.is_some() {
             write_input_calibration(&path, Some(&candidate), None)?;
@@ -3172,7 +3199,7 @@ fn calibrate_inputs_result_for_hand(
             write_input_calibration(&path, Some(&candidate), Some(&mut reload_inputs))?;
             if !guided {
                 println!(
-                    "Saved {} and reloaded inputs. Run `cv1touch input-test` to verify full travel.",
+                    "Saved {} and reloaded inputs. Run cv1touch input-test to verify full travel.",
                     path.display()
                 );
             }
@@ -3428,7 +3455,7 @@ fn input_test() -> i32 {
     let devices = client.as_ref().map(|c| c.devices()).unwrap_or_default();
     let index_of = |serial: &str| devices.iter().find(|d| d.serial == serial).map(|d| d.index);
     if client.is_none() || index_of("CV1T-LEFT").is_none() || index_of("CV1T-RIGHT").is_none() {
-        eprintln!("cv1touch: input-test requires SteamVR with both cv1touch controllers; start SteamVR and check `cv1touch doctor`");
+        eprintln!("cv1touch: input-test requires SteamVR with both cv1touch controllers; start SteamVR and check cv1touch doctor");
         return 1;
     }
     let mut results: Vec<(String, bool, String)> = Vec::new();
@@ -3615,7 +3642,7 @@ fn guided_record_start_with(
     reconcile: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     if cancelled() {
-        return Err("capture interrupted before log-start dispatch; no logging started".into());
+        return Err("capture was canceled before logging started".into());
     }
     let response = request();
     if response.as_ref().is_ok_and(|reply| reply.trim() == "ok") {
@@ -3628,10 +3655,12 @@ fn guided_record_start_with(
     }
     let error = response
         .err()
-        .unwrap_or_else(|| "missing or malformed record-start acknowledgement".into());
-    reconcile().map_err(|cleanup| format!("{error}; scoped recorder cleanup failed: {cleanup}"))?;
+        .unwrap_or_else(|| "unexpected reply from cv1touchd when starting the tracking log".into());
+    reconcile().map_err(|cleanup| {
+        format!("{error}; failed to stop the tracking log cleanly: {cleanup}")
+    })?;
     Err(format!(
-        "{error}; own tracking log safely stopped if it started"
+        "{error}; the tracking log was stopped safely if it started"
     ))
 }
 
@@ -3654,7 +3683,7 @@ impl ScopedRecordingGuard {
         let reply = request(&self.command, RECORD_STOP_TIMEOUT)?;
         if !reply.starts_with("ok stopped ") {
             return Err(if reply.trim() == "ok not-matching" {
-                "tracking log completion was already acknowledged by another client; capture was not used".into()
+                "another client already stopped this tracking log; capture was discarded".into()
             } else {
                 format!("logging did not complete: {reply}")
             });
@@ -4940,7 +4969,7 @@ fn landmarks_learn(rec: &Path, write: bool) -> i32 {
         };
         let path = track::landmarks::default_path();
         let b = align::save(&path, &f)?;
-        println!("wrote {} (previous: {:?})", path.display(), b);
+        println!("wrote {}{}", path.display(), backup_note(&b));
         Ok(())
     };
     run().map_or_else(
@@ -5778,9 +5807,9 @@ fn register_from_capture_with(
             Ok(())
         })?;
         println!(
-            "wrote {} (previous: {:?}); run `cv1touch alignment reload`",
+            "wrote {}{}; run cv1touch alignment reload",
             reg_path.display(),
-            b
+            backup_note(&b)
         );
         let record = align::AlignmentRecord {
             unix_s: reg.created_unix_s,
@@ -5998,9 +6027,9 @@ fn register_stations_with(
         let reg_path = out.map_or_else(|| reg_path.to_path_buf(), Path::to_path_buf);
         let b = align::save(&reg_path, &reg)?;
         println!(
-            "wrote {} (previous: {:?}); run `cv1touch alignment reload`",
+            "wrote {}{}; run cv1touch alignment reload",
             reg_path.display(),
-            b
+            backup_note(&b)
         );
         Ok(())
     };
@@ -6273,11 +6302,11 @@ fn calibrate_rig_with(
         reg.rot_rms_deg = (se_r / n.max(1) as f64).sqrt().to_degrees();
         let rb = align::save(&reg_path, &reg)?;
         println!(
-            "wrote {} (previous: {:?}) and {} (previous: {:?})",
+            "wrote {}{} and {}{}",
             cal_path.display(),
-            cb,
+            backup_note(&cb),
             reg_path.display(),
-            rb
+            backup_note(&rb)
         );
         println!(
             "load them: cv1touch calibration load {} && cv1touch alignment reload",
@@ -6417,13 +6446,9 @@ fn calibrate_refine(rec: &Path, path: &Path, write: bool) -> i32 {
             backup = file::save(path, &cal)?;
             Ok(())
         })?;
+        println!("wrote {}{}", path.display(), backup_note(&backup));
         println!(
-            "wrote {}{}",
-            path.display(),
-            backup.map_or(String::new(), |b| format!(" (previous: {})", b.display()))
-        );
-        println!(
-            "restart cv1touchd or run `cv1touch calibration load {}` to use it",
+            "restart cv1touchd or run cv1touch calibration load {} to use it",
             path.display()
         );
         Ok(0)
@@ -6466,7 +6491,7 @@ fn universe_none(reg: &align::Registration) -> Option<&'static str> {
 fn universe_registration(path: &Path) -> Result<align::Registration, String> {
     if !path.exists() {
         return Err(
-            "the controllers aren't lined up with the headset yet: run cv1touch setup".into(),
+            "the controllers aren't aligned with the headset yet: run cv1touch setup".into(),
         );
     }
     align::load_registration(path)
@@ -6597,7 +6622,7 @@ fn calibrate_place(serial: &str, rec: &Path, path: &Path, write: bool) -> i32 {
         let bodies = [leds[0].as_deref(), leds[1].as_deref()];
         let placed = track::refine::place_sensor(model, bodies, &r.probes, 0.002)?;
         println!(
-            "{serial}: placed from {} of {} labelled LED sightings in {} frames, median {:.2} px",
+            "{serial}: placed from {} of {} labeled LED sightings in {} frames, median {:.2} px",
             placed.inliers,
             placed.offered,
             r.probes.len(),
@@ -6634,7 +6659,7 @@ fn calibrate_place(serial: &str, rec: &Path, path: &Path, write: bool) -> i32 {
         println!(
             "wrote {}{}; restart cv1touchd to use it",
             path.display(),
-            backup.map_or(String::new(), |b| format!(" (previous: {})", b.display()))
+            backup_note(&backup)
         );
         Ok(())
     };
@@ -6744,7 +6769,7 @@ fn save_gravity_files(
         }
     }
     for (path, _, backup) in staged {
-        println!("wrote {} (previous: {:?})", path.display(), backup);
+        println!("wrote {}{}", path.display(), backup_note(&backup));
     }
     Ok(())
 }
@@ -6898,7 +6923,7 @@ fn calibrate_gravity_with(
         }
         let mut cal = cal;
         cal.source = format!(
-            "{}; levelled ({:+.3}, {:+.3}, {:+.3}) deg from the holds of {}",
+            "{}; leveled ({:+.3}, {:+.3}, {:+.3}) deg from the holds of {}",
             cal.source,
             v.x,
             v.y,
@@ -8374,7 +8399,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             error,
-            "the controllers aren't lined up with the headset yet: run cv1touch setup"
+            "the controllers aren't aligned with the headset yet: run cv1touch setup"
         );
         let broken = dir.path().join("broken.json");
         std::fs::write(&broken, "{").unwrap();
@@ -8702,7 +8727,7 @@ mod tests {
         };
         assert_eq!(
             agreement_line("S0", &a),
-            "sensor S0: agrees with the others to 0.50 px median, offset 0.00 px (30 cross-checks); missed 3 of 40 frames with observed LEDs (70 of 100 checks including unlabelled blobs)"
+            "sensor S0: agrees with the others to 0.50 px median, offset 0.00 px (30 cross-checks); missed 3 of 40 frames with observed LEDs (70 of 100 checks including unlabeled blobs)"
         );
     }
 
@@ -8734,7 +8759,7 @@ mod tests {
             (
                 "headset_alignment",
                 true,
-                format!("warning: SteamVR tracks the headset from base station LHB-X, which no headset registration measured, so the controllers can be shown centimetres off: {} while SteamVR tracks the headset from LHB-X", track::repose::redo_headset(cfg!(windows)))
+                format!("warning: SteamVR tracks the headset from base station LHB-X, which no headset alignment measured, so the controllers can appear centimeters off: {} while SteamVR tracks the headset from LHB-X", track::repose::redo_headset(cfg!(windows)))
             )
         );
         let mut other = status(None);
@@ -8780,11 +8805,11 @@ mod tests {
             ("calibration", "sensor calibration", c, c_err),
             (
                 "registration",
-                "alignment with the headset",
+                "headset alignment",
                 broken.clone(),
                 Err("bad JSON".into()),
             ),
-            ("render_offsets", "fit of the controller models", r, r_err),
+            ("render_offsets", "controller model alignment", r, r_err),
         ]);
         assert_eq!(
             checks,
@@ -8792,18 +8817,18 @@ mod tests {
                 (
                     "registration",
                     false,
-                    "the alignment with the headset can't be used (bad JSON): run cv1touch setup to make it again".to_string()
+                    "the headset alignment can't be used (bad JSON): open Set up… (or run cv1touch setup) to make it again".to_string()
                 ),
                 (
                     "setup",
                     true,
-                    "todo: not set up yet (no sensor calibration, no fit of the controller models): run cv1touch setup".to_string()
+                    "todo: not set up yet (no sensor calibration, no controller model alignment): open Set up… (or run cv1touch setup)".to_string()
                 ),
             ]
         );
         assert_eq!(
             doctor_lines(&checks[1..]),
-            ["todo setup: not set up yet (no sensor calibration, no fit of the controller models): run cv1touch setup"]
+            ["todo setup: not set up yet (no sensor calibration, no controller model alignment): open Set up… (or run cv1touch setup)"]
         );
         // a file whose presence cannot be told is not "never made" (here its folder is a file,
         // which Unix refuses to search; Windows calls that path not found)
@@ -8825,7 +8850,7 @@ mod tests {
                 (
                     "calibration",
                     false,
-                    "the sensor calibration can't be used (cannot read it): run cv1touch setup to make it again".to_string()
+                    "the sensor calibration can't be used (cannot read it): open Set up… (or run cv1touch setup) to make it again".to_string()
                 )
             );
             assert!(checks.iter().all(|c| c.0 != "setup"));
@@ -8889,7 +8914,7 @@ mod tests {
         };
         assert_eq!(
             sensor_poses_check(&status(false, &[None, None])),
-            (true, "2 sensor(s) stand where calibrated".to_string())
+            (true, "2 sensors stand where calibrated".to_string())
         );
         let (ok, detail) = sensor_poses_check(&status(false, &[None, Some("placed")]));
         assert!(ok && detail.contains("S1 placed again"), "{detail}");
@@ -8943,7 +8968,7 @@ mod tests {
             "{detail}"
         );
         assert!(
-            detail.ends_with("; 1 other sensor(s) stand where calibrated"),
+            detail.ends_with("; 1 other sensor stands where calibrated"),
             "{detail}"
         );
         let (ok, detail) = released("timed_out", 0);
@@ -8961,7 +8986,7 @@ mod tests {
             let (ok, detail) = released(cause, in_5_minutes);
             assert!(
                 ok && detail.starts_with(
-                    "2 sensor(s) stand where calibrated; sensor S0 looked as if it had moved"
+                    "2 sensors stand where calibrated; sensor S0 looked as if it had moved"
                 ),
                 "{detail}"
             );
@@ -9187,7 +9212,9 @@ mod tests {
             guard.armed = false;
             server.join().unwrap();
             assert!(other.starts_with("err "));
-            assert!(result.unwrap_err().contains("already acknowledged"));
+            assert!(result
+                .unwrap_err()
+                .contains("another client already stopped"));
             assert!(still_armed);
         }
     }
