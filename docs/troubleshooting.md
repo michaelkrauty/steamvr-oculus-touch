@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Start with `cv1touch doctor`: each failing check says what is wrong and what to do. `cv1touch status` shows the sensors and controllers live (Ctrl+C exits). On Windows, open **cv1touch** from the Start menu to see the live status and what needs attention. **Stats** lists every diagnostic check.
+Open **cv1touch** from the application menu (Linux) or Start menu (Windows) to see live status and what needs attention — **Overview** offers one-click fixes where available, and **Stats** lists every diagnostic check. From the command line, start with `cv1touch doctor` (each failing check says what is wrong and what to do) or `cv1touch status` for a live view (Ctrl+C exits).
 
 The daemon's log:
 
@@ -15,9 +15,9 @@ Run `cv1touch report`, or open **cv1touch** and choose **Save report**. This sav
 
 | Symptom | Fix |
 | --- | --- |
-| `cv1touchd isn't running` | Linux: `systemctl --user start cv1touchd`. Windows: open **cv1touch** from the Start menu and choose **Start daemon**. If it stops again, the log says why. |
+| `cv1touchd isn't running` | Open **cv1touch** and choose **Start daemon** (or on Linux, run `systemctl --user start cv1touchd`). If it stops again, the log says why. |
 | `error while loading shared libraries` after a system update | Quit SteamVR, then in the source folder run `cargo clean` and `python3 scripts/install.py`. Calibration and settings are kept. |
-| The controllers don't appear | Press a button on each to wake it, and check the batteries. They must be paired to the CV1 headset that is plugged in. `cv1touch status` shows whether each is awake. |
+| The controllers don't appear | Press a button on each to wake it, and check the batteries. They must be paired to the CV1 headset that is plugged in (use **Settings → Pair controllers** if they are not paired yet). **Overview** or `cv1touch status` shows whether each is awake. |
 | A sensor is missing or sends no video | `cv1touch doctor` names it. Check its cable, or move it to a different USB controller (not another port on the same hub). On Windows, `cv1touch sensors` checks its driver. |
 | A new sensor is not used | `cv1touch status` says what it is waiting for. Once it sends video, [add it to the calibration](setup.md#add-or-remove-sensors). |
 | A sensor was bumped or moved | Keep playing with the controllers in its view; it is [placed again automatically](setup.md#sensors-that-move). Redo Sensor positions only if `cv1touch doctor` says to. |
@@ -27,16 +27,16 @@ Run `cv1touch report`, or open **cv1touch** and choose **Save report**. This sav
 | The log says `tracking engine reopening` or `tracking thread stalled` | The daemon paused for a few seconds. The controllers are held for up to 10 s and carry on. |
 | The log says `controller radio calibration: ... retrying in N s` | The controller's factory calibration could not be read; cv1touch retries, waiting up to a minute. If it keeps happening, send a report. |
 | The log says `Could not save the calibration to ...` | Tracking works, but the next start reads the controller's calibration again. Free disk space or fix the named folder's permissions. |
-| The controllers are offset or rotated from your hands | `cv1touch doctor` warns when SteamVR tracks the headset from a base station no alignment measured, and says whether to restart SteamVR or redo Headset alignment. `cv1touch universe` shows which station SteamVR uses. |
+| The controllers are offset or rotated from your hands | If your base stations moved, redo **Headset alignment** in **Set up…** (or **Settings → Align controllers to headset (15 s)…**). `cv1touch doctor` also warns when SteamVR tracks the headset from a base station no alignment measured, and `cv1touch universe` shows which station SteamVR uses. |
 | With a Rift S, Quest or other headset without base stations, the controllers are offset from your hands | If the headset started a new tracking space or was recentered on the headset itself, redo Headset alignment: `cv1touch setup --redo headset --quick`, or choose **Align controllers to headset (15 s)…** in **Settings** (or in **What to do** when warned). On Quest with Virtual Desktop, enabling **Stage Tracking** keeps the play space anchored across sessions. |
 | SteamVR does not track the headset after starting | It is waiting for the base station cv1touch pinned. Switch that station on, or restart SteamVR: cv1touch removes its setting when SteamVR closes. |
-| The controller drawn in VR is offset from your hand | Redo Controller model in `cv1touch setup`. |
-| A game holds a tool at the wrong angle | `cv1touch tilt DEGREES` (positive: front up, at most 45) tilts the controllers as games see them. `cv1touch tilt 0` undoes it. |
+| The controller drawn in VR is offset from your hand | Redo **Controller model** in **Set up…** (or `cv1touch setup`). |
+| A game holds a tool at the wrong angle | Adjust **Controller angle → Tilt** in **cv1touch → Settings**, or run `cv1touch tilt DEGREES` (positive: front up, at most 45; `cv1touch tilt 0` resets it). |
 | A game's controls do nothing | The game may have bindings only for other controllers. Make one for Oculus Touch (cv1touch) in **Manage Controller Bindings**. |
 | The right Oculus button does nothing | [Bind it](setup.md#bind-the-right-oculus-button) for that game. If the binding page has no **Oculus Button**, run `cv1touch doctor` and check `input_profile`. |
 | A binding page says "Unable to load action manifest" | The game uses OpenXR: start it, then open the binding page again. |
 | `doctor` says `input_profile` is missing or out of date | SteamVR was updated. Quit SteamVR and run `cv1touch steamvr install`. On Windows, open **cv1touch** from the Start menu and choose **Finish driver & SteamVR setup** in **Settings**. If SteamVR's own profile is missing, have Steam verify SteamVR's files first. |
-| A trigger, grip or stick does not reach its end or centre | Redo Buttons and sticks in `cv1touch setup`. See [input calibration](input-calibration.md). |
+| A trigger, grip or stick does not reach its end or center | Redo **Buttons and sticks** in **Set up…** (or **Settings → Calibrate buttons & sticks…**, or `cv1touch setup`). See [input calibration](input-calibration.md). |
 | Controllers track but haptics fail in Steam's Linux container | Update the daemon and driver to the same build and restart both. |
 | The log says real-time scheduling was denied | Nothing to do: normal scheduling works. |
 | The installer or `doctor` cannot find SteamVR | Start SteamVR once, or set `CV1TOUCH_STEAMVR` to its folder and `CV1TOUCH_STEAM_ROOT` to Steam's folder. |

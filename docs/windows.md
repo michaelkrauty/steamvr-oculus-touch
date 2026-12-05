@@ -4,8 +4,9 @@ One installer sets up everything. No command line, Python or developer tools are
 
 ## What you need
 
-- Windows 11 x64 with [SteamVR](https://store.steampowered.com/app/250820/SteamVR/) and a headset SteamVR already tracks. The Rift CV1's display is not used: the CV1 headset is only the controllers' USB radio receiver, and its HDMI cable can stay unplugged.
-- Original Rift CV1 Touch controllers with charged batteries. If they are not paired to your CV1 headset yet, stop the daemon (`cv1touch stop` or **Stop daemon** in the tray app) and run `cv1touch pair`.
+- Windows 11 x64 with [SteamVR](https://store.steampowered.com/app/250820/SteamVR/) and your VR headset (not the Rift; the one you're going to put on your face to play VR).
+- An Oculus Rift CV1 headset. Only the USB connection is needed (the headset serves as the transceiver for the controllers, so no HDMI connection is necessary).
+- Oculus Rift CV1 Touch controllers with charged batteries. Rift S and Quest controllers are unsupported. If they are not paired to your CV1 headset yet, open **Settings → Pair controllers** in the cv1touch app after installing.
 - Two or more CV1 sensors with overlapping views, on USB 3 ports where possible and not all on one hub.
 - Permission to approve one Windows administrator prompt for the sensor driver, or [install WinUSB manually](#manual-sensor-driver-installation).
 - No Oculus or Meta PC software running: it competes for the same USB devices. cv1touch gives the sensors Windows' WinUSB driver, replacing any other driver they had.
@@ -23,7 +24,7 @@ If a step could not be done, the installer says what to do, such as plugging in 
 
 ## Set up
 
-Wake both controllers and start SteamVR with your headset tracking. Choose **Set up cv1touch now** at the end of installation, or open **cv1touch** from the Start menu and choose **Set up…**. The setup window runs the same guide described in [guided setup](setup.md#guided-setup). Allow 10 to 20 minutes and room to move. Keep the sensors fixed afterwards.
+If your controllers are not paired to your CV1 headset yet, open **cv1touch** from the Start menu and choose **Settings → Pair controllers** first. Then choose **Set up cv1touch now** at the end of installation, or **Set up…** in **cv1touch**, to calibrate and align your Touch controllers. The setup wizard walks you through every step from start to finish (see [guided setup](setup.md#guided-setup) for stage details). Allow 10 to 20 minutes and room to move, and keep the sensors fixed afterwards.
 
 Until setup is complete, the status window shows that setup is still needed. That is expected.
 
@@ -36,13 +37,15 @@ Open **cv1touch** from the Start menu, or click the tray icon, to see the status
 | Control | What it does |
 | --- | --- |
 | **Set up…** | Runs the setup guide and lists the stages you can redo. |
+| **Pair controllers** in **Settings** | Pairs Touch controllers to your CV1 headset (stops and restarts the daemon automatically). |
+| **Sensor views** | Shows live infrared images from each sensor with detected LED blobs. |
 | **Align controllers to headset (15 s)…** in **Settings** | Redoes headset alignment for a new headset or when the controllers are away from your hands. |
 | **Overview** and **Stats** | See what needs attention in Overview and all diagnostic checks in Stats. |
 | **Finish driver & SteamVR setup** in **Settings** | Installs the sensor driver and registers with SteamVR again. Use it if the installer could not finish, or if the input profile is out of date after a SteamVR update. |
 | **Save report** | Saves one zip file with logs, settings and calibration and shows where it went. Nothing is uploaded. |
 | **Start daemon**, **Restart daemon**, **Stop daemon** | Manage the daemon by hand. The window and tray menu show the actions that apply. |
 
-Home paths, device serial numbers, hostnames, and network addresses are redacted automatically; the report still contains your room's sensor calibration.
+Diagnostic reports automatically redact home paths, device serial numbers, hostnames, and network addresses (the report still contains your room's sensor calibration).
 
 The command-line tools are in `%LOCALAPPDATA%\Programs\cv1touch\bin`. `cv1touch sensors` shows whether each sensor has WinUSB; `cv1touch sensors remove` takes it off. Settings and calibration are in `%LOCALAPPDATA%\cv1touch`, and the daemon's log is `%LOCALAPPDATA%\cv1touch\state\logs\cv1touchd.log`.
 

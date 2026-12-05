@@ -1,6 +1,6 @@
 # SteamVR Oculus Touch
 
-Use original Oculus Rift CV1 Touch controllers in SteamVR on Linux and Windows, without Oculus software.
+Use Oculus Rift CV1 Touch controllers in SteamVR on Linux or Windows, without Oculus software.
 
 A Rust daemon tracks the controllers from the CV1 sensors and the controllers' IMUs, and a native SteamVR driver gives SteamVR their poses, buttons, capacitive touch, triggers, sticks and haptics.
 
@@ -8,10 +8,10 @@ A Rust daemon tracks the controllers from the CV1 sensors and the controllers' I
 
 ## What you need
 
-- Rift CV1 Touch controllers, paired to a CV1 headset (cv1touch can pair them with no Oculus software). Rift S and Quest controllers are unsupported.
-- The CV1 headset connected over USB. It is only the controllers' radio receiver: its display is not used.
+- Oculus Rift CV1 Touch controllers. Rift S and Quest controllers are unsupported.
+- An Oculus Rift CV1 headset. Only the USB connection is needed (the headset serves as the transceiver for the controllers, so no HDMI connection is necessary).
 - Two or more CV1 sensors with overlapping views of the play area.
-- SteamVR with another headset that SteamVR already tracks.
+- Your VR headset (not the Rift; the one you're going to put on your face to play VR).
 - Linux x86-64 or Windows 11 x64. On Linux the default install runs the daemon as a systemd user service.
 
 ## Desktop app
@@ -40,8 +40,8 @@ The installer builds `cv1touch`, `cv1touchd` and `cv1touch-gui` from source, ins
 
 Open **cv1touch** from the Start menu (Windows) or application menu (Linux) — or run `cv1touch-gui --open`:
 
-1. If your controllers are not paired to the CV1 headset yet, open **Settings → Pair controllers** to pair them with no Oculus software.
-2. Wake both controllers and choose **Set up…** to walk through sensor calibration, floor level, controller model, input calibration and headset alignment. The guide remembers finished stages; its last step needs SteamVR running with your headset tracking.
+1. If your controllers are not paired to the CV1 headset yet, open **Settings → Pair controllers** to pair them.
+2. Choose **Set up…** to calibrate and align your Touch controllers. The setup wizard walks you through every step from start to finish and remembers completed stages.
 3. Use **Overview** and **Stats** to check tracking health, **Sensor views** to inspect live infrared views, and **Save report** if you need help troubleshooting.
 
 Every step is also available from the command line (`cv1touch pair`, `cv1touch setup`, `cv1touch doctor`, `cv1touch report`).
@@ -59,8 +59,8 @@ Every step is also available from the command line (`cv1touch pair`, `cv1touch s
 ## Limitations
 
 - Position needs the sensors to see the controller's LEDs. Rotation continues through occlusion from the IMU.
-- If SteamVR re-solves its base stations differently, the controllers can drift from your hands. cv1touch follows the base station SteamVR tracks the headset from; if the controllers are still off, redo Headset alignment in `cv1touch setup`.
-- A headset that base stations do not track, such as a Rift S or a Quest, gives cv1touch nothing to follow: redo Headset alignment when the controllers no longer line up.
+- If your base stations move, the controllers can become misaligned since they use your base station(s) as a spatial anchor. So, if your in-VR controller models don't line up with the real world, simply redo Headset Alignment in the setup wizard.
+- A VR headset that does not use lighthouses for tracking does not provide a spatial anchor for cv1touch to reference. Therefore, you may need to redo Headset Alignment (~15 seconds in the setup menu) often.
 - Battery levels come from controller firmware and may not warn of a weak battery.
 
 ## License and credits

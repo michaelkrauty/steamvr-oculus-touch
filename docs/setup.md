@@ -69,7 +69,7 @@ The driver's input profile is built at install time from SteamVR's own Oculus To
 
 ## Pair controllers
 
-Each controller must be paired to your CV1 headset; ones bought with the headset usually are. Open **cv1touch** and choose **Settings → Pair controllers** (or **Pair controllers** from the tray menu) to check and pair them with no Oculus software — it stops and restarts the daemon for you.
+Each controller must be paired to your CV1 headset; ones bought with the headset usually are. Open **cv1touch** and choose **Settings → Pair controllers** (or **Pair controllers…** from the tray menu) to check and pair them — it stops and restarts the daemon for you.
 
 From the command line, stop the daemon first since pairing uses the headset's radio:
 
@@ -84,13 +84,13 @@ systemctl --user start cv1touchd
 
 ## Guided setup
 
-Wake both controllers, open **cv1touch** from your application menu (or run `cv1touch-gui --open`), and choose **Set up…**. From the command line, make sure the daemon is running and run:
+Open **cv1touch** from your application menu (or run `cv1touch-gui --open`) and choose **Set up…** to calibrate and align your Touch controllers. The setup wizard walks you through every step from start to finish. From the command line, make sure the daemon is running and run:
 
 ```sh
 cv1touch setup
 ```
 
-Press Enter to start each stage, or `q` to quit. With your hands full, A on the right controller works as Enter. Timed steps start with one haptic pulse and beep and end with two. Setup remembers finished stages in `~/.local/state/cv1touch/setup.json`, so running it again continues where you left off. It never pairs controllers, changes firmware or permissions, or restarts services.
+In the terminal, press Enter to start each stage or `q` to quit; with your hands full, A on the right controller starts steps in both the desktop app and the terminal. Timed steps start with one haptic pulse and beep and end with two. Setup remembers finished stages in `~/.local/state/cv1touch/setup.json`, so running it again continues where you left off. It never pairs controllers, changes firmware or permissions, or restarts services.
 
 1. **Sensor positions** (60 s): slowly wave both controllers around the whole play area, high and low, near and far from each sensor, turning your wrists so the rings face every way. Views shared by two sensors matter most. A good result also levels the floor.
 2. **Floor level** (only if the previous stage did not level it): 12 times, turn both controllers into a new position with the rings in view, hold still, press A, and keep still until the double beep (3 s).
@@ -199,4 +199,4 @@ This unregisters the driver, removes the service and the files the installer own
 
 ## Sensor viewer
 
-`tools/sensor-view` shows live sensor views; `--annotated` labels the blobs. It needs GStreamer: `gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-x` on Debian or Ubuntu, or `gst-plugin-pipewire gst-plugins-base gst-plugins-good` on Arch.
+Open **Sensor views** in **cv1touch** (or run `cv1touch-gui --sensors`) for live infrared views with blob labels — no extra dependencies needed. For a standalone viewer without the desktop app, `tools/sensor-view` (`--annotated` labels the blobs) needs GStreamer: `gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-x` on Debian or Ubuntu, or `gst-plugin-pipewire gst-plugins-base gst-plugins-good` on Arch.
