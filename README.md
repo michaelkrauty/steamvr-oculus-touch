@@ -8,7 +8,7 @@ A Rust daemon tracks the controllers from the CV1 sensors and the controllers' I
 
 ## What you need
 
-- Rift CV1 Touch controllers, paired to a CV1 headset (`cv1touch pair` can pair them with no Oculus software). Rift S and Quest controllers are unsupported.
+- Rift CV1 Touch controllers, paired to a CV1 headset (cv1touch can pair them with no Oculus software). Rift S and Quest controllers are unsupported.
 - The CV1 headset connected over USB. It is only the controllers' radio receiver: its display is not used.
 - Two or more CV1 sensors with overlapping views of the play area.
 - SteamVR with another headset that SteamVR already tracks.
@@ -16,7 +16,7 @@ A Rust daemon tracks the controllers from the CV1 sensors and the controllers' I
 
 ## Desktop app
 
-`cv1touch-gui` provides a system tray icon, status window, live infrared sensor views and guided setup (included in the Windows installer; optional source build on Linux, see [gui/README.md](gui/README.md)).
+The desktop app (`cv1touch-gui`) is installed by default on both Windows and Linux. It provides a system tray icon, status window, controller pairing, guided setup, live infrared sensor views and diagnostic reports. See [gui/README.md](gui/README.md) for details.
 
 ![cv1touch status window showing both controllers tracking, five active sensors, and calibration accuracy](docs/screenshots/overview.png)
 
@@ -26,7 +26,7 @@ A Rust daemon tracks the controllers from the CV1 sensors and the controllers' I
 
 **Windows:** download `cv1touch-setup-0.8.1.exe` from the [v0.8.1 release](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.1) and follow [cv1touch on Windows](docs/windows.md).
 
-**Linux:** start SteamVR once so it writes where it is installed, quit it, install the [build dependencies](docs/setup.md#build-dependencies), then:
+**Linux:** start SteamVR once so it writes where it is installed, quit it, install the [build dependencies](docs/setup.md#build-dependencies) (Rust 1.95+ for the desktop app; Rust 1.85+ with `--no-gui`), then:
 
 ```sh
 git clone --branch v0.8.1 --depth 1 https://github.com/michaelkrauty/steamvr-oculus-touch.git
@@ -34,15 +34,17 @@ cd steamvr-oculus-touch
 python3 scripts/install.py
 ```
 
-The installer builds from source, installs into `~/.local`, registers the SteamVR driver and starts a user service. It never runs sudo. When it finishes, it prints anything left to do, such as installing the [udev rule](docs/setup.md#device-access) or adding `~/.local/bin` to your PATH.
+On `main` and releases after `v0.8.1`, the installer builds `cv1touch`, `cv1touchd` and `cv1touch-gui` from source, installs them into `~/.local` with a desktop entry and icons, registers the SteamVR driver and starts a user service (pass `--no-gui` to install headless). On the `v0.8.1` tag itself, `scripts/install.py` installs the daemon and CLI only — build `cv1touch-gui` separately as described in [gui/README.md](gui/README.md) or run `cv1touch setup` from the terminal. The installer never runs sudo; when it finishes, it prints anything left to do, such as installing the [udev rule](docs/setup.md#device-access) or adding `~/.local/bin` to your PATH.
 
-Then wake both controllers and run:
+## Setup
 
-```sh
-cv1touch setup
-```
+Open **cv1touch** from the Start menu (Windows) or application menu (Linux) — or run `cv1touch-gui --open`:
 
-The guide walks through each calibration step and remembers finished ones. Its last step needs SteamVR running with your headset tracking. If something stops working later, run `cv1touch doctor`.
+1. If your controllers are not paired to the CV1 headset yet, open **Settings → Pair controllers** to pair them with no Oculus software.
+2. Wake both controllers and choose **Set up…** to walk through sensor calibration, floor level, controller model, input calibration and headset alignment. The guide remembers finished stages; its last step needs SteamVR running with your headset tracking.
+3. Use **Overview** and **Stats** to check tracking health, **Sensor views** to inspect live infrared views, and **Save report** if you need help troubleshooting.
+
+Every step is also available from the command line (`cv1touch pair`, `cv1touch setup`, `cv1touch doctor`, `cv1touch report`).
 
 ## Documentation
 

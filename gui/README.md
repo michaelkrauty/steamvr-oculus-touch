@@ -1,8 +1,8 @@
 # cv1touch GUI
 
-`cv1touch-gui` provides a tray icon and an on-demand status window. The [Windows installer](../docs/windows.md) includes it; on Linux it is optional and requires an existing cv1touch installation. Quitting the tray closes any open GUI windows and leaves the daemon running.
+`cv1touch-gui` provides a tray icon and an on-demand status window. Both the [Windows installer](../docs/windows.md) and the Linux installer (`python3 scripts/install.py`) install it by default (pass `--no-gui` on Linux to skip it). Quitting the tray closes any open GUI windows and leaves the daemon running.
 
-Build it separately from the headless programs with Rust 1.95 or newer:
+To build it standalone (requires Rust 1.95 or newer):
 
 ```sh
 cd gui

@@ -12,6 +12,7 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 ### Changed
 
 - `cv1touch report` now automatically redacts home paths, device serial numbers (with consistent per-report aliases), journal hostnames, and network addresses from text files inside the report zip.
+- On Linux, `scripts/install.py` now builds and installs `cv1touch-gui` along with its desktop entry and icons by default (pass `--no-gui` for a headless install, or use Rust 1.85–1.94 which automatically skips the GUI with a notice).
 
 ### Fixed
 
