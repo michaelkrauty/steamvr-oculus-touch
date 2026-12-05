@@ -90,6 +90,8 @@ void ohmd_assert_fail(const char *expr, const char *file, int line, const char *
 /* A recursive acquisition or tracker_lock acquisition while holding device_lock
  * fails rather than hiding an owner lock-order regression. */
 static _Thread_local int locks_held;
+static ohmd_mutex *allowed_outer_lock;
+static _Thread_local ohmd_mutex *held_outer_lock;
 ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx)
 {
 	(void)ctx;
@@ -100,8 +102,25 @@ ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx)
 void ohmd_destroy_cond(ohmd_cond *c) { CHECK(pthread_cond_destroy((pthread_cond_t *)c) == 0); free(c); }
 void ohmd_cond_broadcast(ohmd_cond *c) { CHECK(pthread_cond_broadcast((pthread_cond_t *)c) == 0); }
 void ohmd_destroy_mutex(ohmd_mutex *m) { CHECK(pthread_mutex_destroy((pthread_mutex_t *)m) == 0); free(m); }
-void ohmd_lock_mutex(ohmd_mutex *m) { CHECK(locks_held == 0); CHECK(pthread_mutex_lock((pthread_mutex_t *)m) == 0); locks_held++; }
-void ohmd_unlock_mutex(ohmd_mutex *m) { CHECK(locks_held == 1); locks_held--; CHECK(pthread_mutex_unlock((pthread_mutex_t *)m) == 0); }
+void ohmd_lock_mutex(ohmd_mutex *m)
+{
+	if (locks_held == 0) {
+		held_outer_lock = m;
+	} else {
+		CHECK(locks_held == 1 && allowed_outer_lock != NULL &&
+		      held_outer_lock == allowed_outer_lock && m != allowed_outer_lock);
+	}
+	CHECK(pthread_mutex_lock((pthread_mutex_t *)m) == 0);
+	locks_held++;
+}
+void ohmd_unlock_mutex(ohmd_mutex *m)
+{
+	CHECK(locks_held >= 1);
+	locks_held--;
+	if (locks_held == 0)
+		held_outer_lock = NULL;
+	CHECK(pthread_mutex_unlock((pthread_mutex_t *)m) == 0);
+}
 void ohmd_cond_wait(ohmd_cond *c, ohmd_mutex *m) { (void)c; (void)m; }
 uint64_t ohmd_monotonic_get(ohmd_context *ctx) { (void)ctx; return 10000000000ull; }
 led_search_model_t *led_search_model_new(rift_leds *leds) { (void)leds; return NULL; }
@@ -109,6 +128,10 @@ bool rift_sensor_add_device(rift_sensor_ctx *ctx, rift_tracked_device *dev) { (v
 void rift_sensor_pause_for_model_swap(rift_sensor_ctx *ctx, int device_id) { (void)ctx; (void)device_id; }
 void rift_sensor_update_device_model_parked(rift_sensor_ctx *ctx, rift_tracked_device *dev) { (void)ctx; (void)dev; }
 void rift_sensor_resume_after_model_swap(rift_sensor_ctx *ctx) { (void)ctx; }
+static bool last_sensor_images_wanted;
+void rift_sensor_set_images_wanted(rift_sensor_ctx *sensor, bool wanted) { (void)sensor; last_sensor_images_wanted = wanted; }
+const char *rift_sensor_serial_no(rift_sensor_ctx *sensor) { (void)sensor; return "TEST-SENSOR"; }
+uint64_t rift_sensor_lifetime(rift_sensor_ctx *sensor) { (void)sensor; return 1; }
 
 static const vec3f accel = {{0, 9.80665f, 0}}, mag = {{0}};
 static const posef identity = {.orient = {.w = 1}};
@@ -133,6 +156,7 @@ static struct fixture *create_fixture(int slots, uint32_t first_message)
 	memset(&f->ohmd.cv1touch_sensors, 0x27, sizeof f->ohmd.cv1touch_sensors);
 	f->ctx.ohmd_ctx = &f->ohmd;
 	f->ctx.tracker_lock = ohmd_create_mutex(NULL);
+	f->ctx.roster_lock = ohmd_create_mutex(NULL);
 	f->ctx.devices[0].device_lock = ohmd_create_mutex(NULL);
 	f->ctx.n_sensors = slots ? 1 : 0;
 	f->ctx.sensors = &f->sensor;
@@ -161,6 +185,7 @@ static void destroy_fixture(struct fixture *f)
 	rift_kalman_6dof_clear(&f->dev->ukf_fusion);
 	rift_leds_free_owned(f->dev->owned_leds);
 	ohmd_destroy_mutex(f->dev->device_lock);
+	ohmd_destroy_mutex(f->ctx.roster_lock);
 	ohmd_destroy_mutex(f->ctx.tracker_lock);
 	free(f);
 }
@@ -532,6 +557,85 @@ static void posterior_regression(int slots)
 	destroy_fixture(f);
 }
 
+static int reject_all_images(const char *serial, uint64_t lifetime, void *data)
+{
+	(void)serial; (void)lifetime; (void)data;
+	return 0;
+}
+
+static void idle_exposure_ukf_gating(void)
+{
+	struct fixture *f = create_fixture(3, 1000000);
+	rift_tracked_device_priv *d = f->dev;
+	allowed_outer_lock = f->ctx.tracker_lock;
+	uint16_t exp_count = 1;
+	uint32_t exp_ts = 1000000;
+
+	/* Before any IMU report arrives (device_time_ns == 0), exposures skip UKF work. */
+	unsigned before = predictions;
+	rift_tracker_on_new_exposure(&f->ctx, exp_ts, exp_count++, exp_ts, 0);
+	CHECK(predictions == before);
+	CHECK(f->ctx.exposure_history[f->ctx.exposure_history_index].devices[0].fusion_slot == -1);
+
+	/* Active IMU advances device_time_ns: first exposure prepares a real delay slot. */
+	report(f, 0, .05f);
+	report(f, 2000, .05f);
+	before = predictions;
+	exp_ts += 19230;
+	rift_tracker_on_new_exposure(&f->ctx, exp_ts, exp_count++, exp_ts, 0);
+	CHECK(predictions > before);
+	CHECK(f->ctx.exposure_history[f->ctx.exposure_history_index].devices[0].fusion_slot >= 0);
+
+	/* Without further IMU progress, the 5-exposure grace window prepares slots then gates off. */
+	for (unsigned i = 0; i < IDLE_EXPOSURE_SKIP_COUNT; i++) {
+		before = predictions;
+		exp_ts += 19230;
+		rift_tracker_on_new_exposure(&f->ctx, exp_ts, exp_count++, exp_ts, 0);
+		CHECK(predictions > before);
+		CHECK(f->ctx.exposure_history[f->ctx.exposure_history_index].devices[0].fusion_slot >= 0);
+	}
+	for (int i = 0; i < 3; i++) {
+		before = predictions;
+		exp_ts += 19230;
+		rift_tracker_on_new_exposure(&f->ctx, exp_ts, exp_count++, exp_ts, 0);
+		CHECK(predictions == before);
+		CHECK(f->ctx.exposure_history[f->ctx.exposure_history_index].devices[0].fusion_slot == -1);
+	}
+
+	/* New IMU progress immediately resumes delay-slot preparation on the next exposure. */
+	report(f, 2000, .05f);
+	before = predictions;
+	exp_ts += 19230;
+	rift_tracker_on_new_exposure(&f->ctx, exp_ts, exp_count++, exp_ts, 0);
+	CHECK(predictions > before);
+	CHECK(f->ctx.exposure_history[f->ctx.exposure_history_index].devices[0].fusion_slot >= 0);
+
+	/* When images are unwanted, exposures skip UKF immediately even while IMU advances. */
+	rift_tracker_set_images_wanted(&f->ctx, reject_all_images, NULL);
+	CHECK(rift_tracker_images_unwanted(&f->ctx) && !last_sensor_images_wanted);
+	report(f, 2000, .05f);
+	before = predictions;
+	exp_ts += 19230;
+	rift_tracker_on_new_exposure(&f->ctx, exp_ts, exp_count++, exp_ts, 0);
+	CHECK(predictions == before);
+	CHECK(f->ctx.exposure_history[f->ctx.exposure_history_index].devices[0].fusion_slot == -1);
+
+	/* Re-enabling images resets stale tracking so the very next exposure prepares a slot immediately. */
+	rift_tracker_set_images_wanted(&f->ctx, NULL, NULL);
+	CHECK(!rift_tracker_images_unwanted(&f->ctx) && last_sensor_images_wanted);
+	before = predictions;
+	exp_ts += 19230;
+	rift_tracker_on_new_exposure(&f->ctx, exp_ts, exp_count++, exp_ts, 0);
+	CHECK(predictions > before);
+	CHECK(f->ctx.exposure_history[f->ctx.exposure_history_index].devices[0].fusion_slot >= 0);
+	report(f, 2000, .05f);
+	CHECK(!prediction_failures && !update_failures);
+
+	healthy(d);
+	allowed_outer_lock = NULL;
+	destroy_fixture(f);
+}
+
 /* These resources are never created by the hardware-free lifecycle fixture. */
 void rift_sensor_request_stop(rift_sensor_ctx *s) { (void)s; abort(); }
 void rift_sensor_free(rift_sensor_ctx *s) { (void)s; abort(); }
@@ -582,6 +686,7 @@ int main(int argc, char **argv)
 	if (argc == 2 && strcmp(argv[1], "continuity") == 0) {
 		short_gaps_and_early_epoch();
 		stale_camera_cannot_touch_reused_slots();
+		idle_exposure_ukf_gating();
 	} else if (argc == 2 && strcmp(argv[1], "stale-camera") == 0) {
 		stale_camera_cannot_touch_reused_slots();
 	} else if (argc == 2 && strcmp(argv[1], "posterior-0") == 0) {

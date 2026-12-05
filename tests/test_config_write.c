@@ -308,6 +308,11 @@ void rift_tracker_on_new_exposure(rift_tracker_ctx *ctx, uint32_t hmd_ts,
 	(void)ctx; (void)hmd_ts; (void)exposure_count; (void)exposure_hmd_ts; (void)led_pattern_phase;
 	CHECK(false);
 }
+bool rift_tracker_images_unwanted(rift_tracker_ctx *ctx)
+{
+	(void)ctx;
+	return false;
+}
 static void reset(enum cache_case failure, ohmd_context *ctx)
 {
 	scenario = failure;

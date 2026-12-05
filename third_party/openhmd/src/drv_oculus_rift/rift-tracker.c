@@ -70,6 +70,10 @@
 #define MIN_ROT_ERROR DEG_TO_RAD(25)
 #define MIN_POS_ERROR 0.1
 
+/* Skip UKF delay-slot preparation after this many consecutive exposures with no new IMU data
+ * (5 exposures ~= 96 ms at 52 Hz, matching connect_timeout_ns). */
+#define IDLE_EXPOSURE_SKIP_COUNT 5u
+
 typedef struct rift_tracked_device_priv rift_tracked_device_priv;
 typedef struct rift_tracker_pose_delay_slot rift_tracker_pose_delay_slot;
 
@@ -124,6 +128,9 @@ struct rift_tracked_device_priv {
 
 	uint32_t last_device_ts;
 	uint64_t device_time_ns;
+	bool has_exposure_device_time;
+	uint64_t last_exposure_device_time_ns;
+	uint32_t stale_exposure_count;
 
 	uint64_t last_observed_orient_ts;
 	uint64_t last_observed_pose_ts;
@@ -228,12 +235,14 @@ struct rift_tracker_ctx_s
 	uint8_t n_devices;
 
 	uint32_t cv1touch_search_skip; /* atomic: rift_tracker_set_search_skip */
+	bool cv1touch_images_unwanted; /* atomic: true when set_images_wanted marked all sensors unwanted */
 };
 
 static void rift_tracked_device_send_imu_debug(rift_tracked_device_priv *dev);
 static void rift_tracked_device_send_debug_printf(rift_tracked_device_priv *dev, uint64_t local_ts, const char *fmt, ...);
 
 static void rift_tracked_device_on_new_exposure (rift_tracked_device_priv *dev, rift_tracked_device_exposure_info *dev_info);
+static void rift_tracked_device_on_new_exposure_idle (rift_tracked_device_priv *dev, rift_tracked_device_exposure_info *dev_info);
 static int rift_tracked_device_exposure_claim(rift_tracked_device_priv *dev, rift_tracked_device_exposure_info *dev_info);
 static void rift_tracked_device_exposure_release_locked(rift_tracked_device_priv *dev, rift_tracked_device_exposure_info *dev_info);
 
@@ -342,6 +351,9 @@ rift_tracker_add_device (rift_tracker_ctx *ctx, int device_id, posef *imu_pose, 
 		rift_kalman_6dof_clear(&next_dev->ukf_fusion);
 	rift_kalman_6dof_init(&next_dev->ukf_fusion, &init_pose, next_dev->n_delay_slots);
 	next_dev->last_acquired_pose_lock_ts = next_dev->last_reported_pose = next_dev->last_observed_orient_ts = next_dev->last_observed_pose_ts = next_dev->device_time_ns = next_dev->last_device_ts = 0;
+	next_dev->has_exposure_device_time = false;
+	next_dev->last_exposure_device_time_ns = 0;
+	next_dev->stale_exposure_count = 0;
 	next_dev->reported_lin_vel = next_dev->reported_lin_accel = next_dev->reported_ang_vel = (vec3f){{0}};
 	next_dev->num_pending_imu_observations = 0;
 	if (existing) {
@@ -1144,8 +1156,10 @@ static void adopt_sensor(rift_tracker_ctx *ctx, struct sensor_add_result *res)
 		}
 		ohmd_lock_mutex(ctx->roster_lock);
 		joined = reserve_sensor(ctx);
-		if (joined)
+		if (joined) {
 			ctx->sensors[ctx->n_sensors++] = sensor;
+			__atomic_store_n(&ctx->cv1touch_images_unwanted, false, __ATOMIC_RELEASE);
+		}
 		ohmd_unlock_mutex(ctx->roster_lock);
 		if (!joined) {
 			res->added.outcome = OHMD_CV1TOUCH_SENSOR_ADD_OPEN_FAILED;
@@ -1280,6 +1294,7 @@ void rift_tracker_on_new_exposure (rift_tracker_ctx *ctx, uint32_t hmd_ts, uint1
 	}
 
 	info->n_devices = ctx->n_devices;
+	bool images_unwanted = __atomic_load_n(&ctx->cv1touch_images_unwanted, __ATOMIC_ACQUIRE);
 
 	for (i = 0; i < ctx->n_devices; i++) {
 		rift_tracked_device_priv *dev = ctx->devices + i;
@@ -1288,7 +1303,34 @@ void rift_tracker_on_new_exposure (rift_tracker_ctx *ctx, uint32_t hmd_ts, uint1
 		dev_info->device_index = dev->index;
 
 		ohmd_lock_mutex (dev->device_lock);
-		rift_tracked_device_on_new_exposure(dev, dev_info);
+		bool skip_ukf = false;
+		if (images_unwanted) {
+			/* Reset stale tracking so the first exposure once images are wanted again
+			 * prepares a delay slot immediately. */
+			dev->has_exposure_device_time = false;
+			dev->stale_exposure_count = 0;
+			skip_ukf = true;
+		} else if (dev->device_time_ns == 0) {
+			dev->has_exposure_device_time = false;
+			dev->stale_exposure_count = 0;
+			skip_ukf = true;
+		} else if (dev->has_exposure_device_time &&
+			   dev->device_time_ns == dev->last_exposure_device_time_ns) {
+			if (dev->stale_exposure_count >= IDLE_EXPOSURE_SKIP_COUNT) {
+				skip_ukf = true;
+			} else {
+				dev->stale_exposure_count++;
+			}
+		} else {
+			dev->has_exposure_device_time = true;
+			dev->last_exposure_device_time_ns = dev->device_time_ns;
+			dev->stale_exposure_count = 0;
+		}
+
+		if (skip_ukf)
+			rift_tracked_device_on_new_exposure_idle(dev, dev_info);
+		else
+			rift_tracked_device_on_new_exposure(dev, dev_info);
 
 		rift_tracked_device_send_imu_debug(dev);
 
@@ -1493,6 +1535,9 @@ static void rift_tracked_device_reset_continuity(rift_tracked_device_priv *dev)
 	}
 	dev->delay_slot_index = 0;
 	dev->last_no_free_delay_slot = 0;
+	dev->has_exposure_device_time = false;
+	dev->last_exposure_device_time_ns = 0;
+	dev->stale_exposure_count = 0;
 	dev->last_observed_pose_ts = dev->last_observed_orient_ts = 0;
 	dev->last_acquired_pose_lock_ts = dev->last_reported_pose = 0;
 	dev->pose_output_filter.pos_filter.have_prev_y = false;
@@ -1930,6 +1975,24 @@ get_matching_delay_slot(rift_tracked_device_priv *dev, rift_tracked_device_expos
 	return NULL;
 }
 
+/* Called with the device lock held when no camera needs a UKF delay slot for this device
+ * (either all sensors are idle/unwanted or this controller has stopped sending IMU data). */
+static void
+rift_tracked_device_on_new_exposure_idle(rift_tracked_device_priv *dev, rift_tracked_device_exposure_info *dev_info)
+{
+	dev_info->device_time_ns = dev->device_time_ns;
+	dev_info->had_pose_lock = false;
+	dev_info->last_acquired_pose_lock_ts = dev->last_acquired_pose_lock_ts;
+	dev_info->capture_pose = dev->model_pose;
+	if (dev_info->capture_pose.orient.x == 0.0f && dev_info->capture_pose.orient.y == 0.0f &&
+	    dev_info->capture_pose.orient.z == 0.0f && dev_info->capture_pose.orient.w == 0.0f) {
+		dev_info->capture_pose.orient.w = 1.0f;
+	}
+	dev_info->pos_error = (vec3f){{ MIN_POS_ERROR, MIN_POS_ERROR, MIN_POS_ERROR }};
+	dev_info->rot_error = (vec3f){{ MIN_ROT_ERROR, MIN_ROT_ERROR, MIN_ROT_ERROR }};
+	dev_info->fusion_slot = -1;
+}
+
 /* Called with the device lock held. Allocate a delay slot and populate the device exposure info */
 static void
 rift_tracked_device_on_new_exposure(rift_tracked_device_priv *dev, rift_tracked_device_exposure_info *dev_info) {
@@ -2071,12 +2134,22 @@ void rift_tracked_device_get_export(rift_tracked_device *dev_base, rift_tracked_
 void rift_tracker_set_images_wanted(rift_tracker_ctx *ctx,
 		int (*wanted)(const char *serial, uint64_t lifetime, void *data), void *data)
 {
+	bool any_wanted = !wanted;
 	ohmd_lock_mutex(ctx->roster_lock);
 	for (size_t i = 0; i < ctx->n_sensors; i++) {
 		rift_sensor_ctx *sensor = ctx->sensors[i];
-		rift_sensor_set_images_wanted(sensor, !wanted || wanted(rift_sensor_serial_no(sensor), rift_sensor_lifetime(sensor), data));
+		bool w = !wanted || wanted(rift_sensor_serial_no(sensor), rift_sensor_lifetime(sensor), data);
+		rift_sensor_set_images_wanted(sensor, w);
+		if (w)
+			any_wanted = true;
 	}
+	__atomic_store_n(&ctx->cv1touch_images_unwanted, !any_wanted, __ATOMIC_RELEASE);
 	ohmd_unlock_mutex(ctx->roster_lock);
+}
+
+bool rift_tracker_images_unwanted(rift_tracker_ctx *ctx)
+{
+	return ctx != NULL && __atomic_load_n(&ctx->cv1touch_images_unwanted, __ATOMIC_ACQUIRE);
 }
 
 void rift_tracker_set_search_skip(rift_tracker_ctx *ctx, uint32_t device_mask)
