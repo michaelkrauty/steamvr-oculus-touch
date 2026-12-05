@@ -136,7 +136,8 @@ foreach scenario : ['stale-tail', 'nearly-complete', 'header-only', 'fid-sequenc
                     'same-fid-after-stall', 'gap-damage', 'discard-summary', 'starvation-log',
                     'opening-error-raw', 'opening-error-jpeg', 'bad-traffic-start', 'bad-traffic-rejected',
                     'raw-overrun-report', 'quality-counts', 'latency',
-                    'idle-resume', 'idle-discards', 'idle-jpeg']
+                    'idle-resume', 'idle-discards', 'idle-jpeg',
+                    'iso-timestamp', 'transfer-stepdown']
   test('uvc_frames_' + scenario, test_uvc_frames, args: [scenario])
 endforeach
 test_jpeg_dep = dependency('libjpeg', required: true)

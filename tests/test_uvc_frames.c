@@ -16,8 +16,81 @@ static rift_sensor_uvc_stream stream;
 static unsigned char image[FRAME_BYTES];
 static int callbacks, last_bytes, last_blobs, packet_number, delivered_packet;
 static uint64_t submitted_ns, delivered_ns, first_pixel_ns;
+static uint64_t captured_start_ts[8];
 static ohmd_video_frame *held_frame;
 static bool retain_frame;
+
+struct dev_mem_slot {
+    unsigned char *ptr;
+    size_t len;
+};
+
+static struct dev_mem_slot dev_mem_slots[64];
+static size_t dev_mem_live_count, dev_mem_live_bytes, dev_mem_peak_bytes;
+static size_t dev_mem_budget_bytes = SIZE_MAX;
+static size_t dev_mem_max_single_bytes = SIZE_MAX;
+static size_t dev_mem_fail_size;
+static int dev_mem_fail_after = -1;
+static int dev_mem_size_hits;
+static int dev_mem_alloc_calls, dev_mem_free_calls;
+
+static void reset_dev_mem(size_t budget_bytes, size_t max_single_bytes,
+                          size_t fail_size, int fail_after)
+{
+    CHECK(dev_mem_live_count == 0 && dev_mem_live_bytes == 0);
+    memset(dev_mem_slots, 0, sizeof dev_mem_slots);
+    dev_mem_live_count = dev_mem_live_bytes = dev_mem_peak_bytes = 0;
+    dev_mem_budget_bytes = budget_bytes;
+    dev_mem_max_single_bytes = max_single_bytes;
+    dev_mem_fail_size = fail_size;
+    dev_mem_fail_after = fail_after;
+    dev_mem_size_hits = 0;
+    dev_mem_alloc_calls = dev_mem_free_calls = 0;
+}
+
+unsigned char *LIBUSB_CALL libusb_dev_mem_alloc(libusb_device_handle *dev, size_t length)
+{
+    (void)dev;
+    dev_mem_alloc_calls++;
+    if (length > dev_mem_max_single_bytes)
+        return NULL;
+    if (dev_mem_fail_after >= 0 && length == dev_mem_fail_size) {
+        if (dev_mem_size_hits >= dev_mem_fail_after)
+            return NULL;
+        dev_mem_size_hits++;
+    }
+    if (length > dev_mem_budget_bytes || dev_mem_live_bytes > dev_mem_budget_bytes - length)
+        return NULL;
+    unsigned char *buf = malloc(length);
+    CHECK(buf != NULL);
+    size_t slot = 0;
+    while (slot < 64 && dev_mem_slots[slot].ptr != NULL)
+        slot++;
+    CHECK(slot < 64);
+    dev_mem_slots[slot].ptr = buf;
+    dev_mem_slots[slot].len = length;
+    dev_mem_live_count++;
+    dev_mem_live_bytes += length;
+    if (dev_mem_live_bytes > dev_mem_peak_bytes)
+        dev_mem_peak_bytes = dev_mem_live_bytes;
+    return buf;
+}
+
+int LIBUSB_CALL libusb_dev_mem_free(libusb_device_handle *dev, unsigned char *buffer, size_t length)
+{
+    (void)dev;
+    dev_mem_free_calls++;
+    size_t slot = 0;
+    while (slot < 64 && dev_mem_slots[slot].ptr != buffer)
+        slot++;
+    CHECK(slot < 64 && dev_mem_slots[slot].len == length);
+    dev_mem_slots[slot].ptr = NULL;
+    dev_mem_slots[slot].len = 0;
+    dev_mem_live_count--;
+    dev_mem_live_bytes -= length;
+    free(buffer);
+    return 0;
+}
 
 void *ohmd_allocfn(ohmd_context *ctx, const char *message, size_t size)
 { (void)ctx; (void)message; return calloc(1, size); }
@@ -103,6 +176,8 @@ static void captured(rift_sensor_uvc_stream *s, ohmd_video_frame *frame, void *u
     CHECK(s == &stream && frame->owner == s);
     delivered_ns = clock_ns();
     delivered_packet = packet_number;
+    if (callbacks < 8)
+        captured_start_ts[callbacks] = frame->start_ts;
     callbacks++;
     last_bytes = frame->data_size;
     last_blobs = frame->format == OHMD_VIDEO_FRAME_FORMAT_GRAY8 ? count_blobs(frame->data) : 0;
@@ -921,6 +996,183 @@ static void idle_jpeg(void)
     finish();
 }
 
+static void write_iso_packet(unsigned char *buf, struct libusb_transfer *t, int index,
+                             unsigned fid, uint32_t pts, unsigned flags,
+                             const unsigned char *data, size_t size)
+{
+    unsigned char *dst = buf + (size_t)index * t->iso_packet_desc[0].length;
+    dst[0] = 12;
+    dst[1] = (unsigned char)(0x8c | fid | flags);
+    for (int b = 0; b < 4; b++)
+        dst[2 + b] = (unsigned char)(pts >> (8 * b));
+    if (size)
+        memcpy(dst + 12, data, size);
+    t->iso_packet_desc[index].actual_length = (unsigned int)(size + 12);
+    t->iso_packet_desc[index].status = LIBUSB_TRANSFER_COMPLETED;
+}
+
+static void iso_timestamp(void)
+{
+    begin();
+    const int n_pkts = 32;
+    const unsigned int stride = FRAME_BYTES / 2 + 12;
+    unsigned char *buf = calloc((size_t)n_pkts, stride);
+    CHECK(buf != NULL);
+    struct libusb_transfer *t = libusb_alloc_transfer(n_pkts);
+    CHECK(t != NULL);
+    libusb_fill_iso_transfer(t, NULL, 0x81, buf, (int)((unsigned int)n_pkts * stride),
+                             n_pkts, iso_transfer_cb, &stream, 1000);
+    libusb_set_iso_packet_lengths(t, stride);
+    t->status = LIBUSB_TRANSFER_COMPLETED;
+    for (int i = 0; i < n_pkts; i++) {
+        t->iso_packet_desc[i].status = LIBUSB_TRANSFER_COMPLETED;
+        t->iso_packet_desc[i].actual_length = 0;
+    }
+    /* Packet 0 opens the stream; frame 1 starts at packet 2, frame 2 starts at packet 18. */
+    write_iso_packet(buf, t, 0, 0, 0, 0, NULL, 0);
+    write_iso_packet(buf, t, 2, 1, 1000, 0, image, FRAME_BYTES / 2);
+    write_iso_packet(buf, t, 3, 1, 1000, 0, image + FRAME_BYTES / 2, FRAME_BYTES / 2);
+    write_iso_packet(buf, t, 18, 0, 2000, 0, image, FRAME_BYTES / 2);
+    write_iso_packet(buf, t, 31, 0, 2000, 0, image + FRAME_BYTES / 2, FRAME_BYTES / 2);
+
+    stream.active_transfers = 1;
+    uint64_t before = clock_ns();
+    iso_transfer_cb(t);
+    uint64_t after = clock_ns();
+    CHECK(callbacks == 2);
+    CHECK(captured_start_ts[1] - captured_start_ts[0] == (18 - 2) * UVC_ISO_PACKET_INTERVAL_NS);
+    CHECK(captured_start_ts[0] >= before - 29 * UVC_ISO_PACKET_INTERVAL_NS);
+    CHECK(captured_start_ts[0] <= after - 29 * UVC_ISO_PACKET_INTERVAL_NS);
+    CHECK(captured_start_ts[1] >= before - 13 * UVC_ISO_PACKET_INTERVAL_NS);
+    CHECK(captured_start_ts[1] <= after - 13 * UVC_ISO_PACKET_INTERVAL_NS);
+
+    /* A frame starting on the last packet of a transfer receives zero backward offset. */
+    for (int i = 0; i < n_pkts; i++)
+        t->iso_packet_desc[i].actual_length = 0;
+    write_iso_packet(buf, t, 31, 1, 3000, 0, image, FRAME_BYTES / 2);
+    before = clock_ns();
+    iso_transfer_cb(t);
+    after = clock_ns();
+    CHECK(stream.cur_frame != NULL);
+    CHECK(stream.cur_frame->start_ts >= before && stream.cur_frame->start_ts <= after);
+
+    /* Non-underflowing skip_frame_start elapsed duration if compensated packet_ts precedes it. */
+    capture_log();
+    stream.skip_frame_start = 5000000;
+    unsigned char hdr[FRAME_BYTES / 2 + 12] = {12, 0x8c | 0, 0xa0, 0x0f, 0, 0};
+    process_payload_at(&stream, hdr, sizeof hdr, 1000000);
+    CHECK(stream.skip_frame_start == 0);
+    CHECK(strstr(captured_log(), "Got capture frame after 0.000000 sec") != NULL);
+    end_capture();
+
+    t->status = LIBUSB_TRANSFER_CANCELLED;
+    iso_transfer_cb(t);
+    CHECK(stream.active_transfers == 0);
+    libusb_free_transfer(t);
+    free(buf);
+    finish();
+}
+
+static void verify_transfer_setup(int frame_size, int packet_size, bool compressed, bool whole_ms,
+                                  int expected_n, int expected_per, int expected_dev_mem,
+                                  const char *expected_log)
+{
+    struct rift_sensor_uvc_stream s;
+    memset(&s, 0, sizeof s);
+    s.frame_size = frame_size;
+    s.format = compressed ? OHMD_VIDEO_FRAME_FORMAT_JPEG : OHMD_VIDEO_FRAME_FORMAT_GRAY8;
+    capture_log();
+    CHECK(setup_iso_transfers(&s, packet_size, compressed, whole_ms) == 0);
+    const char *log = captured_log();
+    CHECK(strstr(log, expected_log) != NULL);
+    end_capture();
+
+    CHECK(s.num_transfers == expected_n);
+    CHECK(s.transfer != NULL && s.parked != NULL);
+    int dev_mem_seen = 0;
+    int heap_cap = compressed ? UVC_LINUX_COMPRESSED_MAX_TRANSFER_BYTES : UVC_LINUX_MAX_TRANSFER_BYTES;
+    for (int i = 0; i < s.num_transfers; i++) {
+        struct libusb_transfer *t = s.transfer[i];
+        CHECK(t != NULL && t->buffer != NULL);
+        CHECK(t->num_iso_packets == expected_per);
+        CHECK(t->length == expected_per * packet_size);
+        if (t->flags & LIBUSB_TRANSFER_FREE_BUFFER) {
+            if (!whole_ms)
+                CHECK(t->length <= heap_cap);
+        } else {
+            dev_mem_seen++;
+        }
+    }
+    CHECK(dev_mem_seen == expected_dev_mem);
+    CHECK(dev_mem_live_count == (size_t)expected_dev_mem);
+    CHECK(dev_mem_live_bytes == (size_t)expected_dev_mem * (size_t)(expected_per * packet_size));
+    CHECK(rift_sensor_uvc_stream_clear(&s) == 0);
+    CHECK(s.transfer == NULL && s.parked == NULL && s.num_transfers == 0);
+    CHECK(dev_mem_live_count == 0 && dev_mem_live_bytes == 0);
+}
+
+static void transfer_stepdown(void)
+{
+    /* Linux USB 3.0 raw: full dev_mem succeeds at 512 KiB (5 x 32 = 2.5 MiB). */
+    reset_dev_mem(2560 * 1024, SIZE_MAX, 0, -1);
+    verify_transfer_setup(1280 * 960, 16384, false, false, 5, 32, 5,
+        "UVC: 5 of 5 transfers read into device memory (32 packets x 16384 B)");
+    CHECK(dev_mem_alloc_calls == 5 && dev_mem_free_calls == 5);
+    CHECK(dev_mem_peak_bytes == 2560 * 1024);
+
+    /* Partial dev_mem failure at 512 KiB frees partial buffers and steps down to 256 KiB (10 x 16). */
+    reset_dev_mem(2560 * 1024, SIZE_MAX, 512 * 1024, 2);
+    verify_transfer_setup(1280 * 960, 16384, false, false, 10, 16, 10,
+        "UVC: 10 of 10 transfers read into device memory (16 packets x 16384 B)");
+    CHECK(dev_mem_alloc_calls == 13 && dev_mem_free_calls == 12); /* 3 tries at 512 KiB + 10 at 256 KiB */
+    CHECK(dev_mem_peak_bytes == 2560 * 1024);
+
+    /* 512 KiB and 256 KiB both fail -> step down to 128 KiB (20 x 8) with partial dev_mem + heap. */
+    reset_dev_mem(12 * 128 * 1024, SIZE_MAX, 0, -1);
+    verify_transfer_setup(1280 * 960, 16384, false, false, 20, 8, 12,
+        "UVC: 12 of 20 transfers read into device memory (8 packets x 16384 B)");
+    CHECK(dev_mem_peak_bytes <= 12 * 128 * 1024);
+
+    /* Complete dev_mem failure on Linux raw -> safe 128 KiB heap fallback (20 x 8). */
+    reset_dev_mem(0, 0, 0, -1);
+    verify_transfer_setup(1280 * 960, 16384, false, false, 20, 8, 0,
+        "UVC: 0 of 20 transfers read into device memory (8 packets x 16384 B)");
+    CHECK(dev_mem_alloc_calls == 22 && dev_mem_free_calls == 0); /* 1 probe each at 512/256 KiB + 20 at 128 KiB */
+
+    /* Linux USB 2.0 compressed: full dev_mem succeeds at 64 KiB (8 x 32 = 512 KiB). */
+    reset_dev_mem(512 * 1024, SIZE_MAX, 0, -1);
+    verify_transfer_setup(1280 * 960, 2048, true, false, 8, 32, 8,
+        "UVC: 8 of 8 transfers read into device memory (32 packets x 2048 B)");
+    CHECK(dev_mem_peak_bytes == 512 * 1024);
+
+    /* Partial dev_mem failure at 64 KiB frees partial buffers and steps down to 32 KiB (16 x 16). */
+    reset_dev_mem(512 * 1024, SIZE_MAX, 64 * 1024, 4);
+    verify_transfer_setup(1280 * 960, 2048, true, false, 16, 16, 16,
+        "UVC: 16 of 16 transfers read into device memory (16 packets x 2048 B)");
+    CHECK(dev_mem_free_calls == 20); /* 4 partial 64 KiB frees + 16 final frees */
+    CHECK(dev_mem_peak_bytes == 512 * 1024);
+
+    /* Partial budget on Linux compressed -> 32 KiB fallback mixes dev_mem + heap safely. */
+    reset_dev_mem(8 * 32 * 1024, SIZE_MAX, 0, -1);
+    verify_transfer_setup(1280 * 960, 2048, true, false, 16, 16, 8,
+        "UVC: 8 of 16 transfers read into device memory (16 packets x 2048 B)");
+
+    /* Complete dev_mem failure on Linux compressed -> safe 32 KiB heap fallback (16 x 16). */
+    reset_dev_mem(0, 0, 0, -1);
+    verify_transfer_setup(1280 * 960, 2048, true, false, 16, 16, 0,
+        "UVC: 0 of 16 transfers read into device memory (16 packets x 2048 B)");
+
+    /* Windows whole_ms preserves 5 x 32 raw and 8 x 32 compressed on heap without step-down. */
+    reset_dev_mem(0, 0, 0, -1);
+    verify_transfer_setup(1280 * 960, 16384, false, true, 5, 32, 0,
+        "UVC: 0 of 5 transfers read into device memory (32 packets x 16384 B)");
+    CHECK(dev_mem_alloc_calls == 5 && dev_mem_free_calls == 0);
+    reset_dev_mem(0, 0, 0, -1);
+    verify_transfer_setup(1280 * 960, 2048, true, true, 8, 32, 0,
+        "UVC: 0 of 8 transfers read into device memory (32 packets x 2048 B)");
+    CHECK(dev_mem_alloc_calls == 8 && dev_mem_free_calls == 0);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
@@ -960,6 +1212,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "idle-resume")) idle_resume();
     else if (!strcmp(argv[1], "idle-discards")) idle_discards();
     else if (!strcmp(argv[1], "idle-jpeg")) idle_jpeg();
+    else if (!strcmp(argv[1], "iso-timestamp")) iso_timestamp();
+    else if (!strcmp(argv[1], "transfer-stepdown")) transfer_stepdown();
     else CHECK(false);
     return 0;
 }
