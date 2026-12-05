@@ -517,28 +517,31 @@ impl Redactor {
         let mut lhb_n = 0usize;
         let mut lhr_n = 0usize;
         let mut device_n = 0usize;
-        let mut serials: Vec<(String, String)> = found
-            .into_iter()
-            .map(|upper| {
-                let alias = if upper.starts_with("WMTD") {
-                    sensor_n += 1;
-                    format!("SENSOR-{sensor_n}")
-                } else if upper.starts_with("WMHD") {
-                    hmd_n += 1;
-                    format!("HMD-{hmd_n}")
-                } else if upper.starts_with("LHB-") {
-                    lhb_n += 1;
-                    format!("LHB-{lhb_n}")
-                } else if upper.starts_with("LHR-") {
-                    lhr_n += 1;
-                    format!("LHR-{lhr_n}")
-                } else {
-                    device_n += 1;
-                    format!("DEVICE-{device_n}")
-                };
-                (upper, alias)
-            })
-            .collect();
+        let mut serials: Vec<(String, String)> = Vec::new();
+        for upper in found {
+            let alias = if upper.starts_with("WMTD") {
+                sensor_n += 1;
+                format!("SENSOR-{sensor_n}")
+            } else if upper.starts_with("WMHD") {
+                hmd_n += 1;
+                format!("HMD-{hmd_n}")
+            } else if upper.starts_with("LHB-") {
+                lhb_n += 1;
+                format!("LHB-{lhb_n}")
+            } else if upper.starts_with("LHR-") {
+                lhr_n += 1;
+                format!("LHR-{lhr_n}")
+            } else {
+                device_n += 1;
+                format!("DEVICE-{device_n}")
+            };
+            if let Some(bare_hex) = upper.strip_prefix("LHB-") {
+                if bare_hex.len() >= 6 && bare_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    serials.push((bare_hex.to_string(), alias.clone()));
+                }
+            }
+            serials.push((upper, alias));
+        }
         serials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
         Self {
@@ -631,9 +634,13 @@ fn replace_home_path(input: &str, needle: &str, case_insensitive: bool) -> Strin
             } else {
                 slice == nbytes
             };
-            let next_ok = bytes
-                .get(i + nbytes.len())
-                .is_none_or(|&b| !is_path_name_byte(b));
+            let end = i + nbytes.len();
+            let sep = if needle.contains('\\') { b'\\' } else { b'/' };
+            let next_ok = match bytes.get(end) {
+                None => true,
+                Some(&b' ') => !is_spaced_dir_continuation(bytes, end, sep),
+                Some(&b) => !is_path_name_byte(b),
+            };
             if matched && next_ok {
                 out.push_str("<HOME>");
                 i += nbytes.len();
@@ -676,6 +683,33 @@ fn is_user_seg_byte(b: u8) -> bool {
 /// When a matching path separator (`sep`) follows within a reasonable directory-name span (e.g.
 /// `C:\Users\Alice Smith\AppData` or `/Users/Alice Smith/Library`), spaces inside the directory
 /// name are included; otherwise scanning stops at the first whitespace or delimiter.
+/// True when `bytes[space_pos..]` continues the same space-containing directory component
+/// (e.g. `" Smith\AppData"` after `C:\Users\Alice`), ending at `sep` without a trailing space.
+fn is_spaced_dir_continuation(bytes: &[u8], space_pos: usize, sep: u8) -> bool {
+    let mut j = space_pos;
+    let mut spaces = 0usize;
+    let limit = (space_pos + 64).min(bytes.len());
+    while j < limit {
+        let b = bytes[j];
+        if b == sep {
+            return j > space_pos + 1 && bytes[j - 1] != b' ';
+        }
+        if b == b' ' {
+            spaces += 1;
+            if spaces > 3 {
+                return false;
+            }
+            j += 1;
+            continue;
+        }
+        if !is_user_seg_byte(b) {
+            return false;
+        }
+        j += 1;
+    }
+    false
+}
+
 fn scan_user_segment(bytes: &[u8], seg_start: usize, sep: u8) -> usize {
     let mut simple_end = seg_start;
     while simple_end < bytes.len() && is_user_seg_byte(bytes[simple_end]) {
@@ -965,6 +999,26 @@ fn collect_serials(text: &str, out: &mut std::collections::BTreeSet<String>) {
             search = search + pos + marker.len();
         }
     }
+    // 4. SteamVR Lighthouse bare-hex base station IDs (e.g. "BOOTSTRAPPED base 2B1973A2",
+    //    "preferred base 2B1973A2").
+    let mut search = 0;
+    while let Some(pos) = lower[search..].find("base ") {
+        let abs = search + pos;
+        let prev_ok = abs == 0 || !lbytes[abs - 1].is_ascii_alphanumeric();
+        let hex_start = abs + "base ".len();
+        let hex_end = hex_start + 8;
+        if prev_ok
+            && hex_end <= bytes.len()
+            && bytes[hex_start..hex_end].iter().all(u8::is_ascii_hexdigit)
+            && bytes
+                .get(hex_end)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'-' && *b != b'_')
+        {
+            let full = format!("LHB-{}", text[hex_start..hex_end].to_ascii_uppercase());
+            maybe_record_serial(&full, false, out);
+        }
+        search = hex_start;
+    }
 }
 
 fn replace_serial(input: &str, serial_upper: &str, alias: &str) -> String {
@@ -1105,10 +1159,16 @@ fn parse_ipv6_at(bytes: &[u8], start: usize) -> Option<usize> {
     if colons < 2 {
         return None;
     }
-    // Trim a trailing single colon that belongs to surrounding punctuation (e.g. "fe80::1: ok").
-    if end > start + 1 && bytes[end - 1] == b':' && bytes[end - 2] != b':' {
-        end -= 1;
-        colons -= 1;
+    // Trim trailing sentence punctuation ('.') and a trailing single colon (e.g. "fe80::1: ok").
+    while end > start {
+        if bytes[end - 1] == b'.' {
+            end -= 1;
+        } else if end > start + 1 && bytes[end - 1] == b':' && bytes[end - 2] != b':' {
+            end -= 1;
+            colons -= 1;
+        } else {
+            break;
+        }
     }
     if colons < 2 {
         return None;
@@ -1122,6 +1182,9 @@ fn parse_ipv6_at(bytes: &[u8], start: usize) -> Option<usize> {
             .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
         {
             z += 1;
+        }
+        while z > total_end + 1 && bytes[z - 1] == b'.' {
+            z -= 1;
         }
         if z > total_end + 1 {
             total_end = z;
@@ -1847,6 +1910,43 @@ mod tests {
             "dan",
             "eve",
             "192.168.1.42",
+        ] {
+            assert!(!out.contains(leaked), "leaked {leaked} in {out}");
+        }
+    }
+
+    #[test]
+    fn handles_home_prefix_with_spaced_sibling_ipv6_periods_and_bare_lighthouse_bases() {
+        let homes = vec![r"C:\Users\Alice".to_string()];
+        let input = concat!(
+            r"own C:\Users\Alice\AppData and other C:\Users\Alice Smith\AppData and prose C:\Users\Alice ok",
+            "\n",
+            "Connected to 2001:db8::5. Mapped ::ffff:192.168.1.42. Link fe80::1a2b:3c4d%eno1.\n",
+            "lighthouse: LHR-D6E2112A H: ----- BOOTSTRAPPED base 2B1973A2 (best)\n",
+            "lighthouse: LHR-D6E2112A H: Saw 4 bases and none are the preferred base 2B1973A2\n",
+            "station LHB-2B1973A2 and other base FB22E36C\n",
+        );
+        let redactor = Redactor::discover(&homes, &[input]);
+        let out = redactor.redact_str(input, false);
+        assert!(out.contains(r"own <HOME>\AppData"), "{out}");
+        assert!(out.contains(r"other C:\Users\<USER>\AppData"), "{out}");
+        assert!(out.contains("prose <HOME> ok"), "{out}");
+        assert!(
+            out.contains("Connected to <IP>. Mapped <IP>. Link <IP>."),
+            "{out}"
+        );
+        assert!(out.contains("BOOTSTRAPPED base LHB-1 (best)"), "{out}");
+        assert!(out.contains("preferred base LHB-1"), "{out}");
+        assert!(out.contains("station LHB-1 and other base LHB-2"), "{out}");
+        for leaked in [
+            "Alice",
+            "Smith",
+            "2001:db8::5",
+            "192.168.1.42",
+            "fe80::1a2b:3c4d",
+            "2B1973A2",
+            "FB22E36C",
+            "D6E2112A",
         ] {
             assert!(!out.contains(leaked), "leaked {leaked} in {out}");
         }
