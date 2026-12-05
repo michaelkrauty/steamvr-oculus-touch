@@ -72,6 +72,9 @@ int main(void)
 	ohmd_cv1touch_sensor_attachment key = {.kind = OHMD_CV1TOUCH_ATTACHMENT_SYSFS, .data = {1 | (2 << 8), 3, 0}};
 	ohmd_cv1touch_sensor_added added[2];
 	CHECK(ohmd_cv1touch_add_sensor(NULL, "CAMERA1", &key, NULL) == -1);
+	CHECK(ohmd_cv1touch_add_sensor_with_flags(NULL, "CAMERA1", &key, NULL,
+		OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB) == -1);
+	CHECK(ohmd_cv1touch_add_sensor_with_flags(NULL, "CAMERA1", &key, NULL, ~0u) == -1);
 	CHECK(ohmd_cv1touch_poll_sensor_adds(NULL, added, 2) == -1);
 	CHECK(ohmd_cv1touch_release_sensor(NULL, "CAMERA1") == -1);
 	CHECK(ohmd_cv1touch_retire_sensor(NULL, "CAMERA1") == -1);

@@ -8,6 +8,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 - Right Touch controller's Oculus button now visibly depresses on the VR controller render model when pressed, matching the other face buttons and the left Menu button.
 
+### Fixed
+
+- Self-heal silent CV1 sensor stalls: when a sensor stops delivering frames while peer sensors stay active, `cv1touchd` now releases it and issues a targeted USB device reset (`libusb_reset_device`) on reopen to recover wedged sensors automatically without restarting the daemon.
+
 ## [0.8.1](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.1) - 2026-12-04
 
 ### Fixed
