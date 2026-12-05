@@ -638,7 +638,7 @@ fn replace_home_path(input: &str, needle: &str, case_insensitive: bool) -> Strin
             let sep = if needle.contains('\\') { b'\\' } else { b'/' };
             let next_ok = match bytes.get(end) {
                 None => true,
-                Some(&b' ') => !is_spaced_dir_continuation(bytes, end, sep),
+                Some(&b' ') | Some(&b'\'') => !is_dir_continuation(bytes, end, sep),
                 Some(&b) => !is_path_name_byte(b),
             };
             if matched && next_ok {
@@ -683,16 +683,16 @@ fn is_user_seg_byte(b: u8) -> bool {
 /// When a matching path separator (`sep`) follows within a reasonable directory-name span (e.g.
 /// `C:\Users\Alice Smith\AppData` or `/Users/Alice Smith/Library`), spaces inside the directory
 /// name are included; otherwise scanning stops at the first whitespace or delimiter.
-/// True when `bytes[space_pos..]` continues the same space-containing directory component
-/// (e.g. `" Smith\AppData"` after `C:\Users\Alice`), ending at `sep` without a trailing space.
-fn is_spaced_dir_continuation(bytes: &[u8], space_pos: usize, sep: u8) -> bool {
-    let mut j = space_pos;
+/// True when `bytes[pos..]` continues the same directory component across spaces or apostrophes
+/// (e.g. `" Smith\AppData"` or `"'Brien\AppData"`), ending at `sep` without a trailing space.
+fn is_dir_continuation(bytes: &[u8], pos: usize, sep: u8) -> bool {
+    let mut j = pos;
     let mut spaces = 0usize;
-    let limit = (space_pos + 64).min(bytes.len());
+    let limit = (pos + 64).min(bytes.len());
     while j < limit {
         let b = bytes[j];
         if b == sep {
-            return j > space_pos + 1 && bytes[j - 1] != b' ';
+            return j > pos + 1 && bytes[j - 1] != b' ' && bytes[j - 1] != b'\'';
         }
         if b == b' ' {
             spaces += 1;
@@ -701,6 +701,14 @@ fn is_spaced_dir_continuation(bytes: &[u8], space_pos: usize, sep: u8) -> bool {
             }
             j += 1;
             continue;
+        }
+        if b == b'\'' {
+            // An apostrophe inside a directory name is followed by another name byte, not a delimiter.
+            if bytes.get(j + 1).is_some_and(|&n| is_user_seg_byte(n)) {
+                j += 1;
+                continue;
+            }
+            return false;
         }
         if !is_user_seg_byte(b) {
             return false;
@@ -715,7 +723,7 @@ fn scan_user_segment(bytes: &[u8], seg_start: usize, sep: u8) -> usize {
     while simple_end < bytes.len() && is_user_seg_byte(bytes[simple_end]) {
         simple_end += 1;
     }
-    if bytes.get(simple_end) != Some(&b' ') {
+    if !matches!(bytes.get(simple_end), Some(&b' ') | Some(&b'\'')) {
         return simple_end;
     }
     let mut j = simple_end;
@@ -724,7 +732,7 @@ fn scan_user_segment(bytes: &[u8], seg_start: usize, sep: u8) -> usize {
     while j < limit {
         let b = bytes[j];
         if b == sep {
-            if j > seg_start && bytes[j - 1] != b' ' {
+            if j > seg_start && bytes[j - 1] != b' ' && bytes[j - 1] != b'\'' {
                 return j;
             }
             return simple_end;
@@ -736,6 +744,13 @@ fn scan_user_segment(bytes: &[u8], seg_start: usize, sep: u8) -> usize {
             }
             j += 1;
             continue;
+        }
+        if b == b'\'' {
+            if bytes.get(j + 1).is_some_and(|&n| is_user_seg_byte(n)) {
+                j += 1;
+                continue;
+            }
+            return simple_end;
         }
         if !is_user_seg_byte(b) {
             return simple_end;
@@ -1938,6 +1953,16 @@ mod tests {
         assert!(out.contains("BOOTSTRAPPED base LHB-1 (best)"), "{out}");
         assert!(out.contains("preferred base LHB-1"), "{out}");
         assert!(out.contains("station LHB-1 and other base LHB-2"), "{out}");
+        let apos = concat!(
+            r"a C:\Users\O'Brien\AppData\Local and b C:\Users\Pat O'Brien\AppData\Local and ",
+            r"'C:\Users\bob' and 'C:\Users\O'Brien\AppData'"
+        );
+        let apos_out = redactor.redact_str(apos, false);
+        assert!(
+            apos_out
+                == r"a C:\Users\<USER>\AppData\Local and b C:\Users\<USER>\AppData\Local and 'C:\Users\<USER>' and 'C:\Users\<USER>\AppData'",
+            "{apos_out}"
+        );
         for leaked in [
             "Alice",
             "Smith",
