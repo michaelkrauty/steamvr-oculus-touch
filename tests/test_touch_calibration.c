@@ -452,10 +452,17 @@ bool rift_tracker_images_unwanted(rift_tracker_ctx *ctx)
 	return fake_images_unwanted;
 }
 
+static unsigned char fake_hmd_queue[32][64];
+static int fake_hmd_queue_len, fake_hmd_queue_idx;
 int hid_read(hid_device *handle, unsigned char *data, size_t length)
 {
 	CHECK(update_fixture && handle == (hid_device *)(uintptr_t)1 && data && length == FEATURE_BUFFER_SIZE);
-	return 0; /* This fixture deliberately has no incoming reports. */
+	if (fake_hmd_queue_idx < fake_hmd_queue_len) {
+		memcpy(data, fake_hmd_queue[fake_hmd_queue_idx++], 64);
+		fake_time += 2000; /* 2 us per non-blocking HID drain */
+		return 64;
+	}
+	return 0;
 }
 static void parser_failures_release_the_copy(void)
 {
@@ -2512,6 +2519,26 @@ static void make_dk2_sensor_report(unsigned char buf[64], uint8_t num_samples, u
 	write_le16(buf + 58, exposure_count);
 	write_le32(buf + 60, exposure_ts);
 }
+static int fake_wait_last_ms, fake_wait_calls;
+static int fake_idle_wait_read_report(rift_hmd_radio_state *radio, unsigned char *data, int length, int timeout_ms)
+{
+	(void)radio; (void)data; (void)length;
+	if (timeout_ms > 0) {
+		fake_wait_last_ms = timeout_ms;
+		fake_wait_calls++;
+		fake_time += (uint64_t)timeout_ms * 1000000ull;
+	}
+	return 0;
+}
+static int fake_hmd_report_cb_count;
+static uint32_t fake_hmd_report_cb_last_ts;
+static void fake_hmd_report_cb(void *user, int source, uint64_t host_ns, const uint8_t *data, int len)
+{
+	(void)user; (void)host_ns;
+	CHECK(source == OHMD_CV1TOUCH_REPORT_HMD && len == 64);
+	fake_hmd_report_cb_count++;
+	fake_hmd_report_cb_last_ts = (uint32_t)data[8] | ((uint32_t)data[9] << 8) | ((uint32_t)data[10] << 16) | ((uint32_t)data[11] << 24);
+}
 static void hmd_exposure_cache_and_adaptive_radio_wait(void)
 {
 	ohmd_context ctx = {0};
@@ -2578,6 +2605,36 @@ static void hmd_exposure_cache_and_adaptive_radio_wait(void)
 	CHECK(effective_radio_wait_ms(&hmd, fake_time) == 0);
 	ctx.cv1touch_config.radio_wait_ms = 25;
 	CHECK(effective_radio_wait_ms(&hmd, fake_time) == 25);
+
+	/* After a 20 ms idle radio wait, update_hmd drains all 20 queued HMD reports in one pass
+	 * instead of aborting after the oldest report because the 5 ms drain cap counted the wait. */
+	static const rift_hmd_radio_ops idle_wait_ops = {
+		.read_report = fake_idle_wait_read_report,
+	};
+	ctx.cv1touch_config.radio_wait_ms = 2;
+	ctx.cv1touch_report_cb = fake_hmd_report_cb;
+	fake_wait_last_ms = 0;
+	fake_wait_calls = 0;
+	fake_hmd_report_cb_count = 0;
+	fake_hmd_report_cb_last_ts = 0;
+	fake_hmd_queue_len = 20;
+	fake_hmd_queue_idx = 0;
+	for (int i = 0; i < 20; i++)
+		make_dk2_sensor_report(fake_hmd_queue[i], 2, 200000u + (uint32_t)i * 1000u, 8, 139000, 4);
+	hmd.handle = (hid_device *)(uintptr_t)1;
+	hmd.radio_handle = (hid_device *)(uintptr_t)2;
+	hmd.radio.ops = &idle_wait_ops;
+	hmd.sensor_config.keep_alive_interval = 60000;
+	update_fixture = 1;
+	hmd.last_keep_alive = ohmd_get_tick();
+	update_hmd(&hmd);
+	update_fixture = 0;
+	ctx.cv1touch_report_cb = NULL;
+	fake_hmd_queue_len = 0;
+	fake_hmd_queue_idx = 0;
+	CHECK(fake_wait_calls == 1 && fake_wait_last_ms == CV1TOUCH_IDLE_RADIO_WAIT_MS);
+	CHECK(fake_hmd_report_cb_count == 20);
+	CHECK(fake_hmd_report_cb_last_ts == 219000u);
 	fake_images_unwanted = false;
 	clear_retry_fixture(&hmd);
 }

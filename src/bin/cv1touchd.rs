@@ -354,9 +354,9 @@ struct Daemon {
     radio_wake: hid::Waker,
     /// The radio thread runs: it records the radio's reports (stamped as they land), not the engine.
     radio_on: AtomicBool,
-    /// Host timestamp of the last HMD clock sample pushed into `track_in` (decimates 1,000 Hz HMD
-    /// reports down to ~50 Hz so `track_in` is not locked 1,000/s).
-    last_clock_sample_ns: std::sync::atomic::AtomicU64,
+    /// Coalesces 500–1,000 Hz HMD clock reports down to ~50 Hz while retaining the
+    /// lowest-receive-delay sample in each window/drain burst so `track_in` is not locked 1,000/s.
+    hmd_clock: Mutex<HmdClockCoalescer>,
     /// Both radio-published hands are settled in standby (disconnected, no gap, no pending bridge),
     /// so HMD clock samples must not wake `cv1t-radio` at idle.
     radio_hands_asleep: AtomicBool,
@@ -963,8 +963,108 @@ fn enqueue_frame<T>(
 }
 
 /// Minimum interval between HMD clock samples pushed from 1,000 Hz HMD reports into `track_in`
-/// (~50 Hz: ample for `ClockMap`'s rolling 1 s minimum while avoiding 1,000/s ingress locks).
+/// (~50 Hz: ample for `LinearClock`'s 1 s bins while avoiding 1,000/s ingress locks).
 const HMD_CLOCK_SAMPLE_INTERVAL_NS: u64 = 20_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HmdClockSample {
+    host_ns: u64,
+    device_us: u32,
+}
+
+/// Coalesces HMD clock reports over `HMD_CLOCK_SAMPLE_INTERVAL_NS` windows, keeping the sample
+/// with the smallest receive delay (`host_ns - unwrapped_device_ns`) rather than the first report
+/// seen after an idle wait.
+#[derive(Default)]
+struct HmdClockCoalescer {
+    /// Host timestamp at which the previous sample was pushed to `track_in`.
+    last_emit_ns: Option<u64>,
+    /// Host timestamp that opened the current unemitted window.
+    window_start_ns: u64,
+    /// Most recent report timestamp folded into `best`.
+    latest_host_ns: u64,
+    /// Lowest-receive-delay sample observed in the current window.
+    best: Option<HmdClockSample>,
+}
+
+fn is_lower_or_equal_delay(prev: HmdClockSample, next: HmdClockSample) -> bool {
+    let delta_dev_us = next.device_us.wrapping_sub(prev.device_us) as i32;
+    if delta_dev_us < 0 {
+        return false;
+    }
+    let delta_host_ns = i128::from(next.host_ns) - i128::from(prev.host_ns);
+    let delta_dev_ns = i128::from(delta_dev_us) * 1_000;
+    delta_host_ns <= delta_dev_ns
+}
+
+impl HmdClockCoalescer {
+    fn observe(&mut self, host_ns: u64, device_us: u32) -> Option<(u64, u32)> {
+        let sample = HmdClockSample { host_ns, device_us };
+        let mut emitted = None;
+        if let Some(best) = self.best {
+            if host_ns < self.window_start_ns
+                || host_ns.saturating_sub(self.window_start_ns) >= HMD_CLOCK_SAMPLE_INTERVAL_NS
+            {
+                emitted = Some((best.host_ns, best.device_us));
+                self.last_emit_ns = Some(host_ns);
+                self.best = None;
+            }
+        }
+        match self.best {
+            None => {
+                self.window_start_ns = host_ns;
+                self.latest_host_ns = host_ns;
+                self.best = Some(sample);
+            }
+            Some(best) => {
+                if host_ns > self.latest_host_ns {
+                    self.latest_host_ns = host_ns;
+                }
+                if is_lower_or_equal_delay(best, sample) {
+                    self.best = Some(sample);
+                }
+            }
+        }
+        emitted
+    }
+
+    fn flush_after_update(&mut self) -> Option<(u64, u32)> {
+        let best = self.best?;
+        let due = match self.last_emit_ns {
+            None => true,
+            Some(last) => {
+                self.latest_host_ns < last
+                    || self.latest_host_ns.saturating_sub(last) >= HMD_CLOCK_SAMPLE_INTERVAL_NS
+            }
+        };
+        if !due {
+            return None;
+        }
+        self.best = None;
+        self.last_emit_ns = Some(self.latest_host_ns);
+        Some((best.host_ns, best.device_us))
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl Daemon {
+    fn push_hmd_clock_sample(&self, host_ns: u64, device_us: u32) {
+        let ready = self.track_in.lock().unwrap().push_clock(host_ns, device_us);
+        if ready && !self.radio_hands_asleep.load(Ordering::Acquire) {
+            self.wake_radio();
+        }
+    }
+
+    fn flush_hmd_clock(&self) {
+        let sample = self.hmd_clock.lock().unwrap().flush_after_update();
+        if let Some((host_ns, device_us)) = sample {
+            self.push_hmd_clock_sample(host_ns, device_us);
+        }
+    }
+}
 
 impl EngineSink for Daemon {
     #[allow(clippy::too_many_arguments)]
@@ -1103,14 +1203,9 @@ impl EngineSink for Daemon {
         }
         if self.tracker == TrackerKind::Rust && source == 0 {
             if let Some(us) = pipeline::hmd_report_timestamp(data) {
-                let last = self.last_clock_sample_ns.load(Ordering::Relaxed);
-                if last == 0 || ts < last || ts.saturating_sub(last) >= HMD_CLOCK_SAMPLE_INTERVAL_NS
-                {
-                    self.last_clock_sample_ns.store(ts, Ordering::Relaxed);
-                    let ready = self.track_in.lock().unwrap().push_clock(ts, us);
-                    if ready && !self.radio_hands_asleep.load(Ordering::Acquire) {
-                        self.wake_radio();
-                    }
+                let sample = self.hmd_clock.lock().unwrap().observe(ts, us);
+                if let Some((host_ns, device_us)) = sample {
+                    self.push_hmd_clock_sample(host_ns, device_us);
                 }
             }
         }
@@ -1130,7 +1225,10 @@ fn engine_unavailable(d: &Daemon, now: u64) {
 
 fn clear_engine_snapshot(d: &Daemon) {
     d.engine_applied.store(0, Ordering::Release);
-    d.last_clock_sample_ns.store(0, Ordering::Relaxed);
+    d.hmd_clock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset();
     d.radio_hands_asleep.store(false, Ordering::Release);
     for settled in &d.hand_settled_standby {
         settled.store(false, Ordering::Release);
@@ -3135,7 +3233,10 @@ fn begin_engine_session(d: &Daemon) {
     for overlap in &d.stream_overlap {
         overlap.store(false, Ordering::Release);
     }
-    d.last_clock_sample_ns.store(0, Ordering::Relaxed);
+    d.hmd_clock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset();
     d.radio_hands_asleep.store(false, Ordering::Release);
     for settled in &d.hand_settled_standby {
         settled.store(false, Ordering::Release);
@@ -5639,6 +5740,7 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, sessio
             }
         }
         let updated = e.update().is_ok();
+        d.flush_hmd_clock();
         if !updated {
             failures += 1;
             if failures >= IO_FAILURES_BEFORE_REOPEN {
@@ -9727,7 +9829,7 @@ fn main() {
         overlap_bridges: Default::default(),
         radio_wake: hid::Waker::new().expect("radio waker"),
         radio_on: AtomicBool::new(false),
-        last_clock_sample_ns: std::sync::atomic::AtomicU64::new(0),
+        hmd_clock: Mutex::new(HmdClockCoalescer::default()),
         radio_hands_asleep: AtomicBool::new(false),
         inject: Injection::default(),
         inputs: Mutex::new(inputs),
@@ -11872,7 +11974,7 @@ mod tests {
             overlap_bridges: Default::default(),
             radio_wake: hid::Waker::new().unwrap(),
             radio_on: AtomicBool::new(false),
-            last_clock_sample_ns: std::sync::atomic::AtomicU64::new(0),
+            hmd_clock: Mutex::new(HmdClockCoalescer::default()),
             radio_hands_asleep: AtomicBool::new(false),
             inject: Injection::default(),
             inputs: Mutex::new(Default::default()),
@@ -14463,6 +14565,7 @@ mod tests {
             let us = i * 2_000;
             data[8..12].copy_from_slice(&us.to_le_bytes());
             d.report(0, u64::from(us) * 1_000, &data);
+            d.flush_hmd_clock();
             let timer = i % 125 == 0;
             let woken = (timer || i % 10 == 0)
                 && radio
@@ -14486,6 +14589,7 @@ mod tests {
             let us = i * 2_000;
             data[8..12].copy_from_slice(&us.to_le_bytes());
             d.report(0, u64::from(us) * 1_000, &data);
+            d.flush_hmd_clock();
         }
         assert!(
             !radio
@@ -14493,6 +14597,204 @@ mod tests {
                 .unwrap()
                 .waker,
             "clock reports must not wake the radio thread when both hands are settled asleep"
+        );
+    }
+
+    #[test]
+    fn idle_drain_hmd_clock_coalescer_preserves_low_latency_linear_clock_at_wake() {
+        use cv1touch::track::clock::{LinearClock, Unwrap32};
+
+        const BASE_HOST_NS: u64 = 100_000_000_000;
+        const BASE_USB_DELAY_NS: u64 = 200_000;
+        const BURSTS: u64 = 1_250; // 25 s of 20 ms idle waits (> LinearClock's 20 s window)
+        const REPORTS_PER_BURST: u64 = 20;
+
+        // Test both an ordinary epoch and an epoch that crosses u32::MAX -> 0 mid-burst,
+        // and both slow (-20 ppm, wake spacing >= 20 ms as with OS poll slack) and fast (+20 ppm)
+        // crystal drift.
+        let cases = [
+            ("normal_slow_xtal", 50_000_000u32, -20.0f64, true),
+            (
+                "u32_wrap_slow_xtal",
+                u32::MAX - 12_009_500u32,
+                -20.0f64,
+                true,
+            ),
+            (
+                "u32_wrap_fast_xtal",
+                u32::MAX - 12_009_500u32,
+                20.0f64,
+                false,
+            ),
+        ];
+        for (label, d0_us, drift_ppm, expect_legacy_bias) in cases {
+            let true_host_ns = |k: u64| -> u64 {
+                BASE_HOST_NS + ((k * 1_000_000) as f64 / (1.0 + drift_ppm * 1e-6)).round() as u64
+            };
+            for flush_each_burst in [true, false] {
+                let d = status_daemon();
+                let mut data = [0u8; 64];
+                data[0] = pipeline::HMD_SENSORS_REPORT;
+                let mut clock = LinearClock::default();
+                let mut unwrap = Unwrap32::default();
+                let mut clocks = Vec::new();
+                let mut pushed = 0usize;
+
+                // Also track the legacy first-sample host-spacing gate to confirm this arrival
+                // pattern reproduces the ~19 ms bias before the fix.
+                let mut legacy_clock = LinearClock::default();
+                let mut legacy_unwrap = Unwrap32::default();
+                let mut legacy_last_ns = 0u64;
+
+                for burst in 0..BURSTS {
+                    let last_k = burst * REPORTS_PER_BURST + (REPORTS_PER_BURST - 1);
+                    let t_wake = true_host_ns(last_k) + BASE_USB_DELAY_NS;
+                    for j in 0..REPORTS_PER_BURST {
+                        let k = burst * REPORTS_PER_BURST + j;
+                        let us = d0_us.wrapping_add((k * 1_000) as u32);
+                        let ts = t_wake + j * 2_000; // 20 reports drained over 38 us
+                        data[8..12].copy_from_slice(&us.to_le_bytes());
+                        d.report(0, ts, &data);
+
+                        if legacy_last_ns == 0
+                            || ts < legacy_last_ns
+                            || ts.saturating_sub(legacy_last_ns) >= HMD_CLOCK_SAMPLE_INTERVAL_NS
+                        {
+                            legacy_last_ns = ts;
+                            legacy_clock.observe(legacy_unwrap.extend(us), ts);
+                        }
+                    }
+                    if flush_each_burst {
+                        d.flush_hmd_clock();
+                    }
+                    if burst % 12 == 11 || burst + 1 == BURSTS {
+                        d.track_in.lock().unwrap().take_clocks_into(&mut clocks);
+                        pushed += clocks.len();
+                        for &(host_ns, us) in &clocks {
+                            clock.observe(unwrap.extend(us), host_ns);
+                        }
+                    }
+                }
+
+                assert_eq!(d.track_in.lock().unwrap().stats().dropped_clocks, 0);
+                assert!(
+                    (1_100..=BURSTS as usize).contains(&pushed),
+                    "{label} flush={flush_each_burst}: unexpected push count {pushed}"
+                );
+
+                // Controller wakes right after the final idle burst; check optical exposure error.
+                let wake_k = BURSTS * REPORTS_PER_BURST;
+                let wake_us = d0_us.wrapping_add((wake_k * 1_000) as u32);
+                let expected_host = true_host_ns(wake_k) + BASE_USB_DELAY_NS;
+                let mapped = clock.to_host(unwrap.relative(wake_us).unwrap()).unwrap();
+                let err_ns = (mapped as i64 - expected_host as i64).abs();
+                assert!(
+                    err_ns < 1_000_000,
+                    "{label} flush={flush_each_burst}: mapping error at wake {err_ns} ns (>= 1 ms)"
+                );
+
+                if expect_legacy_bias {
+                    let legacy_mapped = legacy_clock
+                        .to_host(legacy_unwrap.relative(wake_us).unwrap())
+                        .unwrap();
+                    let legacy_err_ns = legacy_mapped as i64 - expected_host as i64;
+                    assert!(
+                        legacy_err_ns > 15_000_000,
+                        "{label}: legacy first-sample gate should reproduce ~19 ms bias, got {legacy_err_ns} ns"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hmd_clock_coalescer_picks_minimum_delay_handles_wrap_and_resets_cleanly() {
+        // Direct wraparound inside a single 20 ms burst: post-wrap report has lower receive delay.
+        let mut c = HmdClockCoalescer::default();
+        let base_ts = 50_000_000_000u64;
+        for j in 0..20u64 {
+            let us = (u32::MAX - 9_500).wrapping_add((j * 1_000) as u32);
+            assert_eq!(c.observe(base_ts + j * 2_000, us), None);
+        }
+        assert_eq!(
+            c.flush_after_update(),
+            Some((
+                base_ts + 19 * 2_000,
+                (u32::MAX - 9_500).wrapping_add(19_000)
+            ))
+        );
+
+        // Active 2 ms polling with alternating 2.5 ms / 0.3 ms delay picks the 0.3 ms sample
+        // per 20 ms window and stays at <= 50 Hz.
+        let mut c = HmdClockCoalescer::default();
+        let mut emitted = Vec::new();
+        for i in 0..100u64 {
+            let dev_us = 100_000 + (i * 2_000) as u32;
+            let delay_ns = if i % 10 == 4 { 300_000 } else { 2_500_000 };
+            let host_ns = 10_000_000_000 + i * 2_000_000 + delay_ns;
+            if let Some(s) = c.observe(host_ns, dev_us) {
+                emitted.push(s);
+            }
+            if let Some(s) = c.flush_after_update() {
+                emitted.push(s);
+            }
+        }
+        // 200 ms span -> <= 11 samples (~50 Hz); every full window after cold start picked i % 10 == 4.
+        assert!(
+            emitted.len() <= 11,
+            "emitted {} samples in 200 ms",
+            emitted.len()
+        );
+        for &(host_ns, dev_us) in emitted.iter().skip(1) {
+            let i = u64::from(dev_us - 100_000) / 2_000;
+            assert_eq!(
+                i % 10,
+                4,
+                "expected minimum-delay sample i%10==4, got i={i}"
+            );
+            assert_eq!(host_ns, 10_000_000_000 + i * 2_000_000 + 300_000);
+        }
+
+        // A backward device timestamp inside a window never overwrites a valid lower-delay sample.
+        let mut c = HmdClockCoalescer::default();
+        assert_eq!(c.observe(1_000_000_000, 50_000), None);
+        assert_eq!(c.observe(1_002_000_000, 49_000), None);
+        assert_eq!(c.flush_after_update(), Some((1_000_000_000, 50_000)));
+
+        // clear_engine_snapshot and begin_engine_session reset coalescer state so the next
+        // session flushes immediately on its first update instead of waiting 20 ms.
+        let d = status_daemon();
+        let mut data = [0u8; 64];
+        data[0] = pipeline::HMD_SENSORS_REPORT;
+        data[8..12].copy_from_slice(&10_000u32.to_le_bytes());
+        d.report(0, 5_000_000_000, &data);
+        d.flush_hmd_clock();
+        assert_eq!(d.track_in.lock().unwrap().take_clocks().len(), 1);
+
+        // Within 20 ms without reset: held in coalescer, not yet pushed.
+        data[8..12].copy_from_slice(&12_000u32.to_le_bytes());
+        d.report(0, 5_002_000_000, &data);
+        d.flush_hmd_clock();
+        assert!(d.track_in.lock().unwrap().take_clocks().is_empty());
+
+        // After clear_engine_snapshot: next report flushes immediately.
+        clear_engine_snapshot(&d);
+        data[8..12].copy_from_slice(&14_000u32.to_le_bytes());
+        d.report(0, 5_004_000_000, &data);
+        d.flush_hmd_clock();
+        assert_eq!(
+            d.track_in.lock().unwrap().take_clocks(),
+            vec![(5_004_000_000, 14_000)]
+        );
+
+        // After begin_engine_session: next report flushes immediately as well.
+        begin_engine_session(&d);
+        data[8..12].copy_from_slice(&16_000u32.to_le_bytes());
+        d.report(0, 5_006_000_000, &data);
+        d.flush_hmd_clock();
+        assert_eq!(
+            d.track_in.lock().unwrap().take_clocks(),
+            vec![(5_006_000_000, 16_000)]
         );
     }
 
