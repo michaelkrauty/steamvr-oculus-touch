@@ -4,6 +4,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+### Fixed
+
+- Detect CV1 sensors that stop sending frames while peer sensors stay active, reset their USB device automatically during recovery reopen, and clear a sensor's recovery budget after sustained clean streaming.
+
 ## [0.8.1](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.1) - 2026-12-04
 
 ### Fixed

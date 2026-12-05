@@ -24,6 +24,7 @@ static char sysfs_root[PATH_MAX];
 #define libusb_get_port_numbers fake_ports
 #define libusb_open fake_open
 #define libusb_close fake_close
+#define libusb_reset_device fake_reset_device
 #define libusb_get_string_descriptor_ascii fake_serial
 #define ohmd_create_thread fake_thread
 #define ohmd_destroy_thread fake_join
@@ -172,6 +173,7 @@ static int plugged[MAX_FAKES], n_plugged;          /* device ids in the USB list
 static char serial_at[MAX_FAKES][32];              /* the serial each device reports */
 static int opens[MAX_FAKES], open_error[MAX_FAKES], handles, sequence;
 static int last_open_seq[MAX_FAKES];
+static int resets[MAX_FAKES], reset_error[MAX_FAKES];
 
 /* The engine thread pauses inside adoption, before the roster join, while the worker is in
  * the Windows search. The worker records whether that search opened the device being adopted. */
@@ -261,6 +263,14 @@ void fake_close(libusb_device_handle *handle) {
   handles--;
   CHECK(handles >= 0);
   pthread_mutex_unlock(&fake);
+}
+int fake_reset_device(libusb_device_handle *handle) {
+  int id = (int)(uintptr_t)handle;
+  pthread_mutex_lock(&fake);
+  resets[id]++;
+  int error = reset_error[id];
+  pthread_mutex_unlock(&fake);
+  return error;
 }
 int fake_serial(libusb_device_handle *handle, uint8_t index, unsigned char *data, int len) {
   (void)index;
@@ -592,6 +602,8 @@ static void close_tracker(int baseline_fds) {
   n_made = 0;
   n_plugged = 0;
   memset(opens, 0, sizeof opens);
+  memset(resets, 0, sizeof resets);
+  memset(reset_error, 0, sizeof reset_error);
   __atomic_store_n(&worker_known, false, __ATOMIC_RELEASE);
 }
 
@@ -914,6 +926,72 @@ static void a_sensor_being_adopted_stays_held(int fds) {
   close_tracker(fds);
 }
 
+static void usb_reset_flag_resets_and_handles_outcomes(int fds) {
+  open_tracker();
+  /* Unknown flag bits are rejected before queueing. */
+  fixture_camera(18, true);
+  ohmd_cv1touch_sensor_attachment key = sysfs_key(18);
+  CHECK(rift_tracker_add_sensor_with_flags(tracker, "TEST000018", &key, NULL, 0x80u) == -1);
+
+  /* Normal add (flags == 0) never resets USB. */
+  plug(18, "TEST000018");
+  CHECK(rift_tracker_add_sensor(tracker, "TEST000018", &key, NULL) == 0);
+  ohmd_cv1touch_sensor_added res = finished();
+  CHECK(res.outcome == OHMD_CV1TOUCH_SENSOR_ADD_STARTED);
+  CHECK(resets[18] == 0);
+
+  /* Stall-recovery add with RESET_USB resets after verifying serial and starts cleanly. */
+  CHECK(rift_tracker_release_sensor(tracker, "TEST000018") == 0);
+  CHECK(rift_tracker_add_sensor_with_flags(tracker, "TEST000018", &key, NULL,
+    OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB) == 0);
+  res = finished();
+  CHECK(res.outcome == OHMD_CV1TOUCH_SENSOR_ADD_STARTED);
+  CHECK(resets[18] == 1);
+
+  /* Re-enumeration (LIBUSB_ERROR_NOT_FOUND) closes handle and reports OPEN_FAILED/NOT_FOUND. */
+  CHECK(rift_tracker_release_sensor(tracker, "TEST000018") == 0);
+  reset_error[18] = LIBUSB_ERROR_NOT_FOUND;
+  CHECK(rift_tracker_add_sensor_with_flags(tracker, "TEST000018", &key, NULL,
+    OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB) == 0);
+  res = finished();
+  CHECK(res.outcome == OHMD_CV1TOUCH_SENSOR_ADD_OPEN_FAILED);
+  CHECK(res.error_code == LIBUSB_ERROR_NOT_FOUND);
+  CHECK(resets[18] == 2);
+  CHECK(in_roster("TEST000018") == NULL);
+
+  /* Unplugged during reset (LIBUSB_ERROR_NO_DEVICE) reports OPEN_FAILED/NO_DEVICE. */
+  reset_error[18] = LIBUSB_ERROR_NO_DEVICE;
+  CHECK(rift_tracker_add_sensor_with_flags(tracker, "TEST000018", &key, NULL,
+    OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB) == 0);
+  res = finished();
+  CHECK(res.outcome == OHMD_CV1TOUCH_SENSOR_ADD_OPEN_FAILED);
+  CHECK(res.error_code == LIBUSB_ERROR_NO_DEVICE);
+  CHECK(resets[18] == 3);
+
+  /* Unsupported reset (e.g. WinUSB) falls back to opening cleanly without bus reset. */
+  reset_error[18] = LIBUSB_ERROR_NOT_SUPPORTED;
+  CHECK(rift_tracker_add_sensor_with_flags(tracker, "TEST000018", &key, NULL,
+    OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB) == 0);
+  res = finished();
+  CHECK(res.outcome == OHMD_CV1TOUCH_SENSOR_ADD_STARTED);
+  CHECK(resets[18] == 4);
+  CHECK(in_roster("TEST000018") != NULL);
+
+  /* Serial mismatch is rejected BEFORE calling libusb_reset_device. */
+  fixture_camera(19, true);
+  ohmd_cv1touch_sensor_attachment key19 = sysfs_key(19);
+  plug(19, "TEST000099");
+  CHECK(rift_tracker_add_sensor_with_flags(tracker, "TEST000019", &key19, NULL,
+    OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB) == 0);
+  res = finished();
+  CHECK(res.outcome == OHMD_CV1TOUCH_SENSOR_ADD_REJECTED);
+  CHECK(resets[19] == 0);
+
+  close_tracker(fds);
+  fixture_camera(18, false);
+  fixture_camera(19, false);
+}
+
 int main(void) {
   const char *tmp = getenv("TMPDIR");
   CHECK(snprintf(sysfs_root, sizeof sysfs_root, "%s/cv1t-hotplug-XXXXXX", tmp ? tmp : ".") < (int)sizeof sysfs_root);
@@ -934,6 +1012,7 @@ int main(void) {
   retirement_never_reaches_a_freed_sensor(fds);
   a_windows_key_matches_an_unheld_sensor_by_serial(fds);
   a_sensor_being_adopted_stays_held(fds);
+  usb_reset_flag_resets_and_handles_outcomes(fds);
   CHECK(workers_started > 0);
   ohmd_ctx_destroy(ctx);
   fixture_camera(1, false);

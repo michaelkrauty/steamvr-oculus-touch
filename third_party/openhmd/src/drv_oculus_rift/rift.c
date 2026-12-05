@@ -2365,10 +2365,18 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_retire_sensor(ohmd_device *devi
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_add_sensor(ohmd_device *device, const char *serial,
 	const ohmd_cv1touch_sensor_attachment *key, const ohmd_cv1touch_sensor_pose *pose)
 {
+	return ohmd_cv1touch_add_sensor_with_flags(device, serial, key, pose, 0);
+}
+
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_add_sensor_with_flags(ohmd_device *device,
+	const char *serial, const ohmd_cv1touch_sensor_attachment *key,
+	const ohmd_cv1touch_sensor_pose *pose, uint32_t flags)
+{
 	if (device == NULL || device->getf != getf || serial == NULL || key == NULL)
 		return -1;
 	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
-	return hmd->tracker_ctx ? rift_tracker_add_sensor(hmd->tracker_ctx, serial, key, pose) : -1;
+	return hmd->tracker_ctx ?
+		rift_tracker_add_sensor_with_flags(hmd->tracker_ctx, serial, key, pose, flags) : -1;
 }
 
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_poll_sensor_adds(ohmd_device *device,

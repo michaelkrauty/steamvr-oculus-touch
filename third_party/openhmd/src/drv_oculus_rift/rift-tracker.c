@@ -160,6 +160,7 @@ struct sensor_add_request {
 	ohmd_cv1touch_sensor_attachment key;
 	bool have_pose;
 	ohmd_cv1touch_sensor_pose pose;
+	uint32_t flags;
 };
 
 /* cv1touch: a finished add, waiting for the engine thread to poll it */
@@ -547,7 +548,8 @@ enum sensor_open {
  * SENSOR_OPENED; *error_code is libusb's code (or a negative errno) of a failed open or setup. */
 static enum sensor_open try_open_sensor(rift_tracker_ctx *ctx, libusb_device *dev,
 	const struct libusb_device_descriptor *desc, int pin_fd, int id, const char *expected,
-	const ohmd_cv1touch_sensor_pose *pose, bool reserve, rift_sensor_ctx **out, int *error_code)
+	const ohmd_cv1touch_sensor_pose *pose, bool reserve, uint32_t flags,
+	rift_sensor_ctx **out, int *error_code)
 {
 	ohmd_context *ohmd_ctx = ctx->ohmd_ctx;
 	libusb_device_handle *usb_devh;
@@ -599,6 +601,26 @@ static enum sensor_open try_open_sensor(rift_tracker_ctx *ctx, libusb_device *de
 	if (reserve && !reserve_sensor(ctx)) {
 		libusb_close(usb_devh); rift_sensor_close_attachment_pin(pin_fd);
 		return SENSOR_NO_MEMORY;
+	}
+	if (flags & OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB) {
+		/* Reset only after confirming identity, duplication and ignore rules. */
+		int reset_ret = libusb_reset_device(usb_devh);
+		if (reset_ret == 0) {
+			LOGI("Reset USB device for Rift Sensor %s", serial);
+		} else if (reset_ret == LIBUSB_ERROR_NOT_FOUND || reset_ret == LIBUSB_ERROR_NO_DEVICE) {
+			LOGI("USB reset retired handle for Rift Sensor %s (error %d); waiting for attachment",
+				serial, reset_ret);
+			libusb_close(usb_devh);
+			rift_sensor_close_attachment_pin(pin_fd);
+			*error_code = reset_ret;
+			return SENSOR_OPEN_FAILED;
+		} else if (reset_ret == LIBUSB_ERROR_NOT_SUPPORTED) {
+			LOGI("USB device reset unsupported for Rift Sensor %s; reopening without bus reset",
+				serial);
+		} else {
+			LOGW("USB device reset failed for Rift Sensor %s (error %d); continuing reopen",
+				serial, reset_ret);
+		}
 	}
 	rift_sensor_device *sensor_device = rift_sensor_usb_new (ohmd_ctx, id, (char *) serial,
 		ctx->usb_ctx, usb_devh, ctx->radio_id, error_code);
@@ -671,8 +693,8 @@ rift_tracker_new (ohmd_context* ohmd_ctx,
         if (!ohmd_ctx->cv1touch_sensor_attachment_cb)
             attachment_pin = pin_sensor_attachment(devs[i], &attachment);
 #endif
-		enum sensor_open opened = try_open_sensor(tracker_ctx, devs[i], &desc, attachment_pin,
-			(int)tracker_ctx->n_sensors, NULL, NULL, true, &sensor_ctx, &error_code);
+			enum sensor_open opened = try_open_sensor(tracker_ctx, devs[i], &desc, attachment_pin,
+				(int)tracker_ctx->n_sensors, NULL, NULL, true, 0, &sensor_ctx, &error_code);
 		if (opened == SENSOR_NO_MEMORY)
 			goto fail;
 		if (opened != SENSOR_OPENED)
@@ -863,7 +885,7 @@ static void add_one_sensor(rift_tracker_ctx *ctx, const struct sensor_add_reques
 		added->outcome = find_unheld_sensor(ctx, list, req->serial, &dev, &desc, &error_code);
 	if (added->outcome == 0) {
 		enum sensor_open opened = try_open_sensor(ctx, dev, &desc, pin_fd, (int)ctx->next_sensor_id++,
-			req->serial, req->have_pose ? &req->pose : NULL, false, &sensor, &error_code);
+				req->serial, req->have_pose ? &req->pose : NULL, false, req->flags, &sensor, &error_code);
 		if (opened != SENSOR_OPENED)
 			added->outcome = opened == SENSOR_REJECTED ? OHMD_CV1TOUCH_SENSOR_ADD_REJECTED :
 				OHMD_CV1TOUCH_SENSOR_ADD_OPEN_FAILED;
@@ -1027,10 +1049,19 @@ int rift_tracker_get_sensor_lifetime(rift_tracker_ctx *ctx, const char *serial, 
 int rift_tracker_add_sensor(rift_tracker_ctx *ctx, const char *serial,
 	const ohmd_cv1touch_sensor_attachment *key, const ohmd_cv1touch_sensor_pose *pose)
 {
+	return rift_tracker_add_sensor_with_flags(ctx, serial, key, pose, 0);
+}
+
+int rift_tracker_add_sensor_with_flags(rift_tracker_ctx *ctx, const char *serial,
+	const ohmd_cv1touch_sensor_attachment *key, const ohmd_cv1touch_sensor_pose *pose,
+	uint32_t flags)
+{
 	struct sensor_hotplug *h = &ctx->hotplug;
 	struct sensor_add_request req = {0};
 	size_t length = strnlen(serial, sizeof req.serial);
 
+	if (flags & ~OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB)
+		return -1;
 	if (length == 0 || length >= sizeof req.serial)
 		return -1;
 	memcpy(req.serial, serial, length);
@@ -1051,6 +1082,7 @@ int rift_tracker_add_sensor(rift_tracker_ctx *ctx, const char *serial,
 		return -1;
 	}
 	req.key = *key;
+	req.flags = flags;
 	if (pose) {
 		if (!cv1touch_sensor_serial_equal(pose->serial, req.serial))
 			return -1;

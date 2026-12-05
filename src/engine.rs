@@ -867,6 +867,19 @@ impl Engine {
         attachment: &str,
         pose: Option<&SensorPose>,
     ) -> Result<bool, String> {
+        self.add_sensor_with_reset(serial, attachment, pose, false)
+    }
+
+    /// As [`Self::add_sensor`]; when `reset_usb` is true, requests a USB device reset before
+    /// claiming interfaces and starting the stream (after confirming the device's serial).
+    /// Engine thread only.
+    pub fn add_sensor_with_reset(
+        &self,
+        serial: &str,
+        attachment: &str,
+        pose: Option<&SensorPose>,
+        reset_usb: bool,
+    ) -> Result<bool, String> {
         let serial_c = self::serial(serial)?;
         let key = attachment_key(attachment)
             .ok_or_else(|| format!("sensor {serial} has no attachment the engine can open"))?;
@@ -879,14 +892,20 @@ impl Engine {
                 })
             })
             .transpose()?;
+        let flags = if reset_usb {
+            ffi::OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB
+        } else {
+            0
+        };
         // SAFETY: this engine owns the device; every pointer is valid for the call, and the
         // engine copies what it keeps.
         match unsafe {
-            ffi::ohmd_cv1touch_add_sensor(
+            ffi::ohmd_cv1touch_add_sensor_with_flags(
                 self.hands[HAND_RIGHT],
                 serial_c.as_ptr(),
                 &key,
                 pose.as_ref().map_or(ptr::null(), |p| p as *const _),
+                flags,
             )
         } {
             0 => Ok(true),
