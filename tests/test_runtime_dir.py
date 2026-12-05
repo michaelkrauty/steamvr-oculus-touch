@@ -6,6 +6,7 @@ import json
 import socket
 from socket_dir import SocketDirectory
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -148,12 +149,12 @@ class CliSocketPathTests(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()), [], "the command created state")
         return result
 
-    def assert_explains(self, text):
+    def assert_explains(self, text, expected_endpoint=None):
         self.assertIn("too long", text)
         self.assertIn(f"{len(os.fsencode(self.endpoint))} bytes", text)
         self.assertIn("at most 107 bytes", text)
         self.assertIn("XDG_RUNTIME_DIR", text)
-        self.assertIn(str(self.endpoint), text)
+        self.assertIn(str(self.endpoint if expected_endpoint is None else expected_endpoint), text)
         self.assertNotIn("invalid control socket path", text)
 
     def test_commands_that_ask_the_daemon_explain_the_path(self):
@@ -201,8 +202,9 @@ class CliSocketPathTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(list(self.root.iterdir()), [path], "the report created other state")
+        expected = re.sub(r"^/(home|Users)/[^/]+/", r"/\1/<USER>/", str(self.endpoint))
         with zipfile.ZipFile(path) as report:
-            self.assert_explains(report.read("report.txt").decode())
+            self.assert_explains(report.read("report.txt").decode(), expected_endpoint=expected)
 
     def test_doctor_explains_the_failed_daemon_check(self):
         for command in (["doctor"], ["doctor", "--json"]):
