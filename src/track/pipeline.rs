@@ -506,6 +506,8 @@ pub struct Pipeline {
     latest: [Option<Stamped>; 2],
     last_tracked: [Option<(u64, Isometry3<f64>)>; 2],
     last_received: [u64; 2],
+    last_device_ns: [u64; 2],
+    last_gyro: [Vector3<f64>; 2],
     /// Frames before the headset clock had a fit, from sensors without a pose, or from sensors
     /// given up on (`ignore`).
     pub frames_skipped: u64,
@@ -530,6 +532,8 @@ impl Pipeline {
             overlap: [false; 2],
             last_tracked: [None; 2],
             last_received: [0; 2],
+            last_device_ns: [0; 2],
+            last_gyro: [Vector3::zeros(); 2],
             body_leds: [None, None],
             cams: BTreeMap::new(),
             camera_slots: 0,
@@ -915,6 +919,8 @@ impl Pipeline {
         self.latest[hand] = None;
         self.last_tracked[hand] = None;
         self.last_received[hand] = 0;
+        self.last_device_ns[hand] = 0;
+        self.last_gyro[hand] = Vector3::zeros();
         self.probes.retain(|p| p.hand != hand);
         for evidence in self.identity_evidence.values_mut() {
             evidence[hand] = IdentityEvidence::default();
@@ -1056,21 +1062,23 @@ impl Pipeline {
         }
     }
 
-    /// One factory-calibrated IMU sample of a controller (repeats are ignored). Returns the
-    /// tracker's output after it when the position is tracked.
-    pub fn imu(
+    fn ingest_imu(
         &mut self,
         hand: usize,
         device_ns: u64,
         received_host_ns: u64,
         gyro: Vector3<f64>,
         accel: Vector3<f64>,
-    ) -> Option<Stamped> {
-        let tr = self.trackers[hand].as_mut()?;
+    ) -> bool {
+        let Some(tr) = self.trackers[hand].as_mut() else {
+            return false;
+        };
         if device_ns == 0 || tr.newest_imu().is_some_and(|n| device_ns <= n) {
-            return None;
+            return false;
         }
         self.last_received[hand] = received_host_ns;
+        self.last_device_ns[hand] = device_ns;
+        self.last_gyro[hand] = gyro;
         let host_gap = tr
             .newest_imu()
             .and_then(|t| self.clocks[hand].to_host(t))
@@ -1099,8 +1107,13 @@ impl Pipeline {
             self.clear_exposure_work(hand);
         }
         self.inspection_starts[hand].retain(|s| s.until > device_ns);
-        self.drain(hand);
-        let tr = self.trackers[hand].as_mut()?;
+        true
+    }
+
+    fn flush_probes(&mut self, hand: usize, device_ns: u64) {
+        let Some(tr) = self.trackers[hand].as_mut() else {
+            return;
+        };
         while self.probing[hand]
             .first()
             .is_some_and(|p| p.t_e + PROBE_DELAY_NS <= device_ns)
@@ -1136,6 +1149,16 @@ impl Pipeline {
                 });
             }
         }
+    }
+
+    fn snapshot_output(
+        &mut self,
+        hand: usize,
+        device_ns: u64,
+        received_host_ns: u64,
+        gyro: Vector3<f64>,
+    ) -> Option<Stamped> {
+        let tr = self.trackers[hand].as_ref()?;
         let Some(out) = tr.output() else {
             // no state yet, dropped, or a track no second sensor has confirmed with no position
             // held from before: nothing of ours to publish
@@ -1168,6 +1191,81 @@ impl Pipeline {
             self.last_tracked[hand] = Some((received_host_ns, out.world_from_model));
         }
         out.tracking.then_some(s)
+    }
+
+    /// One factory-calibrated IMU sample of a controller (repeats are ignored). Drains all ready
+    /// queued optical frames before returning the tracker's output when the position is tracked.
+    pub fn imu(
+        &mut self,
+        hand: usize,
+        device_ns: u64,
+        received_host_ns: u64,
+        gyro: Vector3<f64>,
+        accel: Vector3<f64>,
+    ) -> Option<Stamped> {
+        if !self.ingest_imu(hand, device_ns, received_host_ns, gyro, accel) {
+            return None;
+        }
+        self.drain(hand);
+        self.flush_probes(hand, device_ns);
+        self.snapshot_output(hand, device_ns, received_host_ns, gyro)
+    }
+
+    /// Ingests an IMU sample and computes the fresh IMU-propagated output without draining queued
+    /// optical frames. Live radio publication uses this so fresh poses reach SHM before optical
+    /// fitting runs; follow with `drain_pending` to process ready frames in bounded steps.
+    pub fn imu_without_drain(
+        &mut self,
+        hand: usize,
+        device_ns: u64,
+        received_host_ns: u64,
+        gyro: Vector3<f64>,
+        accel: Vector3<f64>,
+    ) -> Option<Stamped> {
+        if !self.ingest_imu(hand, device_ns, received_host_ns, gyro, accel) {
+            return None;
+        }
+        self.snapshot_output(hand, device_ns, received_host_ns, gyro)
+    }
+
+    /// Whether `hand` has a queued camera frame ready for optical fitting (or a revoked-epoch
+    /// entry waiting to be discarded).
+    pub fn hand_has_ready_pending(&self, hand: usize) -> bool {
+        let Some(tr) = self.trackers[hand].as_ref() else {
+            return false;
+        };
+        let Some(first) = self.pending[hand].first() else {
+            return false;
+        };
+        let revoked = first.identity_epoch.is_some_and(|epoch| {
+            self.identity_lifetimes
+                .get(&first.camera)
+                .is_some_and(|e| !e[hand].permits(epoch))
+        });
+        revoked || tr.newest_imu().is_some_and(|n| first.t_e <= n)
+    }
+
+    /// Whether either hand has a queued camera frame ready to drain.
+    pub fn has_ready_pending(&self) -> bool {
+        self.hand_has_ready_pending(HAND_LEFT) || self.hand_has_ready_pending(HAND_RIGHT)
+    }
+
+    /// Drains at most `max_frames` ready queued optical frames for `hand`, flushing probes and
+    /// refreshing `latest(hand)` when any frame was processed. Returns how many frames ran.
+    pub fn drain_pending(&mut self, hand: usize, max_frames: usize) -> usize {
+        let processed = self.drain_limit(hand, Some(max_frames));
+        if let Some(device_ns) = self.trackers[hand].as_ref().and_then(|tr| tr.newest_imu()) {
+            self.flush_probes(hand, device_ns);
+            if processed > 0 && self.last_device_ns[hand] == device_ns {
+                self.snapshot_output(
+                    hand,
+                    device_ns,
+                    self.last_received[hand],
+                    self.last_gyro[hand],
+                );
+            }
+        }
+        processed
     }
 
     /// The newest output for a hand, tracking or not.
@@ -1439,6 +1537,28 @@ impl Pipeline {
         blobs: &[crate::engine::Blob],
         overlap_hints: [Option<OverlapHint>; 2],
     ) {
+        self.frame_with_overlap_hints_inner(info, blobs, overlap_hints, None);
+    }
+
+    /// Same as `frame_with_overlap_hints`, but drains at most `max_drain` ready pending frames per
+    /// hand so multi-camera exposure bursts stay bounded per live radio pass.
+    pub fn frame_with_overlap_hints_bounded(
+        &mut self,
+        info: &FrameInfo,
+        blobs: &[crate::engine::Blob],
+        overlap_hints: [Option<OverlapHint>; 2],
+        max_drain: usize,
+    ) {
+        self.frame_with_overlap_hints_inner(info, blobs, overlap_hints, Some(max_drain));
+    }
+
+    fn frame_with_overlap_hints_inner(
+        &mut self,
+        info: &FrameInfo,
+        blobs: &[crate::engine::Blob],
+        overlap_hints: [Option<OverlapHint>; 2],
+        max_drain: Option<usize>,
+    ) {
         let serial = cstr_field(&info.serial);
         let registered = self.cams.get(&serial).copied();
         if let Some(evidence) = registered.and_then(|r| self.identity_evidence.get_mut(&r.id)) {
@@ -1622,13 +1742,22 @@ impl Pipeline {
                 self.pending[hand].remove(oldest);
                 self.frames_dropped += 1;
             }
-            self.drain(hand);
+            match max_drain {
+                Some(limit) => {
+                    self.drain_pending(hand, limit);
+                }
+                None => self.drain(hand),
+            }
         }
     }
 
     /// Applies a hand's pending frames whose exposure its IMU has reached, each with the other
     /// controller's LEDs as tracked at the same exposure (in the other's clock).
     fn drain(&mut self, hand: usize) {
+        self.drain_limit(hand, None);
+    }
+
+    fn drain_limit(&mut self, hand: usize, max_frames: Option<usize>) -> usize {
         let Pipeline {
             trackers,
             pending,
@@ -1650,7 +1779,7 @@ impl Pipeline {
         } else {
             (right[0].as_mut(), left[0].as_ref())
         };
-        let Some(tr) = tr else { return };
+        let Some(tr) = tr else { return 0 };
         for start in &mut inspection_starts[hand] {
             if !start.held && tr.newest_imu().is_some_and(|t| t >= start.t_e) {
                 tr.hold_inspection(
@@ -1664,7 +1793,11 @@ impl Pipeline {
         let pending = &mut pending[hand];
         let other_clock = &clocks[1 - hand];
         let min_facing = opts.params.fit.assoc.min_facing;
+        let mut processed = 0usize;
         while let Some(p) = pending.first() {
+            if max_frames.is_some_and(|limit| processed >= limit) {
+                break;
+            }
             if p.identity_epoch.is_some_and(|epoch| {
                 identity_lifetimes
                     .get(&p.camera)
@@ -1751,7 +1884,9 @@ impl Pipeline {
                 });
             }
             pending.remove(0);
+            processed += 1;
         }
+        processed
     }
 }
 
@@ -4782,6 +4917,189 @@ mod tests {
             err_mid < err_latest,
             "expected pose_at_host_ns ({err_mid:.4} m) to beat latest ({err_latest:.4} m)"
         );
+    }
+
+    #[test]
+    fn imu_without_drain_publishes_before_bounded_drain_and_matches_replay() {
+        let mut rng = Rng::new(0x5eed_cafe);
+        let leds = synth::touch_leds();
+        let imu_pos = Vector3::new(0.01, -0.02, 0.015);
+        let model = synth::camera_model();
+        let target = Vector3::new(0.0, 1.0, 0.0);
+        let cams: Vec<Isometry3<f64>> = [
+            (Vector3::new(-2.0, 2.3, 1.8), true),
+            (Vector3::new(2.0, 2.3, 1.8), false),
+            (Vector3::new(0.3, 2.4, -2.2), true),
+        ]
+        .iter()
+        .map(|&(p, flip)| synth::look_at(p, target, flip))
+        .collect();
+        let motion = Motion::random(&mut rng, target);
+        let serial = |c: usize| -> [c_char; 32] {
+            let mut s = [0 as c_char; 32];
+            for (d, b) in s.iter_mut().zip(format!("CAM{c}").bytes()) {
+                *d = b as c_char;
+            }
+            s
+        };
+        let hmd_us = |h: u64| ((h - H0) / 1000 + 1_000_000) as u32;
+
+        let opts = Options {
+            exposure_offset_ns: IMU_DELAY as i64 - HMD_DELAY as i64,
+            ..Options::default()
+        };
+        let mut replay = Pipeline::new(opts.clone());
+        let mut live = Pipeline::new(opts);
+        for (c, &w) in cams.iter().enumerate() {
+            let name = format!("CAM{c}");
+            replay.sensor(&name, model, w);
+            live.sensor(&name, model, w);
+        }
+        replay.body(crate::calib::DEVICE_RIGHT, leds.clone(), imu_pos);
+        live.body(crate::calib::DEVICE_RIGHT, leds.clone(), imu_pos);
+
+        // Seed HMD clock and an initial IMU before the first camera exposure so frames arrive early.
+        enum Ev {
+            Hmd(u64),
+            Imu(u64, u64, Vector3<f64>, Vector3<f64>),
+            Frame(Box<FrameInfo>, Vec<EngineBlob>),
+        }
+        let mut h = H0;
+        let end = H0 + 1_200_000_000;
+        let mut evs: Vec<(u64, u8, Ev)> = Vec::new();
+        while h < end {
+            evs.push((h + HMD_DELAY, 0, Ev::Hmd(h)));
+            h += 2_000_000;
+        }
+        let mut h = H0 + 2_000_000;
+        while h < end {
+            let t = (h - H0) as f64 * 1e-9;
+            let recv = h + IMU_DELAY;
+            let accel = motion.accel(t, &imu_pos, &Vector3::new(0.0, 9.80665, 0.0));
+            evs.push((recv, 1, Ev::Imu(h - C0, recv, motion.gyro(t), accel)));
+            h += 2_000_000;
+        }
+        let mut k = 0u32;
+        let mut e = H0 + 20_000_000;
+        while e < end - 40_000_000 {
+            let t = (e - H0) as f64 * 1e-9;
+            let pose = motion.pose(t);
+            for (c, w) in cams.iter().enumerate() {
+                let cam_from_obj = w.inverse() * pose;
+                let blobs: Vec<EngineBlob> = leds
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, l)| {
+                        let pc = cam_from_obj * Point3::from(l.pos);
+                        if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm()
+                            < 0.3
+                        {
+                            return None;
+                        }
+                        let uv = model.project(&pc.coords)?;
+                        Some(EngineBlob {
+                            x: (uv.x + rng.gauss() * 0.15) as f32,
+                            y: (uv.y + rng.gauss() * 0.15) as f32,
+                            width: 3,
+                            height: 3,
+                            area: 9,
+                            led_id: (1 << 8) | i as i32,
+                        })
+                    })
+                    .collect();
+                let mut info = FrameInfo {
+                    serial: serial(c),
+                    frame_start_host_ns: e,
+                    exposure_valid: 1,
+                    exposure_count: k,
+                    exposure_hmd_ts: hmd_us(e),
+                    n_devices: 1,
+                    ..Default::default()
+                };
+                let (o, q) = crate::calib::iso_to_xyzw(&cam_from_obj);
+                info.devices[0].device_id = crate::calib::DEVICE_RIGHT;
+                info.devices[0].match_flags = MATCH_GOOD | MATCH_STRONG;
+                info.devices[0].pose_valid = 1;
+                info.devices[0].cam_orient = o;
+                info.devices[0].cam_pos = q;
+                // Deliver all 3 cameras slightly before the IMU sample for exposure `e` lands,
+                // reproducing the exact multi-camera Early queue burst on live radio arrival.
+                evs.push((
+                    e + 500_000 + c as u64 * 10_000,
+                    2,
+                    Ev::Frame(Box::new(info), blobs),
+                ));
+            }
+            k += 1;
+            e += 19_200_000;
+        }
+        evs.sort_by_key(|&(at, kind, _)| (at, kind));
+
+        let mut verified_deferred_multi_cam_burst = false;
+        for (at, _, ev) in evs {
+            match ev {
+                Ev::Hmd(h_ns) => {
+                    replay.hmd_clock_sample(at, hmd_us(h_ns));
+                    live.hmd_clock_sample(at, hmd_us(h_ns));
+                }
+                Ev::Imu(dev, recv, gyro, accel) => {
+                    let _ = replay.imu(HAND_RIGHT, dev, recv, gyro, accel);
+
+                    let before_frames = live.stats(HAND_RIGHT).frames;
+                    let _ = live.imu_without_drain(HAND_RIGHT, dev, recv, gyro, accel);
+                    // Fresh IMU publication never blocks on optical frame draining.
+                    assert_eq!(live.stats(HAND_RIGHT).frames, before_frames);
+                    let mut drained = 0usize;
+                    while live.has_ready_pending() {
+                        let n = live.drain_pending(HAND_RIGHT, 1);
+                        assert!(n <= 1);
+                        drained += n;
+                    }
+                    if drained == 3 {
+                        verified_deferred_multi_cam_burst = true;
+                    }
+                }
+                Ev::Frame(info, blobs) => {
+                    replay.frame(&info, &blobs);
+                    live.frame_with_overlap_hints_bounded(&info, &blobs, [None, None], 1);
+                    while live.has_ready_pending() {
+                        let n = live.drain_pending(HAND_RIGHT, 1);
+                        assert!(n <= 1);
+                    }
+                }
+            }
+        }
+        assert!(
+            verified_deferred_multi_cam_burst,
+            "expected at least one 3-camera exposure burst deferred past IMU publication"
+        );
+        let r_stats = replay.stats(HAND_RIGHT);
+        let l_stats = live.stats(HAND_RIGHT);
+        assert!(r_stats.updates > 50);
+        assert_eq!(l_stats.imu_samples, r_stats.imu_samples);
+        assert_eq!(l_stats.frames, r_stats.frames);
+        assert_eq!(l_stats.updates, r_stats.updates);
+        let r_out = replay.latest(HAND_RIGHT).unwrap();
+        let l_out = live.latest(HAND_RIGHT).unwrap();
+        assert_eq!(l_out.host_ns, r_out.host_ns);
+        assert_eq!(l_out.last_fix_host_ns, r_out.last_fix_host_ns);
+        assert!(
+            (l_out.output.world_from_model.translation.vector
+                - r_out.output.world_from_model.translation.vector)
+                .norm()
+                < 1e-12
+        );
+        assert!(
+            l_out
+                .output
+                .world_from_model
+                .rotation
+                .angle_to(&r_out.output.world_from_model.rotation)
+                < 1e-12
+        );
+        assert!((l_out.output.vel - r_out.output.vel).norm() < 1e-12);
+        assert!((l_out.output.gyro_bias - r_out.output.gyro_bias).norm() < 1e-12);
+        assert!((l_out.output.accel_bias - r_out.output.accel_bias).norm() < 1e-12);
     }
 }
 
