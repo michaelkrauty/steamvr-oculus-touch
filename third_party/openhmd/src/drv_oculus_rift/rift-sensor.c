@@ -388,6 +388,17 @@ static bool valid_raw_frame(const rift_sensor_device *dev, const ohmd_video_fram
 	return frame->data_size == size && frame->data_block_size >= size;
 }
 
+#if HAVE_LIBJPEG
+static bool valid_jpeg_layout(const rift_sensor_device *dev, const ohmd_video_frame *frame)
+{
+	return frame->format == OHMD_VIDEO_FRAME_FORMAT_JPEG && frame->data != NULL &&
+			frame->width > 0 && frame->height > 0 &&
+			frame->width == dev->calib.width && frame->height == dev->calib.height &&
+			frame->stride == frame->width && (size_t)frame->height <= SIZE_MAX / (size_t)frame->width &&
+			frame->data_size <= frame->data_block_size;
+}
+#endif
+
 /* Called by the rift_sensor_device when a frame is captured. Attach
  * it to a rift_sensor_analysis_frame, retrieve the exposure info
  * from the tracker, and push it on the fast analysis queue
@@ -426,7 +437,7 @@ static void frame_captured_cb(rift_sensor_device *dev, ohmd_video_frame *vframe,
 	 * one pending things are quite blocked */
 	if (frame == NULL) {
 		if ((frame = REWIND_QUEUE(&sensor->fast_analysis_q)) != NULL) {
-			sensor->idle_gap |= frame->vframe->cv1touch_after_idle;
+			sensor->idle_gap |= frame->vframe->cv1touch_after_idle || frame->vframe->cv1touch_idle;
 			release_capture_frame(sensor, frame);
 			frame = POP_QUEUE(&sensor->capture_frame_q);
 		}
@@ -447,11 +458,16 @@ static void frame_captured_cb(rift_sensor_device *dev, ohmd_video_frame *vframe,
 	frame->frame_delivered_ts = now;
 	frame->vframe = vframe;
 	frame->bwobs = NULL;
-	vframe->cv1touch_after_idle |= sensor->idle_gap;
-	sensor->idle_gap = false;
-
-	frame->exposure_info_valid = rift_tracker_frame_captured (sensor->tracker, now,
-		vframe->start_ts, &frame->exposure_info, sensor->serial_no);
+	if (vframe->cv1touch_idle) {
+		sensor->idle_gap = true;
+		vframe->cv1touch_after_idle = false;
+		frame->exposure_info_valid = false;
+	} else {
+		vframe->cv1touch_after_idle |= sensor->idle_gap;
+		sensor->idle_gap = false;
+		frame->exposure_info_valid = rift_tracker_frame_captured (sensor->tracker, now,
+			vframe->start_ts, &frame->exposure_info, sensor->serial_no);
+	}
 
 	PUSH_QUEUE(&sensor->fast_analysis_q, frame);
 	ohmd_cond_signal(sensor->fast_analysis_q_cond);
@@ -459,7 +475,7 @@ static void frame_captured_cb(rift_sensor_device *dev, ohmd_video_frame *vframe,
 	return;
 
 no_frame:
-	sensor->idle_gap |= vframe->cv1touch_after_idle;
+	sensor->idle_gap |= vframe->cv1touch_after_idle || vframe->cv1touch_idle;
 	ohmd_video_frame_release(vframe);
 	ohmd_unlock_mutex(sensor->sensor_lock);
 }
@@ -1053,6 +1069,26 @@ bool decode_frame(rift_sensor_ctx *sensor, rift_sensor_analysis_frame *frame)
 
 	return true;
 }
+
+static bool validate_frame(rift_sensor_ctx *sensor, rift_sensor_analysis_frame *frame)
+{
+	ohmd_video_frame *vframe = frame->vframe;
+
+	if (vframe->format != OHMD_VIDEO_FRAME_FORMAT_JPEG)
+		return true;
+
+	if (sensor->jpeg_decoder == NULL) {
+		sensor->jpeg_decoder = ohmd_jpeg_decoder_new(sensor->ohmd_ctx);
+		if (sensor->jpeg_decoder == NULL) {
+			LOGE("Failed to create JPEG decoder");
+			return false;
+		}
+	}
+
+	bool valid = ohmd_jpeg_decoder_validate(sensor->jpeg_decoder, vframe);
+	note_jpeg_decode(sensor, vframe->start_ts, valid);
+	return valid;
+}
 #endif
 
 /* attached: the sensor's device count when the frame was taken for analysis. A device the tracker
@@ -1072,6 +1108,19 @@ static bool init_frame_analyse(rift_sensor_ctx *sensor, rift_sensor_analysis_fra
 	frame->long_analysis_found_new_blobs = false;
 	frame->long_analysis_start_ts = frame->long_analysis_finish_ts = 0;
 
+	bool jpeg = frame->vframe->format == OHMD_VIDEO_FRAME_FORMAT_JPEG;
+	if (jpeg && frame->vframe->cv1touch_idle) {
+#if HAVE_LIBJPEG
+		if (validate_frame(sensor, frame) && valid_jpeg_layout(sensor->dev, frame->vframe))
+			__atomic_fetch_add(&sensor->dev->cv1touch_frames_decoded, 1, __ATOMIC_RELAXED);
+		else
+			__atomic_fetch_add(&sensor->dev->cv1touch_frames_dropped, 1, __ATOMIC_RELAXED);
+#else
+		__atomic_fetch_add(&sensor->dev->cv1touch_frames_dropped, 1, __ATOMIC_RELAXED);
+#endif
+		return false;
+	}
+
 	for (d = 0; d < exposure_info->n_devices; d++) {
 		rift_sensor_frame_device_state *dev_state = frame->capture_state + d;
 		const rift_tracked_device_exposure_info *exp_dev_info = exposure_info->devices + d;
@@ -1086,7 +1135,6 @@ static bool init_frame_analyse(rift_sensor_ctx *sensor, rift_sensor_analysis_fra
 	}
 	frame->n_devices = OHMD_MIN(exposure_info->n_devices, attached);
 
-	bool jpeg = frame->vframe->format == OHMD_VIDEO_FRAME_FORMAT_JPEG;
 #if HAVE_LIBJPEG
 	if (!decode_frame(sensor, frame)) {
 		__atomic_fetch_add(&sensor->dev->cv1touch_frames_dropped, 1, __ATOMIC_RELAXED);
@@ -1159,7 +1207,7 @@ static unsigned int fast_analysis_thread(void *arg)
 				 * analysis is not reading the pose finder */
 				apply_pending_pose(sensor);
 				ohmd_unlock_mutex (sensor->sensor_lock);
-				if (frame->vframe->cv1touch_after_idle)
+				if (!frame->vframe->cv1touch_idle && frame->vframe->cv1touch_after_idle)
 					blobwatch_reset_history(sensor->bw);
 				if (init_frame_analyse(sensor, frame, attached))
 					analyse_frame_fast(sensor, frame, accepted);

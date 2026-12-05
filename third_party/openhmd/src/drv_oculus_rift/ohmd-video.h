@@ -43,6 +43,8 @@ struct ohmd_video_frame {
 	/* cv1touch: the images before this one were counted but not analysed, so no analysis
 	 * history continues into it */
 	bool cv1touch_after_idle;
+	/* cv1touch: idle JPEG image wanted only for stream-health validation, not blob/pose analysis */
+	bool cv1touch_idle;
 
 	void *owner;
 	ohmd_video_frame_release_func releasefn;

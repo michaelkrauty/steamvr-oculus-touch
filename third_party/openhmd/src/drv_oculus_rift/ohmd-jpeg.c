@@ -42,6 +42,10 @@ struct ohmd_jpeg_decoder {
 
 	ohmd_video_frame **alloced_frames;
 	int n_alloced_frames;
+
+	/* Scratch scanline strip reused by ohmd_jpeg_decoder_validate (1/8-scale DC decode) */
+	unsigned char *validate_buf;
+	size_t validate_buf_size;
 };
 
 /* Error handling */
@@ -134,6 +138,7 @@ void ohmd_jpeg_decoder_free(ohmd_jpeg_decoder *jd)
 	}
 	free(jd->alloced_frames);
 	free(jd->free_frames);
+	free(jd->validate_buf);
 
 	if (jd->frames_lock)
 		ohmd_destroy_mutex(jd->frames_lock);
@@ -220,6 +225,10 @@ bool ohmd_jpeg_decoder_decode(ohmd_jpeg_decoder *jd, ohmd_video_frame *in, ohmd_
 		DECODE_FAIL("Unsupported JPEG frame colorspace %u", (unsigned)jd->cinfo.jpeg_color_space);
 
 	jd->cinfo.out_color_space = JCS_GRAYSCALE;
+	jd->cinfo.scale_num = 1;
+	jd->cinfo.scale_denom = 1;
+	jd->cinfo.dct_method = JDCT_DEFAULT;
+	jd->cinfo.do_fancy_upsampling = TRUE;
 
 	if (!jpeg_start_decompress(&jd->cinfo))
 		DECODE_FAIL("Failed to initialise JPEG decompression");
@@ -239,12 +248,16 @@ bool ohmd_jpeg_decoder_decode(ohmd_jpeg_decoder *jd, ohmd_video_frame *in, ohmd_
 	(*out)->stride = in->stride;
 	(*out)->width = in->width;
 	(*out)->height = in->height;
+	(*out)->cv1touch_after_idle = in->cv1touch_after_idle;
+	(*out)->cv1touch_idle = false;
 
 	while (jd->cinfo.output_scanline < jd->cinfo.output_height) {
-		unsigned char *buffer_array[1];
-		buffer_array[0] = (*out)->data + (jd->cinfo.output_scanline * (*out)->width);
-
-		if (jpeg_read_scanlines(&jd->cinfo, buffer_array, 1) != 1)
+		unsigned char *rows[16];
+		unsigned int remaining = jd->cinfo.output_height - jd->cinfo.output_scanline;
+		unsigned int batch = remaining < 16 ? remaining : 16;
+		for (unsigned int i = 0; i < batch; i++)
+			rows[i] = (*out)->data + ((size_t)(jd->cinfo.output_scanline + i) * (size_t)(*out)->stride);
+		if (jpeg_read_scanlines(&jd->cinfo, rows, batch) == 0)
 			DECODE_FAIL("JPEG decoding stopped at row %u", jd->cinfo.output_scanline);
 	}
 
@@ -275,6 +288,85 @@ fail:
 		*out = NULL;
 	}
 	jpeg_abort_decompress (&jd->cinfo);
+	return false;
+}
+
+bool ohmd_jpeg_decoder_validate(ohmd_jpeg_decoder *jd, ohmd_video_frame *in)
+{
+	jd->err_mgr.warnings = 0;
+
+	if (setjmp(jd->err_mgr.setjmp_buffer)) {
+		goto fail;
+	}
+
+	if (in->data == NULL || in->data_size > in->data_block_size ||
+			in->width <= 0 || in->height <= 0 || in->stride != in->width ||
+			(size_t)in->height > SIZE_MAX / (size_t)in->width)
+		DECODE_FAIL("Invalid JPEG input frame");
+	if (in->data_size < 2 || in->data[0] != 0xff || in->data[1] != 0xd8)
+		DECODE_FAIL("Image data does not start like a JPEG");
+
+	jpeg_mem_src(&jd->cinfo, in->data, in->data_size);
+
+	int ret = jpeg_read_header(&jd->cinfo, TRUE);
+	if (ret != JPEG_HEADER_OK)
+		DECODE_FAIL("Corrupted JPEG frame");
+
+	if (jd->cinfo.jpeg_color_space != JCS_YCbCr &&
+	    jd->cinfo.jpeg_color_space != JCS_GRAYSCALE &&
+	    jd->cinfo.jpeg_color_space != JCS_RGB)
+		DECODE_FAIL("Unsupported JPEG frame colorspace %u", (unsigned)jd->cinfo.jpeg_color_space);
+
+	if ((unsigned int)in->width != jd->cinfo.image_width ||
+			(unsigned int)in->height != jd->cinfo.image_height)
+		DECODE_FAIL("Unexpected size / format JPEG frame (width %d vs %u, height %d vs %u)",
+				in->width, jd->cinfo.image_width, in->height, jd->cinfo.image_height);
+
+	/* 1/8-scale DC-only decompression still runs full Huffman entropy decoding and triggers all
+	 * damage warnings through EOI, while skipping the 8x8 IDCT and full-frame pixel writes. */
+	jd->cinfo.out_color_space = JCS_GRAYSCALE;
+	jd->cinfo.scale_num = 1;
+	jd->cinfo.scale_denom = 8;
+	jd->cinfo.dct_method = JDCT_FASTEST;
+	jd->cinfo.do_fancy_upsampling = FALSE;
+
+	if (!jpeg_start_decompress(&jd->cinfo))
+		DECODE_FAIL("Failed to initialise JPEG decompression");
+
+	if (jd->cinfo.output_components != 1 || jd->cinfo.output_width == 0 || jd->cinfo.output_height == 0)
+		DECODE_FAIL("Unexpected scaled JPEG output (%ux%u, %d components)",
+				jd->cinfo.output_width, jd->cinfo.output_height, jd->cinfo.output_components);
+
+	if (jd->cinfo.output_width > 65535u)
+		DECODE_FAIL("Scaled JPEG width overflow");
+	size_t need = 16 * (size_t)jd->cinfo.output_width;
+	if (need > jd->validate_buf_size) {
+		unsigned char *buf = realloc(jd->validate_buf, need);
+		if (buf == NULL)
+			DECODE_FAIL("Out of memory allocating JPEG validation strip");
+		jd->validate_buf = buf;
+		jd->validate_buf_size = need;
+	}
+
+	while (jd->cinfo.output_scanline < jd->cinfo.output_height) {
+		unsigned char *rows[16];
+		unsigned int remaining = jd->cinfo.output_height - jd->cinfo.output_scanline;
+		unsigned int batch = remaining < 16 ? remaining : 16;
+		for (unsigned int i = 0; i < batch; i++)
+			rows[i] = jd->validate_buf + ((size_t)i * (size_t)jd->cinfo.output_width);
+		if (jpeg_read_scanlines(&jd->cinfo, rows, batch) == 0)
+			DECODE_FAIL("JPEG decoding stopped at row %u", jd->cinfo.output_scanline);
+	}
+
+	if (!jpeg_finish_decompress(&jd->cinfo))
+		DECODE_FAIL("JPEG decoding did not finish");
+
+	LOGD("Success JPEG validate of %zu bytes", in->data_size);
+	return true;
+
+fail:
+	LOGD("Failed JPEG validate of %zu bytes", in->data_size);
+	jpeg_abort_decompress(&jd->cinfo);
 	return false;
 }
 #undef DECODE_FAIL
