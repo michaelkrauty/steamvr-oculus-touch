@@ -67,6 +67,8 @@ struct rift_hmd_s {
 	pkt_tracker_sensor sensor;
 	bool have_imu_timestamp;
 	uint32_t last_imu_timestamp;
+	bool have_exposure_count;
+	uint16_t last_exposure_count;
 	double last_keep_alive;
 	rift_tracked_device *tracked_dev;
 
@@ -225,12 +227,8 @@ static void handle_tracker_sensor_msg(rift_hmd_t* priv, uint64_t local_ts, unsig
 	}
 
 	pkt_tracker_sensor* s = &priv->sensor;
-	vec3f raw_mag;
 
 	dump_packet_tracker_sensor(s);
-
-	int32_t mag32[] = { s->mag[0], s->mag[1], s->mag[2] };
-	vec3f_from_rift_vec(mag32, &raw_mag);
 
 	uint32_t dt = TICK_LEN; // TODO: query the Rift for the sample rate
 
@@ -245,49 +243,73 @@ static void handle_tracker_sensor_msg(rift_hmd_t* priv, uint64_t local_ts, unsig
 	uint32_t total_dt = (s->num_samples-1)*TICK_LEN + dt;
 	uint32_t device_ts = s->timestamp - total_dt;
 	bool sent_exposure_update = false;
+	bool new_exposure = !priv->have_exposure_count || s->exposure_count != priv->last_exposure_count;
 
-	local_ts -= TICK_US_TO_NS(total_dt);
+	if (priv->tracked_dev != NULL) {
+		vec3f raw_mag;
+		int32_t mag32[] = { s->mag[0], s->mag[1], s->mag[2] };
+		vec3f_from_rift_vec(mag32, &raw_mag);
 
-	for(int i = 0; i < s->num_samples; i++){
-		vec3f raw_gyro, gyro;
-		vec3f raw_accel, accel;
+		local_ts -= TICK_US_TO_NS(total_dt);
 
-		/* if the exposure timestamp is earlier than this sample, report it now */
-		if (!sent_exposure_update && TICK_DIFF(device_ts, s->exposure_timestamp) >= 0) { 
-			rift_tracker_on_new_exposure (priv->tracker_ctx, device_ts, s->exposure_count,
-					s->exposure_timestamp, s->led_pattern_phase);
-			sent_exposure_update = true;
-		}
+		for(int i = 0; i < s->num_samples; i++){
+			vec3f raw_gyro, gyro;
+			vec3f raw_accel, accel;
 
-		vec3f_from_rift_vec(s->samples[i].accel, &raw_accel);
-		vec3f_from_rift_vec(s->samples[i].gyro, &raw_gyro);
+			/* if the exposure timestamp is earlier than this sample, report it now */
+			if (new_exposure && !sent_exposure_update && TICK_DIFF(device_ts, s->exposure_timestamp) >= 0) {
+				rift_tracker_on_new_exposure (priv->tracker_ctx, device_ts, s->exposure_count,
+						s->exposure_timestamp, s->led_pattern_phase);
+				priv->have_exposure_count = true;
+				priv->last_exposure_count = s->exposure_count;
+				sent_exposure_update = true;
+			}
 
-		/* If the rift isn't applying calibration, we should */
-		if (!(priv->sensor_config.flags & RIFT_SCF_USE_CALIBRATION)) {
-				rift_imu_apply_calibration(&raw_gyro, &priv->imu_calibration.gyro_offset,
-						priv->imu_calibration.gyro_matrix, &gyro);
-				rift_imu_apply_calibration(&raw_accel, &priv->imu_calibration.accel_offset,
-						priv->imu_calibration.accel_matrix, &accel);
-		}
-		else {
-				gyro = raw_gyro;
-				accel = raw_accel;
-		}
+			vec3f_from_rift_vec(s->samples[i].accel, &raw_accel);
+			vec3f_from_rift_vec(s->samples[i].gyro, &raw_gyro);
 
-		/* cv1touch: the headset may be radio-only (not a tracked device) */
-		if (priv->tracked_dev)
+			/* If the rift isn't applying calibration, we should */
+			if (!(priv->sensor_config.flags & RIFT_SCF_USE_CALIBRATION)) {
+					rift_imu_apply_calibration(&raw_gyro, &priv->imu_calibration.gyro_offset,
+							priv->imu_calibration.gyro_matrix, &gyro);
+					rift_imu_apply_calibration(&raw_accel, &priv->imu_calibration.accel_offset,
+							priv->imu_calibration.accel_matrix, &accel);
+			}
+			else {
+					gyro = raw_gyro;
+					accel = raw_accel;
+			}
+
 			rift_tracked_device_imu_update(priv->tracked_dev, local_ts, device_ts, TICK_US_TO_SEC(dt), &gyro, &accel, &raw_mag);
 
-		device_ts += dt;
-		local_ts += TICK_US_TO_NS(dt);
-		dt = TICK_LEN; // TODO: query the Rift for the sample rate
+			device_ts += dt;
+			local_ts += TICK_US_TO_NS(dt);
+			dt = TICK_LEN; // TODO: query the Rift for the sample rate
+		}
+	} else if (new_exposure) {
+		/* cv1touch: headset is radio/exposure-sync only; skip unused HMD IMU math and
+		 * match the first sample timestamp at or after exposure_timestamp. */
+		for (int i = 0; i < s->num_samples; i++) {
+			if (TICK_DIFF(device_ts, s->exposure_timestamp) >= 0) {
+				rift_tracker_on_new_exposure (priv->tracker_ctx, device_ts, s->exposure_count,
+						s->exposure_timestamp, s->led_pattern_phase);
+				priv->have_exposure_count = true;
+				priv->last_exposure_count = s->exposure_count;
+				sent_exposure_update = true;
+				break;
+			}
+			device_ts += dt;
+			dt = TICK_LEN;
+		}
 	}
 	priv->last_imu_timestamp = s->timestamp;
 	priv->have_imu_timestamp = true;
 
-	if (!sent_exposure_update) {
+	if (new_exposure && !sent_exposure_update) {
 		rift_tracker_on_new_exposure (priv->tracker_ctx, s->timestamp, s->exposure_count,
 				s->exposure_timestamp, s->led_pattern_phase);
+		priv->have_exposure_count = true;
+		priv->last_exposure_count = s->exposure_count;
 	}
 }
 
@@ -987,6 +1009,37 @@ static void update_hmd_outputs(rift_hmd_t *priv, uint64_t now)
 	check_haptics_state(priv, now, &priv->touch_dev[1]);
 }
 
+/* cv1touch: 20 ms idle radio wait safely drains ~20 HMD IMU reports per wake (well under Linux
+ * hidraw's 64-report ring and Windows hidapi's ring) while waking immediately on any radio packet. */
+#define CV1TOUCH_IDLE_RADIO_WAIT_MS 20
+
+static int effective_radio_wait_ms(const rift_hmd_t *priv, uint64_t now)
+{
+	const int base = priv->ctx->cv1touch_config.radio_wait_ms;
+	if (base <= 0 || base >= CV1TOUCH_IDLE_RADIO_WAIT_MS)
+		return base;
+	if (priv->tracked_dev != NULL)
+		return base;
+	if (priv->tracker_ctx == NULL || !rift_tracker_images_unwanted(priv->tracker_ctx))
+		return base;
+	if (calibration_read_in_progress(&priv->radio))
+		return base;
+	const uint64_t active_window = ohmd_monotonic_per_sec(priv->ctx);
+	for (int i = 0; i < 2; i++) {
+		const rift_touch_controller_t *t = &priv->touch_dev[i];
+		const rift_haptic_state *hs = &t->haptic_state;
+		if (t->cv1touch_recheck_pending ||
+		    hs->haptics_on || hs->dirty || hs->in_progress || hs->sent_amplitude != 0 ||
+		    t->idle.seq != IDLE_SEQ_NONE || t->idle.pending)
+			return base;
+		if (t->cv1touch_last_active_ns != 0 &&
+		    (now < t->cv1touch_last_active_ns ||
+		     now - t->cv1touch_last_active_ns < active_window))
+			return base;
+	}
+	return CV1TOUCH_IDLE_RADIO_WAIT_MS;
+}
+
 static void update_hmd(rift_hmd_t *priv)
 {
 	unsigned char buffer[FEATURE_BUFFER_SIZE];
@@ -1003,7 +1056,7 @@ static void update_hmd(rift_hmd_t *priv)
 	if (priv->radio_handle != NULL && priv->ctx->cv1touch_config.radio_wait_ms > 0) {
 		/* then every report queued behind it, so a slow pass does not leave the engine's
 		 * controller state further behind each time */
-		int wait_ms = priv->ctx->cv1touch_config.radio_wait_ms;
+		int wait_ms = effective_radio_wait_ms(priv, ohmd_monotonic_get(priv->ctx));
 		for (;;) {
 			int size = priv->radio.ops->read_report(&priv->radio, buffer, FEATURE_BUFFER_SIZE, wait_ms);
 			uint64_t ts = ohmd_monotonic_get(priv->ctx);

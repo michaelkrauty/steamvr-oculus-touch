@@ -430,11 +430,26 @@ void rift_tracker_retry_video(rift_tracker_ctx *ctx, uint64_t now_ns)
 {
 	CHECK(update_fixture && ctx && now_ns == fake_time);
 }
+static int allow_exposure_callbacks, exposure_callbacks;
+static uint32_t last_exposure_hmd_ts, last_exposure_ts;
+static uint16_t last_exposure_cb_count;
+static uint8_t last_exposure_phase;
+static bool fake_images_unwanted;
 void rift_tracker_on_new_exposure(rift_tracker_ctx *ctx, uint32_t hmd_ts,
     uint16_t exposure_count, uint32_t exposure_hmd_ts, uint8_t led_pattern_phase)
 {
-	(void)ctx; (void)hmd_ts; (void)exposure_count; (void)exposure_hmd_ts; (void)led_pattern_phase;
-	CHECK(false);
+	(void)ctx;
+	CHECK(allow_exposure_callbacks);
+	exposure_callbacks++;
+	last_exposure_hmd_ts = hmd_ts;
+	last_exposure_cb_count = exposure_count;
+	last_exposure_ts = exposure_hmd_ts;
+	last_exposure_phase = led_pattern_phase;
+}
+bool rift_tracker_images_unwanted(rift_tracker_ctx *ctx)
+{
+	(void)ctx;
+	return fake_images_unwanted;
 }
 
 int hid_read(hid_device *handle, unsigned char *data, size_t length)
@@ -2474,6 +2489,98 @@ static void idle_timeout_management(void)
 	idle_without_the_ops_stays_quiet();
 	idle_model = 0;
 }
+static void write_le16(unsigned char *p, uint16_t v)
+{
+	p[0] = (unsigned char)(v & 0xffu);
+	p[1] = (unsigned char)((v >> 8) & 0xffu);
+}
+static void write_le32(unsigned char *p, uint32_t v)
+{
+	p[0] = (unsigned char)(v & 0xffu);
+	p[1] = (unsigned char)((v >> 8) & 0xffu);
+	p[2] = (unsigned char)((v >> 16) & 0xffu);
+	p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+static void make_dk2_sensor_report(unsigned char buf[64], uint8_t num_samples, uint32_t timestamp,
+    uint16_t exposure_count, uint32_t exposure_ts, uint8_t led_phase)
+{
+	memset(buf, 0, 64);
+	buf[0] = RIFT_IRQ_SENSORS_DK2;
+	buf[3] = num_samples;
+	write_le32(buf + 8, timestamp);
+	buf[57] = led_phase;
+	write_le16(buf + 58, exposure_count);
+	write_le32(buf + 60, exposure_ts);
+}
+static void hmd_exposure_cache_and_adaptive_radio_wait(void)
+{
+	ohmd_context ctx = {0};
+	rift_hmd_t hmd;
+	retry_fixture(&hmd, &ctx);
+	hmd.tracked_dev = NULL;
+	allow_exposure_callbacks = 1;
+	exposure_callbacks = 0;
+
+	/* With tracked_dev == NULL, duplicate exposure_count values skip tracker lock calls. */
+	unsigned char buf[64];
+	make_dk2_sensor_report(buf, 2, 100000, 7, 99500, 3);
+	handle_tracker_sensor_msg(&hmd, 1000000000ull, buf, 64);
+	CHECK(exposure_callbacks == 1 && last_exposure_cb_count == 7 && last_exposure_ts == 99500);
+	CHECK(last_exposure_phase == 3 && last_exposure_hmd_ts == 100000);
+
+	for (uint32_t i = 1; i <= 18; i++) {
+		make_dk2_sensor_report(buf, 2, 100000 + i * 2000, 7, 99500, 3);
+		handle_tracker_sensor_msg(&hmd, 1000000000ull + i * 2000000ull, buf, 64);
+	}
+	CHECK(exposure_callbacks == 1);
+
+	make_dk2_sensor_report(buf, 2, 140000, 8, 139000, 4);
+	handle_tracker_sensor_msg(&hmd, 1040000000ull, buf, 64);
+	CHECK(exposure_callbacks == 2 && last_exposure_cb_count == 8 && last_exposure_ts == 139000);
+	CHECK(last_exposure_phase == 4 && last_exposure_hmd_ts == 139000);
+	allow_exposure_callbacks = 0;
+
+	/* Adaptive radio wait stays at base unless sensors, controllers, haptics, and radio ops are idle. */
+	ctx.cv1touch_config.radio_wait_ms = 2;
+	fake_images_unwanted = true;
+	fake_time = 10 * S;
+	CHECK(effective_radio_wait_ms(&hmd, fake_time) == CV1TOUCH_IDLE_RADIO_WAIT_MS);
+
+	/* Images wanted keeps base wait for sub-2 ms exposure timestamp accuracy. */
+	fake_images_unwanted = false;
+	CHECK(effective_radio_wait_ms(&hmd, fake_time) == 2);
+	fake_images_unwanted = true;
+
+	/* Recently active controller keeps base wait until 1 s after last activity. */
+	hmd.touch_dev[0].cv1touch_last_active_ns = fake_time - 500 * MS;
+	CHECK(effective_radio_wait_ms(&hmd, fake_time) == 2);
+	CHECK(effective_radio_wait_ms(&hmd, fake_time + 500 * MS) == CV1TOUCH_IDLE_RADIO_WAIT_MS);
+	hmd.touch_dev[0].cv1touch_last_active_ns = 0;
+
+	/* Haptics, calibration reads, idle-timeout ops, or HMD tracking keep base wait. */
+	hmd.touch_dev[1].haptic_state.dirty = true;
+	CHECK(effective_radio_wait_ms(&hmd, fake_time) == 2);
+	hmd.touch_dev[1].haptic_state.dirty = false;
+
+	hmd.touch_dev[0].cv1touch_recheck_pending = true;
+	CHECK(effective_radio_wait_ms(&hmd, fake_time) == 2);
+	hmd.touch_dev[0].cv1touch_recheck_pending = false;
+
+	hmd.touch_dev[0].idle.pending = true;
+	CHECK(effective_radio_wait_ms(&hmd, fake_time) == 2);
+	hmd.touch_dev[0].idle.pending = false;
+
+	hmd.tracked_dev = (rift_tracked_device *)(uintptr_t)1;
+	CHECK(effective_radio_wait_ms(&hmd, fake_time) == 2);
+	hmd.tracked_dev = NULL;
+
+	ctx.cv1touch_config.radio_wait_ms = 0;
+	CHECK(effective_radio_wait_ms(&hmd, fake_time) == 0);
+	ctx.cv1touch_config.radio_wait_ms = 25;
+	CHECK(effective_radio_wait_ms(&hmd, fake_time) == 25);
+	fake_images_unwanted = false;
+	clear_retry_fixture(&hmd);
+}
 #undef S
 #undef MS
 int main(int argc, char **argv)
@@ -2575,7 +2682,10 @@ int main(int argc, char **argv)
 	      strcmp(argv[1], "hotswap") == 0 ||
 	      strcmp(argv[1], "ops") == 0 || strcmp(argv[1], "idle") == 0);
 	if (argc == 1 || strcmp(argv[1], "haptics") == 0) haptics_confirm_only_the_wanted_state();
-	if (argc == 1 || strcmp(argv[1], "ops") == 0) another_radio_carries_calibration_and_haptics();
+	if (argc == 1 || strcmp(argv[1], "ops") == 0) {
+		another_radio_carries_calibration_and_haptics();
+		hmd_exposure_cache_and_adaptive_radio_wait();
+	}
 	if (argc == 1 || strcmp(argv[1], "idle") == 0) idle_timeout_management();
 	puts("test_touch_calibration: ok");
 	return 0;

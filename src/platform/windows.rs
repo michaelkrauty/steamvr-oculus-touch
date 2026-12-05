@@ -2468,6 +2468,14 @@ pub fn make_realtime(thread: ThreadId, priority: u32) -> Result<String, String> 
     Ok(what.into())
 }
 
+pub fn make_high_priority(thread: ThreadId, nice_level: i32) -> Result<String, String> {
+    if !(-20..=19).contains(&nice_level) {
+        return Err(format!("invalid nice level {nice_level}"));
+    }
+    let priority = if nice_level <= -15 { 10 } else { 9 };
+    make_realtime(thread, priority)
+}
+
 /// The thread's own affinity mask. Processor group 0 only (64 CPUs): a thread placed in another
 /// group (on a machine with more) is refused.
 pub fn allowed_cpus(thread: ThreadId) -> io::Result<Vec<usize>> {
