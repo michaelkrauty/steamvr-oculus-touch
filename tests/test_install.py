@@ -1007,6 +1007,64 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((data_home / "icons/hicolor/32x32/apps/cv1touch-gui.png").exists())
         self.assertTrue((self.prefix / "lib/cv1touch/install-manifest.json").exists())
 
+    def test_desktop_manifest_publication_failure_rolls_back_created_files(self):
+        gui_stub = self.bundle / "cv1touch-gui"
+        gui_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "data = Path(os.environ['XDG_DATA_HOME'])\n"
+            "if '--install-desktop' in sys.argv:\n"
+            "    for rel in ('icons/hicolor/32x32/apps/cv1touch-gui.png', 'icons/hicolor/64x64/apps/cv1touch-gui.png',\n"
+            "                'icons/hicolor/128x128/apps/cv1touch-gui.png', 'applications/cv1touch-gui.desktop'):\n"
+            "        p = data / rel\n"
+            "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        p.write_text(f'managed:{rel}\\n')\n"
+        )
+        gui_stub.chmod(0o755)
+        data_home = self.root / "data"
+        self.env["XDG_DATA_HOME"] = str(data_home)
+        args = mock.Mock(prefix=self.prefix, artifacts=self.bundle, no_build=True,
+                         no_service=True, no_steamvr=True, no_gui=False)
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(INSTALLER, "write_manifest", side_effect=OSError(errno.ENOSPC, "disk full")):
+            with self.assertRaises(OSError):
+                INSTALLER.install(args)
+        for rel in INSTALLER.DESKTOP_FILES:
+            self.assertFalse((data_home / rel).exists(), f"leaked {rel} after publication failure")
+        # Retrying install succeeds cleanly once space is available.
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertTrue((data_home / "applications/cv1touch-gui.desktop").is_file())
+
+    def test_desktop_upgrade_retains_tracked_files_when_xdg_data_home_changes(self):
+        gui_stub = self.bundle / "cv1touch-gui"
+        gui_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "data = Path(os.environ['XDG_DATA_HOME'])\n"
+            "if '--install-desktop' in sys.argv:\n"
+            "    for rel in ('icons/hicolor/32x32/apps/cv1touch-gui.png', 'icons/hicolor/64x64/apps/cv1touch-gui.png',\n"
+            "                'icons/hicolor/128x128/apps/cv1touch-gui.png', 'applications/cv1touch-gui.desktop'):\n"
+            "        p = data / rel\n"
+            "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        p.write_text(f'managed:{rel}\\n')\n"
+        )
+        gui_stub.chmod(0o755)
+        data1 = self.root / "data1"
+        data2 = self.root / "data2"
+        self.env["XDG_DATA_HOME"] = str(data1)
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertTrue((data1 / "applications/cv1touch-gui.desktop").is_file())
+        self.env["XDG_DATA_HOME"] = str(data2)
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertTrue((data2 / "applications/cv1touch-gui.desktop").is_file())
+        # Uninstalling cleans up both the old and new XDG_DATA_HOME desktop files.
+        self.assertEqual(self.invoke("--uninstall").returncode, 0)
+        for base in (data1, data2):
+            for rel in INSTALLER.DESKTOP_FILES:
+                self.assertFalse((base / rel).exists(), f"{base / rel} remained after uninstall")
+
     def test_no_gui_skips_gui_binary_and_desktop_entry(self):
         (self.bundle / "cv1touch-gui").write_bytes(b"fake-gui")
         installed = self.invoke("--no-gui")

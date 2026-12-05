@@ -463,23 +463,37 @@ def install(args):
             record.pop("steamvr_pending", None)
             write_manifest(prefix, record)
         if has_gui:
+            backup_dir = Path(temporary) / "desktop-backup"
+            desktop_backups = {}
+            for index, path in enumerate(desktop_paths()):
+                if str(path) in previous_desktop and path.is_file() and not path.is_symlink():
+                    backup_dir.mkdir(mode=0o700, exist_ok=True)
+                    saved = backup_dir / f"file-{index}"
+                    shutil.copy2(path, saved)
+                    desktop_backups[path] = saved
             with stage("Installing desktop entry and icons"):
                 try:
                     run([prefix / "bin/cv1touch-gui", "--install-desktop"])
+                    written = {
+                        str(path): digest(path)
+                        for path in desktop_paths()
+                        if path.is_file() and not path.is_symlink()
+                    }
+                    merged_desktop = dict(previous_desktop)
+                    merged_desktop.update(written)
+                    record["desktop"] = True
+                    record["desktop_files"] = merged_desktop
+                    write_manifest(prefix, record)
                 except BaseException:
-                    # Clean up any newly written files from an interrupted install-desktop run.
+                    # Roll back newly written or overwritten desktop files if installation or
+                    # manifest publication fails, leaving prior ownership state intact.
                     for path in desktop_paths():
-                        if str(path) not in previous_desktop and not path.is_symlink():
+                        if path in desktop_backups:
+                            atomic_copy(desktop_backups[path], path)
+                        elif str(path) not in previous_desktop and not path.is_symlink():
                             path.unlink(missing_ok=True)
+                    refresh_desktop_caches()
                     raise
-            written = {
-                str(path): digest(path)
-                for path in desktop_paths()
-                if path.is_file() and not path.is_symlink()
-            }
-            record["desktop"] = True
-            record["desktop_files"] = written
-            write_manifest(prefix, record)
     if not args.no_service:
         with stage("Restarting the cv1touchd service" if previous.get("service") else "Starting the cv1touchd service"):
             run(["systemctl", "--user", "daemon-reload"])

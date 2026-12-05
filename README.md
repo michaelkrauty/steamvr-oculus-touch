@@ -34,7 +34,7 @@ cd steamvr-oculus-touch
 python3 scripts/install.py
 ```
 
-The installer builds `cv1touch`, `cv1touchd` and `cv1touch-gui` from source, installs them into `~/.local` with a desktop entry and icons, registers the SteamVR driver and starts a user service (pass `--no-gui` to install headless). It never runs sudo. When it finishes, it prints anything left to do, such as installing the [udev rule](docs/setup.md#device-access) or adding `~/.local/bin` to your PATH.
+On `main` and releases after `v0.8.1`, the installer builds `cv1touch`, `cv1touchd` and `cv1touch-gui` from source, installs them into `~/.local` with a desktop entry and icons, registers the SteamVR driver and starts a user service (pass `--no-gui` to install headless). On the `v0.8.1` tag itself, `scripts/install.py` installs the daemon and CLI only — build `cv1touch-gui` separately as described in [gui/README.md](gui/README.md) or run `cv1touch setup` from the terminal. The installer never runs sudo; when it finishes, it prints anything left to do, such as installing the [udev rule](docs/setup.md#device-access) or adding `~/.local/bin` to your PATH.
 
 ## Setup
 
