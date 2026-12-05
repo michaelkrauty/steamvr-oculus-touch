@@ -303,17 +303,32 @@ fn summary_with(
         .count();
     let mut parts = Vec::new();
     if installable > 0 {
+        let (noun, verb) = if installable == 1 {
+            ("sensor", "needs")
+        } else {
+            ("sensors", "need")
+        };
         parts.push(format!(
-            "{installable} sensor(s) need WinUSB: run cv1touch sensors install"
+            "{installable} {noun} {verb} the WinUSB driver: choose Finish driver & SteamVR setup in Settings (or run cv1touch sensors install)"
         ));
     }
     if other > 0 {
+        let (noun, verb) = if other == 1 {
+            ("sensor", "is")
+        } else {
+            ("sensors", "are")
+        };
         parts.push(format!(
-            "{other} sensor(s) are not ready: run cv1touch sensors for details"
+            "{other} {noun} {verb} not ready: check the sensor USB connection or run cv1touch sensors for details"
         ));
     }
     if parts.is_empty() {
-        (true, format!("{} sensor(s) run with WinUSB", sensors.len()))
+        let (noun, verb) = if sensors.len() == 1 {
+            ("sensor", "runs")
+        } else {
+            ("sensors", "run")
+        };
+        (true, format!("{} {noun} {verb} with WinUSB", sensors.len()))
     } else {
         (false, parts.join("; "))
     }
@@ -489,12 +504,12 @@ pub(super) fn remove() -> i32 {
     };
     let given = ours(&sensors, usb::set_up_by_us);
     if given.is_empty() {
-        println!("No sensor runs with the driver cv1touch gave it.");
+        println!("No sensors are using the WinUSB driver installed by cv1touch.");
         return 0;
     }
     if let Some(code) = as_administrator(
         &["sensors", "remove"],
-        "This takes the driver cv1touch gave your sensors off again.",
+        "This removes the WinUSB driver cv1touch installed for your sensors.",
     ) {
         // what the administrator's run did, seen from here
         if code == RESTART {
@@ -509,7 +524,7 @@ pub(super) fn remove() -> i32 {
             Ok(needs_restart) => restart |= needs_restart,
             Err(e) => {
                 eprintln!(
-                    "cv1touch: Sensor {sensor}: Windows did not finish taking the driver off.\n  \
+                    "cv1touch: Sensor {sensor}: Windows did not finish removing the sensor driver.\n  \
                      {}: {e}",
                     node.id
                 );
@@ -537,11 +552,16 @@ fn removed() -> i32 {
         Ok(sensors) => {
             let left = ours(&sensors, usb::set_up_by_us).len();
             if left == 0 {
-                println!("The sensors are back to the driver Windows gives them.");
+                println!("The sensors are back to Windows' default driver.");
                 0
             } else {
+                let (noun, verb) = if left == 1 {
+                    ("sensor interface", "uses")
+                } else {
+                    ("sensor interfaces", "use")
+                };
                 println!(
-                    "{left} sensor interface(s) still run with the driver cv1touch gave them: run \
+                    "{left} {noun} still {verb} the WinUSB driver installed by cv1touch: run \
                      cv1touch sensors remove again."
                 );
                 1
@@ -849,13 +869,13 @@ mod tests {
         let all = sensors(&windows([Some("WinUSB"); 4]));
         assert_eq!(
             summary_with(&all, ready),
-            (true, "2 sensor(s) run with WinUSB".to_string())
+            (true, "2 sensors run with WinUSB".to_string())
         );
         assert_eq!(
             summary_with(&all, |_, _| false),
             (
                 false,
-                "2 sensor(s) need WinUSB: run cv1touch sensors install".to_string()
+                "2 sensors need the WinUSB driver: choose Finish driver & SteamVR setup in Settings (or run cv1touch sensors install)".to_string()
             )
         );
         let one = sensors(&windows([
@@ -868,7 +888,7 @@ mod tests {
             summary_with(&one, ready),
             (
                 false,
-                "1 sensor(s) need WinUSB: run cv1touch sensors install".to_string()
+                "1 sensor needs the WinUSB driver: choose Finish driver & SteamVR setup in Settings (or run cv1touch sensors install)".to_string()
             )
         );
         let mut nodes = windows([Some("WinUSB"), None, Some("WinUSB"), Some("WinUSB")]);
@@ -882,8 +902,8 @@ mod tests {
             summary_with(&sensors(&nodes), ready),
             (
                 false,
-                "1 sensor(s) need WinUSB: run cv1touch sensors install; 1 sensor(s) are not \
-                 ready: run cv1touch sensors for details"
+                "1 sensor needs the WinUSB driver: choose Finish driver & SteamVR setup in Settings (or run cv1touch sensors install); 1 sensor is not \
+                 ready: check the sensor USB connection or run cv1touch sensors for details"
                     .to_string()
             )
         );

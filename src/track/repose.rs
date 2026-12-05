@@ -106,8 +106,8 @@ impl LetGo {
     pub fn log(self) -> &'static str {
         match self {
             LetGo::FalseAlarm => "a false alarm: placed again, it stands where it was calibrated",
-            LetGo::Unseen => "no labelled sighting of a controller in it for 30 s: it was not it that moved, or nothing was in its view",
-            LetGo::Starved => "no labelled sighting of a controller in it for 30 s: it saw them, but neither turned enough on its own to be told apart, so it is judged again shortly",
+            LetGo::Unseen => "no labeled sighting of a controller in it for 30 s: it was not it that moved, or nothing was in its view",
+            LetGo::Starved => "no labeled sighting of a controller in it for 30 s: it saw them, but neither turned enough on its own to be told apart, so it is judged again shortly",
             LetGo::TimedOut => "no pose for it in 3 minutes (too little controller motion in its view, or no pose fits)",
         }
     }
@@ -1144,7 +1144,7 @@ impl Reposer {
             return failed(
                 g,
                 format!(
-                    "a loose fit: {:.2} px median on {} matches, {:.0}% of the labelled sightings",
+                    "a loose fit: {:.2} px median on {} matches, {:.0}% of the labeled sightings",
                     solved.fresh.median_px,
                     solved.fresh.pairs,
                     solved.fresh.label_share * 100.0

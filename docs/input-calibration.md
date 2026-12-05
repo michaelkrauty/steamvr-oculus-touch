@@ -33,8 +33,9 @@ cv1touch calibrate inputs --reset
 
 ## Expert controls
 
+- `cv1touch calibrate inputs --hand left|right` recalibrates one hand against an existing calibration file (useful when adding a spare controller).
 - `cv1touch calibrate inputs --out PATH` writes a calibration to a file without applying it.
 - `cv1touch inputs --json` shows the live factory-calibrated values.
 - `cv1touch inputs reload` loads an edited file. An invalid file is rejected and the current settings stay.
 
-The file has `format`, `version`, `analog_deadzone`, `stick_deadzone` and two `hands` (left, then right). Each hand has an `identity`, `trigger` and `grip` (`released`, `pressed`) and two `stick` axes (`min`, `center`, `max`). Values must be finite within [-4, 4], with at least 0.5 of travel; deadzones range from 0 (off) to 0.2. Unknown fields are rejected.
+The file has `format`, `version`, `analog_deadzone`, `stick_deadzone`, two `hands` (left, then right) and an optional `extra` pair of lists for additional controllers per hand. Each hand entry has an `identity`, `trigger` and `grip` (`released`, `pressed`) and two `stick` axes (`min`, `center`, `max`). Values must be finite within [-4, 4], with at least 0.5 of travel; deadzones range from 0 (off) to 0.2. Unknown fields are rejected.

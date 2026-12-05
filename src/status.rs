@@ -346,8 +346,8 @@ pub fn unmeasured_base_note(value: &serde_json::Value) -> Option<String> {
     let b = value["alignment"]["unmeasured_base"].as_str()?;
     let pin = &value["alignment"]["base_pin"];
     match pin["base"].as_str() {
-        Some(p) if p != b && pin["owner"] == "cv1touch" => Some(format!("SteamVR tracks the headset from base station {b}, which no headset registration measured, so the controllers can be shown centimetres off: restart SteamVR to fix it (it then starts from base station {p}, which is measured)")),
-        _ => Some(format!("SteamVR tracks the headset from base station {b}, which no headset registration measured, so the controllers can be shown centimetres off: {} while SteamVR tracks the headset from {b}", crate::track::repose::redo_headset(cfg!(windows)))),
+        Some(p) if p != b && pin["owner"] == "cv1touch" => Some(format!("SteamVR tracks the headset from base station {b}, which no headset alignment measured, so the controllers can appear centimeters off: restart SteamVR to fix it (it then starts from base station {p}, which is measured)")),
+        _ => Some(format!("SteamVR tracks the headset from base station {b}, which no headset alignment measured, so the controllers can appear centimeters off: {} while SteamVR tracks the headset from {b}", crate::track::repose::redo_headset(cfg!(windows)))),
     }
 }
 
@@ -363,10 +363,10 @@ pub fn other_headset_note(value: &serde_json::Value) -> Option<String> {
     };
     match value["alignment"]["headset"].as_str() {
         Some("other") => Some(format!(
-            "SteamVR's headset is not the one the controllers were lined up with, so they appear away from your hands. To line them up with this headset, {align}, and follow its steps"
+            "SteamVR's headset is not the one the controllers were aligned with, so they appear away from your hands. To align them with this headset, {align}, and follow its steps"
         )),
         Some("universe_changed") => Some(format!(
-            "SteamVR started a new tracking space for this headset, so the controllers may appear away from your hands. If they do not line up, {align}, and follow its steps"
+            "SteamVR started a new tracking space for this headset, so the controllers may appear away from your hands. If they do not align, {align}, and follow its steps"
         )),
         _ => None,
     }
@@ -499,7 +499,7 @@ fn state_text(s: &ControllerState) -> &'static str {
     } else if s.flags & FLAG_ASLEEP != 0 {
         "asleep"
     } else if s.flags & FLAG_CONNECTED == 0 {
-        "STANDBY / out of range"
+        "standby / out of range"
     } else if s.flags & FLAG_RADIO_GAP != 0 {
         "radio silent: held as it was"
     } else if s.flags & FLAG_POSITION != 0 {
@@ -518,7 +518,7 @@ pub fn battery_percent(s: &ControllerState) -> Option<i32> {
 }
 
 fn battery_text(s: &ControllerState) -> String {
-    battery_percent(s).map_or(String::new(), |p| format!(", battery {p} %"))
+    battery_percent(s).map_or(String::new(), |p| format!(", battery {p}%"))
 }
 
 fn names(mask: u32, table: &[(&str, u32)]) -> String {
@@ -641,12 +641,12 @@ pub fn radio_loss_note(value: &serde_json::Value, hands: &[ControllerState; 2]) 
         .filter(|&h| hands[h].flags & FLAG_CONNECTED != 0)
         .filter_map(|h| {
             let percent = value["hands"][h]["radio_lost_percent"].as_f64()?;
-            Some(format!("{} {percent:.0} %", HAND_NAMES[h]))
+            Some(format!("{} {percent:.0}%", HAND_NAMES[h]))
         })
         .collect();
     (!parts.is_empty()).then(|| {
         format!(
-            "radio: {} of motion reports lost in the last minute (normal is under {RADIO_LOSS_NORMAL_PERCENT:.0} %)",
+            "radio: {} of motion reports lost in the last minute (normal is under {RADIO_LOSS_NORMAL_PERCENT:.0}%)",
             parts.join(", ")
         )
     })
@@ -705,7 +705,7 @@ mod tests {
     fn the_base_station_notes() {
         let status = |unmeasured: Option<&str>, pin: serde_json::Value| serde_json::json!({"alignment": {"unmeasured_base": unmeasured, "base_pin": pin}});
         let pin = |base: Option<&str>, owner: Option<&str>, waiting: Option<&str>| serde_json::json!({"base": base, "owner": owner, "waiting_for": waiting});
-        let redo = format!("SteamVR tracks the headset from base station LHB-C, which no headset registration measured, so the controllers can be shown centimetres off: {} while SteamVR tracks the headset from LHB-C", crate::track::repose::redo_headset(cfg!(windows)));
+        let redo = format!("SteamVR tracks the headset from base station LHB-C, which no headset alignment measured, so the controllers can appear centimeters off: {} while SteamVR tracks the headset from LHB-C", crate::track::repose::redo_headset(cfg!(windows)));
         for p in [
             pin(None, None, None),
             pin(Some("LHB-A"), Some("user"), None),
@@ -719,7 +719,7 @@ mod tests {
         }
         assert_eq!(
             unmeasured_base_note(&status(Some("LHB-C"), pin(Some("LHB-A"), Some("cv1touch"), None))).as_deref(),
-            Some("SteamVR tracks the headset from base station LHB-C, which no headset registration measured, so the controllers can be shown centimetres off: restart SteamVR to fix it (it then starts from base station LHB-A, which is measured)")
+            Some("SteamVR tracks the headset from base station LHB-C, which no headset alignment measured, so the controllers can appear centimeters off: restart SteamVR to fix it (it then starts from base station LHB-A, which is measured)")
         );
         assert_eq!(
             unmeasured_base_note(&status(None, pin(Some("LHB-A"), Some("cv1touch"), None))),
@@ -757,14 +757,14 @@ mod tests {
             None
         );
         let note = other_headset_note(&status("other".into())).unwrap();
-        assert!(note.starts_with("SteamVR's headset is not the one the controllers were lined up with, so they appear away from your hands. To line them up with this headset, "));
+        assert!(note.starts_with("SteamVR's headset is not the one the controllers were aligned with, so they appear away from your hands. To align them with this headset, "));
         assert!(note.ends_with(if cfg!(windows) {
             "open cv1touch from the Start menu, choose Align controllers to headset (15 s), and follow its steps"
         } else {
             "redo Headset alignment in cv1touch setup, and follow its steps"
         }));
         let changed = other_headset_note(&status("universe_changed".into())).unwrap();
-        assert!(changed.starts_with("SteamVR started a new tracking space for this headset, so the controllers may appear away from your hands. If they do not line up, "));
+        assert!(changed.starts_with("SteamVR started a new tracking space for this headset, so the controllers may appear away from your hands. If they do not align, "));
         assert!(changed.ends_with(if cfg!(windows) {
             "open cv1touch from the Start menu, choose Align controllers to headset (15 s), and follow its steps"
         } else {
@@ -843,7 +843,7 @@ mod tests {
             0.004,
         );
         let lines: Vec<&str> = text.lines().collect();
-        assert!(lines[2].contains("left") && lines[2].contains("STANDBY"));
+        assert!(lines[2].contains("left") && lines[2].contains("standby"));
         assert!(lines[3].contains("right") && lines[3].contains("6DoF"));
         assert!(text.contains("+100.0") && text.contains("-200.0"));
         assert!(text.contains("buttons A") && text.contains("touch trigger"));
@@ -875,10 +875,10 @@ mod tests {
         let on = state(FLAG_CALIBRATED | FLAG_CONNECTED);
         assert_eq!(
             radio_loss_note(&value, &[on, on]).unwrap(),
-            "radio: left 7 %, right 13 % of motion reports lost in the last minute (normal is under 20 %)"
+            "radio: left 7%, right 13% of motion reports lost in the last minute (normal is under 20%)"
         );
         let note = radio_loss_note(&value, &[state(FLAG_CALIBRATED | FLAG_ASLEEP), on]).unwrap();
-        assert!(note.starts_with("radio: right 13 % of"), "{note}");
+        assert!(note.starts_with("radio: right 13% of"), "{note}");
         let unknown = serde_json::json!({"hands": [{"radio_lost_percent": null}, {}]});
         assert_eq!(radio_loss_note(&unknown, &[on, on]), None);
     }
@@ -897,12 +897,12 @@ mod tests {
             0.0,
         );
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[2], " left: 6DoF, battery 87 %");
+        assert_eq!(lines[2], " left: 6DoF, battery 87%");
         assert!(!lines[3].contains("battery"), "{}", lines[3]);
         let text = render(&[with(on, -1), with(on, 0)], &[], &HashMap::new(), 0.0);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[2], " left: 6DoF");
-        assert_eq!(lines[3], "right: 6DoF, battery 0 %");
+        assert_eq!(lines[3], "right: 6DoF, battery 0%");
     }
 
     #[test]
@@ -946,7 +946,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[2].contains("left") && lines[2].contains("asleep"));
         assert!(lines[3].contains("right") && lines[3].contains("asleep"));
-        assert!(!text.contains("radio silent") && !text.contains("STANDBY"));
+        assert!(!text.contains("radio silent") && !text.contains("standby"));
     }
 
     /// Sensor counters are published every 250 ms but the board samples every 200 ms; rates must

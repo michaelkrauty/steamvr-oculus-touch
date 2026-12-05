@@ -321,7 +321,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 (MF_SEPARATOR, None),
                 (MF_STRING, Some("Set up…")),
                 (MF_STRING, Some(Kind::Pair.labels()[0])),
-                (MF_STRING, Some("Save diagnostic report…")),
+                (MF_STRING, Some("Save diagnostic report")),
                 (MF_SEPARATOR, None),
                 (MF_STRING, Some("Quit (cv1touchd keeps running)")),
             ];

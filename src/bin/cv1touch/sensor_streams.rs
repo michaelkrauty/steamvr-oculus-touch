@@ -69,8 +69,10 @@ impl Check {
     fn setup_text(self) -> String {
         if matches!(self.outcome, Outcome::Fail | Outcome::NotVerified) {
             self.description()
+        } else if super::events::on() {
+            "a sensor's video didn't advance: wait a few seconds; if it stays, check Overview or Stats to see which sensor and why".into()
         } else {
-            "a sensor's video didn't advance: wait a few seconds; if it stays, run cv1touch doctor to see which sensor and why".into()
+            "a sensor's video didn't advance: wait a few seconds; if it stays, check Overview or Stats (or run cv1touch doctor) to see which sensor and why".into()
         }
     }
 
@@ -84,9 +86,7 @@ impl Check {
             Outcome::Fail | Outcome::NotVerified => (false, detail),
             Outcome::Pending => (
                 false,
-                format!(
-                    "not verified: {detail}; run cv1touch doctor again after the daemon settles"
-                ),
+                format!("not verified: {detail}; check again after the daemon settles"),
             ),
         }
     }
@@ -227,7 +227,8 @@ fn from_snapshots(
 #[cfg(windows)]
 pub(super) const RESTART: &str = "then open cv1touch from the Start menu and choose Restart daemon";
 #[cfg(not(windows))]
-pub(super) const RESTART: &str = "then restart the daemon: systemctl --user restart cv1touchd";
+pub(super) const RESTART: &str =
+    "then choose Restart daemon in cv1touch (or run systemctl --user restart cv1touchd)";
 /// The running daemon adds a sensor plugged in while it runs.
 const USED_AGAIN: &str = "the daemon tries to use it again after it is plugged back in";
 
@@ -242,7 +243,7 @@ fn stream_failure(current: &serde_json::Value, serial: &str) -> Option<String> {
         "likely_usb_bandwidth" => Some("most likely not enough USB bandwidth on this controller: plug it into a different USB controller; the daemon tries to start it there".to_string()),
         "likely_usb_memory" => Some(format!("USB memory allocation failed: free USB memory or, on Linux, check usbfs_memory_mb; unplug and reconnect the sensor; {USED_AGAIN}, or restart the daemon")),
         "sensor_init" => Some(format!(
-            "its camera or radio did not respond while starting (error {}): unplug it and plug it back in; {USED_AGAIN}",
+            "the sensor or its radio did not respond while starting (error {}): unplug it and plug it back in; {USED_AGAIN}",
             stream["error_code"].as_i64().unwrap_or(0)
         )),
         "other" => Some(format!("USB video couldn't start (error {}, system error {}): check USB access and daemon logs, then unplug it and plug it back in; {USED_AGAIN}",
@@ -282,7 +283,7 @@ enum SensorWait {
 /// What to run when USB access may never become ready on its own.
 fn usb_wait_advice() -> &'static str {
     if cfg!(windows) {
-        "If it keeps waiting, run cv1touch sensors to check its driver"
+        "If it keeps waiting, choose Finish driver & SteamVR setup in Settings (or run cv1touch sensors)"
     } else {
         "If it keeps waiting, run cv1touch sensors to check USB access"
     }
@@ -334,7 +335,7 @@ fn with_sources(
     let active = current.get("calibrated_sensors");
     let declared = match active {
         Some(serde_json::Value::Null) => {
-            return skip("no sensor calibration is loaded; run cv1touch setup")
+            return skip("no sensor calibration is loaded; open Set up… (or run cv1touch setup)")
         }
         Some(value) => match serde_json::from_value::<Vec<String>>(value.clone()) {
             Ok(serials) => Some(identities(&serials)),
@@ -357,7 +358,9 @@ fn with_sources(
     if current["engine_ready"] == false {
         let Some(calibrated) = declared.or_else(|| fallback().map(|serials| identities(&serials)))
         else {
-            return skip("older daemon: no valid default sensor calibration; run cv1touch setup");
+            return skip(
+                "older daemon: no valid default sensor calibration; open Set up… (or run cv1touch setup)",
+            );
         };
         if calibrated.difference(&ignored).next().is_none() {
             return skip("no calibrated sensors are enabled");
@@ -403,7 +406,9 @@ fn with_sources(
     }
     let Some(calibrated) = declared.or_else(|| fallback().map(|serials| identities(&serials)))
     else {
-        return skip("older daemon: no valid default sensor calibration; run cv1touch setup");
+        return skip(
+            "older daemon: no valid default sensor calibration; open Set up… (or run cv1touch setup)",
+        );
     };
     // USB enumeration can be expensive, especially on Windows. Only comparable
     // samples need it; per-camera decisions still need fresh USB presence so an
@@ -497,8 +502,8 @@ fn with_sources(
         } else if !old.contains_key(serial) && new.contains_key(serial) {
             pending = true;
             detail.push(match &connected {
-                Ok(_) => format!("{serial} is newly connected; waiting for advancing video counters"),
-                Err(error) => format!("{serial} is newly reported by the daemon; its USB connection couldn't be checked: {error}; check USB access and daemon logs; waiting for advancing video counters"),
+                Ok(_) => format!("{serial} just connected; waiting for video frames"),
+                Err(error) => format!("{serial} just appeared in the daemon; its USB connection couldn't be checked: {error}; check USB access and daemon logs; waiting for video frames"),
             });
         } else if old
             .get(serial)
@@ -507,7 +512,7 @@ fn with_sources(
         {
             pending = true;
             detail.push(format!(
-                "{serial}'s video counter restarted; waiting for advancing video counters"
+                "{serial}'s video stream restarted; waiting for video frames"
             ));
         } else {
             failed = true;
@@ -522,14 +527,14 @@ fn with_sources(
                     .zip(received.get(serial))
                     .is_some_and(|(a, b)| b > a)
                 {
-                    "encoded video is arriving but no usable decoded image advanced"
+                    "compressed video is arriving, but no usable frames were decoded"
                 } else {
-                    "no usable decoded image advanced"
+                    "no usable video frames arrived"
                 };
                 let connection = connected.as_ref().err().map_or(String::new(), |error| {
                     format!("; its USB connection couldn't be checked: {error}")
                 });
-                detail.push(format!("{serial}: {capture}; check daemon logs for JPEG decode errors or delayed analysis{connection}"));
+                detail.push(format!("{serial}: {capture}; check daemon logs for JPEG decode errors or slow frame processing{connection}"));
             } else if connected.as_ref().is_ok_and(|list| list.contains(serial)) {
                 detail.push(format!("{serial} is connected but sending no video; USB bandwidth may be exhausted: plug it into a different USB controller, and the daemon tries to start it there; also check USB access and daemon logs"));
             } else if new.contains_key(serial) {
@@ -546,7 +551,7 @@ fn with_sources(
         .collect();
     for serial in extra {
         detail.push(format!(
-            "{serial} isn't calibrated: run cv1touch setup to use it for tracking"
+            "{serial} isn't calibrated: open Set up… (or run cv1touch setup) to use it for tracking"
         ));
     }
     if detail.is_empty() {
@@ -594,7 +599,7 @@ mod tests {
         let starting = Check::new(Outcome::Pending, "waiting for a second video sample");
         assert_eq!(
             starting.setup_text(),
-            "a sensor's video didn't advance: wait a few seconds; if it stays, run cv1touch doctor to see which sensor and why"
+            "a sensor's video didn't advance: wait a few seconds; if it stays, check Overview or Stats (or run cv1touch doctor) to see which sensor and why"
         );
     }
 
@@ -767,7 +772,7 @@ mod tests {
         let new = snapshot(&[("CAMERA1", 52)]);
         let (ok, detail) = check(Some(&expected), Some(&old), Some(&new), Ok(&expected));
         assert!(
-            !ok && detail.contains("not verified") && detail.contains("newly connected"),
+            !ok && detail.contains("not verified") && detail.contains("just connected"),
             "{detail}"
         );
         let just_opened = snapshot(&[("CAMERA1", 0)]);
@@ -778,7 +783,7 @@ mod tests {
             Ok(&expected),
         );
         assert!(
-            !ok && detail.contains("not verified") && detail.contains("newly connected"),
+            !ok && detail.contains("not verified") && detail.contains("just connected"),
             "{detail}"
         );
         let mut restarted = new.clone();
@@ -1023,7 +1028,7 @@ mod tests {
             let line = result.board_line();
             assert!(line.starts_with("checking sensor_streams:"), "{line}");
             assert!(
-                !line.contains("FAIL") && !line.contains("run cv1touch doctor again"),
+                !line.contains("FAIL") && !line.contains("check again after the daemon settles"),
                 "{line}"
             );
         }
@@ -1309,7 +1314,7 @@ mod tests {
         let line = result.board_line();
         assert!(line.starts_with("FAIL sensor_streams:"), "{line}");
         assert!(line.contains("CAMERA1 isn't connected"), "{line}");
-        assert!(line.contains("CAMERA2's video counter restarted"), "{line}");
+        assert!(line.contains("CAMERA2's video stream restarted"), "{line}");
     }
 
     #[test]
@@ -1317,7 +1322,7 @@ mod tests {
         let expected = cameras(&["CAMERA1", "CAMERA2"]);
         for (counts, wanted) in [
             (vec![100, 0, 20], "CAMERA2 is active"),
-            (vec![100, 90, 80, 70], "CAMERA2's video counter restarted"),
+            (vec![100, 90, 80, 70], "CAMERA2's video stream restarted"),
         ] {
             let mut reads = 0;
             let mut waits = Vec::new();
@@ -1450,13 +1455,13 @@ mod tests {
                 Some(&new),
             );
             let line = result.board_line();
-            assert!(line.contains("newly reported by the daemon"), "{line}");
+            assert!(line.contains("just appeared in the daemon"), "{line}");
             assert!(
                 line.contains("USB connection couldn't be checked: USB enumeration denied"),
                 "{line}"
             );
             assert!(
-                !line.contains("newly connected") && !line.contains("FAIL"),
+                !line.contains("just connected") && !line.contains("FAIL"),
                 "{line}"
             );
         }
@@ -1913,7 +1918,7 @@ mod tests {
             "an earlier interval must not be presented as the latest one: {detail}"
         );
         assert!(
-            !detail.contains("counter restarted"),
+            !detail.contains("stream restarted"),
             "only rejection observations survive: {detail}"
         );
     }
@@ -2047,7 +2052,7 @@ mod tests {
             "This sensor's USB device isn't accessible yet (permissions)."
         };
         let usb_advice = if cfg!(windows) {
-            "If it keeps waiting, run cv1touch sensors to check its driver"
+            "If it keeps waiting, choose Finish driver & SteamVR setup in Settings (or run cv1touch sensors)"
         } else {
             "If it keeps waiting, run cv1touch sensors to check USB access"
         };
@@ -2059,7 +2064,7 @@ mod tests {
             "SENSORX is plugged in. USB information is unavailable; the daemon is still checking for this sensor. {usb_advice}"
         );
         let restart = "SENSORX is plugged in. This sensor will be used the next time the tracking engine starts. Restart the daemon to use it now (systemctl --user restart cv1touchd)";
-        let settles = "; run cv1touch doctor again after the daemon settles";
+        let settles = "; check again after the daemon settles";
         let cases = [
             (
                 "waiting_engine_start",
@@ -2249,7 +2254,10 @@ mod tests {
         );
         assert_eq!(result.outcome, Outcome::Fail);
         let (_, text) = result.conclusion();
-        assert!(text.contains("camera or radio did not respond"), "{text}");
+        assert!(
+            text.contains("sensor or its radio did not respond"),
+            "{text}"
+        );
         assert!(!text.to_ascii_lowercase().contains("bandwidth"), "{text}");
 
         let health_snap = |health: &str, detail: &str| {
@@ -2282,7 +2290,7 @@ mod tests {
 
         let wedged = health_snap(
             "wedged",
-            "Its camera stopped sending usable images (150 damaged, 0 good) and restarting it did not help. Unplug this sensor (SENSORX) and plug it back in.",
+            "This sensor stopped sending usable images (150 damaged, 0 good) and restarting it did not help. Unplug this sensor (SENSORX) and plug it back in.",
         );
         let res = with_sources(
             || unreachable!(),

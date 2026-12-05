@@ -364,7 +364,7 @@ def install(args):
         if not (runtime / "bin/vrpathreg.sh").is_file():
             raise RuntimeError(f"SteamVR was not found at {runtime}: install it from Steam; if it is installed, start it once "
                                "so it records where it is installed, or set CV1TOUCH_STEAMVR to its folder; then quit "
-                               "SteamVR and run `python3 scripts/install.py` again")
+                               "SteamVR and run python3 scripts/install.py again")
     with tempfile.TemporaryDirectory(prefix="cv1touch-install-") as temporary:
         gui_status = {}
         bundle = artifacts(args, Path(temporary), status=gui_status)

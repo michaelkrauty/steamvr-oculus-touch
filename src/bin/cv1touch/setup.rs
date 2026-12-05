@@ -254,7 +254,12 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
     let idle_detail = if starting {
         "tracking is starting up: wait a few seconds".to_string()
     } else if recording {
-        RECORDING_RUNNING.to_string()
+        if events::on() {
+            "another tracking log is currently running; wait for it to finish (or stop it if you started one manually) and try again"
+        } else {
+            RECORDING_RUNNING
+        }
+        .to_string()
     } else {
         format!("another calibration is running: finish it first; if none is, {restart}")
     };
@@ -351,7 +356,7 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
 
 fn daemon_start_advice() -> &'static str {
     if cfg!(windows) {
-        "cv1touch isn't running: open cv1touch from the Start menu and choose Start daemon; if it still fails, choose Save report"
+        "The daemon isn't running: open cv1touch from the Start menu and choose Start daemon; if it still fails, choose Save report"
     } else {
         "cv1touchd isn't running: start it with systemctl --user start cv1touchd"
     }
@@ -368,7 +373,7 @@ fn steamvr_problem(runtime: &Path, runtime_ok: bool) -> Option<String> {
         Some(if cfg!(windows) {
             "cv1touch's SteamVR driver files are missing: run the cv1touch installer again"
         } else {
-            "cv1touch's SteamVR driver files are missing: run `python3 scripts/install.py` again in the folder you installed cv1touch from"
+            "cv1touch's SteamVR driver files are missing: run python3 scripts/install.py again in the folder you installed cv1touch from"
         }.into())
     } else {
         None
@@ -384,10 +389,13 @@ fn reports(inspection: &Inspection, checkpoint: &Checkpoint) -> Vec<setup::Stage
             State::Stale
         };
         // a live blocker stays first, as `setup::plan` puts it
-        let unplaced = format!(
-            "{} connected sensor(s) need placement",
-            inspection.unplaced.len()
-        );
+        let count = inspection.unplaced.len();
+        let (noun, verb) = if count == 1 {
+            ("sensor", "needs")
+        } else {
+            ("sensors", "need")
+        };
+        let unplaced = format!("{count} connected {noun} {verb} placement");
         reports[0].reason = match inspection.snapshot.blocked.get(&Stage::Camera) {
             Some(blocker) => format!("{blocker}; {unplaced}"),
             None => unplaced,
@@ -571,7 +579,7 @@ fn installed(stage: Stage) -> Option<serde_json::Value> {
 fn ask(prompt: &str, offered: &[ui::Answer]) -> Result<ui::Answer, String> {
     let keys: Vec<&str> = offered.iter().flat_map(|a| a.words()).copied().collect();
     let line = choice(prompt, &keys, &ui::hint(&keys))?;
-    ui::answer(&line, offered).ok_or_else(|| "unrecognised answer".to_string())
+    ui::answer(&line, offered).ok_or_else(|| "unrecognized answer".to_string())
 }
 
 const START_OR_QUIT: &[ui::Answer] = &[ui::Answer::Start, ui::Answer::Quit];
@@ -630,7 +638,7 @@ impl PressA {
 fn go_signal(prompt: &str) -> Result<(), String> {
     discard_typed_ahead();
     if events::on() {
-        events::prompt("start", prompt, &["go", "quit"], true);
+        events::prompt("start", prompt.trim(), &["go", "quit"], true);
     } else {
         human_action(prompt);
     }
@@ -688,6 +696,36 @@ fn timed_window(seconds: u64) -> Result<(), String> {
 }
 
 const START: &str = "Press A on the right controller (or Enter) to start.";
+const START_EVENTS: &str = "Press A on the right controller, or click Start capture when ready.";
+
+/// Prints `GRAVITY_HOLDS` for terminal setup without repeating `stage_start.instructions` in
+/// `setup --events`.
+fn emit_gravity_intro() {
+    if !events::on() {
+        human_action(GRAVITY_HOLDS);
+    }
+}
+
+fn timed_capture_prompt(stage: Stage, events_mode: bool) -> String {
+    if events_mode {
+        return START_EVENTS.to_string();
+    }
+    match stage {
+        Stage::Render => format!("{RENDER_WAKE}\n{START}"),
+        _ => format!("{CAMERA_MOTION}\n{START}"),
+    }
+}
+
+fn headset_start_prompt(quick: bool, events_mode: bool) -> &'static str {
+    if !events_mode {
+        return instructions(Stage::Registration, quick);
+    }
+    if quick {
+        "Put on the headset, hold both controllers firmly against it, and press A on the right controller to start the 10-second countdown."
+    } else {
+        "Put on the headset, press both controllers firmly against its sides, and press A on the right controller to start the 10-second countdown."
+    }
+}
 
 const CAMERA_MOTION: &str = "This works out where each of your Rift sensors is in the room. The sensors find their places by\nwatching the lights in the controllers' rings, and moments when two sensors see a controller at\nonce matter most. For 60 seconds, until the double beep, slowly wave both controllers around\nthe whole play area: high and low, close to each sensor and far from it, turning your wrists so\nthe rings face every way.";
 
@@ -703,7 +741,7 @@ fn timed_capture(
     let rec = capture_path(stage, checkpoint)?;
     let mut guard = start_recording(&rec, false)?;
     let result = if gravity {
-        human_action(GRAVITY_HOLDS);
+        emit_gravity_intro();
         (1..=12).try_for_each(|hold| -> Result<(), String> {
             go_signal(&format!(
                 "  Hold {hold}/12: still, in a new orientation, then A."
@@ -711,9 +749,9 @@ fn timed_capture(
             timed_window(3)
         })
     } else if stage == Stage::Render {
-        go_signal(&format!("{RENDER_WAKE}\n{START}")).and_then(|()| timed_window(5))
+        go_signal(&timed_capture_prompt(stage, events::on())).and_then(|()| timed_window(5))
     } else {
-        go_signal(&format!("{CAMERA_MOTION}\n{START}")).and_then(|()| timed_window(60))
+        go_signal(&timed_capture_prompt(stage, events::on())).and_then(|()| timed_window(60))
     };
     let stopped =
         daemon_request(&guard.command, RECORD_STOP_TIMEOUT).map_err(|error| error.to_string());
@@ -726,7 +764,7 @@ fn timed_capture(
     result?;
     if !stopped_ok {
         return Err(format!(
-            "logging did not stop successfully; own-path cleanup will retry: {}",
+            "logging did not stop cleanly; retrying cleanup: {}",
             stopped.unwrap_or_else(|error| error)
         ));
     }
@@ -762,10 +800,12 @@ fn verify_capture(inspection: &Inspection) -> Result<(), String> {
         );
     }
     if status["recording"] != false {
-        return Err(
+        return Err(if events::on() {
+            "another tracking log is still running; wait for it to finish or stop it, then try again"
+        } else {
             "another tracking log is still running; stop it (cv1touch record stop) and try again"
-                .into(),
-        );
+        }
+        .into());
     }
     if let Artifact::Valid(before) = &inspection.snapshot.camera {
         let now = setup::fingerprint(&file::default_path()).map_err(|e| e.to_string())?;
@@ -911,7 +951,7 @@ fn wait_reload_with(
 }
 
 fn wait_reload(before: &Inspection, expected_mode: &str) -> Result<(), String> {
-    say("Tracking restarts; keep the controllers awake.");
+    say("Restarting tracking; keep the controllers awake.");
     let start = std::time::Instant::now();
     let mut ticker = events::Ticker::new(Duration::from_secs(1));
     wait_reload_with(
@@ -1009,20 +1049,20 @@ impl ButtonEdges {
                 .ok_or("this cv1touchd is older than cv1touch; install both from the same build")?;
             if sample.received_host_ns == 0 || sample.received_host_ns > now_ns {
                 return Err(
-                    "controller input has an invalid timestamp; registration not started or fitted"
+                    "controller input has an invalid timestamp; headset alignment not started"
                         .into(),
                 );
             }
             if sample.received_host_ns < self.last_ns[hand] {
                 return Err(
-                    "controller input timestamp moved backward; registration cancelled".into(),
+                    "controller input timestamp moved backward; headset alignment canceled".into(),
                 );
             }
             self.waiting[hand] =
                 !sample.connected || now_ns - sample.received_host_ns > FRESH_INPUT_NS;
             if hand == HAND_RIGHT && !self.waiting[hand] && buttons & cv1touch::hand::BTN_B != 0 {
                 return Err(
-                    "registration cancelled with B on the right controller; no logging started"
+                    "headset alignment canceled with B on the right controller; no logging started"
                         .into(),
                 );
             }
@@ -1061,7 +1101,7 @@ impl ButtonEdges {
             }
             if sample.received_host_ns < self.last_ns[hand] {
                 return Err(
-                    "controller input timestamp moved backward; registration cancelled".into(),
+                    "controller input timestamp moved backward; headset alignment canceled".into(),
                 );
             }
             if sample.received_host_ns == self.last_ns[hand] {
@@ -1086,7 +1126,7 @@ Read all of this now: you won't see this screen with the headset on.
   1. Put on the headset (SteamVR running).
   2. Press the real controllers firmly against the outside of the headset: the left controller
      against the left side, the right controller against the right side. Keep your hands off
-     the controllers' rings and the headset's sensors or cameras. From now until the end, the
+     the controllers' rings and the headset's tracking sensors. From now until the end, the
      controllers must not slide or twist on the headset: if one does, the calibration fails and
      you start this step again.
   3. Press A on the right controller with your thumb. You'll feel a 10-second countdown via
@@ -1188,7 +1228,7 @@ fn registration_inputs(before: &Inspection) -> Result<RawInputs, String> {
         .buttons
         .is_some_and(|buttons| buttons & cv1touch::hand::BTN_B != 0)
     {
-        return Err("cancelled with B; your previous calibration is unchanged".into());
+        return Err("canceled with B; your previous calibration is unchanged".into());
     }
     Ok(raw)
 }
@@ -1464,14 +1504,12 @@ impl CaptureFeedback for RegistrationFeedback<'_> {
 
 fn verify_registration_preparation(before: &Inspection, after: &Inspection) -> Result<(), String> {
     if before.generation.is_none() || before.identities.is_none() {
-        return Err(
-            "registration preparation requires known daemon and controller identities".into(),
-        );
+        return Err("headset alignment requires known daemon and controller identities".into());
     }
     verify_fitted_dependencies(Stage::Registration, before, after)?;
     if let Some(reason) = after.snapshot.blocked.get(&Stage::Registration) {
         return Err(format!(
-            "registration preparation is not ready: {reason}; no logging started"
+            "headset alignment is not ready: {reason}; no logging started"
         ));
     }
     if !matches!(after.snapshot.camera, Artifact::Valid(_))
@@ -1622,7 +1660,7 @@ fn run_stage(
                         |hand, button, name| wait_preparation_press(inspection, hand, button, name),
                         |hand| registration_haptic(hand, 0.12, 80., 0.35),
                     )?;
-                    button_prompt("headset_start", instructions(stage, quick));
+                    button_prompt("headset_start", headset_start_prompt(quick, events::on()));
                     wait_preparation_press(
                         inspection,
                         HAND_RIGHT,
@@ -1686,7 +1724,7 @@ fn run_stage(
             recordings.push(rec);
             recordings.push(base.with_extension("truth.json"));
             verify_capture(inspection)?;
-            solving("Lining up the controllers with the headset");
+            solving("Aligning controllers with the headset");
             let writer = Writer {
                 stage: if quick { "quick" } else { "full" },
                 say: &|line| log.say(line),
@@ -2688,7 +2726,7 @@ mod tests {
         let report = &reports(&inspection, &checkpoint)[0];
         assert_eq!(
             (report.state, report.reason.as_str()),
-            (State::Stale, "1 connected sensor(s) need placement")
+            (State::Stale, "1 connected sensor needs placement")
         );
         inspection
             .snapshot
@@ -2949,7 +2987,7 @@ mod tests {
             "won't see this screen",
             "in VR the controllers appear exactly where your hands are",
             "real controllers",
-            "the headset's sensors or cameras",
+            "the headset's tracking sensors",
             "the calibration fails",
             "10-second countdown via controller haptic pulses",
             "Nothing is logged yet",
@@ -3163,7 +3201,7 @@ mod tests {
         let error = ButtonEdges::new(0)
             .observe_preparation(&raw, &ids, 1_000_000_010)
             .unwrap_err();
-        assert!(error.contains("cancelled with B"), "{error}");
+        assert!(error.contains("canceled with B"), "{error}");
     }
     #[test]
     fn preparation_keeps_identity_support_and_timestamp_errors_strict_while_waiting() {
@@ -3505,5 +3543,56 @@ mod tests {
         };
         assert!(tagged_only.lookup("left", Some(&id_a)).is_some());
         assert!(tagged_only.lookup("left", Some(&id_b)).is_none());
+    }
+
+    /// In `setup --events`, `stage_start.instructions` already carries each stage's full
+    /// instruction block, so follow-up `status` and `prompt` events must not duplicate it.
+    #[test]
+    fn event_mode_prompts_and_status_do_not_duplicate_stage_instructions() {
+        let sink = events::tests::scripted(&[]);
+        emit_gravity_intro();
+        emit_inputs_guide();
+        for quick in [false, true] {
+            button_prompt("headset_start", headset_start_prompt(quick, events::on()));
+        }
+        let emitted = sink.events();
+        events::end();
+
+        assert!(
+            !emitted.iter().any(|e| e["event"] == "status"),
+            "gravity/inputs intros must not re-emit status in events mode: {emitted:?}"
+        );
+        let headset_prompts: Vec<&str> = emitted
+            .iter()
+            .filter(|e| e["event"] == "prompt" && e["id"] == "headset_start")
+            .filter_map(|e| e["message"].as_str())
+            .collect();
+        assert_eq!(headset_prompts.len(), 2);
+        for (prompt, quick) in headset_prompts.iter().zip([false, true]) {
+            let full = instructions(Stage::Registration, quick);
+            assert!(
+                !prompt.contains(full),
+                "duplicated full instructions: {prompt}"
+            );
+            let first_line = full.lines().next().unwrap();
+            assert!(
+                !prompt.contains(first_line),
+                "duplicated instruction header: {prompt}"
+            );
+        }
+        for (stage, full) in [(Stage::Camera, CAMERA_MOTION), (Stage::Render, RENDER_WAKE)] {
+            let event_prompt = timed_capture_prompt(stage, true);
+            assert!(!event_prompt.contains(full));
+            assert!(!event_prompt.contains(full.lines().next().unwrap()));
+            let terminal_prompt = timed_capture_prompt(stage, false);
+            assert!(terminal_prompt.contains(full));
+            assert!(terminal_prompt.contains(START));
+        }
+        assert!(!INPUT_GATE_EVENTS_PROMPT.contains(INPUTS_GUIDE));
+        for step in CalStep::ALL {
+            assert!(!INPUT_GATE_EVENTS_PROMPT.contains(step.guided()));
+        }
+        assert_eq!(headset_start_prompt(false, false), REGISTRATION_PREPARATION);
+        assert_eq!(headset_start_prompt(true, false), QUICK_PREPARATION);
     }
 }
