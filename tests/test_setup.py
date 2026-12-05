@@ -152,6 +152,9 @@ class SetupTests(unittest.TestCase):
             path = runtime / f"resources/rendermodels/oculus_cv1_controller_{hand}/oculus_cv1_controller_{hand}_body.obj"
             path.parent.mkdir(parents=True)
             path.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+        (runtime / "resources/rendermodels/oculus_cv1_controller_right/oculus_cv1_controller_right.json").write_text(
+            json.dumps({"components": {"home_button": {"filename": "oculus_cv1_controller_right_button_home.obj"}}})
+        )
         assets = self.root / "assets"
         assets.mkdir()
         for name in ["driver_cv1touch.so", "driver.vrdrivermanifest"]:

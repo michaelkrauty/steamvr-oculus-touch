@@ -7,7 +7,7 @@ One installer sets up everything. No command line, Python or developer tools are
 - Windows 11 x64 with [SteamVR](https://store.steampowered.com/app/250820/SteamVR/) and a headset SteamVR already tracks. The Rift CV1's display is not used: the CV1 headset is only the controllers' USB radio receiver, and its HDMI cable can stay unplugged.
 - Original Rift CV1 Touch controllers with charged batteries. If they are not paired to your CV1 headset yet, stop the daemon (`cv1touch stop` or **Stop daemon** in the tray app) and run `cv1touch pair`.
 - Two or more CV1 sensors with overlapping views, on USB 3 ports where possible and not all on one hub.
-- Permission to approve one Windows administrator prompt, for the sensor driver.
+- Permission to approve one Windows administrator prompt for the sensor driver, or [install WinUSB manually](#manual-sensor-driver-installation).
 - No Oculus or Meta PC software running: it competes for the same USB devices. cv1touch gives the sensors Windows' WinUSB driver, replacing any other driver they had.
 
 ## Install
@@ -16,6 +16,7 @@ One installer sets up everything. No command line, Python or developer tools are
 2. Download `cv1touch-setup-<version>.exe` from the [releases](https://github.com/michaelkrauty/steamvr-oculus-touch/releases) and run it. It installs for your account only, into `%LOCALAPPDATA%\Programs\cv1touch`.
 3. The installer is unsigned. If SmartScreen warns, choose **More info**, then **Run anyway**. Do not turn off antivirus, SmartScreen, driver signature enforcement or Secure Boot.
 4. Windows asks once for permission to change the system. This is `cv1touch sensors install`, giving each sensor WinUSB, the USB driver Microsoft ships with Windows. No other driver or certificate is installed.
+   If you prefer to assign WinUSB yourself instead of approving this prompt, follow [manual sensor driver installation](#manual-sensor-driver-installation) first.
 5. The installer registers the driver with SteamVR and starts the daemon. An interactive install also starts the tray icon. Both start when you sign in.
 
 If a step could not be done, the installer says what to do, such as plugging in a sensor or approving the prompt. It offers **Open cv1touch to finish setup**. You can also open **cv1touch** from the Start menu and choose **Finish driver & SteamVR setup** in **Settings**. Restart Windows if it asks.
@@ -41,9 +42,26 @@ Open **cv1touch** from the Start menu, or click the tray icon, to see the status
 | **Save report** | Saves one zip file with logs, settings and calibration and shows where it went. Nothing is uploaded. |
 | **Start daemon**, **Restart daemon**, **Stop daemon** | Manage the daemon by hand. The window and tray menu show the actions that apply. |
 
-A report contains your room's calibration, and its logs can contain device serial numbers, your user folder name and network addresses. Review it before posting it publicly.
+Home paths, device serial numbers, hostnames, and network addresses are redacted automatically; the report still contains your room's sensor calibration.
 
 The command-line tools are in `%LOCALAPPDATA%\Programs\cv1touch\bin`. `cv1touch sensors` shows whether each sensor has WinUSB; `cv1touch sensors remove` takes it off. Settings and calibration are in `%LOCALAPPDATA%\cv1touch`, and the daemon's log is `%LOCALAPPDATA%\cv1touch\state\logs\cv1touchd.log`.
+
+## Manual sensor driver installation
+
+If you prefer not to run cv1touch's elevated `cv1touch sensors install` step, you can bind Microsoft's built-in WinUSB driver (`winusb.inf`) to each sensor using Windows' own tools:
+
+1. Plug in every Rift sensor and close any Oculus or Meta PC software.
+2. Open **Device Manager** (run as administrator) and find each **Rift Sensor** interface (`VID_2833&PID_0211` under **Properties → Details → Hardware Ids**). Depending on Windows, each sensor appears as one grouped interface (`MI_00`) or two interfaces (`MI_00` and `MI_01`) under **Universal Serial Bus devices**, **Cameras**, **Imaging devices**, or **Other devices**.
+3. For each interface, right-click → **Update driver** → **Browse my computer for drivers** → **Let me pick from a list of available drivers on my computer** → **Universal Serial Bus devices** → **WinUsb Device** → **WinUsb Device**, and confirm the warning.
+4. Register a WinUSB device interface GUID on each composite interface so libusb can open it (Device Manager does not create this value on its own). Open **Registry Editor** (`regedit`) as administrator, locate each `VID_2833&PID_0211&MI_*` key under `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\USB\`, open its instance's `Device Parameters` subkey, and add a **Multi-String Value** (`REG_MULTI_SZ`) named `DeviceInterfaceGUIDs` set to `{00CFBFC2-E6AB-4A1F-98D6-1E197D3841CC}`.
+5. Unplug and reconnect each sensor (or disable and re-enable it in Device Manager) so Windows activates the WinUSB interface.
+6. Run `cv1touch-setup-<version>.exe` (or, if already installed after declining the prompt, open **cv1touch** and choose **Finish driver & SteamVR setup** in **Settings**). When every sensor already has an active WinUSB interface, `cv1touch sensors install` skips the administrator prompt.
+
+Run `cv1touch sensors` to confirm every sensor reports ready.
+
+To revert manually in **Device Manager**, right-click each **Rift Sensor** interface under **Universal Serial Bus devices**, choose **Uninstall device**, and unplug and reconnect the sensor.
+
+[Zadig](https://zadig.akeo.ie/) can also perform steps 2–4 automatically (enable **Options → List All Devices**, select each `2833 0211` Rift Sensor entry, and replace its driver with **WinUSB**; `cv1touch sensors remove` only removes drivers using cv1touch's GUID above, so revert Zadig-installed sensors through Device Manager with **Attempt to remove the driver for this device** or **Delete the driver software for this device** checked so Windows does not rebind Zadig's cached driver package when you reconnect the sensor).
 
 ## Uninstall
 

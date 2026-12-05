@@ -56,6 +56,9 @@ struct rift_sensor_uvc_stream {
 	/* cv1touch: the current raw image is wanted by nothing: checked and counted, never
 	 * copied or delivered. Latched at its boundary from wanted_cb. */
 	bool idle;
+	/* cv1touch: the current JPEG image is wanted by nothing: delivered for lightweight
+	 * stream-health validation only, skipping full decode and blob/pose analysis. */
+	bool jpeg_idle;
 	/* An idle image came since the last delivery. */
 	bool idle_gap;
 	/* An image starts only at an observed FID/PTS boundary. */

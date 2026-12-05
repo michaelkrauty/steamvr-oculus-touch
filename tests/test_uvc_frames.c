@@ -892,8 +892,32 @@ static void idle_jpeg(void)
     stream.format = OHMD_VIDEO_FRAME_FORMAT_JPEG;
     stream.wanted_cb = test_wanted;
     stream.wanted_data = &wanted;
+    retain_frame = true;
     feed(1, 100, 2, image, 16);
-    CHECK(callbacks == 1 && last_bytes == 16);
+    CHECK(callbacks == 1 && last_bytes == 16 && held_frame != NULL);
+    CHECK(held_frame->cv1touch_idle && !held_frame->cv1touch_after_idle);
+    rift_sensor_uvc_stream_release_frame(held_frame, &stream);
+    held_frame = NULL;
+    /* A second idle JPEG keeps the idle gap open until a wanted frame arrives. */
+    feed(0, 200, 2, image, 16);
+    CHECK(callbacks == 2 && held_frame != NULL);
+    CHECK(held_frame->cv1touch_idle && !held_frame->cv1touch_after_idle);
+    rift_sensor_uvc_stream_release_frame(held_frame, &stream);
+    held_frame = NULL;
+    /* First wanted JPEG after idle carries cv1touch_after_idle and clears cv1touch_idle. */
+    wanted = true;
+    feed(1, 300, 2, image, 16);
+    CHECK(callbacks == 3 && held_frame != NULL);
+    CHECK(!held_frame->cv1touch_idle && held_frame->cv1touch_after_idle);
+    rift_sensor_uvc_stream_release_frame(held_frame, &stream);
+    held_frame = NULL;
+    /* Subsequent wanted JPEG clears cv1touch_after_idle. */
+    feed(0, 400, 2, image, 16);
+    CHECK(callbacks == 4 && held_frame != NULL);
+    CHECK(!held_frame->cv1touch_idle && !held_frame->cv1touch_after_idle);
+    rift_sensor_uvc_stream_release_frame(held_frame, &stream);
+    held_frame = NULL;
+    retain_frame = false;
     finish();
 }
 

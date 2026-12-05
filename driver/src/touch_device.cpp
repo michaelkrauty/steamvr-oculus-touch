@@ -19,7 +19,9 @@ vr::EVRInitError TouchDevice::Activate(uint32_t object_id)
 	props->SetStringProperty(container_, vr::Prop_ModelNumber_String, left ? "Oculus Rift CV1 (Left Controller)" : "Oculus Rift CV1 (Right Controller)");
 	props->SetStringProperty(container_, vr::Prop_SerialNumber_String, serial());
 	props->SetStringProperty(container_, vr::Prop_ManufacturerName_String, "Oculus");
-	props->SetStringProperty(container_, vr::Prop_RenderModelName_String, left ? "oculus_cv1_controller_left" : "oculus_cv1_controller_right");
+	// SteamVR's stock right CV1 render model omits motion on home_button, so install derives a
+	// driver-local copy with /input/home/click animation; left's enter_button animates already.
+	props->SetStringProperty(container_, vr::Prop_RenderModelName_String, left ? "oculus_cv1_controller_left" : "{cv1touch}oculus_cv1_controller_right");
 	// A controller type of their own: SteamVR keeps one profile per type, and for oculus_touch that
 	// is its own, which has no right Oculus button. Games' Oculus Touch bindings still apply.
 	props->SetStringProperty(container_, vr::Prop_ControllerType_String, CV1T_CONTROLLER_TYPE);

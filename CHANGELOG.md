@@ -4,9 +4,20 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+### Added
+
+- Right Touch controller's Oculus button now visibly depresses on the VR controller render model when pressed, matching the other face buttons and the left Menu button.
+- Documented manual built-in Windows WinUSB sensor driver installation in `docs/windows.md` for users who prefer not to run `cv1touch sensors install` elevated.
+
 ### Changed
 
+- `cv1touch report` now automatically redacts home paths, device serial numbers (with consistent per-report aliases), journal hostnames, and network addresses from text files inside the report zip.
 - On Linux, `scripts/install.py` now builds and installs `cv1touch-gui` along with its desktop entry and icons by default (pass `--no-gui` for a headless install, or use Rust 1.85–1.94 which automatically skips the GUI with a notice).
+
+### Fixed
+
+- Self-heal silent CV1 sensor stalls: when a sensor stops delivering frames while peer sensors stay active, `cv1touchd` now releases it and issues a targeted USB device reset (`libusb_reset_device`) on reopen to recover wedged sensors automatically without restarting the daemon.
+- Reduced idle CPU usage on USB 2.0 JPEG sensors by validating idle frames with 1/8-scale DC-only JPEG decompression instead of full-frame decode and blob analysis, and batched active JPEG scanline reads.
 
 ## [0.8.1](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.1) - 2026-12-04
 
