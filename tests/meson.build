@@ -146,12 +146,14 @@ test_sensor_frame_quality = executable('test_sensor_frame_quality', 'test_sensor
     ['-DHAVE_LIBJPEG=1'],
   dependencies: [threads_dep, dependency('libusb-1.0'), test_jpeg_dep],
   link_args: ['-Wl,--gc-sections', '-lm'])
-foreach scenario : ['layout', 'capture-guard']
+foreach scenario : ['layout', 'capture-guard', 'demand-lockfree']
   test('sensor_frame_' + scenario.underscorify(), test_sensor_frame_quality, args: [scenario])
 endforeach
 foreach scenario : ['jpeg', 'jpeg-corrupt', 'jpeg-padding', 'jpeg-extraneous', 'jpeg-extraneous-header',
                       'jpeg-truncated', 'jpeg-missing-eoi', 'jpeg-bad-code', 'jpeg-resync', 'jpeg-warning-codes',
-                      'jpeg-summary', 'jpeg-embedded-eoi', 'jpeg-progression', 'jpeg-counters', 'jpeg-idle-validate']
+                      'jpeg-summary', 'jpeg-embedded-eoi', 'jpeg-progression', 'jpeg-counters', 'jpeg-idle-validate',
+                      'jpeg-tier1-valid', 'jpeg-tier1-forged-eoi', 'jpeg-tier1-markers', 'jpeg-idle-adaptive',
+                      'jpeg-idle-padding-extraneous', 'jpeg-idle-active-transition']
     test('sensor_frame_' + scenario.underscorify(), test_sensor_frame_quality, args: [scenario])
 endforeach
 # Constructor-installed format and counters, with the actual packet assembler.
