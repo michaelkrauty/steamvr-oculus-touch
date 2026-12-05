@@ -7,6 +7,11 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 ### Added
 
 - Right Touch controller's Oculus button now visibly depresses on the VR controller render model when pressed, matching the other face buttons and the left Menu button.
+- Documented manual built-in Windows WinUSB sensor driver installation in `docs/windows.md` for users who prefer not to run `cv1touch sensors install` elevated.
+
+### Changed
+
+- `cv1touch report` now automatically redacts home paths, device serial numbers (with consistent per-report aliases), journal hostnames, and network addresses from text files inside the report zip.
 
 ### Fixed
 

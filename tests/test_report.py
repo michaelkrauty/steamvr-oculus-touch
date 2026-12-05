@@ -64,7 +64,7 @@ class ReportTests(unittest.TestCase):
         out = self.root / "report.zip"
         printed = self.report(out).stdout
         self.assertIn("Send that file to whoever is helping you", printed)
-        self.assertIn("your network addresses", printed)
+        self.assertIn("redacted automatically", printed)
         self.assertEqual(out.stat().st_mode & 0o777, 0o600)
         with zipfile.ZipFile(out) as archive:
             self.assertIsNone(archive.testzip())
@@ -109,13 +109,57 @@ class ReportTests(unittest.TestCase):
             summary = archive.read("report.txt").decode()
             # names and sizes only: the staged files are not sent
             self.assertFalse(any("rotation" in n or "unrelated" in n for n in archive.namelist()))
-        self.assertIn(f"{logs}:", summary)
+        self.assertNotIn(str(self.root), summary)
+        self.assertIn("<HOME>/state/cv1touch/logs:", summary)
         self.assertIn("  cv1touchd.log  16 bytes", summary)
         self.assertIn("  cv1touchd.log.rotation/", summary)
-        self.assertIn(f"{staging}:", summary)
+        self.assertIn("<HOME>/state/cv1touch/logs/cv1touchd.log.rotation:", summary)
         self.assertIn("  cv1touchd.log  11 bytes", summary)
         self.assertIn("  unrelated  9 bytes", summary)
         self.assertNotIn("not a log", summary)
+
+    def test_report_redacts_paths_serials_hostnames_and_network_addresses(self):
+        (self.config / "calibration.json").write_text(
+            json.dumps({"sensors": [{"serial": "WMTD000A000002"}, {"serial": "WMTD000A000001"}]}) + "\n"
+        )
+        (self.config / "registration.json").write_text(
+            json.dumps({"reference": "LHR-AABBCCDD", "tracking_base": "LHB-11223344"}) + "\n"
+        )
+        (self.root / "steam/logs/vrserver.txt").write_text(
+            "Fri Dec 04 2026 15:45:08.379695 [Info] - SVLDataLinkTransferUDP::Init 192.168.1.50 dev eno1\n"
+            "serial number 'CV1T-LEFT' and serial number 'LHB-11223344' and serial number '80CF1234ABCD99'\n"
+            f"loaded from {self.root}/steam/drivers and C:\\Users\\Alice\\AppData\n"
+        )
+        journalctl = self.mock_bin / "journalctl"
+        journalctl.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' '2026-12-04T16:00:00.123456-0700 myhost cv1touchd[99]: WMTD000A000002 active'\n"
+        )
+        journalctl.chmod(0o755)
+        out = self.root / "redacted.zip"
+        self.report(out)
+        with zipfile.ZipFile(out) as archive:
+            summary = archive.read("report.txt").decode()
+            cal = archive.read("config/calibration.json").decode()
+            reg = archive.read("config/registration.json").decode()
+            vr = archive.read("steamvr/vrserver.txt").decode()
+            journal = archive.read("logs/journal.txt").decode()
+        all_text = "\n".join((summary, cal, reg, vr, journal))
+        for secret in (str(self.root), "Alice", "myhost", "WMTD000A000002", "WMTD000A000001",
+                       "LHR-AABBCCDD", "LHB-11223344", "80CF1234ABCD99", "192.168.1.50"):
+            self.assertNotIn(secret, all_text, f"secret leaked: {secret}")
+        self.assertIn("SENSOR-1", cal)
+        self.assertIn("SENSOR-2", cal)
+        self.assertIn("SENSOR-2 active", journal)
+        self.assertIn("<HOST>", journal)
+        self.assertIn("LHR-1", reg)
+        self.assertIn("LHB-1", reg)
+        self.assertIn("serial number 'CV1T-LEFT'", vr)
+        self.assertIn("serial number 'LHB-1'", vr)
+        self.assertIn("serial number 'DEVICE-1'", vr)
+        self.assertIn("SVLDataLinkTransferUDP::Init <IP>", vr)
+        self.assertIn("<HOME>/steam/drivers", vr)
+        self.assertIn("C:\\Users\\<USER>\\AppData", vr)
 
     def test_a_missing_or_non_executable_stub_cannot_reach_the_host_journal(self):
         host_bin = self.root / "host-bin"

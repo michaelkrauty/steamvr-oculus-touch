@@ -9,7 +9,7 @@ The daemon's log:
 
 ## Reporting a problem
 
-Run `cv1touch report`, or on Windows open **cv1touch** from the Start menu and choose **Save report**. This saves one zip file with a summary of the system and the `doctor` checks, the ends of the daemon's and SteamVR's logs, cv1touch's settings and calibration, and the newest three dropout logs. Attach it to your issue with what you were doing. Review it first: calibration describes your room, and SteamVR's log can name your devices, user folder and network addresses.
+Run `cv1touch report`, or open **cv1touch** and choose **Save report**. This saves one zip file with a summary of the system and the `doctor` checks, the ends of the daemon's and SteamVR's logs, cv1touch's settings and calibration, and the newest three dropout logs. Home paths, device serial numbers, hostnames, and network addresses are redacted automatically (the calibration still describes where your sensors stand in your room). Attach it to your issue with what you were doing.
 
 ## Symptoms
 
