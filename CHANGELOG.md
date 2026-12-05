@@ -4,9 +4,14 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
-### Changed
+### Added
 
-- Reduced idle CPU usage on USB 2.0 (JPEG) sensors by validating idle frames with lightweight 1/8-scale JPEG entropy decoding and skipping blob/pose analysis while no controller or sensor view needs images, and sped up active JPEG decoding by reading scanlines in batches.
+- Right Touch controller's Oculus button now visibly depresses on the VR controller render model when pressed, matching the other face buttons and the left Menu button.
+
+### Fixed
+
+- Self-heal silent CV1 sensor stalls: when a sensor stops delivering frames while peer sensors stay active, `cv1touchd` now releases it and issues a targeted USB device reset (`libusb_reset_device`) on reopen to recover wedged sensors automatically without restarting the daemon.
+- Reduced idle CPU usage on USB 2.0 JPEG sensors by validating idle frames with 1/8-scale DC-only JPEG decompression instead of full-frame decode and blob analysis, and batched active JPEG scanline reads.
 
 ## [0.8.1](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.1) - 2026-12-04
 
