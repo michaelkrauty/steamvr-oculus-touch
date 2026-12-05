@@ -1137,6 +1137,46 @@ pub fn make_realtime(thread: ThreadId, priority: u32) -> Result<String, String> 
     Ok(format!("SCHED_RR {priority}"))
 }
 
+pub fn make_high_priority(thread: ThreadId, nice_level: i32) -> Result<String, String> {
+    make_high_priority_with("busctl", thread, nice_level)
+}
+
+fn make_high_priority_with(
+    busctl: &str,
+    thread: ThreadId,
+    nice_level: i32,
+) -> Result<String, String> {
+    if !(-20..=19).contains(&nice_level) {
+        return Err(format!("invalid nice level {nice_level}"));
+    }
+    // `--` stops option parsing before the verb so negative nice levels (e.g. `-15`) are not
+    // interpreted as flags by busctl.
+    let out = std::process::Command::new(busctl)
+        .args([
+            "--",
+            "call",
+            "org.freedesktop.RealtimeKit1",
+            "/org/freedesktop/RealtimeKit1",
+            "org.freedesktop.RealtimeKit1",
+            "MakeThreadHighPriorityWithPID",
+            "tti",
+        ])
+        .args([
+            std::process::id().to_string(),
+            thread.to_string(),
+            nice_level.to_string(),
+        ])
+        .output()
+        .map_err(|e| format!("busctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "rtkit: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(format!("SCHED_OTHER nice {nice_level}"))
+}
+
 pub fn allowed_cpus(thread: ThreadId) -> io::Result<Vec<usize>> {
     // SAFETY: valid output pointer; only queries the requested thread.
     unsafe {
@@ -2271,6 +2311,97 @@ mod container_control_tests {
         assert_eq!(feature_ioctl(0x06, 31), 0xc01f_4806 as libc::Ioctl);
         assert_eq!(feature_ioctl(0x07, 6), 0xc006_4807 as libc::Ioctl);
         assert_eq!(feature_ioctl(0x06, 4), 0xc004_4806 as libc::Ioctl);
+    }
+
+    #[test]
+    fn make_high_priority_rejects_out_of_range_nice_levels() {
+        let tid = current_thread();
+        assert!(make_high_priority_with("busctl", tid, -21).is_err());
+        assert!(make_high_priority_with("busctl", tid, 20).is_err());
+    }
+
+    #[test]
+    fn make_high_priority_reports_missing_busctl_and_rtkit_denial() {
+        let tid = current_thread();
+        let missing = make_high_priority_with("/nonexistent/cv1touch-busctl", tid, -10)
+            .expect_err("missing busctl must fail cleanly");
+        assert!(missing.starts_with("busctl:"), "{missing}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let denied_script = dir.path().join("busctl-deny.sh");
+        std::fs::write(
+            &denied_script,
+            "#!/bin/sh\necho 'Access denied' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&denied_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let denied = make_high_priority_with(denied_script.to_str().unwrap(), tid, -15)
+            .expect_err("rtkit denial must surface as an error");
+        assert_eq!(denied, "rtkit: Access denied");
+
+        let ok_script = dir.path().join("busctl-ok.sh");
+        let argv_file = dir.path().join("argv.txt");
+        std::fs::write(
+            &ok_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                argv_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ok = make_high_priority_with(ok_script.to_str().unwrap(), tid, -15).unwrap();
+        assert_eq!(ok, "SCHED_OTHER nice -15");
+        let recorded: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                "--",
+                "call",
+                "org.freedesktop.RealtimeKit1",
+                "/org/freedesktop/RealtimeKit1",
+                "org.freedesktop.RealtimeKit1",
+                "MakeThreadHighPriorityWithPID",
+                "tti",
+                &std::process::id().to_string(),
+                &tid.to_string(),
+                "-15",
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn make_high_priority_keeps_sched_other_and_falls_back_gracefully() {
+        std::thread::spawn(|| {
+            let tid = current_thread();
+            match make_high_priority(tid, -10) {
+                Ok(how) => {
+                    assert_eq!(how, "SCHED_OTHER nice -10");
+                    // SAFETY: plain queries on the calling thread (pid 0).
+                    let (policy, nice) = unsafe {
+                        (
+                            libc::sched_getscheduler(0),
+                            libc::getpriority(libc::PRIO_PROCESS, 0),
+                        )
+                    };
+                    assert_eq!(policy & !libc::SCHED_RESET_ON_FORK, libc::SCHED_OTHER);
+                    assert_eq!(nice, -10);
+                }
+                Err(err) => {
+                    assert!(
+                        !err.is_empty(),
+                        "fallback error should explain why rtkit failed"
+                    );
+                }
+            }
+        })
+        .join()
+        .unwrap();
     }
 }
 

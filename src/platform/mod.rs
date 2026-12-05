@@ -453,9 +453,9 @@ pub mod hid {
 
 pub mod system {
     //! The daemon's hold on the machine: its threads' priority and CPUs, its memory, and its
-    //! power setting. On Linux: SCHED_RR through rtkit, sched_setaffinity and mlockall. On
-    //! Windows: thread priorities and affinity masks, opting out of power throttling, and no
-    //! memory locking.
+    //! power setting. On Linux: SCHED_OTHER high priority (or SCHED_RR) through rtkit,
+    //! sched_setaffinity and mlockall. On Windows: thread priorities and affinity masks, opting
+    //! out of power throttling, and no memory locking.
     use std::io;
 
     use super::os;
@@ -481,6 +481,16 @@ pub mod system {
     /// thread can pass. Says what it set, for the log.
     pub fn make_realtime(thread: ThreadId, priority: u32) -> Result<String, String> {
         os::make_realtime(thread, priority)
+    }
+
+    /// Gives `thread` elevated normal-class scheduling priority without real-time preemption.
+    /// On Linux: `SCHED_OTHER` at `nice_level` (typically `-15`..`-10`) through rtkit's
+    /// `MakeThreadHighPriorityWithPID`, avoiding hard `SCHED_RR` preemption of VR render/game
+    /// threads and priority inversion on mutexes shared with normal threads. On Windows: maps
+    /// `nice_level <= -15` to time-critical priority and higher values to highest normal priority.
+    /// Says what it set, for the log.
+    pub fn make_high_priority(thread: ThreadId, nice_level: i32) -> Result<String, String> {
+        os::make_high_priority(thread, nice_level)
     }
 
     /// The CPUs `thread` may run on (on Windows, within processor group 0: the first 64).
@@ -2508,6 +2518,11 @@ mod tests {
             assert_eq!(
                 unsafe { GetThreadPriority(GetCurrentThread()) },
                 THREAD_PRIORITY_TIME_CRITICAL
+            );
+            assert!(system::make_high_priority(system::current_thread(), -21).is_err());
+            assert_eq!(
+                system::make_high_priority(system::current_thread(), -10).unwrap(),
+                "highest priority"
             );
         })
         .join()
