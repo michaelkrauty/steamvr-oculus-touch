@@ -2052,7 +2052,7 @@ mod tests {
             "This sensor's USB device isn't accessible yet (permissions)."
         };
         let usb_advice = if cfg!(windows) {
-            "If it keeps waiting, run cv1touch sensors to check its driver"
+            "If it keeps waiting, choose Finish driver & SteamVR setup in Settings (or run cv1touch sensors)"
         } else {
             "If it keeps waiting, run cv1touch sensors to check USB access"
         };
