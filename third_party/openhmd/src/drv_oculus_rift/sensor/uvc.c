@@ -305,8 +305,8 @@ invalid:
 	return false;
 }
 
-void process_payload(struct rift_sensor_uvc_stream *stream, unsigned char *payload,
-		     size_t len)
+static void process_payload_at(struct rift_sensor_uvc_stream *stream, unsigned char *payload,
+			       size_t len, uint64_t packet_ts)
 {
 	/* Empty service intervals are normal during sensor blanking. Nonempty
 	 * packets must contain the entire header before any field is inspected. */
@@ -425,7 +425,7 @@ void process_payload(struct rift_sensor_uvc_stream *stream, unsigned char *paylo
 		if (stream->cur_frame == NULL) {
 			if (stream->skip_frame_start == 0) {
 				LOGW("No frame provided for pixel data. Skipping frames");
-				stream->skip_frame_start = uvc_now(stream);
+				stream->skip_frame_start = packet_ts;
 			}
 			drop_frame(stream);
 			return;
@@ -433,7 +433,7 @@ void process_payload(struct rift_sensor_uvc_stream *stream, unsigned char *paylo
 		if (stream->frame_collected == 0) {
 			/* Keep the first pixel packet's host time, regardless of later drops
 			 * or header-only packets. Camera exposure matching uses this stamp. */
-			stream->cur_frame->start_ts = uvc_now(stream);
+			stream->cur_frame->start_ts = packet_ts;
 			stream->cur_frame->pts = stream->cur_pts;
 			stream->cur_frame->stride = stream->stride;
 			stream->cur_frame->width = stream->width;
@@ -442,7 +442,9 @@ void process_payload(struct rift_sensor_uvc_stream *stream, unsigned char *paylo
 			stream->cur_frame->data_size = 0;
 
 			if (stream->skip_frame_start != 0) {
-				LOGW("Got capture frame after %f sec", (stream->cur_frame->start_ts - stream->skip_frame_start) / 1000000000.0);
+				uint64_t skip_ns = stream->cur_frame->start_ts > stream->skip_frame_start ?
+					stream->cur_frame->start_ts - stream->skip_frame_start : 0;
+				LOGW("Got capture frame after %f sec", skip_ns / 1000000000.0);
 				stream->skip_frame_start = 0;
 			}
 		}
@@ -472,6 +474,12 @@ void process_payload(struct rift_sensor_uvc_stream *stream, unsigned char *paylo
 		reject_frame(stream, UVC_DISCARD_INCOMPLETE);
 }
 
+void process_payload(struct rift_sensor_uvc_stream *stream, unsigned char *payload,
+		     size_t len)
+{
+	process_payload_at(stream, payload, len, uvc_now(stream));
+}
+
 static void note_device_gone(struct rift_sensor_uvc_stream *stream)
 {
 	if (stream->device_gone)
@@ -499,7 +507,6 @@ static void iso_transfer_cb(struct libusb_transfer *transfer)
 {
 	struct rift_sensor_uvc_stream *stream = transfer->user_data;
 	int ret;
-	int i;
 
 	/* Handle error conditions */
 	if (transfer->status != LIBUSB_TRANSFER_COMPLETED) {
@@ -525,17 +532,22 @@ static void iso_transfer_cb(struct libusb_transfer *transfer)
 	}
 
 	/* Handle contained isochronous packets */
-	for (i = 0; i < transfer->num_iso_packets; i++) {
-		unsigned char *payload;
-		size_t payload_len;
+	int num_packets = transfer->num_iso_packets;
+	if (num_packets > 0) {
+		uint64_t urb_done_ns = uvc_now(stream);
+		for (int i = 0; i < num_packets; i++) {
+			unsigned char *payload;
+			size_t payload_len;
 
-		payload = libusb_get_iso_packet_buffer_simple(transfer, i);
-		payload_len = transfer->iso_packet_desc[i].actual_length;
-		if (transfer->iso_packet_desc[i].status != LIBUSB_TRANSFER_COMPLETED) {
-			reject_frame(stream, UVC_DISCARD_TRANSFER);
-			continue;
+			payload = libusb_get_iso_packet_buffer_simple(transfer, i);
+			payload_len = transfer->iso_packet_desc[i].actual_length;
+			if (transfer->iso_packet_desc[i].status != LIBUSB_TRANSFER_COMPLETED) {
+				reject_frame(stream, UVC_DISCARD_TRANSFER);
+				continue;
+			}
+			process_payload_at(stream, payload, payload_len,
+				uvc_iso_packet_ts(urb_done_ns, num_packets, i));
 		}
-		process_payload(stream, payload, payload_len);
 	}
 
 	/* Never wait inside a completion callback: libusb holds its context-wide
@@ -556,6 +568,110 @@ static void iso_transfer_cb(struct libusb_transfer *transfer)
 	stream->active_transfers--;
 }
 
+static void free_iso_transfers(struct rift_sensor_uvc_stream *stream)
+{
+	if (stream->transfer != NULL) {
+		for (int i = 0; i < stream->num_transfers; i++) {
+			if (stream->transfer[i] != NULL) {
+				struct libusb_transfer *t = stream->transfer[i];
+				if (!(t->flags & LIBUSB_TRANSFER_FREE_BUFFER) && t->buffer != NULL)
+					libusb_dev_mem_free(stream->devh, t->buffer, (size_t)t->length);
+				libusb_free_transfer(t);
+				stream->transfer[i] = NULL;
+			}
+		}
+		free(stream->transfer);
+		stream->transfer = NULL;
+		free(stream->parked);
+		stream->parked = NULL;
+		stream->num_transfers = 0;
+	}
+}
+
+/* Returns 0 on success, 1 when require_dev_mem is set and device memory could not back every
+ * transfer (caller should step down), or -ENOMEM on host allocation failure. */
+static int try_alloc_iso_transfers(struct rift_sensor_uvc_stream *stream,
+		int packet_size, const struct uvc_transfer_layout_step *step, int *out_dev_mem)
+{
+	int num_transfers = step->num_transfers;
+	int num_packets = step->packets_per_transfer;
+	int transfer_size = num_packets * packet_size;
+
+	stream->transfer = ohmd_alloc(stream->ohmd_ctx, (size_t)num_transfers * sizeof(*stream->transfer));
+	if (!stream->transfer)
+		return -ENOMEM;
+	stream->num_transfers = num_transfers;
+	stream->parked = ohmd_alloc(stream->ohmd_ctx, (size_t)num_transfers * sizeof(*stream->parked));
+	if (!stream->parked) {
+		free_iso_transfers(stream);
+		return -ENOMEM;
+	}
+
+	int n_dev_mem = 0;
+	for (int i = 0; i < num_transfers; i++) {
+		/* Memory mapped from the device node, when usbfs gives some: the controller then writes
+		 * into it directly, where a heap buffer costs a kmalloc'd bounce buffer plus a clear and
+		 * a copy on every transfer. Above the safe heap cap, require device memory for every
+		 * transfer and step down cleanly on the first miss. */
+		unsigned char *buf = libusb_dev_mem_alloc(stream->devh, (size_t)transfer_size);
+		bool is_dev_mem = (buf != NULL);
+		if (is_dev_mem) {
+			n_dev_mem++;
+		} else if (step->require_dev_mem) {
+			free_iso_transfers(stream);
+			return 1;
+		} else {
+			buf = malloc((size_t)transfer_size);
+			if (!buf) {
+				free_iso_transfers(stream);
+				return -ENOMEM;
+			}
+		}
+
+		struct libusb_transfer *t = libusb_alloc_transfer(num_packets);
+		if (!t) {
+			if (is_dev_mem)
+				libusb_dev_mem_free(stream->devh, buf, (size_t)transfer_size);
+			else
+				free(buf);
+			free_iso_transfers(stream);
+			ohmd_log_fprintf(stderr, "failed to allocate isochronous transfer\n");
+			return -ENOMEM;
+		}
+
+		stream->transfer[i] = t;
+		if (!is_dev_mem)
+			t->flags |= LIBUSB_TRANSFER_FREE_BUFFER;
+		libusb_fill_iso_transfer(t, stream->devh, 0x81, buf, transfer_size,
+					 num_packets, iso_transfer_cb, stream, TIMEOUT);
+		libusb_set_iso_packet_lengths(t, (unsigned int)packet_size);
+	}
+
+	*out_dev_mem = n_dev_mem;
+	return 0;
+}
+
+static int setup_iso_transfers(struct rift_sensor_uvc_stream *stream,
+		int packet_size, bool compressed, bool whole_ms)
+{
+	struct uvc_transfer_layout_step steps[UVC_MAX_LAYOUT_STEPS];
+	int n_steps = uvc_transfer_layout_steps(stream->frame_size, packet_size,
+		compressed, whole_ms, steps);
+
+	for (int s = 0; s < n_steps; s++) {
+		int n_dev_mem = 0;
+		int ret = try_alloc_iso_transfers(stream, packet_size, &steps[s], &n_dev_mem);
+		if (ret == 0) {
+			ohmd_log_printf("UVC: %d of %d transfers read into device memory (%d packets x %d B)\n",
+				n_dev_mem, stream->num_transfers, steps[s].packets_per_transfer, packet_size);
+			return 0;
+		}
+		if (ret < 0)
+			return ret;
+	}
+	return -ENOMEM;
+}
+
 int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 		libusb_context *usb_ctx, libusb_device_handle *devh,
 		struct libusb_device_descriptor *desc, bool is_usb2,
@@ -563,7 +679,6 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 {
 	int ret;
 	int alt_setting;
-	int num_packets;
 	int packet_size;
 
 	stream->frames_lock = ohmd_create_mutex(ohmd_ctx);
@@ -613,7 +728,6 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 		stream->height = 480;
 		stream->format = OHMD_VIDEO_FRAME_FORMAT_GRAY8;
 
-		num_packets = 32;
 		packet_size = 3060;
 		alt_setting = 7;
 
@@ -686,46 +800,8 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 	stream->alt_setting = alt_setting;
 	stream->frame_size = stream->stride * stream->height;
 
-	uvc_transfer_layout(stream->frame_size, packet_size, stream->format == OHMD_VIDEO_FRAME_FORMAT_JPEG, UVC_WHOLE_MS_TRANSFERS, &stream->num_transfers, &num_packets);
-
-	stream->transfer = ohmd_alloc(ohmd_ctx, stream->num_transfers * sizeof(*stream->transfer));
-	if (!stream->transfer)
-		return -ENOMEM;
-	stream->parked = ohmd_alloc(ohmd_ctx, stream->num_transfers * sizeof(*stream->parked));
-	if (!stream->parked)
-		return -ENOMEM;
-
-	int n_dev_mem = 0;
-	for (int i = 0; i < stream->num_transfers; i++) {
-		stream->transfer[i] = libusb_alloc_transfer(num_packets);
-		if (!stream->transfer[i]) {
-			ohmd_log_fprintf(stderr, "failed to allocate isochronous transfer\n");
-			return -ENOMEM;
-		}
-
-		uint8_t bEndpointAddress = 0x81;
-		int transfer_size = num_packets * packet_size;
-		/* Memory mapped from the device node, when usbfs gives some: the controller then writes
-		 * into it directly, where a heap buffer costs a kmalloc'd bounce buffer (order 7 here, which
-		 * fragmentation can fail) plus a clear and a copy on every transfer */
-		void *buf = libusb_dev_mem_alloc(devh, transfer_size);
-		if (buf != NULL)
-			n_dev_mem++;
-		else {
-			buf = malloc(transfer_size);
-			stream->transfer[i]->flags |= LIBUSB_TRANSFER_FREE_BUFFER;
-		}
-
-        if (!buf) return -ENOMEM;
-		libusb_fill_iso_transfer(stream->transfer[i], devh,
-					 bEndpointAddress, buf, transfer_size,
-					 num_packets, iso_transfer_cb, stream,
-					 TIMEOUT);
-		libusb_set_iso_packet_lengths(stream->transfer[i], packet_size);
-	}
-	ohmd_log_printf("UVC: %d of %d transfers read into device memory\n", n_dev_mem, stream->num_transfers);
-
-	return 0;
+	return setup_iso_transfers(stream, packet_size,
+		stream->format == OHMD_VIDEO_FRAME_FORMAT_JPEG, UVC_WHOLE_MS_TRANSFERS);
 }
 
 static int stream_start_failed(rift_sensor_uvc_stream *stream, int code, int os_error)
@@ -914,21 +990,7 @@ int rift_sensor_uvc_stream_clear (struct rift_sensor_uvc_stream *stream)
 	stream->n_alloced_frames = stream->n_free_frames = 0;
 
 
-	if (stream->transfer != NULL) {
-		for (i = 0; i < stream->num_transfers; i++) {
-			if (stream->transfer[i] != NULL) {
-				struct libusb_transfer *t = stream->transfer[i];
-				if (!(t->flags & LIBUSB_TRANSFER_FREE_BUFFER) && t->buffer != NULL)
-					libusb_dev_mem_free(stream->devh, t->buffer, t->length);
-				libusb_free_transfer(stream->transfer[i]);
-				stream->transfer[i] = NULL;
-			}
-		}
-		free(stream->transfer);
-		stream->transfer = NULL;
-		free(stream->parked);
-		stream->parked = NULL;
-	}
+	free_iso_transfers(stream);
 
 	if (stream->frames_lock != NULL) {
 		ohmd_destroy_mutex(stream->frames_lock);
