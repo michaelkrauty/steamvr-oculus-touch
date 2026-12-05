@@ -505,13 +505,44 @@ fn kabsch(a: &[Vector3<f64>], b: &[Vector3<f64>]) -> Isometry3<f64> {
     )
 }
 
+/// Maximum LED-centroid translation (m) and rotation (deg) a per-hand local refinement may move
+/// from the mirrored joint initializer before being rejected in favor of the mirrored pose.
+const MIRRORED_REFINE_MAX_SHIFT_M: f64 = 0.003;
+const MIRRORED_REFINE_MAX_ROT_DEG: f64 = 2.0;
+
+/// Locally refines one hand against its own mesh starting from the mirrored joint pose, keeping
+/// the refined pose only when it stays in the mirrored basin, keeps at least as many windows (and
+/// at least six), and does not worsen RMS.
+fn refine_from_mirrored(leds: &[Led], m: &Mesh, mirrored: Fit) -> Fit {
+    let (t, depth, keep) = refine(leds, m, mirrored.render_from_model, 60);
+    let refined = placed(leds, &keep, m, t, depth);
+    let centroid = leds.iter().map(|l| l.pos).sum::<Vector3<f64>>() / leds.len().max(1) as f64;
+    let shift_m = (refined.render_from_model * Point3::from(centroid)
+        - mirrored.render_from_model * Point3::from(centroid))
+    .norm();
+    let rot_rad = mirrored
+        .render_from_model
+        .rotation
+        .angle_to(&refined.render_from_model.rotation);
+    if refined.used >= mirrored.used.max(6)
+        && shift_m < MIRRORED_REFINE_MAX_SHIFT_M
+        && rot_rad < MIRRORED_REFINE_MAX_ROT_DEG.to_radians()
+        && refined.rms_m <= mirrored.rms_m
+    {
+        refined
+    } else {
+        mirrored
+    }
+}
+
 /// Both hands at once. The left and right bodies are mirror images (x -> -x), and so, to about a
 /// millimetre, are the two LED layouts (same LED index, mirrored). Fitted alone, a hand can settle
 /// several degrees off in a minimum that fits its LEDs almost as well (the left Touch did, by
-/// 8 degrees, drawing its handle visibly off). Here the right mesh is fitted to the right LEDs
-/// and the left ones mirrored onto them, and the left placement is that one mirrored back: one
-/// fit, and the two hands drawn consistently. Layouts that do not correspond fall back to fitting
-/// each hand alone.
+/// 8 degrees, drawing its handle visibly off). Here the right mesh is first fitted jointly to the
+/// right LEDs and the mirrored left LEDs to lock both hands into the same global basin, then each
+/// hand is refined locally against its own mesh from that mirrored start so tangential azimuth
+/// differences between the two hands' LED layouts do not bias the normal fit. Layouts that do not
+/// correspond fall back to fitting each hand alone.
 pub fn fit_mirrored(
     left: &[Led],
     right: &[Led],
@@ -557,9 +588,11 @@ pub fn fit_mirrored(
         UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(r)),
     );
     let (keep_right, keep_left) = keep.split_at(right.len());
+    let left_mirrored = placed(left, keep_left, left_mesh, left_from, right_fit.depth_m);
+    let right_mirrored = placed(right, keep_right, right_mesh, right_from, right_fit.depth_m);
     (
-        placed(left, keep_left, left_mesh, left_from, right_fit.depth_m),
-        placed(right, keep_right, right_mesh, right_from, right_fit.depth_m),
+        refine_from_mirrored(left, left_mesh, left_mirrored),
+        refine_from_mirrored(right, right_mesh, right_mirrored),
     )
 }
 
@@ -716,6 +749,105 @@ mod tests {
                 err.rotation.angle().to_degrees()
             );
             assert!(f.rms_m < 1e-4, "{hand}: {}", f.rms_m);
+        }
+    }
+
+    /// Left and right factory LED layouts can differ tangentially along the ring by ~1 mm while
+    /// sitting at the exact same normal depth under their own surfaces. Point-to-point Kabsch
+    /// absorbs that tangential difference with a radial bias; refining each hand locally from the
+    /// mirrored start recovers both hands to near-zero normal RMS without losing symmetry lock.
+    #[test]
+    fn mirrored_fit_recovers_both_hands_despite_tangential_led_azimuth_offsets() {
+        let right = body();
+        let left = mirrored(&right);
+        let truth_r = Isometry3::from_parts(
+            Translation3::new(0.004, -0.012, 0.007),
+            UnitQuaternion::from_scaled_axis(Vector3::new(0.9, -2.1, 0.4)),
+        );
+        let truth_l = Isometry3::from_parts(
+            Translation3::new(-0.009, 0.003, 0.011),
+            UnitQuaternion::from_scaled_axis(Vector3::new(-0.4, 1.3, 0.2)),
+        );
+        let mx = |v: Vector3<f64>| Vector3::new(-v.x, v.y, v.z);
+        let depth = 0.0015;
+
+        // Place each LED strictly inside a ring triangle (a, c, b), recessed `depth` along that
+        // face's outward normal. Shift the left hand's LEDs ~1.2 mm tangentially along the ring's
+        // azimuth edge (still strictly inside the same triangle, zero normal error).
+        let ring_leds = |azimuth_frac: f64| -> Vec<(Vector3<f64>, Vector3<f64>)> {
+            (0..20)
+                .map(|k| {
+                    let (i, j) = (2 * k, if k % 2 == 0 { 0 } else { 2 });
+                    let (a, b, c) = (
+                        ring_point(i, j),
+                        ring_point(i + 1, j),
+                        ring_point(i + 1, j + 1),
+                    );
+                    let n = (c - a).cross(&(b - a)).normalize();
+                    let w_b = 0.15 + azimuth_frac;
+                    let w_c = 0.15;
+                    let w_a = 1.0 - w_b - w_c;
+                    let surf = a * w_a + b * w_b + c * w_c;
+                    (surf - n * depth, n)
+                })
+                .collect()
+        };
+        let right_render = ring_leds(0.0);
+        let left_render_unmirrored = ring_leds(0.22);
+
+        let model_r: Vec<Led> = right_render
+            .iter()
+            .map(|&(pos, dir)| Led {
+                pos: truth_r.inverse_transform_point(&pos.into()).coords,
+                dir: truth_r.rotation.inverse() * dir,
+            })
+            .collect();
+        let model_l: Vec<Led> = left_render_unmirrored
+            .iter()
+            .map(|&(pos, dir)| Led {
+                pos: truth_l.inverse_transform_point(&mx(pos).into()).coords,
+                dir: truth_l.rotation.inverse() * mx(dir),
+            })
+            .collect();
+
+        // Confirm the tangential mismatch stays inside `fit_mirrored`'s Kabsch threshold (< 3 mm)
+        // while inducing a real Kabsch bias (> 0.3 mm) if unrefined.
+        let lm: Vec<Vector3<f64>> = model_l.iter().map(|l| mx(l.pos)).collect();
+        let rp: Vec<Vector3<f64>> = model_r.iter().map(|l| l.pos).collect();
+        let s = kabsch(&lm, &rp);
+        let misfit = (lm
+            .iter()
+            .zip(&rp)
+            .map(|(a, b)| (s * Point3::from(*a) - Point3::from(*b)).norm_squared())
+            .sum::<f64>()
+            / lm.len() as f64)
+            .sqrt();
+        assert!(
+            misfit > 0.0002 && misfit < 0.003,
+            "expected Kabsch tangential misfit inside mirrored path, got {:.4} mm",
+            misfit * 1e3
+        );
+
+        let (fl, fr) = fit_mirrored(&model_l, &model_r, &left, &right);
+        for (f, truth, hand) in [(fl, truth_l, "left"), (fr, truth_r, "right")] {
+            let err = f.render_from_model * truth.inverse();
+            assert!(
+                err.translation.vector.norm() < 1e-4 && err.rotation.angle() < 0.1f64.to_radians(),
+                "{hand}: trans {:?} mm, rot {:.4} deg",
+                err.translation.vector * 1e3,
+                err.rotation.angle().to_degrees()
+            );
+            assert!(
+                f.rms_m < 1e-4,
+                "{hand}: expected near-zero normal rms, got {:.4} mm",
+                f.rms_m * 1e3
+            );
+            assert!(
+                (f.depth_m - depth).abs() < 1e-4,
+                "{hand}: depth {:.4} mm",
+                f.depth_m * 1e3
+            );
+            assert_eq!(f.used, 20, "{hand}: used");
         }
     }
 

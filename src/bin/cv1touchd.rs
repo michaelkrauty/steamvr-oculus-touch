@@ -334,9 +334,9 @@ struct Daemon {
     /// (`tilt` command), turned into the render offsets published; saved in `settings_path` on
     /// every change and read from it at start.
     tilt_mdeg: std::sync::atomic::AtomicI32,
-    /// The render offsets as fitted (per hand, xyzw), before the tilt: what `tilt` turns, so that
-    /// a republish does not turn them again.
-    fitted_render_orient: Mutex<[[f32; 4]; 2]>,
+    /// The render offsets as fitted (per hand, orientation and position), before the tilt: what
+    /// `tilt` turns around the grip, so that a republish does not turn or shift them again.
+    fitted_render: Mutex<FittedRenderOffsets>,
     /// Ordered decoded activity, kept apart by reader and hand. Only that reader's publisher
     /// consumes its queue, so handoff cannot mix independent clocks or readers' HID delays.
     radio_activity: [[cv1touch::hand::RadioActivityQueue; 2]; 2],
@@ -1755,25 +1755,54 @@ fn save_settings(d: &Daemon) -> String {
     }
 }
 
+/// Fitted per-hand render offsets (`orient` xyzw, `pos` meters) stored before `tilt` is applied,
+/// updated and read atomically so repeated republishes never accumulate rotation or translation.
+#[derive(Clone, Copy)]
+struct FittedRenderOffsets {
+    orient: [[f32; 4]; 2],
+    pos: [[f32; 3]; 2],
+}
+
+impl Default for FittedRenderOffsets {
+    fn default() -> Self {
+        Self {
+            orient: [[0.0, 0.0, 0.0, 1.0]; 2],
+            pos: [[0.0; 3]; 2],
+        }
+    }
+}
+
+/// Per-hand CV1 Touch grip pivot (`openxr_grip.component_local.origin` in SteamVR's render-model
+/// coordinates, meters).
+fn tilt_grip_pivot(hand: usize) -> nalgebra::Vector3<f64> {
+    if hand == HAND_LEFT {
+        nalgebra::Vector3::new(0.007, -0.00182941, 0.1019482)
+    } else {
+        nalgebra::Vector3::new(-0.007, -0.00182941, 0.1019482)
+    }
+}
+
 /// `alignment` with the controllers shown pitched `tilt_deg` from their tracked pose, positive
 /// with the forward end up: each hand's render offset as fitted (`fitted`, LED model <- render
-/// frame) turned by that pitch about the render frame's own lateral axis, so that the pose
-/// SteamVR hands applications, and the render model with it, pitch together. 0 gives the fitted
-/// offsets back exactly, and so does a hand without a fitted offset (its render bit unset).
+/// frame) turned by that pitch about the render frame's lateral axis through the controller grip
+/// (`openxr_grip`), adjusting `render_pos` so the grip point stays fixed in the LED model frame.
+/// 0 gives the fitted offsets back verbatim, and so does a hand without a fitted offset (its
+/// render bit unset).
 fn with_tilt(
     mut alignment: shm::Alignment,
-    fitted: &[[f32; 4]; 2],
+    fitted: &FittedRenderOffsets,
     tilt_deg: f64,
 ) -> shm::Alignment {
     if tilt_deg == 0.0 {
-        alignment.render_orient = *fitted;
+        alignment.render_orient = fitted.orient;
+        alignment.render_pos = fitted.pos;
         return alignment;
     }
     let pitch = nalgebra::UnitQuaternion::from_axis_angle(
         &nalgebra::Vector3::x_axis(),
         tilt_deg.to_radians(),
     );
-    for (hand, q) in fitted.iter().enumerate() {
+    for (hand, (q, p)) in fitted.orient.iter().zip(&fitted.pos).enumerate() {
         let bit = if hand == HAND_LEFT {
             ffi::CV1T_ALIGN_RENDER_LEFT
         } else {
@@ -1782,28 +1811,33 @@ fn with_tilt(
         if alignment.valid & bit == 0 {
             // no fitted offset for this hand (nothing the driver applies): nothing to turn
             alignment.render_orient[hand] = *q;
+            alignment.render_pos[hand] = *p;
             continue;
         }
-        let fitted = nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
+        let fitted_q = nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
             q[3] as f64,
             q[0] as f64,
             q[1] as f64,
             q[2] as f64,
         ));
-        let turned = fitted * pitch;
+        let turned = fitted_q * pitch;
+        let pivot = tilt_grip_pivot(hand);
+        let fitted_p = nalgebra::Vector3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+        let new_pos = fitted_p + fitted_q * (pivot - pitch * pivot);
         alignment.render_orient[hand] = [
             turned.i as f32,
             turned.j as f32,
             turned.k as f32,
             turned.w as f32,
         ];
+        alignment.render_pos[hand] = [new_pos.x as f32, new_pos.y as f32, new_pos.z as f32];
     }
     alignment
 }
 
 /// `alignment` with the daemon's tilt applied to the fitted render offsets.
 fn with_daemon_tilt(d: &Daemon, alignment: shm::Alignment) -> shm::Alignment {
-    let fitted = *d.fitted_render_orient.lock().unwrap();
+    let fitted = *d.fitted_render.lock().unwrap();
     with_tilt(alignment, &fitted, tilt_deg(d))
 }
 
@@ -1977,7 +2011,10 @@ fn publish_alignment(d: &Daemon, mut alignment: shm::Alignment) {
         alignment.universe_id = live_u;
     }
     // `alignment` carries the render offsets as fitted: what the tilt turns from now on
-    *d.fitted_render_orient.lock().unwrap() = alignment.render_orient;
+    *d.fitted_render.lock().unwrap() = FittedRenderOffsets {
+        orient: alignment.render_orient,
+        pos: alignment.render_pos,
+    };
     d.shm.publish_alignment(&with_daemon_tilt(d, alignment));
 }
 
@@ -9731,8 +9768,11 @@ fn main() {
     for n in notes {
         log(n);
     }
-    let fitted_render_orient = alignment.render_orient;
-    shm.publish_alignment(&with_tilt(alignment, &fitted_render_orient, start_tilt_deg));
+    let fitted_render = FittedRenderOffsets {
+        orient: alignment.render_orient,
+        pos: alignment.render_pos,
+    };
+    shm.publish_alignment(&with_tilt(alignment, &fitted_render, start_tilt_deg));
     let rec = Recorder::with_diagnostics(RECORDER_RING_BYTES, |message| log(message));
     // a stale socket goes (the lock guarantees no live owner); private to this user
     let listener = ipc::Listener::bind(&sock_path).unwrap_or_else(|e| {
@@ -9817,7 +9857,7 @@ fn main() {
         alignment_publish: Mutex::new(()),
         settings_path,
         tilt_mdeg: std::sync::atomic::AtomicI32::new(start_tilt_mdeg(&settings)),
-        fitted_render_orient: Mutex::new(fitted_render_orient),
+        fitted_render: Mutex::new(fitted_render),
         radio_activity: Default::default(),
         classification: Default::default(),
         battery: [
@@ -11962,7 +12002,7 @@ mod tests {
                 ))
                 .join("settings.json"),
             tilt_mdeg: std::sync::atomic::AtomicI32::new(0),
-            fitted_render_orient: Mutex::new([[0.0, 0.0, 0.0, 1.0]; 2]),
+            fitted_render: Mutex::new(FittedRenderOffsets::default()),
             radio_activity: Default::default(),
             classification: Default::default(),
             battery: [
@@ -16502,10 +16542,12 @@ mod tests {
                 q[2] as f64,
             ))
         };
+        let vec3 = |p: [f32; 3]| nalgebra::Vector3::new(p[0] as f64, p[1] as f64, p[2] as f64);
         // the right hand has no fitted offset (its bit unset; all zeros, as the alignment comes
         // without a fit): left alone, not turned into NaN
         let a = shm::Alignment {
             render_orient: [xyzw(fitted), [0.0; 4]],
+            render_pos: [[0.012, -0.021, 0.035], [0.005, -0.004, 0.003]],
             valid: ffi::CV1T_ALIGN_RENDER_LEFT,
             ..shm::Alignment::default()
         };
@@ -16515,6 +16557,7 @@ mod tests {
             "ok tilt: the controllers are shown as tracked (no tilt)"
         );
         assert_eq!(d.shm.alignment().unwrap().render_orient, a.render_orient);
+        assert_eq!(d.shm.alignment().unwrap().render_pos, a.render_pos);
         assert!(!d.settings_path.exists());
         assert_eq!(
             handle(&d, "tilt 10"),
@@ -16530,13 +16573,25 @@ mod tests {
             "{:?}",
             applied(0).axis_angle()
         );
+        let pivot_l = tilt_grip_pivot(HAND_LEFT);
+        let grip_before = fitted * pivot_l + vec3(a.render_pos[HAND_LEFT]);
+        let grip_after = unit(published.render_orient[HAND_LEFT]) * pivot_l
+            + vec3(published.render_pos[HAND_LEFT]);
+        assert!(
+            (grip_after - grip_before).norm() < 1e-5,
+            "left grip moved by {:.6} m",
+            (grip_after - grip_before).norm()
+        );
+        assert_ne!(published.render_pos[HAND_LEFT], a.render_pos[HAND_LEFT]);
         assert_eq!(published.render_orient[1], [0.0; 4]);
+        assert_eq!(published.render_pos[1], a.render_pos[1]);
         // setting it again republishes: the tilt is not added again
         handle(&d, "tilt 10");
         assert_eq!(
             d.shm.alignment().unwrap().render_orient,
             published.render_orient
         );
+        assert_eq!(d.shm.alignment().unwrap().render_pos, published.render_pos);
         assert_eq!(
             settings::load(&d.settings_path).map(|s| s.tilt_deg()),
             Ok(10.0)
@@ -16550,16 +16605,122 @@ mod tests {
              the tracked pose"
         );
         assert!(applied(0).angle_to(&axis_angle(nalgebra::Vector3::x_axis(), -2.5)) < 1e-4);
+        let published_neg = d.shm.alignment().unwrap();
+        let grip_neg = unit(published_neg.render_orient[HAND_LEFT]) * pivot_l
+            + vec3(published_neg.render_pos[HAND_LEFT]);
+        assert!(
+            (grip_neg - grip_before).norm() < 1e-5,
+            "left grip moved by {:.6} m at -2.5 deg",
+            (grip_neg - grip_before).norm()
+        );
+        assert_eq!(published_neg.render_orient[1], [0.0; 4]);
+        assert_eq!(published_neg.render_pos[1], a.render_pos[1]);
         assert_eq!(
             handle(&d, "tilt 50"),
             "err tilt must be a number of degrees within +-45"
         );
         handle(&d, "tilt 0");
         assert_eq!(d.shm.alignment().unwrap().render_orient, a.render_orient);
+        assert_eq!(d.shm.alignment().unwrap().render_pos, a.render_pos);
         assert_eq!(
             settings::load(&d.settings_path).map(|s| s.tilt_deg),
             Ok(None)
         );
+        let _ = std::fs::remove_dir_all(d.settings_path.parent().unwrap());
+    }
+
+    /// Tilting pivots both hands around their `openxr_grip` without moving the grip point in the
+    /// LED model frame, and cycling tilt values never accumulates translation drift.
+    #[test]
+    fn tilt_pivots_both_hands_around_grip_without_drift() {
+        let d = status_daemon();
+        let axis_angle = |axis: nalgebra::Unit<nalgebra::Vector3<f64>>, deg: f64| {
+            nalgebra::UnitQuaternion::from_axis_angle(&axis, deg.to_radians())
+        };
+        let fitted_q = [
+            axis_angle(nalgebra::Vector3::x_axis(), 42.5)
+                * axis_angle(nalgebra::Vector3::y_axis(), 3.5)
+                * axis_angle(nalgebra::Vector3::z_axis(), 2.0),
+            axis_angle(nalgebra::Vector3::x_axis(), 41.8)
+                * axis_angle(nalgebra::Vector3::y_axis(), -3.2)
+                * axis_angle(nalgebra::Vector3::z_axis(), -1.7),
+        ];
+        let fitted_p = [[0.011, -0.019, 0.048], [-0.013, -0.018, 0.049]];
+        let xyzw =
+            |q: nalgebra::UnitQuaternion<f64>| [q.i as f32, q.j as f32, q.k as f32, q.w as f32];
+        let unit = |q: [f32; 4]| {
+            nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
+                q[3] as f64,
+                q[0] as f64,
+                q[1] as f64,
+                q[2] as f64,
+            ))
+        };
+        let vec3 = |p: [f32; 3]| nalgebra::Vector3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+        let a = shm::Alignment {
+            render_orient: [xyzw(fitted_q[HAND_LEFT]), xyzw(fitted_q[HAND_RIGHT])],
+            render_pos: fitted_p,
+            valid: ffi::CV1T_ALIGN_RENDER_LEFT | ffi::CV1T_ALIGN_RENDER_RIGHT,
+            ..shm::Alignment::default()
+        };
+        publish_alignment(&d, a);
+
+        let check_tilt = |deg: f64| {
+            let published = d.shm.alignment().unwrap();
+            for hand in [HAND_LEFT, HAND_RIGHT] {
+                let q_fit = fitted_q[hand];
+                let p_fit = vec3(fitted_p[hand]);
+                let q_pub = unit(published.render_orient[hand]);
+                let p_pub = vec3(published.render_pos[hand]);
+                let pivot = tilt_grip_pivot(hand);
+                let grip_before = q_fit * pivot + p_fit;
+                let grip_after = q_pub * pivot + p_pub;
+                assert!(
+                    (grip_after - grip_before).norm() < 1e-5,
+                    "hand {hand} at {deg} deg: grip moved {:.6} m",
+                    (grip_after - grip_before).norm()
+                );
+                let applied = q_fit.inverse() * q_pub;
+                assert!(
+                    applied.angle_to(&axis_angle(nalgebra::Vector3::x_axis(), deg)) < 1e-4,
+                    "hand {hand} at {deg} deg: {:?}",
+                    applied.axis_angle()
+                );
+                // Positive tilt pitches a point in front of the grip (-Z) upward (+Y) in the
+                // untitled render frame; negative tilt pitches it downward (-Y).
+                let front = pivot + nalgebra::Vector3::new(0.0, 0.0, -0.08);
+                let front_in_render = q_fit.inverse() * (q_pub * front + p_pub - p_fit);
+                let dy = front_in_render.y - front.y;
+                assert!(
+                    dy * deg > 0.0,
+                    "hand {hand} at {deg} deg: expected front dy sign to match tilt, got {dy}"
+                );
+            }
+            published
+        };
+
+        handle(&d, "tilt -6");
+        let first_neg6 = check_tilt(-6.0);
+
+        handle(&d, "tilt 10");
+        check_tilt(10.0);
+
+        handle(&d, "tilt -6");
+        let second_neg6 = check_tilt(-6.0);
+        assert_eq!(second_neg6.render_orient, first_neg6.render_orient);
+        assert_eq!(second_neg6.render_pos, first_neg6.render_pos);
+
+        // Direct republishes also stay drift-free.
+        republish_settings(&d);
+        republish_settings(&d);
+        let after_republish = d.shm.alignment().unwrap();
+        assert_eq!(after_republish.render_orient, first_neg6.render_orient);
+        assert_eq!(after_republish.render_pos, first_neg6.render_pos);
+
+        handle(&d, "tilt 0");
+        let restored = d.shm.alignment().unwrap();
+        assert_eq!(restored.render_orient, a.render_orient);
+        assert_eq!(restored.render_pos, a.render_pos);
         let _ = std::fs::remove_dir_all(d.settings_path.parent().unwrap());
     }
 
