@@ -194,7 +194,7 @@ fn engine_start_detail() -> &'static str {
     if cfg!(windows) {
         "This sensor will be used the next time the tracking engine starts. To use it now, open cv1touch from the Start menu and choose Restart daemon."
     } else {
-        "This sensor will be used the next time the tracking engine starts. Restart the daemon to use it now (systemctl --user restart cv1touchd)."
+        "This sensor will be used the next time the tracking engine starts. Choose Restart daemon in cv1touch (or run systemctl --user restart cv1touchd) to use it now."
     }
 }
 
@@ -208,7 +208,7 @@ pub fn add_failure_detail(
     let replug = "unplug the sensor and plug it back in";
     match (outcome, error_kind, error_code) {
         (AddOutcome::StartFailed, "sensor_init", _) => format!(
-            "Its camera or radio did not respond while starting, even after retrying; {replug}."
+            "The sensor or its radio did not respond while starting, even after retrying; {replug}."
         ),
         (AddOutcome::Rejected, _, _) => format!(
             "The engine turned this sensor down: it reported another serial, or it is set to be ignored. Check the daemon log, then {replug}."
@@ -225,10 +225,10 @@ pub fn add_failure_detail(
             "Another program or driver is using this sensor's USB device. Close it, then {replug}."
         ),
         (_, _, LIBUSB_ERROR_ACCESS) if cfg!(windows) => format!(
-            "Windows didn't let the daemon open this sensor's USB device. Run cv1touch sensors to check its driver, then {replug}."
+            "Windows didn't let the daemon open this sensor's USB device. Run Finish driver & SteamVR setup in Settings (or cv1touch sensors), then {replug}."
         ),
         (_, _, LIBUSB_ERROR_ACCESS) => format!(
-            "The daemon isn't allowed to use this sensor's USB device (permissions). Run cv1touch sensors to check USB access, then {replug}."
+            "The daemon isn't allowed to use this sensor's USB device (permissions). Check your udev rule or run cv1touch sensors, then {replug}."
         ),
         (_, _, code) => format!(
             "The engine could not open this sensor (USB error {code}). {}; if that keeps happening, try another USB port.",
@@ -1322,11 +1322,11 @@ pub struct StreamWatch {
 fn wedged_detail(serial: &str, damaged: u64) -> String {
     if damaged > 0 {
         format!(
-            "Its camera stopped sending usable images ({damaged} damaged, 0 good) and resetting it did not help. Unplug this sensor ({serial}) and plug it back in."
+            "This sensor stopped sending usable images ({damaged} damaged, 0 good) and resetting it did not help. Unplug this sensor ({serial}) and plug it back in."
         )
     } else {
         format!(
-            "Its camera stopped sending images and resetting it did not help. Unplug this sensor ({serial}) and plug it back in."
+            "This sensor stopped sending images and resetting it did not help. Unplug this sensor ({serial}) and plug it back in."
         )
     }
 }
@@ -3673,7 +3673,7 @@ mod tests {
             panic!("sensor_init was retried a fourth time");
         };
         assert!(
-            detail.contains("camera or radio did not respond"),
+            detail.contains("sensor or its radio did not respond"),
             "{detail}"
         );
         assert!(

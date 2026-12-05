@@ -136,8 +136,8 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 card(ui, |ui| {
                 title(ui, "Pair Touch controllers");
-                ui.label("Left controller: Hold Menu (☰) and Y until the light blinks.");
-                ui.label("Right controller: Hold Oculus and B until the light blinks.");
+                ui.label("Left controller: Hold the Menu button (☰) and Y until the light blinks.");
+                ui.label("Right controller: Hold the Oculus button and B until the light blinks.");
                 ui.label(weak("Keep the other controllers asleep or remove their batteries while pairing."));
                 });
                 card(ui, |ui| {
@@ -156,7 +156,7 @@ impl eframe::App for App {
                 }
                 if !state.offers.is_empty() {
                     card(ui, |ui| {
-                    title(ui, "Controllers asking to pair");
+                    title(ui, "Controllers ready to pair");
                     for (controller, offer) in &state.offers {
                         ui.horizontal_wrapped(|ui| {
                             let label = if controller.hand == "left" { "Left" } else { "Right" };

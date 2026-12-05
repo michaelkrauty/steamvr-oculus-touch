@@ -8,6 +8,12 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 - On Linux, UVC camera streams now try larger zero-copy `libusb_dev_mem_alloc` isochronous transfers (up to 512 KiB / 32 packets on USB 3.0 and 64 KiB / 32 packets on USB 2.0) with automatic step-down to 256 KiB and safe 128 KiB / 32 KiB fallbacks to reduce USB interrupt and syscall overhead, and compensate frame start timestamps by per-packet microframe offset so exposure matching stays accurate across transfer sizes.
 - Reduced idle CPU usage on USB 2.0 JPEG sensors with two-tier adaptive idle validation (per-frame JPEG structure, restart-marker, and EOI scanning with periodic 1/8-scale full entropy validation and immediate escalation on errors or warnings) and a lock-free atomic fast path for sensor image-demand checks on the USB thread.
+- Standardized GUI, CLI, and documentation wording in plain American English, aligned button and stage labels across windows and docs, removed raw internal identifiers and markdown backticks from plain-text output, and fixed documentation drift (Windows pairing-log path, Arch Linux build dependencies, CI descriptions, and input calibration options).
+
+### Fixed
+
+- Guided setup in `cv1touch-gui` (`setup --events`) no longer duplicates each stage's full instructions into follow-up status and prompt cards.
+- Aligned the GUI radio-loss warning threshold and tooltip to 20% to match `cv1touch status`, omitted the "0 of 0 base stations measured" tooltip line for non-Lighthouse headsets, and formatted CLI backup paths cleanly without Rust debug syntax.
 
 ## [0.8.2](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.2) - 2026-12-04
 

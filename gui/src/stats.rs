@@ -12,20 +12,20 @@ fn tip(key: &str) -> &'static str {
         "Optical rate" => "How many times a second the sensors' video updates this controller's position. It follows the sensors' frame rate while a sensor sees the controller, and drops to 0 when none does or the controller sleeps.",
         "Flags" => "The controller's state bits from the daemon: 0x01 heard from, 0x02 in radio range, 0x04 position tracked, 0x08 radio gap, 0x10 asleep. 0x07 means awake, in range and tracked.",
         "Battery" => "The battery level the controller last reported. It is only known while the controller is awake; replace the AA battery when it gets low.",
-        "Radio loss" => "The share of the controller's radio packets that did not arrive recently. A few percent is normal; above 10% its motion can stutter, so bring it closer to the headset or clear the way between them.",
+        "Radio loss" => "The share of the controller's radio packets that did not arrive in the last minute. Under 20% is normal; higher loss can cause stutter, so move closer to the headset or clear the path between them.",
         "Tracking" => "Whether the tracker holds the controller's position from the sensors' video right now. No while it is out of every sensor's view or asleep.",
-        "updates" => "Sensor frames that updated the controller's position. It keeps rising while the controller is tracked.",
-        "frames" => "Sensor frames the tracker looked at for this controller.",
-        "acquisitions" => "How many times the tracker found the controller afresh, after a wake or a lost lock. One per wake is ideal; a steadily rising count means it keeps losing the controller.",
-        "good" => "Acquisitions from a pose fitted to one sensor view, rated good rather than strong. Such a pose is used only once a second sensor or a strong pose confirms it.",
-        "wrong_locks" => "Tracks dropped because the controller's position had locked on wrongly, shown by its accelerometer bias running away. This should stay 0.",
-        "refused" => "Poses fitted to a sensor view, refused at acquisition because their orientation disagreed with the controller's gyroscope. This should stay at or near 0.",
-        "unconfirmed" => "Acquisitions dropped because no second sensor or strong pose confirmed them in time. Games never saw these.",
-        "rejected" => "Sensor frames whose LED fit did not match the controller well enough to use. Some are normal, more with LEDs partly hidden.",
-        "out_of_order" => "Sensor frames that arrived after a newer measurement and were fitted in behind it. A few are normal.",
-        "too_few" => "Sensor frames, while tracking, with too few LEDs matched to fit the position. It rises while the controller's LEDs are partly hidden.",
-        "not_visible" => "Sensor frames in which no LED of the controller faced that sensor, so there was nothing to see.",
-        "searched" => "Acquisitions found by the tracker's own search of the video, using the controller's known orientation.",
+        "Updates" => "Sensor frames that updated the controller's position. It keeps rising while the controller is tracked.",
+        "Frames" => "Sensor frames the tracker looked at for this controller.",
+        "Acquisitions" => "How many times the tracker found the controller afresh, after a wake or a lost lock. One per wake is ideal; a steadily rising count means it keeps losing the controller.",
+        "Good" => "Acquisitions from a pose fitted to one sensor view, rated good rather than strong. Such a pose is used only once a second sensor or a strong pose confirms it.",
+        "Wrong locks" => "Tracks dropped because the controller's position had locked on wrongly, shown by its accelerometer bias running away. This should stay 0.",
+        "Refused" => "Poses fitted to a sensor view, refused at acquisition because their orientation disagreed with the controller's gyroscope. This should stay at or near 0.",
+        "Unconfirmed" => "Acquisitions dropped because no second sensor or strong pose confirmed them in time. Games never saw these.",
+        "Rejected" => "Sensor frames whose LED fit did not match the controller well enough to use. Some are normal, more with LEDs partly hidden.",
+        "Out of order" => "Sensor frames that arrived after a newer measurement and were fitted in behind it. A few are normal.",
+        "Too few LEDs" => "Sensor frames, while tracking, with too few LEDs matched to fit the position. It rises while the controller's LEDs are partly hidden.",
+        "Not visible" => "Sensor frames in which no LED of the controller faced that sensor, so there was nothing to see.",
+        "Searched" => "Acquisitions found by the tracker's own search of the video, using the controller's known orientation.",
         "Accel bias" => "The size of the accelerometer error the tracker has estimated for this controller, which it corrects for. A value that keeps growing ends the track as a wrong lock.",
         "Bias x, y, z" => "The estimated accelerometer error along each of the controller's axes, in m/s².",
         "Verified bias" => "Whether this controller's accelerometer error has been confirmed and saved for later sessions, or is still being learned.",
@@ -42,18 +42,18 @@ fn tip(key: &str) -> &'static str {
         "Agreement" => "How closely this sensor agrees with the other sensors on the controllers' positions, in pixels of its image: the median difference and the steady offset (bias). A median at or under 0.35 px is good, up to 0.60 px fair; more means the sensor may have moved.",
         "Checks" => "How often this sensor's view was compared with the other sensors', and how many comparisons disagreed. A small share of misses is normal.",
         "Calibration fit" => "How well the room calibration fits this sensor: the RMS error in pixels of the LEDs it saw during calibration, and how many views it used. Lower is better.",
-        "Position" => "Where the room calibration puts this sensor, in metres from the room's origin (x, y, z).",
+        "Position" => "Where the room calibration puts this sensor, in meters from the room's origin (x, y, z).",
         "Pose" => "Whether this sensor's place in the room is in use: placed is calibrated and tracking, moved means it was bumped and is being placed again, released means it is accepted for now with a recheck to come, and given_up means no pose fits its view, so it is left out.",
         "Landmark shift" => "How far the fixed bright spots in this sensor's view have moved in its image since they were learned. Near 0 means the sensor has not moved; a growing shift suggests it was bumped.",
         // Room calibration.
-        "Gravity spread" => "How much the controllers' measurements of which way is down disagreed during calibration, in degrees. Lower is better: the floor in VR is levelled from these.",
+        "Gravity spread" => "How much the controllers' measurements of which way is down disagreed during calibration, in degrees. Lower is better: the floor in VR is leveled from these.",
         "Gravity" => "The strength of gravity the calibration measured. Close to 9.81 m/s² means the controllers' accelerometers read true.",
         "Motion segments" => "Stretches of controller motion the room calibration used.",
         "Samples" => "LED sightings the room calibration used. More samples from more places in the room make a sturdier calibration.",
         "Rejected views" => "Sensor views the room calibration left out because they did not fit the others.",
         "Reference sensor" => "The sensor the room calibration measures the others from.",
         // Headset alignment.
-        "Position RMS" => "How far, as an RMS in millimetres, the controllers' tracking and the headset's disagreed after alignment. Lower is better.",
+        "Position RMS" => "How far, as an RMS in millimeters, the controllers' tracking and the headset's disagreed after alignment. Lower is better.",
         "Rotation RMS" => "How far, as an RMS in degrees, the controllers' and the headset's orientations disagreed after alignment. Lower is better.",
         "Pairs" => "Matched samples of controller and headset motion the alignment used. More pairs make a sturdier alignment.",
         "Reference system" => "The tracking the controllers are aligned with: lighthouse for base station tracking, or the headset's own tracking.",
@@ -62,12 +62,12 @@ fn tip(key: &str) -> &'static str {
         "Universe" => "SteamVR's ID for the tracked space. If your headset starts a new tracking space or Room Setup runs again, the headset alignment may need redoing.",
         "Base pin" => "The base station cv1touch has SteamVR track the headset from, so that the alignment stays valid, and who set it.",
         // Controller calibration.
-        "Left model offset" | "Right model offset" => "How well the controller's 3D model lines up with its tracked LEDs, as an RMS in millimetres, and how many LEDs the fit used. Lower is better.",
+        "Left model offset" | "Right model offset" => "How well the controller's 3D model lines up with its tracked LEDs, as an RMS in millimeters, and how many LEDs the fit used. Lower is better.",
         "Left input" | "Right input" => "Whether the controller's trigger, grip and thumbstick ranges use your input calibration or the factory values.",
         // Daemon.
         "Mode" => "What the daemon tracks with: calibrated is the saved room calibration, provisional a rough placement of the sensors before there is one, and capture is setup logging calibration data.",
         "Tracker" => "Whose controller poses the daemon publishes: cv1touch's own tracker (Rust) or OpenHMD's.",
-        "Tilt" => "The angle the controllers are tilted by as games see them (positive: front end up). Set with cv1touch tilt; tracking itself is unchanged.",
+        "Tilt" => "The angle the controllers are tilted by as games see them (positive: front end up). Change it in Settings under Controller angle; tracking itself is unchanged.",
         "Shared memory" => "The shared memory name through which the daemon hands poses to the SteamVR driver.",
         "Generation" => "A random number the daemon picks each time it starts. It changes when the daemon restarts.",
         "Queued frames" => "Sensor frames waiting to be processed now. 0 to a few means tracking keeps up with the video.",
@@ -175,21 +175,21 @@ fn hand_stats(ui: &mut Ui, snap: &Snapshot, hand: &Value, i: usize) {
                 .map_or("–".into(), |b| if b { "yes" } else { "no" }.into()),
         ),
     ];
-    for name in [
-        "updates",
-        "frames",
-        "acquisitions",
-        "good",
-        "wrong_locks",
-        "refused",
-        "unconfirmed",
-        "rejected",
-        "out_of_order",
-        "too_few",
-        "not_visible",
-        "searched",
+    for (field, label) in [
+        ("updates", "Updates"),
+        ("frames", "Frames"),
+        ("acquisitions", "Acquisitions"),
+        ("good", "Good"),
+        ("wrong_locks", "Wrong locks"),
+        ("refused", "Refused"),
+        ("unconfirmed", "Unconfirmed"),
+        ("rejected", "Rejected"),
+        ("out_of_order", "Out of order"),
+        ("too_few", "Too few LEDs"),
+        ("not_visible", "Not visible"),
+        ("searched", "Searched"),
     ] {
-        rows.push((name, num(&t[name], 0)));
+        rows.push((label, num(&t[field], 0)));
     }
     let bias = vec3(&t["accel_bias"]);
     rows.push((
@@ -213,18 +213,18 @@ fn hand_stats(ui: &mut Ui, snap: &Snapshot, hand: &Value, i: usize) {
         .spacing([12.0, 2.0])
         .show(ui, |ui| {
             for (k, v) in rows {
-                let flagged =
-                    matches!(k, "wrong_locks" | "refused") && t[k].as_u64().is_some_and(|n| n > 0);
+                let flag_level = match k {
+                    "Wrong locks" if t["wrong_locks"].as_u64().is_some_and(|n| n > 0) => {
+                        Some(Level::Bad)
+                    }
+                    "Refused" if t["refused"].as_u64().is_some_and(|n| n > 0) => {
+                        Some(Level::Warning)
+                    }
+                    _ => None,
+                };
                 let text = mono(v);
-                let text = if flagged {
-                    text.color(color(
-                        ui,
-                        if k == "wrong_locks" {
-                            Level::Bad
-                        } else {
-                            Level::Warning
-                        },
-                    ))
+                let text = if let Some(level) = flag_level {
+                    text.color(color(ui, level))
                 } else {
                     text
                 };
@@ -396,11 +396,11 @@ pub(super) fn tab(ui: &mut Ui, view: &View) {
                     ));
                 }
                 if let Some(failure) = sensor.failure {
+                    let kind = failure["error_kind"].as_str().unwrap_or("unknown");
                     rows.push((
                         "Failure kind",
-                        failure["error_kind"]
-                            .as_str()
-                            .unwrap_or("unknown")
+                        crate::model::stream_failure_label(kind)
+                            .unwrap_or(kind)
                             .to_owned(),
                     ));
                     for (field, name) in [("error_code", "Error code"), ("os_error", "OS error")] {
@@ -650,7 +650,7 @@ mod tests {
             "Landmark shift",
             "Logging",
             "Pending dropped",
-            "searched",
+            "Searched",
             "Detail",
             "Failure kind",
             "Error code",

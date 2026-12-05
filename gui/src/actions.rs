@@ -351,7 +351,7 @@ pub fn set_tilt(deg: f64) -> Result<(), String> {
     match crate::preview_client::request_once(&format!("tilt {deg:.1}\n")) {
         Ok(reply) => parse_tilt(&reply),
         Err(PreviewError::DaemonStopped) => {
-            Err("cv1touchd isn't running: start it to change the angle.".into())
+            Err("The daemon isn't running: start it to change the angle.".into())
         }
         Err(PreviewError::UnsupportedDaemon) => Err(TOO_OLD.into()),
         Err(PreviewError::Other(error)) => Err(error),
@@ -497,7 +497,7 @@ mod tests {
         let run = |args: &[&str]| client::run_at(&cli, args, Duration::from_secs(60)).unwrap();
         assert_eq!(
             set_tilt(5.0).unwrap_err(),
-            "cv1touchd isn't running: start it to change the angle."
+            "The daemon isn't running: start it to change the angle."
         );
         let saved = parse_report(&run(&["report", "--json", "--no-open"])).unwrap();
         assert_eq!(std::fs::metadata(&saved.path).unwrap().len(), saved.bytes);

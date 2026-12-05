@@ -326,7 +326,7 @@ class SetupTests(unittest.TestCase):
         self.extra_sensor = True
         report = json.loads(self.cli("--check", "--json").stdout)
         self.assertFalse(report["ready"])
-        self.assertIn("need placement", report["stages"][0]["reason"])
+        self.assertIn("needs placement", report["stages"][0]["reason"])
         self.assertEqual(next(r for r in report["stages"] if r["stage"] == "registration")["state"], "blocked")
         self.assertTrue(set(self.commands) <= {"status", "inputs"}, self.commands)
 

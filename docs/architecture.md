@@ -24,6 +24,7 @@ SteamVR driver (C++, driver/)
 - **Daemon.** `cv1touchd` matches blobs to the controllers' LEDs, fuses them with the IMU in an error-state Kalman filter (`src/track`), and publishes poses. It runs outside SteamVR so device reconnects and tracking work never stall SteamVR's server.
 - **Driver.** A thin SteamVR driver that reads the shared memory and sends haptics and base-station reports back over the control socket.
 - **Tool.** `cv1touch` runs setup, calibration, diagnostics and offline replay, talking to the daemon over the control socket.
+- **Desktop app.** `cv1touch-gui` (`gui/`) provides the system tray icon, status window, guided setup, pairing UI and live sensor views. It polls the daemon via `cv1touch` and the control socket's `preview` command.
 
 ## Tracking
 
@@ -62,7 +63,7 @@ Sensors are added and removed while the daemon runs. Each USB attachment gets on
 
 ## Tracking logs
 
-`cv1touch record start PATH [--frames]` logs radio reports, sensor observations and haptic commands; `--frames` adds raw images. A tracking log stops at 8 GiB (16 GiB with frames) and keeps 5% of the disk free, between 2 and 20 GiB. Replay one offline with `cv1touch track BASE`, and summarise it with `cv1touch rec-summary PATH`. Readers skip entry types they do not know.
+`cv1touch record start PATH [--frames]` logs radio reports, sensor observations and haptic commands; `--frames` adds raw images. A tracking log stops at 8 GiB (16 GiB with frames) and keeps 5% of the disk free, between 2 and 20 GiB. Replay one offline with `cv1touch track BASE`, and summarize it with `cv1touch rec-summary PATH`. Readers skip entry types they do not know.
 
 ## Expert controls
 

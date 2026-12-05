@@ -487,7 +487,7 @@ fn stage_view(ui: &mut Ui, guide: &Guide, live: Option<&Hands>) {
                 let left = progress.metrics["remaining_s"].as_u64().unwrap_or(0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(left.to_string()).size(64.0).strong());
-                    ui.label(weak("Logging starts when the count ends"));
+                    ui.label(weak("Capture starts when the countdown ends"));
                 });
             }
             "capture" if id == "headset" => headset_gauges(ui, &progress.metrics, fraction),
@@ -504,7 +504,7 @@ fn stage_view(ui: &mut Ui, guide: &Guide, live: Option<&Hands>) {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
                     ui.label(if progress.detail.is_empty() {
-                        "Tracking restarts…"
+                        "Restarting tracking…"
                     } else {
                         &progress.detail
                     });
@@ -525,7 +525,7 @@ fn stage_view(ui: &mut Ui, guide: &Guide, live: Option<&Hands>) {
                 Some((elapsed, total)) if total > 0.0 => {
                     ui.add(
                         egui::ProgressBar::new((elapsed / total).clamp(0.0, 1.0) as f32)
-                            .text("Logging…")
+                            .text("Measuring…")
                             .corner_radius(4),
                     );
                 }
@@ -581,7 +581,7 @@ fn headset_gauges(ui: &mut Ui, m: &Value, fraction: Option<(f64, f64)>) {
         });
     };
     card(ui, |ui| {
-        title(ui, "Logging");
+        title(ui, "Motion progress");
         for (name, key) in [
             ("Turn left", "turn_left_deg"),
             ("Turn right", "turn_right_deg"),
@@ -700,7 +700,7 @@ fn hand_card(ui: &mut Ui, name: &str, hand: &Hand) {
 
 fn completion(ui: &mut Ui, guide: &Guide) {
     let (level, headline) = match (&guide.done, &guide.ended) {
-        (Some((true, None)), _) => (Level::Good, "Setup complete — ready to play!".to_owned()),
+        (Some((true, None)), _) => (Level::Good, "Setup complete. Ready to play!".to_owned()),
         (Some((_, Some(error))), _) => (Level::Bad, unwrap(error)),
         (None, Some(ended)) => (Level::Bad, ended.clone()),
         _ => (Level::Warning, "Setup is not finished yet.".to_owned()),

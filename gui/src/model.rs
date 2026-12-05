@@ -171,6 +171,17 @@ pub struct PendingSensorRow<'a> {
     pub failure: Option<&'a Value>,
 }
 
+/// Plain label for a sensor stream failure kind reported by the daemon.
+pub fn stream_failure_label(kind: &str) -> Option<&'static str> {
+    match kind {
+        "likely_usb_bandwidth" => Some("USB bandwidth"),
+        "likely_usb_memory" => Some("USB memory"),
+        "sensor_init" => Some("Init failed"),
+        "other" => Some("Start failed"),
+        _ => None,
+    }
+}
+
 pub fn inactive_sensors(status: &Value) -> Vec<PendingSensorRow<'_>> {
     let active = status["sensors"].as_array().into_iter().flatten();
     let mut seen: Vec<&str> = active.filter_map(|s| s["serial"].as_str()).collect();
@@ -257,17 +268,17 @@ pub fn inactive_sensors(status: &Value) -> Vec<PendingSensorRow<'_>> {
             continue;
         }
         seen.push(serial);
-        let (label, explanation) = match failure["error_kind"].as_str().unwrap_or("") {
-            "likely_usb_bandwidth" => (
-                "USB bandwidth",
-                "The sensor could not start, possibly because USB bandwidth is exhausted.",
-            ),
-            "likely_usb_memory" => (
-                "USB memory",
-                "The sensor could not start, possibly because USB memory is exhausted.",
-            ),
-            "sensor_init" => ("Init failed", "The sensor could not initialize."),
-            _ => ("Start failed", "The sensor stream could not start."),
+        let kind = failure["error_kind"].as_str().unwrap_or("");
+        let label = stream_failure_label(kind).unwrap_or("Start failed");
+        let explanation = match kind {
+            "likely_usb_bandwidth" => {
+                "The sensor could not start, possibly because USB bandwidth is exhausted."
+            }
+            "likely_usb_memory" => {
+                "The sensor could not start, possibly because USB memory is exhausted."
+            }
+            "sensor_init" => "The sensor could not initialize.",
+            _ => "The sensor stream could not start.",
         };
         let mut detail = explanation.to_owned();
         for (field, name) in [("error_code", "Error code"), ("os_error", "OS error")] {

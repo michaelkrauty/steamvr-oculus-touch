@@ -986,7 +986,7 @@ impl Recorder {
         let cancelled = self.shared.ring.lock().unwrap().stop;
         if cancelled {
             self.cancel_start();
-            return Err("recording start was cancelled before its file was opened".into());
+            return Err("recording start was canceled before its file was opened".into());
         }
         let start = || -> Result<(), String> {
             let mut file = open().map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -1092,7 +1092,7 @@ impl Recorder {
         ring.opening = false;
         ring.finished = true;
         ring.session = false;
-        ring.error = Some("recording start was cancelled before its file was opened".into());
+        ring.error = Some("recording start was canceled before its file was opened".into());
         drop(ring);
         self.shared.cond.notify_all();
     }
@@ -1917,7 +1917,7 @@ mod tests {
             let reserved = r.reserve_with_frames(&path, false).unwrap();
             if stopped {
                 assert!(r.request_stop(None));
-                assert!(reserved.start(1).unwrap_err().contains("cancelled"));
+                assert!(reserved.start(1).unwrap_err().contains("canceled"));
             } else {
                 drop(reserved);
             }
@@ -1926,7 +1926,7 @@ mod tests {
             assert!(!r.has_session());
             assert_eq!(status.stats.write_errors, 0);
             assert!(
-                status.message().contains("cancelled"),
+                status.message().contains("canceled"),
                 "{}",
                 status.message()
             );

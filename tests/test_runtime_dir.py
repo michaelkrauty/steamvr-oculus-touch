@@ -314,5 +314,6 @@ class CliControlErrorTests(unittest.TestCase):
     def test_doctor_says_how_to_start_the_daemon_and_skips_nothing_else(self):
         # Doctor's failure gives the fix; the video check it cannot make is left out.
         checks = self.check_absent_daemon(
-            ["doctor"], "cv1touchd isn't running. Start it with systemctl --user start cv1touchd.")
+            ["doctor"],
+            "cv1touchd isn't running. Choose Start daemon in cv1touch (or run systemctl --user start cv1touchd).")
         self.assertNotIn("sensor_streams", checks)

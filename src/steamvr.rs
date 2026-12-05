@@ -580,11 +580,11 @@ pub fn remove_owned_driver(dir: &Path) -> Result<(), String> {
 #[cfg(windows)]
 pub const REINSTALL: &str = "quit SteamVR, open cv1touch from the Start menu, and choose Finish driver & SteamVR setup in Settings";
 #[cfg(not(windows))]
-pub const REINSTALL: &str = "quit SteamVR and run `cv1touch steamvr install`";
+pub const REINSTALL: &str = "quit SteamVR and run cv1touch steamvr install";
 /// `scripts/install.py` runs `steamvr check` before cv1touch is on PATH, so the command above
 /// would run an older install, or none. The installer itself has to be run again.
 #[cfg(not(windows))]
-const INSTALL_SCRIPT_REINSTALL: &str = "quit SteamVR and run `python3 scripts/install.py` again";
+const INSTALL_SCRIPT_REINSTALL: &str = "quit SteamVR and run python3 scripts/install.py again";
 
 /// SteamVR's Oculus Touch input profile in the SteamVR installation `runtime`.
 pub fn touch_profile(runtime: &Path) -> PathBuf {

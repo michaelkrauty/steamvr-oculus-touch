@@ -77,7 +77,7 @@ fn mixed_case_refine_and_place_commands_find_the_recorded_camera() {
     let placed = run(&["calibrate", "place", "cAmErA1"]);
     assert_eq!(placed.status.code(), Some(1));
     let error = String::from_utf8_lossy(&placed.stderr);
-    assert!(error.contains("only 0 labelled LED sightings"), "{error}");
+    assert!(error.contains("only 0 labeled LED sightings"), "{error}");
     assert_eq!(
         file::load(&calibration).unwrap().sensors[0].serial,
         "camera1"

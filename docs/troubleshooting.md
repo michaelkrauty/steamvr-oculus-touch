@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Open **cv1touch** from the application menu (Linux) or Start menu (Windows) to see live status and what needs attention — **Overview** offers one-click fixes where available, and **Stats** lists every diagnostic check. From the command line, start with `cv1touch doctor` (each failing check says what is wrong and what to do) or `cv1touch status` for a live view (Ctrl+C exits).
+Open **cv1touch** from the application menu (Linux) or Start menu (Windows) to see live status and what needs attention. **Overview** offers one-click fixes where available, and **Stats** lists every diagnostic check. From the command line, start with `cv1touch doctor` (each failing check says what is wrong and what to do) or `cv1touch status` for a live view (Ctrl+C exits).
 
 The daemon's log:
 
@@ -9,7 +9,7 @@ The daemon's log:
 
 ## Reporting a problem
 
-Run `cv1touch report`, or open **cv1touch** and choose **Save report**. This saves one zip file with a summary of the system and the `doctor` checks, the ends of the daemon's and SteamVR's logs, cv1touch's settings and calibration, and the newest three dropout logs. Home paths, device serial numbers, hostnames, and network addresses are redacted automatically (the calibration still describes where your sensors stand in your room). Attach it to your issue with what you were doing.
+Open **cv1touch** and choose **Save report** (or run `cv1touch report`). This saves one zip file with a summary of the system and the `doctor` checks, the ends of the daemon's and SteamVR's logs, cv1touch's settings and calibration, and the newest three dropout logs. Home paths, device serial numbers, hostnames, and network addresses are redacted automatically (the calibration still describes where your sensors stand in your room). Attach it to your issue with what you were doing.
 
 ## Symptoms
 
@@ -28,10 +28,10 @@ Run `cv1touch report`, or open **cv1touch** and choose **Save report**. This sav
 | The log says `controller radio calibration: ... retrying in N s` | The controller's factory calibration could not be read; cv1touch retries, waiting up to a minute. If it keeps happening, send a report. |
 | The log says `Could not save the calibration to ...` | Tracking works, but the next start reads the controller's calibration again. Free disk space or fix the named folder's permissions. |
 | The controllers are offset or rotated from your hands | If your base stations moved, redo **Headset alignment** in **Set up…** (or **Settings → Align controllers to headset (15 s)…**). `cv1touch doctor` also warns when SteamVR tracks the headset from a base station no alignment measured, and `cv1touch universe` shows which station SteamVR uses. |
-| With a Rift S, Quest or other headset without base stations, the controllers are offset from your hands | If the headset started a new tracking space or was recentered on the headset itself, redo Headset alignment: `cv1touch setup --redo headset --quick`, or choose **Align controllers to headset (15 s)…** in **Settings** (or in **What to do** when warned). On Quest with Virtual Desktop, enabling **Stage Tracking** keeps the play space anchored across sessions. |
+| With a Rift S, Quest or other headset without base stations, the controllers are offset from your hands | If the headset started a new tracking space or was recentered on the headset itself, redo **Headset alignment** by choosing **Align controllers to headset (15 s)…** in **Settings** (or in **What to do** when warned, or run `cv1touch setup --redo headset --quick`). On Quest with Virtual Desktop, enabling **Stage Tracking** keeps the play space anchored across sessions. |
 | SteamVR does not track the headset after starting | It is waiting for the base station cv1touch pinned. Switch that station on, or restart SteamVR: cv1touch removes its setting when SteamVR closes. |
 | The controller drawn in VR is offset from your hand | Redo **Controller model** in **Set up…** (or `cv1touch setup`). |
-| A game holds a tool at the wrong angle | Adjust **Controller angle → Tilt** in **cv1touch → Settings**, or run `cv1touch tilt DEGREES` (positive: front up, at most 45; `cv1touch tilt 0` resets it). |
+| A game holds a tool at the wrong angle | Adjust **Tilt** under **Controller angle** in **Settings**, or run `cv1touch tilt DEGREES` (-45 to 45, positive tilts the front up; `cv1touch tilt 0` resets it). |
 | A game's controls do nothing | The game may have bindings only for other controllers. Make one for Oculus Touch (cv1touch) in **Manage Controller Bindings**. |
 | The right Oculus button does nothing | [Bind it](setup.md#bind-the-right-oculus-button) for that game. If the binding page has no **Oculus Button**, run `cv1touch doctor` and check `input_profile`. |
 | A binding page says "Unable to load action manifest" | The game uses OpenXR: start it, then open the binding page again. |

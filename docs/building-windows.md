@@ -52,7 +52,7 @@ powershell -ExecutionPolicy Bypass -File windows\bundle.ps1
 
 `windows\bundle.ps1` collects the install into `target\bundle`, including `cv1touch-gui.exe`. Its `-GuiTarget` option defaults to `gui\target`; set it if the GUI build uses another target directory. Inno Setup 6 writes the installer to `target\installer`. `python windows/check_bundle.py target/bundle` rejects DLL dependencies the bundle does not ship.
 
-CI (`.github\workflows\windows.yml`) builds the installer on every push and pull request, tests install, repair, upgrade and uninstall as a standard user on a clean hosted runner (`windows\test_standard_user.ps1`, which runs `windows\test_install.py`), and attaches the installer to the release of a `v*` tag. Do not run those tests on a configured PC.
+CI (`.github\workflows\windows.yml`) builds the installer on pushes and pull requests that change Windows, GUI or installer files (and on every `v*` tag), tests install, repair, upgrade and uninstall as a standard user on a clean hosted runner (`windows\test_standard_user.ps1`, which runs `windows\test_install.py`), and attaches the installer to the release of a `v*` tag. Do not run those tests on a configured PC.
 
 ## Type-checking without the engine
 

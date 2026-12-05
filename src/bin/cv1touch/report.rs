@@ -1355,14 +1355,28 @@ fn finish(
     let shown = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Err(e) = save(path) {
         let error = if e.kind() == io::ErrorKind::AlreadyExists {
-            let instead = if named {
-                "Name another file"
+            if json && !named {
+                format!(
+                    "There is already a file at {}, so the report was not saved. Try Save report \
+                     again in a second.",
+                    shown.display()
+                )
             } else {
-                "Run it again in a second, or name another file"
-            };
+                let instead = if named {
+                    "Name another file"
+                } else {
+                    "Run it again in a second, or name another file"
+                };
+                format!(
+                    "There is already a file at {}, so the report was not saved. {instead}: \
+                     cv1touch report --out PATH",
+                    shown.display()
+                )
+            }
+        } else if json && !named {
             format!(
-                "There is already a file at {}, so the report was not saved. {instead}: cv1touch \
-                 report --out PATH",
+                "The report could not be saved at {} ({e}). Check folder permissions and free \
+                 disk space, then try again.",
                 shown.display()
             )
         } else {
@@ -1448,6 +1462,16 @@ mod tests {
             "{value}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"PK fake zip");
+        // unnamed JSON mode (GUI Save report) gives GUI-friendly advice without CLI --out
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = finish(&path, false, true, save, shown, &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(err.is_empty());
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let msg = value["error"].as_str().unwrap();
+        assert!(msg.starts_with("There is already a file at "), "{msg}");
+        assert!(!msg.contains("--out"), "{msg}");
+        assert!(msg.contains("Save report"), "{msg}");
     }
 
     #[test]
