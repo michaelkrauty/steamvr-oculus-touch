@@ -19,6 +19,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ### Fixed
 
+- `cv1touch tilt` now pivots around the SteamVR controller grip (`openxr_grip`) instead of the render-model origin, preserving both fitted orientation and position across tilt changes so non-zero tilt no longer shifts the virtual grip vertically off your hand or accumulates drift on republish.
+- `cv1touch fit-render` now refines each hand locally against its own render mesh after the mirrored joint fit (staying within the mirrored basin without losing LED windows or increasing RMS), eliminating radial and vertical bias from tangential LED placement differences between left and right controllers.
 - Guided setup in `cv1touch-gui` (`setup --events`) no longer duplicates each stage's full instructions into follow-up status and prompt cards.
 - Aligned the GUI radio-loss warning threshold and tooltip to 20% to match `cv1touch status`, omitted the "0 of 0 base stations measured" tooltip line for non-Lighthouse headsets, and formatted CLI backup paths cleanly without Rust debug syntax.
 
