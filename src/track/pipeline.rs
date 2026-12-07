@@ -417,7 +417,7 @@ impl RefitCollector {
     }
 
     fn flush_hand(&mut self, hand: usize) {
-        let mut pending: Vec<OpenExposure> = self.staging[hand].drain(..).collect();
+        let mut pending: Vec<OpenExposure> = std::mem::take(&mut self.staging[hand]);
         pending.sort_by_key(|e| e.host_ns);
         for entry in pending {
             self.emit(hand, entry);
