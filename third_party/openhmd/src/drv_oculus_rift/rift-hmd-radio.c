@@ -11,6 +11,7 @@
 #include <math.h>
 
 #include "rift-hmd-radio.h"
+#include "rift-sensor-pose-helper.h"
 #include "../ext_deps/nxjson.h"
 
 static int get_feature_report(hid_device *handle, rift_sensor_feature_cmd cmd, unsigned char* buf)
@@ -520,7 +521,7 @@ static int rift_touch_parse_calibration(char *json_in,
 		goto out;
 	}
 
-	if (led_model->length == 0 || led_model->length > 255) {
+	if (led_model->length == 0 || led_model->length > MAX_OBJECT_LEDS) {
 		goto out;
 	}
 
