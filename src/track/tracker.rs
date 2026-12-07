@@ -2032,6 +2032,11 @@ impl Tracker {
                 }
             }
         }
+        // a frame from before a lost track's start or last fix cannot start it again
+        if !self.has_track() && t_e < self.track_start.max(self.last_fix) {
+            self.stats.too_old += 1;
+            return Outcome::TooOld;
+        }
         let mut refuted = false;
         let relock = !self.has_track()
             && self.last_fix != 0
@@ -2517,7 +2522,9 @@ impl Tracker {
         // a track no second sensor confirmed may have run off too
         let recent = std::mem::take(&mut self.velocity_confirmed)
             && self.last_confirmed != 0
-            && t_e.saturating_sub(self.last_confirmed) <= self.params.velocity_memory_ns;
+            && t_e
+                .checked_sub(self.last_confirmed)
+                .is_some_and(|age| age <= self.params.velocity_memory_ns);
         // a refuted track's velocity is part of what ran off, and the engine can refute the next
         // one too: it starts over tight. A dead-reckoned pose the fit contradicts drifted, and its
         // velocity with it. The fit leaves the velocity uncorrelated with the pose. A refused engine
@@ -2941,15 +2948,21 @@ impl Tracker {
     }
 
     /// Whether another sensor updated the track within `CROSS_CHECK_NS` before `t_e`: the prior
-    /// at `t_e` is then the other sensors' word, which this one can agree with or not.
+    /// at `t_e` is then the other sensors' word, which this one can agree with or not. Updates from
+    /// before the current track started say nothing of it.
     fn others_set_prior(&self, camera: usize, t_e: u64) -> bool {
+        let since = if t_e >= self.track_start {
+            self.track_start
+        } else {
+            0
+        };
         self.camera_updates.iter().enumerate().any(|(c, updates)| {
             c != camera
                 && updates
                     .iter()
                     .rev()
                     .find(|&&t| t <= t_e)
-                    .is_some_and(|&t| t_e - t <= CROSS_CHECK_NS)
+                    .is_some_and(|&t| t >= since && t_e - t <= CROSS_CHECK_NS)
         })
     }
 
@@ -3782,6 +3795,100 @@ mod tests {
                 assert!(tr.last_obs.is_none(), "{case}");
                 assert_eq!(tr.undecided.is_some(), !peer, "{case}");
             }
+        }
+    }
+
+    /// After the track is lost, a late frame exposed before its start or its last fix neither
+    /// re-locks it nor acquires another, whether or not the lost state fits the frame.
+    #[test]
+    fn a_late_frame_does_not_restart_a_lost_track() {
+        let (w, mut tr, start, truth, c, blobs) = given_up_in_fast_motion(1.0);
+        let strong = Some(EnginePose::strong(truth));
+        let out = tr.frame(start, c, &w.cams[c], &blobs, strong, &[]);
+        assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+        let (fix, at) = coast(&w, &mut tr, 10);
+        let blobs = sight(&w, &w.cams[c], at, &mut Rng::new(1), 0.3);
+        let out = tr.frame(fix, c, &w.cams[c], &blobs, None, &[]);
+        assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+        assert_eq!((tr.track_start, tr.last_fix), (start, fix));
+        tr.set_overlap(true);
+        coast(&w, &mut tr, 250);
+        assert!(!tr.has_track());
+        for late in [start - 4_000_000, fix - 4_000_000] {
+            for off in [0.0, 0.3] {
+                let mut tr = tr.clone();
+                assert!(tr.state_at(late).is_some());
+                for (_, f) in &mut tr.history {
+                    f.x.p.x += off;
+                }
+                let at = (late - 1_000_000_000) as f64 * 1e-9;
+                let (c, blobs) = best_sight(&w, at);
+                let strong = Some(EnginePose::strong(w.motion.pose(at)));
+                let out = tr.frame(late, c, &w.cams[c], &blobs, strong, &[]);
+                assert!(matches!(out, Outcome::TooOld), "{off} m: {out:?}");
+                assert!(!tr.has_track());
+                assert_eq!((tr.track_start, tr.last_fix), (start, fix));
+            }
+        }
+    }
+
+    /// An acquisition from a frame exposed before the last confirmed update takes no velocity.
+    #[test]
+    fn a_late_acquisition_does_not_keep_a_velocity() {
+        let (w, mut tr, ..) = given_up_in_fast_motion(1.0);
+        assert!(tr.velocity_confirmed);
+        let t = tr.last_confirmed - 4_000_000;
+        let at = (t - 1_000_000_000) as f64 * 1e-9;
+        let (c, blobs) = best_sight(&w, at);
+        let strong = Some(EnginePose::strong(w.motion.pose(at)));
+        let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+        assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+        let f = tr.state_at(t).unwrap().1;
+        assert_eq!(f.x.v, Vector3::zeros());
+        assert!((vel_sd(&f) - 1.4).abs() < 1e-6, "{}", vel_sd(&f));
+    }
+
+    /// A peer's frame from before an acquisition, arriving after it or before it, is no check of
+    /// the acquiring sensor's next frame. One from after it is.
+    #[test]
+    fn a_frame_from_before_an_acquisition_is_no_peer_check() {
+        for in_order in [false, true] {
+            let mut w = touch_world(3);
+            w.motion = Motion::fast(6.0, 26.0);
+            let (mut tr, _) = run_with(&w, 1.0, 0.3, &Run::default());
+            tr.aliases.clear();
+            let (before, before_at) = coast(&w, &mut tr, 10);
+            let (c, _) = best_sight(&w, before_at + 0.016);
+            let (p, peer_blobs) = peer_sight(&w, c, before_at);
+            if in_order {
+                let out = tr.frame(before, p, &w.cams[p], &peer_blobs, None, &[]);
+                assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+            } else {
+                tr.give_up_fix();
+            }
+            let (t, at) = coast(&w, &mut tr, 16);
+            let (c, blobs) = best_sight(&w, at);
+            assert_ne!(c, p);
+            if in_order {
+                // the track ran off, and this is the second frame to refute it
+                for (_, f) in &mut tr.history {
+                    f.x.p.x += 0.5;
+                }
+                tr.refuted = Some((c, t - 1, tr.last_fix));
+            }
+            let strong = Some(EnginePose::strong(w.motion.pose(at)));
+            let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+            assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+            if !in_order {
+                let out = tr.frame(before, p, &w.cams[p], &peer_blobs, None, &[]);
+                assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+            }
+            assert_eq!(tr.camera_updates[p].back(), Some(&before));
+            let (next, _) = coast(&w, &mut tr, 6);
+            assert!(next - before <= CROSS_CHECK_NS);
+            assert!(!tr.others_set_prior(c, next), "in order: {in_order}");
+            tr.note_camera_update(p, next);
+            assert!(tr.others_set_prior(c, next));
         }
     }
 
