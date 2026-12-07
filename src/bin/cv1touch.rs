@@ -6782,6 +6782,38 @@ fn calibrate_gravity(rec: &Path, path: &Path, write: bool) -> i32 {
     calibrate_gravity_with(rec, path, write, true)
 }
 
+const FROZEN_HOLD_MIN_SAMPLES: usize = 100;
+
+/// Measures a frozen hold set against one replay round's tracked poses, requiring every original
+/// hold window to remain reliably tracked so the secant step never treats a changed hold subset
+/// as a tilt response.
+fn measure_frozen_holds(
+    poses: &[cv1touch::eval::Published],
+    windows: &[(u64, u64)],
+    ups: &[nalgebra::Vector3<f64>],
+) -> Result<(nalgebra::Vector3<f64>, f64), usize> {
+    let mut rots = Vec::with_capacity(windows.len());
+    let mut missing = 0usize;
+    for &(a, b) in windows {
+        let span: Vec<nalgebra::UnitQuaternion<f64>> = poses
+            .iter()
+            .filter(|p| p.t_ns >= a && p.t_ns <= b)
+            .map(|p| p.pose.rotation)
+            .collect();
+        if span.len() < FROZEN_HOLD_MIN_SAMPLES {
+            missing += 1;
+            continue;
+        }
+        rots.push(calib::motion::chordal_mean(&span));
+    }
+    if missing > 0 || rots.is_empty() {
+        return Err(missing);
+    }
+    let (corr, res) = cv1touch::calib::gravity::world_tilt(&rots, ups);
+    let rms = (res.iter().map(|x| x * x).sum::<f64>() / res.len() as f64).sqrt();
+    Ok((corr, rms))
+}
+
 fn calibrate_gravity_with(
     rec: &Path,
     path: &Path,
@@ -6789,125 +6821,243 @@ fn calibrate_gravity_with(
     compensate_registration: bool,
 ) -> i32 {
     use cv1touch::calib::gravity;
-    use nalgebra::{UnitQuaternion, Vector3};
+    use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
     let run = || -> Result<(), String> {
         let cal0 = file::load(path)?;
         let dir = track::factory::openhmd_config_dir();
         let imu = |l: &[capture::Led]| track::factory::imu(&dir, l);
-        let mut accel: [Vec<(u64, Vector3<f64>)>; 2] = [vec![], vec![]];
-        for r in Reader::open(rec)? {
-            if r.rtype != recorder::CONTROLLER_STATE {
-                continue;
-            }
-            let Some((h, st)) = recorder::decode_state(&r.payload) else {
-                continue;
-            };
-            if h < 2 && accel[h].last().is_none_or(|p| p.0 < st.sample_host_ns) {
-                accel[h].push((st.sample_host_ns, calib::vec3(st.imu_accel)));
-            }
-        }
         let turned = |c: &UnitQuaternion<f64>| {
             let mut cal = cal0.clone();
-            let turn = nalgebra::Isometry3::from_parts(nalgebra::Translation3::identity(), *c);
+            let turn = Isometry3::from_parts(Translation3::identity(), *c);
             for s in &mut cal.sensors {
                 (s.orient_xyzw, s.pos) =
                     calib::iso_to_xyzw(&(turn * calib::iso_from_xyzw(s.orient_xyzw, s.pos)));
             }
             cal
         };
-        // The world's remaining tilt as the tracker sees it, the holds weighted alike. The filter
-        // leans part of the way toward the gravity it is told, so this reads short of the truth
-        // by a fraction that the secant steps below measure; the loose accelerometer noise keeps
-        // that fraction small.
-        let mut first = true;
+        // Primary path: pure-vision pose refinement against the fixed cameras + motion gravity.
+        // Works in a single pass from normal waving motion with zero filter tilt-lean bias.
+        let mut motion_opts = track::replay::Options {
+            apply_recorded_poses: false,
+            collect_refit: true,
+            refit_unthinned: true,
+            refit_max_samples: 0,
+            ..Default::default()
+        };
+        (
+            motion_opts.params.noise.accel,
+            motion_opts.params.noise.accel_bias,
+            motion_opts.params.noise.accel_per_accel,
+        ) = (2.0, 0.05, 0.0);
+        motion_opts.params.max_accel_bias = 5.0;
+        motion_opts.params.max_accel_bias_cold = 5.0;
+        motion_opts.params.still_max_tilt_rad = 30f64.to_radians();
         let mut warned = false;
-        let mut measure = |cal: &file::CalibrationFile,
-                           round: usize|
-         -> Result<Vector3<f64>, String> {
-            let mut o = track::replay::Options {
-                apply_recorded_poses: false,
-                ..Default::default()
-            };
-            (
-                o.params.noise.accel,
-                o.params.noise.accel_bias,
-                o.params.noise.accel_per_accel,
-            ) = (0.05, 2e-3, 0.0);
-            let r = track::replay::replay(rec, cal, &imu, &o)?;
-            if !warned && r.stopped.is_some() {
-                replay_warning(&r);
-                warned = true;
+        let motion_replay = track::replay::replay(rec, &cal0, &imu, &motion_opts)?;
+        if motion_replay.stopped.is_some() {
+            replay_warning(&motion_replay);
+            warned = true;
+        }
+        let cameras: Vec<(usize, calib::camera::CameraModel, Isometry3<f64>)> = motion_replay
+            .sensors
+            .iter()
+            .map(|&(id, _, cam)| (id, cam.model, cam.world_from_cam))
+            .collect();
+        let motion_result = gravity::estimate_from_fixed_cameras_epochs(
+            &cameras,
+            &motion_replay.refit_epochs,
+            &calib::motion::MotionParams::default(),
+        )
+        .and_then(|mg| {
+            gravity::check_motion(&mg, &solve::Acceptance::default())?;
+            Ok(mg)
+        });
+        let (total, source_kind) = match motion_result {
+            Ok(mg) => {
+                let spread = mg
+                    .spread_deg()
+                    .map_or("n/a".to_string(), |d| format!("{d:.2} deg"));
+                println!(
+                    "gravity {:.3} m/s^2 from {} motion segments (residual median {:.1} mm, p90 {:.1} mm); independent estimates within {spread}",
+                    mg.gravity.norm(),
+                    mg.segments,
+                    mg.residual_median_m * 1e3,
+                    mg.residual_p90_m * 1e3
+                );
+                let total = gravity::tilt_from_up(&mg.gravity);
+                if total.angle() < 0.02f64.to_radians() {
+                    println!("level already");
+                    return Ok(());
+                }
+                (total, "the motion")
             }
-            let (mut sum, mut n) = (Vector3::zeros(), 0usize);
-            for (h, hand_accel) in accel.iter().enumerate() {
-                let poses: Vec<eval::TruthSample> = r.hands[h]
-                    .iter()
-                    .map(|p| eval::TruthSample {
-                        t_ns: p.t_ns,
-                        pose: p.pose,
-                    })
-                    .collect();
-                let mut rots = vec![];
-                let mut raw = vec![];
-                for (a, b, pose) in calib::rig::holds(&poses, 1_500_000_000) {
-                    let s: Vec<Vector3<f64>> = hand_accel
-                        .iter()
-                        .filter(|x| x.0 >= a && x.0 <= b)
-                        .map(|x| x.1)
-                        .collect();
-                    if s.len() >= 100 {
-                        rots.push(pose.rotation);
-                        raw.push(s.iter().sum::<Vector3<f64>>() / s.len() as f64);
+            Err(motion_err) => {
+                // Fallback for legacy static-hold recordings (e.g. rigid tabletop captures with
+                // too little waving motion). Hold windows are frozen after round 1 so borderline
+                // holds cannot drop out mid-secant.
+                let mut accel: [Vec<(u64, Vector3<f64>)>; 2] = [vec![], vec![]];
+                for r in Reader::open(rec)? {
+                    if r.rtype == recorder::CONTROLLER_STATE {
+                        if let Some((h, st)) = recorder::decode_state(&r.payload) {
+                            if h < 2 && accel[h].last().is_none_or(|p| p.0 < st.sample_host_ns) {
+                                accel[h].push((st.sample_host_ns, calib::vec3(st.imu_accel)));
+                            }
+                        }
                     }
                 }
-                let name = ["left", "right"][h];
-                let Some(ac) = gravity::accel_cal(&raw, gravity::STANDARD_GRAVITY) else {
-                    if first {
-                        println!("Touch {name}: {} holds, too few or too alike to calibrate its accelerometer", raw.len());
+                struct FrozenHand {
+                    name: &'static str,
+                    hand: usize,
+                    windows: Vec<(u64, u64)>,
+                    ups: Vec<Vector3<f64>>,
+                }
+                let hold_replay = |cal: &file::CalibrationFile,
+                                   warned: &mut bool|
+                 -> Result<track::replay::Replay, String> {
+                    let mut o = track::replay::Options {
+                        apply_recorded_poses: false,
+                        ..Default::default()
+                    };
+                    (
+                        o.params.noise.accel,
+                        o.params.noise.accel_bias,
+                        o.params.noise.accel_per_accel,
+                    ) = (0.05, 2e-3, 0.0);
+                    let r = track::replay::replay(rec, cal, &imu, &o)?;
+                    if !*warned && r.stopped.is_some() {
+                        replay_warning(&r);
+                        *warned = true;
                     }
-                    continue;
+                    Ok(r)
                 };
-                if first {
+                let r1 = hold_replay(&cal0, &mut warned)?;
+                let mut frozen: Vec<FrozenHand> = Vec::new();
+                let mut m0_sum = Vector3::zeros();
+                let mut m0_n = 0usize;
+                for (h, hand_accel) in accel.iter().enumerate() {
+                    let poses: Vec<eval::TruthSample> = r1.hands[h]
+                        .iter()
+                        .map(|p| eval::TruthSample {
+                            t_ns: p.t_ns,
+                            pose: p.pose,
+                        })
+                        .collect();
+                    let name = ["left", "right"][h];
+                    let extract = |holds: Vec<(u64, u64, Isometry3<f64>)>| {
+                        let (mut windows, mut rots, mut raw) = (vec![], vec![], vec![]);
+                        for (a, b, pose) in holds {
+                            let s: Vec<Vector3<f64>> = hand_accel
+                                .iter()
+                                .filter(|x| x.0 >= a && x.0 <= b)
+                                .map(|x| x.1)
+                                .collect();
+                            if s.len() >= 100 {
+                                windows.push((a, b));
+                                rots.push(pose.rotation);
+                                raw.push(s.iter().sum::<Vector3<f64>>() / s.len() as f64);
+                            }
+                        }
+                        (windows, rots, raw)
+                    };
+                    let (mut windows, mut rots, mut raw) =
+                        extract(calib::rig::holds(&poses, 1_500_000_000));
+                    let mut cal_ac = gravity::accel_cal(&raw, gravity::STANDARD_GRAVITY);
+                    if cal_ac.is_none() {
+                        let (hw, hr, hraw) = extract(calib::rig::holds_within(
+                            &poses,
+                            1_200_000_000,
+                            0.008,
+                            1.5f64.to_radians(),
+                        ));
+                        if let Some(ac) = gravity::accel_cal(&hraw, gravity::STANDARD_GRAVITY) {
+                            windows = hw;
+                            rots = hr;
+                            raw = hraw;
+                            cal_ac = Some(ac);
+                        }
+                    }
+                    let Some(ac) = cal_ac else {
+                        println!(
+                            "Touch {name}: {} holds, too few or too alike to calibrate its accelerometer",
+                            raw.len()
+                        );
+                        continue;
+                    };
                     println!(
                         "Touch {name}: {} holds; accelerometer bias ({:+.3}, {:+.3}, {:+.3}) m/s^2, scale ({:.4}, {:.4}, {:.4}), fits |g| to {:.4} m/s^2 rms",
                         raw.len(), ac.b.x, ac.b.y, ac.b.z, ac.d[(0, 0)], ac.d[(1, 1)], ac.d[(2, 2)], ac.rms
                     );
+                    let ups: Vec<Vector3<f64>> = raw.iter().map(|a| ac.apply(a)).collect();
+                    let (corr, res) = gravity::world_tilt(&rots, &ups);
+                    let rms = (res.iter().map(|x| x * x).sum::<f64>() / res.len() as f64).sqrt();
+                    println!(
+                        "round 1: Touch {name}: reads {:.3} deg of tilt; tracked tilt vs accelerometer {:.3} deg rms per hold",
+                        corr.norm().to_degrees(),
+                        rms.to_degrees()
+                    );
+                    m0_sum += corr * raw.len() as f64;
+                    m0_n += raw.len();
+                    frozen.push(FrozenHand {
+                        name,
+                        hand: h,
+                        windows,
+                        ups,
+                    });
                 }
-                let ups: Vec<Vector3<f64>> = raw.iter().map(|a| ac.apply(a)).collect();
-                let (corr, res) = gravity::world_tilt(&rots, &ups);
-                let rms = (res.iter().map(|x| x * x).sum::<f64>() / res.len() as f64).sqrt();
-                println!("round {round}: Touch {name}: reads {:.3} deg of tilt; tracked tilt vs accelerometer {:.3} deg rms per hold", corr.norm().to_degrees(), rms.to_degrees());
-                sum += corr * raw.len() as f64;
-                n += raw.len();
+                if m0_n == 0 {
+                    return Err(format!(
+                        "{motion_err}; wave both controllers for 30 s, turning your wrists where the sensors can see them"
+                    ));
+                }
+                let m0 = m0_sum / m0_n as f64;
+                if m0.norm() < 0.02f64.to_radians() {
+                    println!("level already");
+                    return Ok(());
+                }
+                let mut c = m0;
+                let mut m_prev = m0;
+                let mut c_prev = Vector3::zeros();
+                let mut gain = 1.0;
+                for round in 2..=4 {
+                    let r =
+                        hold_replay(&turned(&UnitQuaternion::from_scaled_axis(c)), &mut warned)?;
+                    let (mut sum, mut n) = (Vector3::zeros(), 0usize);
+                    for fh in &frozen {
+                        let (corr, rms) =
+                            measure_frozen_holds(&r.hands[fh.hand], &fh.windows, &fh.ups).map_err(
+                                |missing| {
+                                    format!(
+                                        "round {round}: Touch {} lost tracking in {missing} of {} frozen holds under trial tilt",
+                                        fh.name,
+                                        fh.windows.len()
+                                    )
+                                },
+                            )?;
+                        println!(
+                            "round {round}: Touch {}: reads {:.3} deg of tilt; tracked tilt vs accelerometer {:.3} deg rms per hold",
+                            fh.name,
+                            corr.norm().to_degrees(),
+                            rms.to_degrees()
+                        );
+                        sum += corr * fh.windows.len() as f64;
+                        n += fh.windows.len();
+                    }
+                    if n == 0 {
+                        return Err("tracked poses lost during hold leveling".into());
+                    }
+                    let m = sum / n as f64;
+                    let dc = c - c_prev;
+                    gain = ((m_prev - m).dot(&dc) / dc.norm_squared()).clamp(0.3, 1.5);
+                    if m.norm() < 0.02f64.to_radians() {
+                        break;
+                    }
+                    (c_prev, m_prev) = (c, m);
+                    c += m / gain;
+                }
+                println!("the tracker read {:.0}% of the tilt", gain * 100.0);
+                (UnitQuaternion::from_scaled_axis(c), "the holds")
             }
-            first = false;
-            if n == 0 {
-                return Err("no Touch has enough holds in different orientations".into());
-            }
-            Ok(sum / n as f64)
         };
-        let m0 = measure(&cal0, 1)?;
-        if m0.norm() < 0.02f64.to_radians() {
-            println!("level already");
-            return Ok(());
-        }
-        // secant: the reading falls by `gain` per unit of correction applied
-        let mut c = m0;
-        let mut m_prev = m0;
-        let mut c_prev = Vector3::zeros();
-        let mut gain = 1.0;
-        for round in 2..=4 {
-            let m = measure(&turned(&UnitQuaternion::from_scaled_axis(c)), round)?;
-            let dc = c - c_prev;
-            gain = ((m_prev - m).dot(&dc) / dc.norm_squared()).clamp(0.3, 1.5);
-            if m.norm() < 0.02f64.to_radians() {
-                break;
-            }
-            (c_prev, m_prev) = (c, m);
-            c += m / gain;
-        }
-        println!("the tracker read {:.0}% of the tilt", gain * 100.0);
-        let total = UnitQuaternion::from_scaled_axis(c);
         let cal = turned(&total);
         let v = total.scaled_axis().map(|x| x.to_degrees());
         println!(
@@ -6923,7 +7073,7 @@ fn calibrate_gravity_with(
         }
         let mut cal = cal;
         cal.source = format!(
-            "{}; leveled ({:+.3}, {:+.3}, {:+.3}) deg from the holds of {}",
+            "{}; leveled ({:+.3}, {:+.3}, {:+.3}) deg from {source_kind} of {}",
             cal.source,
             v.x,
             v.y,
@@ -10302,5 +10452,34 @@ mod tests {
             (lag_ns - 60_000_000).abs() <= 2_000_000,
             "expected ~60 ms lag, got {lag_ns} ns"
         );
+    }
+
+    #[test]
+    fn measure_frozen_holds_requires_every_hold_window_reliably_tracked() {
+        use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
+        let windows = vec![(0, 1_000_000_000), (2_000_000_000, 3_000_000_000)];
+        let ups = vec![Vector3::y(), Vector3::y()];
+        let mk_window = |start: u64, count: usize| -> Vec<eval::Published> {
+            (0..count)
+                .map(|k| eval::Published {
+                    t_ns: start + k as u64 * 2_000_000,
+                    pose: Isometry3::from_parts(
+                        Translation3::identity(),
+                        UnitQuaternion::identity(),
+                    ),
+                    vel: Vector3::zeros(),
+                    ang_vel_world: Vector3::zeros(),
+                })
+                .collect()
+        };
+        let mut full = mk_window(0, FROZEN_HOLD_MIN_SAMPLES);
+        full.extend(mk_window(2_000_000_000, FROZEN_HOLD_MIN_SAMPLES));
+        assert!(measure_frozen_holds(&full, &windows, &ups).is_ok());
+
+        // Dropping the second window to a single pose must fail rather than returning a tilt
+        // computed over only a subset of the original holds.
+        let mut sparse = mk_window(0, FROZEN_HOLD_MIN_SAMPLES);
+        sparse.extend(mk_window(2_000_000_000, 1));
+        assert_eq!(measure_frozen_holds(&sparse, &windows, &ups), Err(1));
     }
 }

@@ -410,14 +410,26 @@ pub fn calibrate(p: &Problem, initial: &State, use_hold: &dyn Fn(usize) -> bool)
 /// Holds of a reference controller: spans of at least `min_ns` moving less than 2 mm and 0.3
 /// degrees from their start, trimmed by a quarter second at both ends; with its mean pose.
 pub fn holds(samples: &[TruthSample], min_ns: u64) -> Vec<(u64, u64, Isometry3<f64>)> {
+    holds_within(samples, min_ns, 0.002, 0.3f64.to_radians())
+}
+
+/// Holds moving less than `max_pos_m` (metres) and `max_rot_rad` (radians) from their start for
+/// at least `min_ns`, trimmed by a quarter second at both ends; with each hold's mean pose.
+pub fn holds_within(
+    samples: &[TruthSample],
+    min_ns: u64,
+    max_pos_m: f64,
+    max_rot_rad: f64,
+) -> Vec<(u64, u64, Isometry3<f64>)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < samples.len() {
         let s = samples[i];
         let mut j = i;
         while j + 1 < samples.len()
-            && (samples[j + 1].pose.translation.vector - s.pose.translation.vector).norm() < 0.002
-            && samples[j + 1].pose.rotation.angle_to(&s.pose.rotation) < 0.3f64.to_radians()
+            && (samples[j + 1].pose.translation.vector - s.pose.translation.vector).norm()
+                < max_pos_m
+            && samples[j + 1].pose.rotation.angle_to(&s.pose.rotation) < max_rot_rad
         {
             j += 1;
         }

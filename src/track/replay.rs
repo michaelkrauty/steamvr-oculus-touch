@@ -15,9 +15,9 @@ use super::pipeline::{device_hand, FrameEvent, OverlapHint, Pipeline, Probe};
 use super::tracker::Stats;
 use super::vision::Camera;
 use crate::calib::camera::CameraModel;
-use crate::calib::capture::Led;
+use crate::calib::capture::{ImuSample, Led};
 use crate::calib::file::CalibrationFile;
-use crate::calib::refit::RefitSample;
+use crate::calib::refit::{RefitEpoch, RefitSample};
 use crate::calib::{iso_from_xyzw, vec3};
 use crate::engine::cstr_field;
 use crate::eval::Published;
@@ -57,6 +57,9 @@ pub struct Replay {
     pub agreement: Vec<(String, super::tracker::CameraAgreement)>,
     /// With `Options::collect_refit`: thinned synchronised multi-camera tracker observations.
     pub refit_samples: Vec<RefitSample>,
+    /// With `Options::collect_refit`: tracker observations split at `LED_MODEL` swaps and
+    /// `TRACKER_RESET` boundaries, each paired with its own LED model and monotonic IMU stream.
+    pub refit_epochs: Vec<RefitEpoch>,
     /// Registered sensors at the end of replay: `(camera_id, serial, Camera)` in serial order.
     pub sensors: Vec<(usize, String, Camera)>,
 }
@@ -72,6 +75,71 @@ pub fn replay(
     let mut out = Replay::default();
     let mut pending_poses: std::collections::BTreeMap<String, Isometry3<f64>> = Default::default();
     let mut last_body: [Option<(i32, Vec<Led>, Imu)>; 2] = [None, None];
+    struct ActiveEpoch {
+        device_id: i32,
+        leds: Vec<Led>,
+        imu: Vec<ImuSample>,
+    }
+    let mut active_epoch: [Option<ActiveEpoch>; 2] = [None, None];
+    let enforce_refit_cap = |out: &mut Replay| {
+        if o.refit_max_samples == 0 {
+            return;
+        }
+        if out.refit_samples.len() > o.refit_max_samples {
+            out.refit_samples.sort_by_key(|s| s.sample.host_ns);
+            let drop = out.refit_samples.len() - o.refit_max_samples;
+            out.refit_samples.drain(..drop);
+        }
+        let total: usize = out.refit_epochs.iter().map(|e| e.samples.len()).sum();
+        if total > o.refit_max_samples {
+            let mut order: Vec<(u64, usize, usize)> = Vec::with_capacity(total);
+            for (ep_idx, ep) in out.refit_epochs.iter().enumerate() {
+                for (s_idx, s) in ep.samples.iter().enumerate() {
+                    order.push((s.sample.host_ns, ep_idx, s_idx));
+                }
+            }
+            order.sort_by_key(|&(host_ns, ep_idx, s_idx)| (host_ns, ep_idx, s_idx));
+            let drop = total - o.refit_max_samples;
+            let mut keep: Vec<Vec<bool>> = out
+                .refit_epochs
+                .iter()
+                .map(|ep| vec![true; ep.samples.len()])
+                .collect();
+            for &(_, ep_idx, s_idx) in &order[..drop] {
+                keep[ep_idx][s_idx] = false;
+            }
+            for (ep, mask) in out.refit_epochs.iter_mut().zip(keep) {
+                let mut idx = 0usize;
+                ep.samples.retain(|_| {
+                    let k = mask[idx];
+                    idx += 1;
+                    k
+                });
+            }
+            out.refit_epochs.retain(|e| !e.samples.is_empty());
+        }
+    };
+    let flush_hand_epoch = |out: &mut Replay,
+                            p: &mut Pipeline,
+                            active_epoch: &mut [Option<ActiveEpoch>; 2],
+                            hand: usize| {
+        if !o.collect_refit {
+            return;
+        }
+        let samples = p.take_hand_refit_samples(hand);
+        out.refit_samples.extend(samples.iter().cloned());
+        if let Some(ep) = active_epoch[hand].take() {
+            if !samples.is_empty() || !ep.imu.is_empty() {
+                out.refit_epochs.push(RefitEpoch {
+                    device_id: ep.device_id,
+                    leds: ep.leds,
+                    samples,
+                    imu: ep.imu,
+                });
+            }
+        }
+        enforce_refit_cap(out);
+    };
     let o_delayed = o.delayed_ns;
     // Live, a frame's bridge hints are computed after its FRAME_OBS is written, so their
     // records follow it; collect them first. The frame is identified by serial and stamp.
@@ -152,6 +220,11 @@ pub fn replay(
                 }
                 if applied_live {
                     p.reset_refit_samples();
+                    out.refit_samples.clear();
+                    out.refit_epochs.clear();
+                    for ep in active_epoch.iter_mut().flatten() {
+                        ep.imu.clear();
+                    }
                 }
             }
             recorder::LED_MODEL => {
@@ -181,8 +254,16 @@ pub fn replay(
                     // output counts match whole-recording stats/misses/fits.
                     flush_hand_diagnostics(&mut out, &p, hand);
                     out.probes.append(&mut p.probes);
+                    flush_hand_epoch(&mut out, &mut p, &mut active_epoch, hand);
                 }
                 last_body[hand] = Some((device, leds.clone(), imu));
+                if o.collect_refit {
+                    active_epoch[hand] = Some(ActiveEpoch {
+                        device_id: device,
+                        leds: leds.clone(),
+                        imu: Vec::new(),
+                    });
+                }
                 p.body(device, leds, imu.position);
                 p.gyro_range(device, imu.gyro);
             }
@@ -197,6 +278,14 @@ pub fn replay(
                     if p.has_body(hand) {
                         flush_hand_diagnostics(&mut out, &p, hand);
                         out.probes.append(&mut p.probes);
+                        flush_hand_epoch(&mut out, &mut p, &mut active_epoch, hand);
+                    }
+                    if o.collect_refit {
+                        active_epoch[hand] = Some(ActiveEpoch {
+                            device_id: body_dev,
+                            leds: leds.clone(),
+                            imu: Vec::new(),
+                        });
                     }
                     p.body(body_dev, leds, imu.position);
                     p.gyro_range(body_dev, imu.gyro);
@@ -218,6 +307,22 @@ pub fn replay(
                 };
                 if hand > 1 {
                     continue;
+                }
+                if o.collect_refit {
+                    if let Some(ep) = active_epoch[hand].as_mut() {
+                        if st.device_time_ns != 0
+                            && ep
+                                .imu
+                                .last()
+                                .is_none_or(|l| l.device_time_ns < st.device_time_ns)
+                        {
+                            ep.imu.push(ImuSample {
+                                device_time_ns: st.device_time_ns,
+                                accel: vec3(st.imu_accel),
+                                gyro: vec3(st.imu_gyro),
+                            });
+                        }
+                    }
                 }
                 if let Some(s) = p.imu(
                     hand,
@@ -286,7 +391,29 @@ pub fn replay(
     out.agreement = p.camera_agreement();
     out.events = std::mem::take(&mut p.events);
     out.probes.append(&mut p.probes);
-    out.refit_samples = p.take_refit_samples();
+    let tail = p.take_refit_samples();
+    out.refit_samples.extend(tail.iter().cloned());
+    if o.collect_refit {
+        let mut by_hand: [Vec<RefitSample>; 2] = [Vec::new(), Vec::new()];
+        for sample in tail {
+            if let Some(hand) = device_hand(sample.sample.device_id) {
+                by_hand[hand].push(sample);
+            }
+        }
+        for (hand, samples) in by_hand.into_iter().enumerate() {
+            if let Some(ep) = active_epoch[hand].take() {
+                if !samples.is_empty() || !ep.imu.is_empty() {
+                    out.refit_epochs.push(RefitEpoch {
+                        device_id: ep.device_id,
+                        leds: ep.leds,
+                        samples,
+                        imu: ep.imu,
+                    });
+                }
+            }
+        }
+        enforce_refit_cap(&mut out);
+    }
     out.sensors = p.registered_sensors();
     Ok(out)
 }
@@ -1336,5 +1463,471 @@ mod tests {
             3,
             "misses from all three segments"
         );
+
+        // Single-sensor unthinned refit collection (used by offline fixed-camera floor leveling)
+        // also collects validated single-camera observations split cleanly per epoch.
+        let single_opts = Options {
+            collect_refit: true,
+            refit_unthinned: true,
+            refit_max_samples: 0,
+            ..Default::default()
+        };
+        let single = replay(&path, &cal, &|_| Some(Imu::from(imu_pos)), &single_opts).unwrap();
+        assert_eq!(single.refit_epochs.len(), 3);
+        for (idx, ep) in single.refit_epochs.iter().enumerate() {
+            assert_eq!(
+                ep.samples.len(),
+                1,
+                "single-sensor epoch {idx} kept its tracked optical update"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_splits_refit_epochs_at_tracker_reset_and_led_model_swap() {
+        use crate::calib::capture::{MATCH_GOOD, MATCH_STRONG};
+        use crate::calib::synth;
+        use crate::engine::{Blob as EngineBlob, FrameInfo};
+        use crate::track::pipeline::HMD_SENSORS_REPORT;
+        use nalgebra::Point3;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refit_epochs.rec");
+        let model_a = synth::touch_leds();
+        let mut model_b = model_a.clone();
+        model_b[0].pos.x += 0.002;
+        let to_entries = |leds: &[Led]| -> Vec<LedEntry> {
+            leds.iter()
+                .map(|l| LedEntry {
+                    pos: [l.pos.x as f32, l.pos.y as f32, l.pos.z as f32],
+                    dir: [l.dir.x as f32, l.dir.y as f32, l.dir.z as f32],
+                })
+                .collect()
+        };
+        let roundtrip = |leds: &[Led]| -> Vec<Led> {
+            to_entries(leds)
+                .into_iter()
+                .map(|l| Led {
+                    pos: vec3(l.pos),
+                    dir: vec3(l.dir),
+                })
+                .collect()
+        };
+        let imu_pos = Vector3::new(0.0, 0.0, 0.05);
+        let cam0_pose = Isometry3::translation(-0.4, 0.0, 0.0);
+        let cam1_pose = Isometry3::translation(0.4, 0.0, 0.0);
+        let s0 = sensor_info("CAM0");
+        let s1 = sensor_info("CAM1");
+        let cam_model = CameraModel::from_sensor(&s0);
+        let cal = CalibrationFile {
+            format: FORMAT.into(),
+            version: VERSION,
+            created_unix_s: 0,
+            world: String::new(),
+            source: String::new(),
+            sensors: vec![
+                SensorEntry {
+                    serial: "CAM0".into(),
+                    orient_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    pos: [-0.4, 0.0, 0.0],
+                    rms_px: 0.2,
+                    observations: 100,
+                },
+                SensorEntry {
+                    serial: "CAM1".into(),
+                    orient_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    pos: [0.4, 0.0, 0.0],
+                    rms_px: 0.2,
+                    observations: 100,
+                },
+            ],
+            stats: CalStats {
+                reference: String::new(),
+                gravity_mps2: 9.81,
+                gravity_spread_deg: None,
+                motion_segments: 0,
+                samples: 0,
+                rejected_views: 0,
+            },
+        };
+
+        let rec = Recorder::new(1 << 20);
+        rec.start(&path, 1).unwrap();
+        rec.write(SENSOR_INFO, 10, &[as_bytes(&s0)]);
+        rec.write(SENSOR_INFO, 10, &[as_bytes(&s1)]);
+        let write_model = |t: u64, entries: &[LedEntry]| {
+            let p = led_model_prefix(crate::calib::DEVICE_LEFT, entries.len());
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + entries.len());
+            parts.push(&p);
+            for l in entries {
+                parts.push(as_bytes(l));
+            }
+            rec.write(LED_MODEL, t, &parts);
+        };
+        let write_hmd_and_imu = |host_start: u64, dev_start: u64, count: usize| {
+            let mut hmd = [0u8; 64];
+            hmd[0] = HMD_SENSORS_REPORT;
+            let hmd_hdr = 0i32.to_le_bytes();
+            for i in 0..count {
+                let host_ns = host_start + i as u64 * 2_000_000;
+                let dev_ns = dev_start + i as u64 * 2_000_000;
+                let hmd_us = (host_ns / 1000) as u32;
+                hmd[8..12].copy_from_slice(&hmd_us.to_le_bytes());
+                rec.write(recorder::RAW_REPORT, host_ns, &[&hmd_hdr, &hmd]);
+                let c = ControllerState {
+                    device_time_ns: dev_ns,
+                    received_host_ns: host_ns,
+                    imu_accel: [0.0, 9.80665, 0.0],
+                    ..Default::default()
+                };
+                let mut hand = [0u8; 8];
+                hand[..4].copy_from_slice(&(HAND_LEFT as u32).to_le_bytes());
+                rec.write(recorder::CONTROLLER_STATE, host_ns, &[&hand, as_bytes(&c)]);
+            }
+        };
+        let pose = Isometry3::translation(0.0, 0.0, 1.2);
+        let write_frame = |serial: &[u8], cam_pose: Isometry3<f64>, leds: &[Led], exp_ns: u64| {
+            let cam_from_obj = cam_pose.inverse() * pose;
+            let blobs: Vec<EngineBlob> = leds
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let pc = cam_from_obj * Point3::from(l.pos);
+                    if pc.z <= 0.1 {
+                        return None;
+                    }
+                    if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm() < 0.3 {
+                        return None;
+                    }
+                    let uv = cam_model.project(&pc.coords)?;
+                    Some(EngineBlob {
+                        x: uv.x as f32,
+                        y: uv.y as f32,
+                        width: 3,
+                        height: 3,
+                        area: 9,
+                        led_id: (crate::calib::DEVICE_LEFT << 8) | i as i32,
+                    })
+                })
+                .collect();
+            let mut serial_bytes = [0 as std::ffi::c_char; 32];
+            for (dst, &b) in serial_bytes.iter_mut().zip(serial) {
+                *dst = b as std::ffi::c_char;
+            }
+            let mut info = FrameInfo {
+                serial: serial_bytes,
+                frame_start_host_ns: exp_ns,
+                exposure_valid: 1,
+                exposure_count: 1,
+                exposure_hmd_ts: (exp_ns / 1000) as u32,
+                n_devices: 1,
+                ..Default::default()
+            };
+            let (o, q) = crate::calib::iso_to_xyzw(&cam_from_obj);
+            info.devices[0].device_id = crate::calib::DEVICE_LEFT;
+            info.devices[0].match_flags = MATCH_GOOD | MATCH_STRONG;
+            info.devices[0].pose_valid = 1;
+            info.devices[0].cam_orient = o;
+            info.devices[0].cam_pos = q;
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + blobs.len());
+            parts.push(as_bytes(&info));
+            for b in &blobs {
+                parts.push(as_bytes(b));
+            }
+            rec.write(recorder::FRAME_OBS, exp_ns + 5_000_000, &parts);
+        };
+
+        let mut t = 1_000_000_000u64;
+        write_model(t - 1_000_000, &to_entries(&model_a));
+        write_hmd_and_imu(t, 10_000_000, 35);
+        write_frame(b"CAM0", cam0_pose, &model_a, t + 20_000_000);
+        write_frame(b"CAM1", cam1_pose, &model_a, t + 40_000_000);
+        t += 120_000_000;
+        write_model(t - 1_000_000, &to_entries(&model_b));
+        write_hmd_and_imu(t, 10_000_000, 35);
+        write_frame(b"CAM0", cam0_pose, &model_b, t + 20_000_000);
+        write_frame(b"CAM1", cam1_pose, &model_b, t + 40_000_000);
+        t += 120_000_000;
+        rec.write(
+            recorder::TRACKER_RESET,
+            t - 1_000_000,
+            &[&recorder::tracker_reset_payload(
+                crate::calib::DEVICE_LEFT,
+                2,
+            )],
+        );
+        write_hmd_and_imu(t, 10_000_000, 35);
+        write_frame(b"CAM0", cam0_pose, &model_b, t + 20_000_000);
+        write_frame(b"CAM1", cam1_pose, &model_b, t + 40_000_000);
+        rec.stop();
+
+        let refit_opts = Options {
+            collect_refit: true,
+            refit_unthinned: true,
+            refit_max_samples: 0,
+            ..Default::default()
+        };
+        let refit_out = replay(&path, &cal, &|_| Some(Imu::from(imu_pos)), &refit_opts).unwrap();
+        assert_eq!(refit_out.refit_epochs.len(), 3, "one epoch per segment");
+        assert_eq!(refit_out.refit_epochs[0].leds, roundtrip(&model_a));
+        assert_eq!(refit_out.refit_epochs[1].leds, roundtrip(&model_b));
+        assert_eq!(refit_out.refit_epochs[2].leds, roundtrip(&model_b));
+        assert_ne!(
+            refit_out.refit_epochs[0].leds,
+            refit_out.refit_epochs[1].leds
+        );
+        assert_eq!(
+            refit_out.refit_epochs[1].leds,
+            refit_out.refit_epochs[2].leds
+        );
+        for (idx, ep) in refit_out.refit_epochs.iter().enumerate() {
+            assert_eq!(
+                ep.imu.len(),
+                35,
+                "epoch {idx} kept its 35 restarted IMU samples"
+            );
+            assert_eq!(ep.imu[0].device_time_ns, 10_000_000);
+            assert_eq!(
+                ep.samples.len(),
+                1,
+                "epoch {idx} kept its own confirmed optical update"
+            );
+            assert!(
+                ep.samples[0].sample.device_time_ns >= ep.imu[0].device_time_ns
+                    && ep.samples[0].sample.device_time_ns <= ep.imu.last().unwrap().device_time_ns,
+                "epoch {idx} optical pose timestamp falls within its own epoch IMU span"
+            );
+        }
+
+        // A nonzero refit_max_samples cap stays enforced across tracker resets and model swaps.
+        let capped_opts = Options {
+            refit_max_samples: 1,
+            ..refit_opts
+        };
+        let capped = replay(&path, &cal, &|_| Some(Imu::from(imu_pos)), &capped_opts).unwrap();
+        assert_eq!(capped.refit_samples.len(), 1);
+        let epoch_samples: usize = capped.refit_epochs.iter().map(|e| e.samples.len()).sum();
+        assert_eq!(epoch_samples, 1);
+        assert_eq!(
+            capped.refit_epochs[0].samples[0],
+            refit_out.refit_epochs[2].samples[0]
+        );
+    }
+
+    /// When one hand resets after the other hand recorded an older exposure, a nonzero
+    /// `refit_max_samples` cap evicts by exposure time across both hands rather than append order.
+    #[test]
+    fn replay_caps_refit_samples_chronologically_across_hands_and_resets() {
+        use crate::calib::capture::{MATCH_GOOD, MATCH_STRONG};
+        use crate::calib::synth;
+        use crate::engine::{Blob as EngineBlob, FrameInfo};
+        use crate::shm::HAND_RIGHT;
+        use crate::track::pipeline::HMD_SENSORS_REPORT;
+        use nalgebra::Point3;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cap_two_hands.rec");
+        let model = synth::touch_leds();
+        let entries: Vec<LedEntry> = model
+            .iter()
+            .map(|l| LedEntry {
+                pos: [l.pos.x as f32, l.pos.y as f32, l.pos.z as f32],
+                dir: [l.dir.x as f32, l.dir.y as f32, l.dir.z as f32],
+            })
+            .collect();
+        let imu_pos = Vector3::new(0.0, 0.0, 0.05);
+        let cam0_pose = Isometry3::translation(-0.4, 0.0, 0.0);
+        let cam1_pose = Isometry3::translation(0.4, 0.0, 0.0);
+        let s0 = sensor_info("CAM0");
+        let s1 = sensor_info("CAM1");
+        let cam_model = CameraModel::from_sensor(&s0);
+        let cal = CalibrationFile {
+            format: FORMAT.into(),
+            version: VERSION,
+            created_unix_s: 0,
+            world: String::new(),
+            source: String::new(),
+            sensors: vec![
+                SensorEntry {
+                    serial: "CAM0".into(),
+                    orient_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    pos: [-0.4, 0.0, 0.0],
+                    rms_px: 0.2,
+                    observations: 100,
+                },
+                SensorEntry {
+                    serial: "CAM1".into(),
+                    orient_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    pos: [0.4, 0.0, 0.0],
+                    rms_px: 0.2,
+                    observations: 100,
+                },
+            ],
+            stats: CalStats {
+                reference: String::new(),
+                gravity_mps2: 9.81,
+                gravity_spread_deg: None,
+                motion_segments: 0,
+                samples: 0,
+                rejected_views: 0,
+            },
+        };
+
+        let rec = Recorder::new(1 << 20);
+        rec.start(&path, 1).unwrap();
+        rec.write(SENSOR_INFO, 10, &[as_bytes(&s0)]);
+        rec.write(SENSOR_INFO, 10, &[as_bytes(&s1)]);
+        for dev in [crate::calib::DEVICE_LEFT, crate::calib::DEVICE_RIGHT] {
+            let p = led_model_prefix(dev, entries.len());
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + entries.len());
+            parts.push(&p);
+            for l in &entries {
+                parts.push(as_bytes(l));
+            }
+            rec.write(LED_MODEL, 999_000_000, &parts);
+        }
+        let write_hmd_and_imu = |host_start: u64, dev_start: u64, count: usize| {
+            let mut hmd = [0u8; 64];
+            hmd[0] = HMD_SENSORS_REPORT;
+            let hmd_hdr = 0i32.to_le_bytes();
+            for i in 0..count {
+                let host_ns = host_start + i as u64 * 2_000_000;
+                let dev_ns = dev_start + i as u64 * 2_000_000;
+                let hmd_us = (host_ns / 1000) as u32;
+                hmd[8..12].copy_from_slice(&hmd_us.to_le_bytes());
+                rec.write(recorder::RAW_REPORT, host_ns, &[&hmd_hdr, &hmd]);
+                for h in [HAND_LEFT, HAND_RIGHT] {
+                    let c = ControllerState {
+                        device_time_ns: dev_ns,
+                        received_host_ns: host_ns,
+                        imu_accel: [0.0, 9.80665, 0.0],
+                        ..Default::default()
+                    };
+                    let mut hand = [0u8; 8];
+                    hand[..4].copy_from_slice(&(h as u32).to_le_bytes());
+                    rec.write(recorder::CONTROLLER_STATE, host_ns, &[&hand, as_bytes(&c)]);
+                }
+            }
+        };
+        let write_frame = |serial: &[u8],
+                           cam_pose: Isometry3<f64>,
+                           dev: i32,
+                           pose: Isometry3<f64>,
+                           exp_ns: u64| {
+            let cam_from_obj = cam_pose.inverse() * pose;
+            let blobs: Vec<EngineBlob> = model
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let pc = cam_from_obj * Point3::from(l.pos);
+                    if pc.z <= 0.1 {
+                        return None;
+                    }
+                    if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm() < 0.3 {
+                        return None;
+                    }
+                    let uv = cam_model.project(&pc.coords)?;
+                    Some(EngineBlob {
+                        x: uv.x as f32,
+                        y: uv.y as f32,
+                        width: 3,
+                        height: 3,
+                        area: 9,
+                        led_id: (dev << 8) | i as i32,
+                    })
+                })
+                .collect();
+            let mut serial_bytes = [0 as std::ffi::c_char; 32];
+            for (dst, &b) in serial_bytes.iter_mut().zip(serial) {
+                *dst = b as std::ffi::c_char;
+            }
+            let mut info = FrameInfo {
+                serial: serial_bytes,
+                frame_start_host_ns: exp_ns,
+                exposure_valid: 1,
+                exposure_count: 1,
+                exposure_hmd_ts: (exp_ns / 1000) as u32,
+                n_devices: 1,
+                ..Default::default()
+            };
+            let (o, q) = crate::calib::iso_to_xyzw(&cam_from_obj);
+            info.devices[0].device_id = dev;
+            info.devices[0].match_flags = MATCH_GOOD | MATCH_STRONG;
+            info.devices[0].pose_valid = 1;
+            info.devices[0].cam_orient = o;
+            info.devices[0].cam_pos = q;
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + blobs.len());
+            parts.push(as_bytes(&info));
+            for b in &blobs {
+                parts.push(as_bytes(b));
+            }
+            rec.write(recorder::FRAME_OBS, exp_ns + 5_000_000, &parts);
+        };
+
+        let left_pose = Isometry3::translation(-0.2, 0.0, 1.2);
+        let right_pose = Isometry3::translation(0.2, 0.0, 1.2);
+        let t0 = 1_000_000_000u64;
+        write_hmd_and_imu(t0, 10_000_000, 120);
+        // Older confirmed exposure on RIGHT at t0 + 40 ms (never resets, flushed at end of replay).
+        write_frame(
+            b"CAM0",
+            cam0_pose,
+            crate::calib::DEVICE_RIGHT,
+            right_pose,
+            t0 + 20_000_000,
+        );
+        write_frame(
+            b"CAM1",
+            cam1_pose,
+            crate::calib::DEVICE_RIGHT,
+            right_pose,
+            t0 + 40_000_000,
+        );
+        // Newer confirmed exposure on LEFT at t0 + 180 ms, then LEFT resets immediately after
+        // (flushed BEFORE RIGHT's older exposure).
+        write_frame(
+            b"CAM0",
+            cam0_pose,
+            crate::calib::DEVICE_LEFT,
+            left_pose,
+            t0 + 160_000_000,
+        );
+        write_frame(
+            b"CAM1",
+            cam1_pose,
+            crate::calib::DEVICE_LEFT,
+            left_pose,
+            t0 + 180_000_000,
+        );
+        rec.write(
+            recorder::TRACKER_RESET,
+            t0 + 220_000_000,
+            &[&recorder::tracker_reset_payload(
+                crate::calib::DEVICE_LEFT,
+                2,
+            )],
+        );
+        rec.stop();
+
+        let opts = Options {
+            collect_refit: true,
+            refit_unthinned: true,
+            refit_max_samples: 1,
+            ..Default::default()
+        };
+        let out = replay(&path, &cal, &|_| Some(Imu::from(imu_pos)), &opts).unwrap();
+        assert_eq!(out.refit_samples.len(), 1);
+        assert_eq!(
+            out.refit_samples[0].sample.device_id,
+            crate::calib::DEVICE_LEFT,
+            "must keep newer LEFT exposure instead of older RIGHT exposure flushed at end"
+        );
+        let epoch_samples: Vec<&RefitSample> = out
+            .refit_epochs
+            .iter()
+            .flat_map(|e| e.samples.iter())
+            .collect();
+        assert_eq!(epoch_samples.len(), 1);
+        assert_eq!(epoch_samples[0].sample.device_id, crate::calib::DEVICE_LEFT);
     }
 }
