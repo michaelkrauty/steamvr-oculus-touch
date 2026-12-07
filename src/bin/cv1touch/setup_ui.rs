@@ -51,7 +51,7 @@ pub(super) fn stage_name(stage: Stage) -> &'static str {
 pub(super) fn stage_minutes(stage: Stage) -> &'static str {
     match stage {
         Stage::Camera => "~2 min",
-        Stage::Gravity => "~2 min",
+        Stage::Gravity => "~1 min",
         Stage::Render => "~1 min",
         Stage::Inputs => "~1 min",
         Stage::Registration => "~3 min",
@@ -571,7 +571,7 @@ mod tests {
         assert_eq!(
             redo_menu(&done, &Glyphs::for_terminal(false)),
             "  ✓ Sensor positions    done   1: redo (~2 min, then Headset alignment ~3 min)\n  \
-             ✓ Floor level         done   2: redo (~2 min)\n  \
+             ✓ Floor level         done   2: redo (~1 min)\n  \
              ✓ Controller model    done   3: redo (~1 min)\n  \
              ✓ Buttons and sticks  done   4: redo (~1 min)\n  \
              ✓ Headset alignment   done   5: redo (~3 min)"

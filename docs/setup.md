@@ -97,7 +97,7 @@ cv1touch setup
 In the terminal, press Enter to start each stage or `q` to quit; with your hands full, A on the right controller starts steps in both the desktop app and the terminal. Timed steps start with one haptic pulse and beep and end with two. Setup remembers finished stages in `~/.local/state/cv1touch/setup.json`, so running it again continues where you left off. It never pairs controllers, changes firmware or permissions, or restarts services.
 
 1. **Sensor positions** (60 s): slowly wave both controllers around the whole play area, high and low, near and far from each sensor, turning your wrists so the rings face every way. Views shared by two sensors matter most. A good result also levels the floor.
-2. **Floor level** (only if the previous stage did not level it): 12 times, turn both controllers into a new position with the rings in view, hold still, press A, and keep still until the double beep (3 s).
+2. **Floor level** (only if the previous stage did not level it, 30 s): wave both controllers around the play area, turning your wrists so the rings face every way where the sensors can see them.
 3. **Controller model** (5 s): keep both controllers awake. This lines up the controller drawn in VR with the real one.
 4. **Buttons and sticks**: release everything, pull both triggers fully, squeeze both grips fully, then circle both sticks against their edges. See [input calibration](input-calibration.md).
 5. **Headset alignment**: needs SteamVR running with your headset tracking. The guide checks the buttons and haptics first, then explains the whole procedure, since you will not see the screen:
@@ -168,7 +168,7 @@ cv1touch calibrate place SERIAL "$dir/add-sensor.rec"
 | Stage | Command |
 | --- | --- |
 | Sensor positions | `cv1touch calibrate` (60 s capture and solve) |
-| Floor level | `cv1touch calibrate gravity LOG --write` on a tracking log of at least 12 still holds of 2 s or more |
+| Floor level | `cv1touch calibrate gravity LOG --write` on a 30 s waving log (legacy static-hold logs also work) |
 | Controller model | `cv1touch fit-render [REC]` |
 | Buttons and sticks | `cv1touch calibrate inputs` |
 | Headset alignment | `cv1touch register --headset` |

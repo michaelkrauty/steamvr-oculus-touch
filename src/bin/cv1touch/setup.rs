@@ -698,20 +698,13 @@ fn timed_window(seconds: u64) -> Result<(), String> {
 const START: &str = "Press A on the right controller (or Enter) to start.";
 const START_EVENTS: &str = "Press A on the right controller, or click Start capture when ready.";
 
-/// Prints `GRAVITY_HOLDS` for terminal setup without repeating `stage_start.instructions` in
-/// `setup --events`.
-fn emit_gravity_intro() {
-    if !events::on() {
-        human_action(GRAVITY_HOLDS);
-    }
-}
-
 fn timed_capture_prompt(stage: Stage, events_mode: bool) -> String {
     if events_mode {
         return START_EVENTS.to_string();
     }
     match stage {
         Stage::Render => format!("{RENDER_WAKE}\n{START}"),
+        Stage::Gravity => format!("{GRAVITY_MOTION}\n{START}"),
         _ => format!("{CAMERA_MOTION}\n{START}"),
     }
 }
@@ -729,30 +722,20 @@ fn headset_start_prompt(quick: bool, events_mode: bool) -> &'static str {
 
 const CAMERA_MOTION: &str = "This works out where each of your Rift sensors is in the room. The sensors find their places by\nwatching the lights in the controllers' rings, and moments when two sensors see a controller at\nonce matter most. For 60 seconds, until the double beep, slowly wave both controllers around\nthe whole play area: high and low, close to each sensor and far from it, turning your wrists so\nthe rings face every way.";
 
-const GRAVITY_HOLDS: &str = "This finds which way is down, so the floor in VR is level. Each controller can feel gravity, but\nonly while it is held perfectly still, and only accurately when that is done in many different\npositions. Keep the rings where the sensors can see them.\nDo this 12 times: turn and tilt both controllers into a new position, hold them still, press A\n(or Enter), and keep them still until the double beep (3 seconds).";
+const GRAVITY_MOTION: &str = "This finds which way is down, so the floor in VR is level. For 30 seconds, until the double beep,\nwave both controllers around the play area, turning your wrists so the rings face every way where\nthe sensors can see them.";
 
 const RENDER_WAKE: &str = "This lines up the controller you see in VR with the real one: each controller reports where its\nlights are, and the guide moves SteamVR's 3D model to match. Nothing to aim or hold: just keep\nboth controllers awake (move them a little now and then) for 5 seconds, until the double beep.";
 
-fn timed_capture(
-    stage: Stage,
-    checkpoint: &mut Checkpoint,
-    gravity: bool,
-) -> Result<PathBuf, String> {
+fn timed_capture(stage: Stage, checkpoint: &mut Checkpoint) -> Result<PathBuf, String> {
     let rec = capture_path(stage, checkpoint)?;
     let mut guard = start_recording(&rec, false)?;
-    let result = if gravity {
-        emit_gravity_intro();
-        (1..=12).try_for_each(|hold| -> Result<(), String> {
-            go_signal(&format!(
-                "  Hold {hold}/12: still, in a new orientation, then A."
-            ))?;
-            timed_window(3)
-        })
-    } else if stage == Stage::Render {
-        go_signal(&timed_capture_prompt(stage, events::on())).and_then(|()| timed_window(5))
-    } else {
-        go_signal(&timed_capture_prompt(stage, events::on())).and_then(|()| timed_window(60))
+    let seconds = match stage {
+        Stage::Render => 5,
+        Stage::Gravity => 30,
+        _ => 60,
     };
+    let result =
+        go_signal(&timed_capture_prompt(stage, events::on())).and_then(|()| timed_window(seconds));
     let stopped =
         daemon_request(&guard.command, RECORD_STOP_TIMEOUT).map_err(|error| error.to_string());
     let stopped_ok = stopped
@@ -839,13 +822,34 @@ fn verify_fitted_dependencies(
 // Calibration load acknowledges the requested mode before the engine reopens.
 // Require two samples in the applied mode: counters reset during reopen, so compare the
 // new stream with itself rather than requiring it to exceed pre-reload counters.
+#[cfg(test)]
 fn wait_reload_with(
+    before: &Inspection,
+    expected_mode: &str,
+    timeout: Duration,
+    sample: impl FnMut() -> Result<(Option<serde_json::Value>, Option<RawInputs>, u64), String>,
+    elapsed: impl FnMut() -> Duration,
+    pause: impl FnMut(),
+) -> Result<(), String> {
+    wait_reload_inner(
+        before,
+        expected_mode,
+        timeout,
+        sample,
+        elapsed,
+        pause,
+        || {},
+    )
+}
+
+fn wait_reload_inner(
     before: &Inspection,
     expected_mode: &str,
     timeout: Duration,
     mut sample: impl FnMut() -> Result<(Option<serde_json::Value>, Option<RawInputs>, u64), String>,
     mut elapsed: impl FnMut() -> Duration,
     mut pause: impl FnMut(),
+    mut on_waiting_for_controllers: impl FnMut(),
 ) -> Result<(), String> {
     let generation = before
         .generation
@@ -932,14 +936,16 @@ fn wait_reload_with(
                     .collect::<BTreeMap<_, _>>()
             });
         if let Some(current) = current {
-            if fresh
-                && previous.as_ref().is_some_and(|old| {
-                    current
-                        .iter()
-                        .all(|(serial, frames)| old.get(serial).is_some_and(|prior| frames > prior))
-                })
-            {
-                return Ok(());
+            let advancing = previous.as_ref().is_some_and(|old| {
+                current
+                    .iter()
+                    .all(|(serial, frames)| old.get(serial).is_some_and(|prior| frames > prior))
+            });
+            if advancing {
+                if fresh {
+                    return Ok(());
+                }
+                on_waiting_for_controllers();
             }
             previous = Some(current);
         } else {
@@ -954,7 +960,8 @@ fn wait_reload(before: &Inspection, expected_mode: &str) -> Result<(), String> {
     say("Restarting tracking; keep the controllers awake.");
     let start = std::time::Instant::now();
     let mut ticker = events::Ticker::new(Duration::from_secs(1));
-    wait_reload_with(
+    let mut wake_noted = false;
+    wait_reload_inner(
         before,
         expected_mode,
         Duration::from_secs(30),
@@ -981,6 +988,12 @@ fn wait_reload(before: &Inspection, expected_mode: &str) -> Result<(), String> {
                 events::progress("reload", elapsed, Some(30.0), "", Value::Null);
             }
             thread::sleep(Duration::from_millis(100))
+        },
+        || {
+            if !wake_noted {
+                say("Sensors are back; press a button on each controller to wake them.");
+                wake_noted = true;
+            }
         },
     )
 }
@@ -1566,7 +1579,7 @@ fn run_stage(
     let code = match stage {
         Stage::Camera if preserve => {
             say("New sensors join the existing ones; keep those where they are.");
-            let rec = timed_capture(stage, checkpoint, false)?;
+            let rec = timed_capture(stage, checkpoint)?;
             recordings.push(rec.clone());
             verify_capture(inspection)?;
             solving("Placing the new sensors");
@@ -1583,7 +1596,7 @@ fn run_stage(
                 return Err("cv1touchd did not switch to sensor calibration; try again".into());
             }
             wait_reload(inspection, "capture")?;
-            let rec = timed_capture(stage, checkpoint, false)?;
+            let rec = timed_capture(stage, checkpoint)?;
             recordings.push(rec.clone());
             verify_capture(inspection)?;
             solving("Working out where the sensors are");
@@ -1606,7 +1619,7 @@ fn run_stage(
             }
         }
         Stage::Gravity => {
-            let rec = timed_capture(stage, checkpoint, true)?;
+            let rec = timed_capture(stage, checkpoint)?;
             recordings.push(rec.clone());
             verify_capture(inspection)?;
             solving("Working out which way is down");
@@ -1623,7 +1636,7 @@ fn run_stage(
             })
         }
         Stage::Render => {
-            let rec = timed_capture(stage, checkpoint, false)?;
+            let rec = timed_capture(stage, checkpoint)?;
             recordings.push(rec.clone());
             verify_capture(inspection)?;
             solving("Fitting the controller model");
@@ -1836,7 +1849,7 @@ fn can_keep(report: &setup::StageReport, inspection: &Inspection) -> bool {
 fn instructions(stage: Stage, quick: bool) -> &'static str {
     match stage {
         Stage::Camera => CAMERA_MOTION,
-        Stage::Gravity => GRAVITY_HOLDS,
+        Stage::Gravity => GRAVITY_MOTION,
         Stage::Render => RENDER_WAKE,
         Stage::Registration if quick => QUICK_PREPARATION,
         Stage::Registration => REGISTRATION_PREPARATION,
@@ -2962,7 +2975,7 @@ mod tests {
     fn every_timed_step_says_what_it_measures_and_when_it_ends() {
         for (text, why) in [
             (CAMERA_MOTION, "where each of your Rift sensors is"),
-            (GRAVITY_HOLDS, "so the floor in VR is level"),
+            (GRAVITY_MOTION, "so the floor in VR is level"),
             (
                 RENDER_WAKE,
                 "lines up the controller you see in VR with the real one",
@@ -3475,6 +3488,36 @@ mod tests {
             .contains("did not come back"));
     }
     #[test]
+    fn reload_notifies_when_sensors_are_back_and_controllers_are_asleep() {
+        let asleep = || {
+            let mut inputs = reload_inputs();
+            inputs.hands[0].connected = false;
+            inputs
+        };
+        let mut samples = vec![
+            (Some(reload_sample(1, 1)), Some(asleep())),
+            (Some(reload_sample(1, 2)), Some(asleep())),
+            (Some(reload_sample(1, 3)), Some(reload_inputs())),
+        ]
+        .into_iter();
+        let tick = std::cell::Cell::new(0);
+        let mut notices = 0usize;
+        wait_reload_inner(
+            &saved(),
+            "calibrated",
+            Duration::from_secs(1),
+            || {
+                let (status, raw) = samples.next().unwrap_or((None, None));
+                Ok((status, raw, 1_000_000_010))
+            },
+            || Duration::from_millis(tick.get()),
+            || tick.set(tick.get() + 100),
+            || notices += 1,
+        )
+        .unwrap();
+        assert_eq!(notices, 1);
+    }
+    #[test]
     fn registration_cannot_complete_against_a_world_changed_during_fit() {
         let before = saved();
         let mut after = saved();
@@ -3550,7 +3593,6 @@ mod tests {
     #[test]
     fn event_mode_prompts_and_status_do_not_duplicate_stage_instructions() {
         let sink = events::tests::scripted(&[]);
-        emit_gravity_intro();
         emit_inputs_guide();
         for quick in [false, true] {
             button_prompt("headset_start", headset_start_prompt(quick, events::on()));
@@ -3580,7 +3622,11 @@ mod tests {
                 "duplicated instruction header: {prompt}"
             );
         }
-        for (stage, full) in [(Stage::Camera, CAMERA_MOTION), (Stage::Render, RENDER_WAKE)] {
+        for (stage, full) in [
+            (Stage::Camera, CAMERA_MOTION),
+            (Stage::Gravity, GRAVITY_MOTION),
+            (Stage::Render, RENDER_WAKE),
+        ] {
             let event_prompt = timed_capture_prompt(stage, true);
             assert!(!event_prompt.contains(full));
             assert!(!event_prompt.contains(full.lines().next().unwrap()));

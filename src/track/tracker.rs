@@ -733,6 +733,9 @@ pub struct Tracker {
     pub fits: Vec<(usize, usize)>,
     /// Record accepted confirmed-track LED-to-blob correspondences in `last_obs`.
     pub collect_obs: bool,
+    /// Offline fixed-camera leveling only: also record accepted single-sensor correspondences when
+    /// there is only one active tracking camera (multi-camera rigs still require peer confirmation).
+    pub collect_obs_unconfirmed: bool,
     /// Correspondences from the most recent `frame()` call, when `collect_obs` is enabled.
     last_obs: Option<AcceptedObs>,
 }
@@ -911,6 +914,7 @@ impl Tracker {
             misses: Vec::new(),
             fits: Vec::new(),
             collect_obs: false,
+            collect_obs_unconfirmed: false,
             last_obs: None,
         }
     }
@@ -2044,9 +2048,12 @@ impl Tracker {
                         self.stats.out_of_order += 1;
                     }
                     let n = fit.pairs.len();
+                    let single_sensor_ok =
+                        self.collect_obs_unconfirmed && self.active_camera_count() == 1;
                     let will_confirm = !relock
                         && (self.track_confirmed
-                            || self.track_camera.is_some_and(|first| first != camera));
+                            || self.track_camera.is_some_and(|first| first != camera)
+                            || single_sensor_ok);
                     let captured = (self.collect_obs && will_confirm).then(|| {
                         let obs: Vec<Observation> = fit
                             .pairs
@@ -2087,7 +2094,7 @@ impl Tracker {
                     self.decide(t_e, cam, blobs);
                     self.bias_pending = Some(self.bias_pending.map_or(t_e, |t| t.max(t_e)));
                     if let Some((obs, f)) = captured {
-                        if self.tracking() && self.track_confirmed {
+                        if self.tracking() && (self.track_confirmed || single_sensor_ok) {
                             let pos_sd = (0..3)
                                 .map(|i| f.cov[(3 + i, 3 + i)])
                                 .fold(0.0, f64::max)

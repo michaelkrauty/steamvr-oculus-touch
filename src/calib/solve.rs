@@ -32,6 +32,7 @@ pub struct SolveOptions {
     pub reject_schedule_px: Vec<f64>,
     pub final_floor_px: f64,
     pub final_median_factor: f64,
+    pub final_ceiling_px: f64,
     pub rounds: usize,
     pub gyro: FilterParams,
     pub motion: MotionParams,
@@ -46,6 +47,7 @@ impl Default for SolveOptions {
             reject_schedule_px: vec![8.0, 4.0, 2.0],
             final_floor_px: 0.5,
             final_median_factor: 4.0,
+            final_ceiling_px: 2.0,
             rounds: 10,
             gyro: FilterParams::default(),
             motion: MotionParams::default(),
@@ -135,22 +137,27 @@ pub fn solve_samples(
         if round + 1 == o.rounds {
             break;
         }
-        let limit = match o.reject_schedule_px.get(round) {
-            Some(&l) => l,
-            None => o.final_floor_px.max(
-                o.final_median_factor
-                    * median_view_rms(
-                        &Problem {
-                            cameras,
-                            leds,
-                            samples: &active,
-                            reference: initial.reference,
-                        },
-                        &state,
-                    ),
-            ),
+        let limits: Vec<f64> = match o.reject_schedule_px.get(round) {
+            Some(&l) => vec![l; cameras.len()],
+            None => camera_median_view_rms(
+                &Problem {
+                    cameras,
+                    leds,
+                    samples: &active,
+                    reference: initial.reference,
+                },
+                &state,
+                cameras.len(),
+            )
+            .into_iter()
+            .map(|med| {
+                o.final_floor_px
+                    .max(o.final_median_factor * med)
+                    .min(o.final_ceiling_px)
+            })
+            .collect(),
         };
-        let next = select_views(cameras, leds, &all, &state, initial.reference, limit);
+        let next = select_views(cameras, leds, &all, &state, initial.reference, &limits);
         let same = |a: &WandSample, b: &WandSample| {
             a.views
                 .iter()
@@ -294,15 +301,31 @@ fn ensure_connected(p: &Problem, state: &State, serials: &[String]) -> Result<()
     }
 }
 
-fn median_view_rms(p: &Problem, s: &State) -> f64 {
-    let mut r: Vec<f64> = p
-        .samples
-        .iter()
-        .enumerate()
-        .flat_map(|(i, smp)| (0..smp.views.len()).filter_map(move |v| ba::view_rms_px(p, s, i, v)))
-        .collect();
-    r.sort_by(f64::total_cmp);
-    r.get(r.len() / 2).copied().unwrap_or(0.0)
+/// Per-camera median sighting RMS on `p` (falls back to the global median for a camera with no
+/// active sightings). Adapting each sensor's rejection gate to its own noise keeps a slightly
+/// noisier sensor from being rejected against a quieter peer's median.
+fn camera_median_view_rms(p: &Problem, s: &State, cameras: usize) -> Vec<f64> {
+    let mut per_cam: Vec<Vec<f64>> = vec![Vec::new(); cameras];
+    let mut all = Vec::new();
+    for (i, smp) in p.samples.iter().enumerate() {
+        for (v, view) in smp.views.iter().enumerate() {
+            if let Some(r) = ba::view_rms_px(p, s, i, v) {
+                if view.camera < cameras {
+                    per_cam[view.camera].push(r);
+                }
+                all.push(r);
+            }
+        }
+    }
+    all.sort_by(f64::total_cmp);
+    let global = all.get(all.len() / 2).copied().unwrap_or(0.0);
+    per_cam
+        .into_iter()
+        .map(|mut rs| {
+            rs.sort_by(f64::total_cmp);
+            rs.get(rs.len() / 2).copied().unwrap_or(global)
+        })
+        .collect()
 }
 
 /// Every sample with the sightings whose RMS reprojection under `state` is within `limit`. A sample
@@ -315,7 +338,7 @@ fn select_views(
     all: &[WandSample],
     state: &State,
     reference: usize,
-    limit: f64,
+    limits: &[f64],
 ) -> Vec<WandSample> {
     let seeds = init::wand_poses(all, &state.ref_from_cam);
     let judged = State {
@@ -336,13 +359,13 @@ fn select_views(
     all.iter()
         .enumerate()
         .map(|(i, s)| {
-            let mut views: Vec<_> = s
-                .views
-                .iter()
-                .enumerate()
-                .filter(|(v, _)| ba::view_rms_px(&p, &judged, i, *v).is_some_and(|r| r <= limit))
-                .map(|(_, v)| v.clone())
-                .collect();
+            let mut views = Vec::with_capacity(s.views.len());
+            for (v, view) in s.views.iter().enumerate() {
+                let limit = limits[view.camera];
+                if ba::view_rms_px(&p, &judged, i, v).is_some_and(|r| r <= limit) {
+                    views.push(view.clone());
+                }
+            }
             if views.len() < s.views.len() && views.len() < 2 {
                 views.clear();
             }
@@ -439,19 +462,22 @@ pub fn check(sol: &Solution, a: &Acceptance) -> Result<(), String> {
             ));
         }
     }
-    match sol.gravity.spread_deg() {
-        Some(spread)
-            if spread
-                .partial_cmp(&a.max_spread_deg)
-                .is_none_or(|o| o.is_gt()) =>
-        {
-            problems.push(format!(
-                "independent gravity estimates disagree by {spread:.2} deg > {:.2} deg",
-                a.max_spread_deg
-            ))
+    match (sol.gravity.spread_deg(), sol.gravity.pooled_spread_deg()) {
+        (Some(spread), Some(pooled)) => {
+            let exceeds = |v: f64| v.partial_cmp(&a.max_spread_deg).is_none_or(|o| o.is_gt());
+            if exceeds(spread) || exceeds(pooled) {
+                let worst = if spread.is_nan() || pooled.is_nan() {
+                    f64::NAN
+                } else {
+                    spread.max(pooled)
+                };
+                problems.push(format!(
+                    "independent gravity estimates disagree by {worst:.2} deg > {:.2} deg",
+                    a.max_spread_deg
+                ));
+            }
         }
-        Some(_) => {}
-        None => problems.push(
+        _ => problems.push(
             "gravity has no independent cross-check: wave both controllers, or one for longer"
                 .into(),
         ),
@@ -937,6 +963,7 @@ mod tests {
                     segments: 160,
                     residual_median_m: 0.0038,
                     residual_p90_m: 0.02,
+                    rotation_spread: 0.4,
                     devices,
                     independent,
                 }
@@ -1131,6 +1158,123 @@ mod tests {
         // f32 storage of the IMU and poses limits the precision slightly
         assert_matches_truth(&tr, &sol, 0.05, 1e-3, 1e-3);
         check(&sol, &Acceptance::default()).unwrap();
+    }
+
+    /// One sensor with higher pixel noise (0.45 px, well under max_rms_px = 1.0) must not lose its
+    /// valid sightings to quieter peers' median or blame its 2-sensor partners for collateral drops.
+    #[test]
+    fn noisier_valid_sensor_passes_without_penalizing_quieter_peers() {
+        let tr = synth::trajectory(&short(TrajectoryParams {
+            pixel_noise: 0.05,
+            ..Default::default()
+        }));
+        let mut rng = crate::calib::synth::Rng::new(42);
+        let mut samples = tr.scene.samples.clone();
+        for s in &mut samples {
+            for v in &mut s.views {
+                if v.camera == 0 {
+                    for ob in &mut v.obs {
+                        ob.xy.x += rng.gauss() * 0.40;
+                        ob.xy.y += rng.gauss() * 0.40;
+                    }
+                }
+            }
+        }
+        let sol = solve_samples(
+            &tr.scene.serials,
+            &tr.scene.cameras,
+            &tr.scene.leds,
+            samples,
+            &tr.imu,
+            &SolveOptions::default(),
+        )
+        .unwrap();
+        check(&sol, &Acceptance::default()).unwrap();
+        for s in &sol.sensors {
+            let share = s.rejected as f64 / s.views.max(1) as f64;
+            assert!(
+                share < 0.05,
+                "{}: rejected {}/{} ({:.1}%)",
+                s.serial,
+                s.rejected,
+                s.views,
+                share * 100.0
+            );
+        }
+    }
+
+    /// A sensor bumped mid-capture must still be rejected even when its conflicting two-camera
+    /// sightings have more LEDs than each stationary partner (so BA fits the controller pose to
+    /// the moved sensor and only the stationary partner exceeds the per-view RMS gate).
+    #[test]
+    fn bumped_sensor_with_stronger_two_view_sightings_is_rejected() {
+        let tr = synth::trajectory(&short(TrajectoryParams {
+            pixel_noise: 0.0,
+            pnp_rot_noise_rad: 0.0,
+            pnp_pos_noise_m: 0.0,
+            ..Default::default()
+        }));
+        let bumped_wfc = Isometry3::from_parts(
+            Translation3::from(
+                tr.scene.world_from_cam[0].translation.vector + Vector3::new(0.05, 0.0, 0.0),
+            ),
+            tr.scene.world_from_cam[0].rotation,
+        );
+        let bump_start = tr.scene.samples.len() * 4 / 5;
+        let mut samples = tr.scene.samples.clone();
+        for (i, (s, &wfo)) in samples
+            .iter_mut()
+            .zip(&tr.scene.world_from_obj)
+            .enumerate()
+            .skip(bump_start)
+        {
+            if !s.views.iter().any(|v| v.camera == 0) {
+                continue;
+            }
+            // Make each bumped exposure a 2-view pairing (cam 0 + one alternating stationary cam)
+            // where cam 0 sees more LEDs than its stationary partner.
+            let keep_partner = if i % 2 == 0 { 1 } else { 2 };
+            if s.views.len() > 2 {
+                s.views
+                    .retain(|v| v.camera == 0 || v.camera == keep_partner);
+            }
+            let model = &tr.scene.leds[&s.device_id];
+            let cam0_from_obj = bumped_wfc.inverse() * wfo;
+            for v in &mut s.views {
+                if v.camera == 0 {
+                    v.cam_from_obj = Some(cam0_from_obj);
+                    for ob in &mut v.obs {
+                        let p_cam = cam0_from_obj * Point3::from(model[ob.led].pos);
+                        if let Some(uv) = tr.scene.cameras[0].project(&p_cam.coords) {
+                            ob.xy = uv;
+                        }
+                    }
+                } else if v.obs.len() > 5 {
+                    v.obs.truncate(5);
+                }
+            }
+        }
+        let sol = solve_samples(
+            &tr.scene.serials,
+            &tr.scene.cameras,
+            &tr.scene.leds,
+            samples,
+            &tr.imu,
+            &SolveOptions::default(),
+        )
+        .unwrap();
+        let err = check(&sol, &Acceptance::default()).unwrap_err();
+        assert!(
+            err.contains(&tr.scene.serials[0]),
+            "expected bumped sensor {} to fail acceptance, got: {err}",
+            tr.scene.serials[0]
+        );
+        let bumped_share = sol.sensors[0].rejected as f64 / sol.sensors[0].views.max(1) as f64;
+        assert!(
+            bumped_share > Acceptance::default().max_rejected_fraction,
+            "expected bumped sensor rejection > 10%, got {:.1}%",
+            bumped_share * 100.0
+        );
     }
 
     /// Real-scale timing (not run by default): `cargo test --release --lib real_scale -- --ignored --nocapture`.

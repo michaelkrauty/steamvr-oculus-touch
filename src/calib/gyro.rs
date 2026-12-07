@@ -84,7 +84,7 @@ impl Default for FilterParams {
     fn default() -> Self {
         FilterParams {
             tolerance_rad: 5f64.to_radians(),
-            half_window_ns: 1_000_000_000,
+            half_window_ns: 2_000_000_000,
             min_support: 3,
             min_support_fraction: 0.7,
             min_rotation_rad: 10f64.to_radians(),
@@ -156,13 +156,23 @@ pub fn filter_views(
                     support[m].0 as f64 / support[m].1 as f64
                 }
             };
-            for (j, &(i, k, t, _, _)) in seq.iter().enumerate() {
+            for (j, &(i, k, t, a, _)) in seq.iter().enumerate() {
                 let start = seq.partition_point(|x| x.2 < t.saturating_sub(p.half_window_ns / 2));
-                let best = (start..seq.len())
-                    .take_while(|&m| seq[m].2 <= t + p.half_window_ns / 2)
-                    .map(frac)
-                    .fold(0.0, f64::max);
-                if support[j].0 >= p.min_support && frac(j) >= p.min_support_fraction * best {
+                let mut best = 0.0f64;
+                let mut best_a: Option<UnitQuaternion<f64>> = None;
+                for m in start..seq.len() {
+                    if seq[m].2 > t + p.half_window_ns / 2 {
+                        break;
+                    }
+                    let f = frac(m);
+                    if f > best && support[m].0 >= p.min_support {
+                        best = f;
+                        best_a = Some(seq[m].3);
+                    }
+                }
+                let majority = frac(j) >= p.min_support_fraction * best
+                    || best_a.is_some_and(|ba| ba.angle_to(&a) < p.tolerance_rad);
+                if support[j].0 >= p.min_support && majority {
                     stats.kept += 1;
                 } else {
                     drop.push((i, k));
@@ -429,5 +439,93 @@ mod tests {
         let stats = filter_views(&mut samples, &BTreeMap::new(), &FilterParams::default());
         assert_eq!(samples, tr.scene.samples);
         assert_eq!(stats.dropped, 0);
+    }
+
+    /// Slow waving (~6 deg/s) rotates less than 10 deg in 1 s, so a 1 s window dropped it; the 2 s
+    /// half-window keeps it while a genuinely still controller stays unverifiable.
+    #[test]
+    fn slow_waving_survives_the_gyro_filter() {
+        let rate = Vector3::new(0.0, 6f64.to_radians(), 0.0);
+        let imu = BTreeMap::from([(crate::calib::DEVICE_RIGHT, spin(rate, 500.0, 8.0))]);
+        let track = Track::new(&imu[&crate::calib::DEVICE_RIGHT]);
+        let cam_from_track = UnitQuaternion::from_scaled_axis(Vector3::new(0.2, -0.4, 0.1));
+        let mut samples: Vec<WandSample> = (0..350u64)
+            .map(|i| {
+                let t = 1_200_000_000 + i * 19_230_769;
+                let q = track.at(t).unwrap();
+                WandSample {
+                    device_id: crate::calib::DEVICE_RIGHT,
+                    device_time_ns: t,
+                    host_ns: 0,
+                    views: vec![crate::calib::capture::View {
+                        camera: 0,
+                        cam_from_obj: Some(nalgebra::Isometry3::from_parts(
+                            nalgebra::Translation3::new(0.0, 0.0, 2.0),
+                            cam_from_track * q,
+                        )),
+                        strong: true,
+                        obs: Vec::new(),
+                    }],
+                }
+            })
+            .collect();
+        let total = samples.len();
+        let stats = filter_views(&mut samples, &imu, &FilterParams::default());
+        assert!(
+            stats.kept * 100 > total * 90,
+            "kept only {} of {total} slow-wave sightings",
+            stats.kept
+        );
+    }
+
+    /// Good sightings whose shifted window overlaps a burst of engine flips still agree with the
+    /// winning local cluster and must not be dropped by the fraction gate.
+    #[test]
+    fn good_sightings_agreeing_with_local_best_survive_flip_bursts() {
+        let tr = synth::trajectory(&TrajectoryParams {
+            duration_s: 10.0,
+            pnp_rot_noise_rad: 0.005,
+            ..Default::default()
+        });
+        let mut samples = tr.scene.samples.clone();
+        let (burst_from, burst_to) = (5_000_000_000u64, 7_000_000_000u64);
+        let mut good_in_burst = Vec::new();
+        for (idx, s) in samples
+            .iter_mut()
+            .filter(|s| {
+                s.device_id == crate::calib::DEVICE_RIGHT
+                    && s.device_time_ns >= burst_from
+                    && s.device_time_ns < burst_to
+            })
+            .enumerate()
+        {
+            for v in s.views.iter_mut().filter(|v| v.camera == 0) {
+                if idx % 2 == 0 {
+                    let t = v.cam_from_obj.unwrap();
+                    let flip = UnitQuaternion::from_scaled_axis(Vector3::new(0.0, 0.0, 2.1));
+                    v.cam_from_obj = Some(nalgebra::Isometry3::from_parts(
+                        t.translation,
+                        flip * t.rotation,
+                    ));
+                } else {
+                    good_in_burst.push(s.device_time_ns);
+                }
+            }
+        }
+        assert!(good_in_burst.len() > 20, "{}", good_in_burst.len());
+        filter_views(&mut samples, &tr.imu, &FilterParams::default());
+        let survived = samples
+            .iter()
+            .filter(|s| {
+                s.device_id == crate::calib::DEVICE_RIGHT
+                    && good_in_burst.contains(&s.device_time_ns)
+                    && s.views.iter().any(|v| v.camera == 0)
+            })
+            .count();
+        assert!(
+            survived * 10 > good_in_burst.len() * 8,
+            "only {survived} of {} good sightings survived a 50% flip burst",
+            good_in_burst.len()
+        );
     }
 }

@@ -6879,6 +6879,7 @@ fn radio_main(
                         && own.bridge_pending_since[h] == 0
                 });
                 d.radio_hands_asleep.store(all_asleep, Ordering::Release);
+                let recording = d.rec.active();
                 for h in [HAND_LEFT, HAND_RIGHT] {
                     // only hands our tracker publishes, and only while fits keep coming: a track no second
                     // sensor has confirmed yet may be wrong, and the engine keeps searching meanwhile
@@ -6893,7 +6894,8 @@ fn radio_main(
                         overlap_active && d.overlap_bridges[h].lock().unwrap().has_recent_lock(now);
                     search_skip.hands[h] = link.hands.radio_publishes(h)
                         && pipe.has_body(h)
-                        && search_needless_for_hand(
+                        && search_needless_in_session(
+                            recording,
                             overlap_active,
                             bridge_locked,
                             since_fix,
@@ -7242,6 +7244,26 @@ fn search_needless_for_hand(
             (t < SEARCH_SKIP_ASLEEP_NS && search_needless(since_fix_ns, Some(t)))
                 || t >= cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS
         })
+}
+
+/// While a recording is active, awake controllers keep OpenHMD pose search and LED labelling
+/// enabled so offline replay (`calibrate gravity`, `calibrate place`, `track`) can acquire cold
+/// and place unplaced sensors even when the live tracker already holds a lock.
+fn search_needless_in_session(
+    recording: bool,
+    overlap_active: bool,
+    bridge_locked: bool,
+    since_fix_ns: Option<u64>,
+    since_sample_ns: Option<u64>,
+) -> bool {
+    if recording {
+        if overlap_active {
+            return since_sample_ns
+                .is_some_and(|t| t >= cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS);
+        }
+        return since_sample_ns.is_none_or(|t| t >= SEARCH_SKIP_ASLEEP_NS);
+    }
+    search_needless_for_hand(overlap_active, bridge_locked, since_fix_ns, since_sample_ns)
 }
 
 /// The controllers the engine is told to leave out of its brute-force search (`search_needless`).
@@ -22158,6 +22180,67 @@ mod tests {
 
         // Silent beyond BRIDGE_QUIET_MAX_NS (10 s) is genuinely asleep and skips search.
         assert!(search_needless_for_hand(
+            true,
+            false,
+            None,
+            Some(cv1touch::track::overlap_bridge::BRIDGE_QUIET_MAX_NS)
+        ));
+    }
+
+    #[test]
+    fn active_recording_keeps_search_enabled_for_awake_controllers() {
+        let ms = 1_000_000;
+        // Tracked awake controller: skipped normally, searched while recording so offline replay
+        // and sensor placement see engine poses and LED labels.
+        assert!(search_needless_in_session(
+            false,
+            false,
+            false,
+            Some(20 * ms),
+            Some(20 * ms)
+        ));
+        assert!(!search_needless_in_session(
+            true,
+            false,
+            false,
+            Some(20 * ms),
+            Some(20 * ms)
+        ));
+        assert!(!search_needless_in_session(
+            true,
+            true,
+            true,
+            Some(20 * ms),
+            Some(20 * ms)
+        ));
+        // Asleep or unseen controllers remain skipped during recording.
+        assert!(search_needless_in_session(true, false, false, None, None));
+        assert!(search_needless_in_session(
+            true,
+            false,
+            false,
+            None,
+            Some(1000 * ms)
+        ));
+        // Same-hand overlap preserves recovery search during body swaps and 1-10 s radio dropouts
+        // while recording, matching the non-recording recovery exception.
+        assert!(!search_needless_in_session(true, true, false, None, None));
+        assert!(!search_needless_in_session(
+            true,
+            true,
+            false,
+            None,
+            Some(2_000 * ms)
+        ));
+        assert!(!search_needless_in_session(
+            true,
+            true,
+            false,
+            None,
+            Some(9_999 * ms)
+        ));
+        assert!(search_needless_in_session(
+            true,
             true,
             false,
             None,

@@ -48,6 +48,9 @@ pub const PROBING_CAP: usize = 64;
 
 /// Maximum tracker pose standard deviation (metres) for a frame to contribute to a joint refit.
 pub const REFIT_MAX_POS_SD: f64 = 0.004;
+/// Maximum tracker pose standard deviation (metres) when collecting unthinned exposures for
+/// offline fixed-camera gravity leveling (which re-fits each exposure purely from vision).
+const REFIT_UNTHINNED_MAX_POS_SD: f64 = 0.02;
 /// Minimum controller motion between consecutively kept joint-refit exposures per hand (metres,
 /// radians), so a resting controller contributes one sample instead of filling the buffer.
 pub const REFIT_THIN_M: f64 = 0.040;
@@ -115,6 +118,9 @@ pub struct Options {
     pub seed_verified_accel: [Option<Vector3<f64>>; 2],
     /// Collect thinned, synchronised multi-camera tracker observations for joint sensor refit.
     pub collect_refit: bool,
+    /// Replay only: when paired with `collect_refit`, keep single- and multi-camera exposures
+    /// without motion/interval thinning (for offline fixed-camera gravity leveling).
+    pub refit_unthinned: bool,
     /// Maximum kept joint-refit samples (oldest evicted first); 0 keeps all thinned samples.
     pub refit_max_samples: usize,
     /// Replay only: apply recorded `SENSOR_POSES` updates at their application point to reproduce
@@ -133,6 +139,7 @@ impl Default for Options {
             seed_biases: [None, None],
             seed_verified_accel: [None, None],
             collect_refit: false,
+            refit_unthinned: false,
             refit_max_samples: DEFAULT_REFIT_MAX_SAMPLES,
             apply_recorded_poses: true,
         }
@@ -258,16 +265,18 @@ struct RefitCollector {
     last_kept: [Option<(Isometry3<f64>, u64)>; 2],
     samples: VecDeque<RefitSample>,
     max_samples: usize,
+    unthinned: bool,
     total_emitted: u64,
 }
 
 impl RefitCollector {
-    fn new(max_samples: usize) -> Self {
+    fn new(max_samples: usize, unthinned: bool) -> Self {
         Self {
             staging: [Vec::new(), Vec::new()],
             last_kept: [None, None],
             samples: VecDeque::new(),
             max_samples,
+            unthinned,
             total_emitted: 0,
         }
     }
@@ -280,7 +289,12 @@ impl RefitCollector {
         host_ns: u64,
         obs: AcceptedObs,
     ) {
-        if obs.obs.len() < MIN_VIEW_OBS || obs.pos_sd > REFIT_MAX_POS_SD {
+        let max_pos_sd = if self.unthinned {
+            REFIT_UNTHINNED_MAX_POS_SD
+        } else {
+            REFIT_MAX_POS_SD
+        };
+        if obs.obs.len() < MIN_VIEW_OBS || obs.pos_sd > max_pos_sd {
             return;
         }
         self.drain_ready(hand, host_ns);
@@ -357,17 +371,21 @@ impl RefitCollector {
         }
     }
     fn emit(&mut self, hand: usize, entry: OpenExposure) {
-        if entry.views.len() < 2 {
-            return;
-        }
-        if let Some((last, last_t)) = &self.last_kept[hand] {
-            let dt = entry.host_ns.abs_diff(*last_t);
-            let d = last.inverse() * entry.seed;
-            let moved =
-                d.translation.vector.norm() >= REFIT_THIN_M || d.rotation.angle() >= REFIT_THIN_RAD;
-            if dt < REFIT_MIN_INTERVAL_NS || !moved {
+        if !self.unthinned {
+            if entry.views.len() < 2 {
                 return;
             }
+            if let Some((last, last_t)) = &self.last_kept[hand] {
+                let dt = entry.host_ns.abs_diff(*last_t);
+                let d = last.inverse() * entry.seed;
+                let moved = d.translation.vector.norm() >= REFIT_THIN_M
+                    || d.rotation.angle() >= REFIT_THIN_RAD;
+                if dt < REFIT_MIN_INTERVAL_NS || !moved {
+                    return;
+                }
+            }
+        } else if entry.views.is_empty() {
+            return;
         }
         self.last_kept[hand] = Some((entry.seed, entry.host_ns));
         self.samples.push_back(RefitSample {
@@ -398,6 +416,19 @@ impl RefitCollector {
         }
     }
 
+    fn flush_hand(&mut self, hand: usize) {
+        let mut pending: Vec<OpenExposure> = std::mem::take(&mut self.staging[hand]);
+        pending.sort_by_key(|e| e.host_ns);
+        for entry in pending {
+            self.emit(hand, entry);
+        }
+    }
+
+    fn clear_hand(&mut self, hand: usize) {
+        self.staging[hand].clear();
+        self.last_kept[hand] = None;
+    }
+
     fn remove_camera(&mut self, id: usize) {
         for staged in &mut self.staging {
             for entry in staged.iter_mut() {
@@ -408,7 +439,8 @@ impl RefitCollector {
         for sample in &mut self.samples {
             sample.sample.views.retain(|v| v.camera != id);
         }
-        self.samples.retain(|s| s.sample.views.len() >= 2);
+        let min_views = if self.unthinned { 1 } else { 2 };
+        self.samples.retain(|s| s.sample.views.len() >= min_views);
     }
 
     fn clear(&mut self) {
@@ -523,6 +555,7 @@ pub struct Pipeline {
 impl Pipeline {
     pub fn new(opts: Options) -> Pipeline {
         let max_refit = opts.refit_max_samples;
+        let refit_unthinned = opts.refit_unthinned;
         Pipeline {
             opts,
             hmd_clock: LinearClock::default(),
@@ -553,7 +586,7 @@ impl Pipeline {
             lifecycle_overflows: 0,
             events: Vec::new(),
             probes: Vec::new(),
-            refit: RefitCollector::new(max_refit),
+            refit: RefitCollector::new(max_refit, refit_unthinned),
         }
     }
 
@@ -770,6 +803,26 @@ impl Pipeline {
         self.refit.samples.drain(..).collect()
     }
 
+    /// Flushes and takes buffered joint-refit samples for one hand only, leaving the other hand's
+    /// staged and buffered samples untouched.
+    pub fn take_hand_refit_samples(&mut self, hand: usize) -> Vec<RefitSample> {
+        if hand >= 2 {
+            return Vec::new();
+        }
+        self.refit.flush_hand(hand);
+        let mut taken = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.refit.samples.len());
+        for sample in self.refit.samples.drain(..) {
+            if device_hand(sample.sample.device_id) == Some(hand) {
+                taken.push(sample);
+            } else {
+                kept.push_back(sample);
+            }
+        }
+        self.refit.samples = kept;
+        taken
+    }
+
     /// Discards buffered and staged joint-refit samples (for instance after sensor poses change).
     pub fn reset_refit_samples(&mut self) {
         self.refit.clear();
@@ -886,6 +939,7 @@ impl Pipeline {
         tr.parked_body = parked_body;
         tr.debug = self.opts.trace;
         tr.collect_obs = self.opts.collect_refit;
+        tr.collect_obs_unconfirmed = self.opts.collect_refit && self.opts.refit_unthinned;
         if !replacing {
             if let Some(g) = self.opts.seed_biases[hand] {
                 seed_gyro_bias(&mut tr, g);
@@ -914,6 +968,7 @@ impl Pipeline {
     fn clear_hand_state(&mut self, hand: usize) {
         self.clocks[hand] = LinearClock::default();
         self.pending[hand].clear();
+        self.refit.clear_hand(hand);
         self.inspection_starts[hand].clear();
         self.probing[hand].clear();
         self.latest[hand] = None;
@@ -5217,7 +5272,7 @@ mod refit_collector_tests {
 
     #[test]
     fn groups_by_hmd_exposure_and_preserves_newer_exposures_when_late_frame_arrives() {
-        let mut c = RefitCollector::new(100);
+        let mut c = RefitCollector::new(100, false);
         // Exposure 1 arrives from camera 0 and camera 1; camera 2 arrives 40 ms later (within the
         // staging window) after exposure 2 has already started arriving.
         c.push(0, DEVICE_LEFT, 10_000_000, 100_000_000, obs(0, 1, 0.0));
@@ -5244,7 +5299,7 @@ mod refit_collector_tests {
 
     #[test]
     fn thins_stationary_poses_caps_storage_and_prunes_removed_cameras() {
-        let mut c = RefitCollector::new(3);
+        let mut c = RefitCollector::new(3, false);
         // Stationary controller: 10 exposures at the same pose collapse to 1 sample.
         for k in 0..10u64 {
             let t = (k + 1) * 150_000_000;
@@ -5295,7 +5350,7 @@ mod refit_collector_tests {
 
     #[test]
     fn expire_keeps_fresh_staged_exposure_open_until_timeout() {
-        let mut c = RefitCollector::new(100);
+        let mut c = RefitCollector::new(100, false);
         c.push(0, DEVICE_LEFT, 10_000_000, 100_000_000, obs(0, 1, 0.0));
         c.push(0, DEVICE_LEFT, 10_000_000, 102_000_000, obs(1, 1, 0.0));
         // Tick 20 ms later must NOT flush this in-flight exposure prematurely.
@@ -5309,5 +5364,42 @@ mod refit_collector_tests {
         assert_eq!(c.samples.len(), 1);
         assert_eq!(c.samples[0].sample.views.len(), 3);
         assert_eq!(c.total_emitted, 1);
+    }
+
+    #[test]
+    fn unthinned_refit_collector_keeps_single_view_and_dense_exposures() {
+        let mut c = RefitCollector::new(0, true);
+        for k in 0..5u64 {
+            let t = (k + 1) * 20_000_000;
+            let mut o = obs(0, t, 0.0);
+            o.pos_sd = 0.015;
+            c.push(0, DEVICE_LEFT, t, t, o);
+        }
+        c.flush();
+        assert_eq!(c.samples.len(), 5);
+        assert!(c.samples.iter().all(|s| s.sample.views.len() == 1));
+    }
+
+    #[test]
+    fn clear_hand_state_clears_staged_refit_exposures() {
+        let mut c = RefitCollector::new(0, true);
+        c.push(
+            0,
+            DEVICE_LEFT,
+            10_000_000,
+            100_000_000,
+            obs(0, 10_000_000, 0.0),
+        );
+        c.push(
+            1,
+            DEVICE_RIGHT,
+            10_000_000,
+            100_000_000,
+            obs(0, 10_000_000, 0.0),
+        );
+        c.clear_hand(0);
+        c.flush();
+        assert_eq!(c.samples.len(), 1);
+        assert_eq!(c.samples[0].sample.device_id, DEVICE_RIGHT);
     }
 }

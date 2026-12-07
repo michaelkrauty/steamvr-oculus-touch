@@ -11,7 +11,7 @@ use nalgebra::{Isometry3, Matrix2, Matrix3, Point3, UnitQuaternion, Vector2, Vec
 
 use super::ba::{self, Problem, State};
 use super::camera::CameraModel;
-use super::capture::{Led, WandSample};
+use super::capture::{ImuSample, Led, WandSample};
 
 /// Orientation weight in the SE(3) rigid alignment cross-covariance (m^2, matching a 0.5 m arm).
 /// Keeps camera centers exact at the centroid while resolving the roll degree of freedom of a
@@ -47,6 +47,17 @@ const BUMP_MAX_AFTER_RATIO: f64 = 0.60;
 pub struct RefitSample {
     pub sample: WandSample,
     pub seed: Isometry3<f64>,
+}
+
+/// One continuous tracker epoch for a single controller during replay: optical refit exposures
+/// paired strictly with the LED model and monotonic IMU stream from the same tracker instance
+/// (split at `TRACKER_RESET` and controller swaps).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefitEpoch {
+    pub device_id: i32,
+    pub leds: Vec<Led>,
+    pub samples: Vec<RefitSample>,
+    pub imu: Vec<ImuSample>,
 }
 
 /// Rigid SE(3) alignment of fitted sensor poses back onto the prior calibration frame.
