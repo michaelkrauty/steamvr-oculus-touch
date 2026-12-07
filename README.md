@@ -4,7 +4,7 @@ Use Oculus Rift CV1 Touch controllers in SteamVR on Linux or Windows, without Oc
 
 A Rust daemon tracks the controllers from the CV1 sensors and the controllers' IMUs, and a native SteamVR driver gives SteamVR their poses, buttons, capacitive touch, triggers, sticks and haptics.
 
-**Status:** v0.8.3. Tested and working on Linux. Untested on Windows, but it should work. This project is independent of Meta, Oculus and Valve.
+**Status:** v0.8.4. Tested and working on Linux. Untested on Windows, but it should work. This project is independent of Meta, Oculus and Valve.
 
 ## What you need
 
@@ -24,12 +24,12 @@ The desktop app (`cv1touch-gui`) is installed by default on both Windows and Lin
 
 ## Install
 
-**Windows:** download `cv1touch-setup-0.8.3.exe` from the [v0.8.3 release](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.3) and follow [cv1touch on Windows](docs/windows.md).
+**Windows:** download `cv1touch-setup-0.8.4.exe` from the [v0.8.4 release](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.4) and follow [cv1touch on Windows](docs/windows.md).
 
 **Linux:** start SteamVR once so it writes where it is installed, quit it, install the [build dependencies](docs/setup.md#build-dependencies) (Rust 1.95+ for the desktop app; Rust 1.85+ with `--no-gui`), then:
 
 ```sh
-git clone --branch v0.8.3 --depth 1 https://github.com/michaelkrauty/steamvr-oculus-touch.git
+git clone --branch v0.8.4 --depth 1 https://github.com/michaelkrauty/steamvr-oculus-touch.git
 cd steamvr-oculus-touch
 python3 scripts/install.py
 ```
