@@ -4,6 +4,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+## [0.8.4](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.4) - 2026-12-07
+
 ### Changed
 
 - Guided **Floor level** setup now uses a 30-second controller waving capture solved from fixed-camera pure-vision poses and IMU motion instead of 12 separate 3-second mid-air holds; `cv1touch calibrate gravity` uses this motion solver first (keeping samples within each controller tracker epoch and requiring enough controller rotation to separate gravity from accelerometer bias) and keeps static-hold leveling as a fallback with frozen hold windows across secant rounds and hand-held hold tolerances.
