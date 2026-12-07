@@ -17,7 +17,7 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 ### Fixed
 
 - On Linux, the radio and USB threads regain their priority after rtkit takes it away.
-- Controllers without a tracked pose are shown with OpenHMD's unfiltered orientation, and its unfiltered position while it has one, so they no longer lag turns by about 5 ms.
+- Controllers without a tracked pose are shown with OpenHMD's unfiltered orientation, and its unfiltered position, held when the last camera fix expires, so they no longer lag turns by about 5 ms.
 - Controller calibrations with more than 64 LEDs are rejected; they could overflow memory in the pose code.
 - The SteamVR driver reads the clock separately for each hand, so the second hand's pose age is exact.
 

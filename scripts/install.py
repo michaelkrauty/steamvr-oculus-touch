@@ -552,8 +552,10 @@ def devices_usable(sysfs=Path("/sys"), dev=Path("/dev"), usable=lambda node: os.
     return bool(nodes) and all(usable(node) for node in nodes)
 
 
-def limits_installed(directory=Path("/etc/systemd/user/cv1touchd.service.d")):
-    return (directory / "cv1touch-limits.conf").is_file()
+def limits_installed(root=Path("/etc/systemd")):
+    # a user service cannot exceed its user manager's limits, so both are needed
+    return all((root / unit / "cv1touch-limits.conf").is_file()
+               for unit in ("user/cv1touchd.service.d", f"system/user@{os.getuid()}.service.d"))
 
 
 def next_steps(prefix, no_service, upgrade=False, unit=None, path=None, rule_dirs=UDEV_RULE_DIRS, usable=devices_usable, limits=limits_installed, gui=False, gui_skipped_rust=None):

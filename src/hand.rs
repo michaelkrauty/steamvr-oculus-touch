@@ -919,6 +919,8 @@ pub struct Hand {
     held: HeldInputs,
     /// Published live since its samples last stopped for good: what a radio gap holds.
     seen_live: bool,
+    /// The last position published with a fix, held once the fix expires.
+    held_pos: Option<[f32; 3]>,
     classification: GapTracker,
     classification_reader: Option<usize>,
     parked: [GapTracker; 2],
@@ -948,6 +950,7 @@ impl Hand {
             touches: 0,
             held: HeldInputs::default(),
             seen_live: false,
+            held_pos: None,
             classification: GapTracker::default(),
             classification_reader: None,
             parked: Default::default(),
@@ -1240,6 +1243,7 @@ impl Hand {
             ..Default::default()
         };
         if !c.calibrated {
+            self.held_pos = None;
             return out;
         }
         out.flags |= FLAG_CALIBRATED;
@@ -1251,6 +1255,7 @@ impl Hand {
             if missing.is_none() && self.clock_reopen {
                 self.clock = ClockMap::default();
                 self.clock_reopen = false;
+                self.held_pos = None;
             }
             self.clock.observe(c.device_time_ns, c.received_host_ns);
         }
@@ -1263,6 +1268,7 @@ impl Hand {
         let gap = self.seen_live && !connected && silent_ns < self.cfg.ride_through_ns;
         if !gap && !connected {
             self.seen_live = false;
+            self.held_pos = None;
         }
         if self.classification.asleep {
             out.flags |= FLAG_ASLEEP;
@@ -1284,12 +1290,11 @@ impl Hand {
         out.sample_host_ns = self.clock.to_host(c.device_time_ns).unwrap_or(0);
         out.last_position_fix_host_ns = self.clock.to_host(c.last_pose_fix_device_ns).unwrap_or(0);
         out.orient = c.raw_orient;
-        // without a recent fix the raw position drifts with the accelerometer; OpenHMD's is held
-        out.pos = if out.flags & FLAG_POSITION != 0 {
-            c.raw_pos
-        } else {
-            c.view_pos
-        };
+        // without a recent fix the raw position drifts with the accelerometer: hold the last one
+        if out.flags & FLAG_POSITION != 0 {
+            self.held_pos = Some(c.raw_pos);
+        }
+        out.pos = self.held_pos.unwrap_or(c.view_pos);
         out.raw_orient = c.raw_orient;
         out.raw_pos = c.raw_pos;
         out.lin_vel = c.view_lin_vel;
@@ -3101,12 +3106,27 @@ mod native_clock_tests {
         c.raw_pos = [1.1, 2.1, 3.1];
         let out = hand.update(&c, c.received_host_ns);
         assert_eq!((out.orient, out.pos), (c.raw_orient, c.raw_pos));
-        // no recent fix: the position OpenHMD holds, since the raw one drifts
+        // the fix expires: neither the drifting raw position nor OpenHMD's filtered one
+        let held = c.raw_pos;
+        c.raw_pos = [9.0; 3];
+        c.device_time_ns += 400_000_000;
+        c.received_host_ns += 400_000_000;
+        let out = hand.update(&c, c.received_host_ns);
+        assert_eq!(out.flags & FLAG_POSITION, 0);
+        assert_eq!((out.orient, out.pos), (c.raw_orient, held));
+        // a disconnected hand forgets it
+        hand.update(&c, c.received_host_ns + 11_000_000_000);
+        c.device_time_ns += 11_000_000_000;
+        c.received_host_ns += 11_000_000_000;
+        assert_eq!(hand.update(&c, c.received_host_ns).pos, c.view_pos);
+        // as does one whose engine reopened
+        c.last_pose_fix_device_ns = c.device_time_ns;
+        assert_eq!(hand.update(&c, c.received_host_ns).pos, c.raw_pos);
+        hand.unavailable(c.received_host_ns, GapCause::Reopen);
         c.last_pose_fix_device_ns = 0;
         c.device_time_ns += 2_000_000;
         c.received_host_ns += 2_000_000;
-        let out = hand.update(&c, c.received_host_ns);
-        assert_eq!((out.orient, out.pos), (c.raw_orient, c.view_pos));
+        assert_eq!(hand.update(&c, c.received_host_ns).pos, c.view_pos);
     }
 
     #[test]

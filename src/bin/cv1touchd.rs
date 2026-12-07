@@ -3188,6 +3188,7 @@ fn engine_main(d: Arc<Daemon>) {
         watch_worker_resources(&d.failed_worker, ENGINE_WORKER, true, e, |e| {
             engine_session(&d, &opts, revision, e, &mut reopening_since);
         });
+        forget_thread_priority(&d, USB_THREAD);
     }
 }
 
@@ -6694,8 +6695,7 @@ fn radio_main(
     if let Err(err) = set_rt_affinity(me) {
         log!("radio thread keeps the process's CPUs ({err})");
     }
-    watch_thread_priority(d, RADIO_THREAD, me);
-    match system::make_high_priority(me, RADIO_NICE_LEVEL) {
+    match first_priority_request(d, RADIO_THREAD, me, system::make_high_priority) {
         Ok(how) => log!("radio thread high-priority ({how})"),
         Err(err) => log!("radio thread stays normal priority ({err})"),
     }
@@ -7281,6 +7281,7 @@ struct RadioExit<'a> {
 impl Drop for RadioExit<'_> {
     fn drop(&mut self) {
         self.link.hands.radio_exit();
+        forget_thread_priority(self.d, RADIO_THREAD);
         self.d.radio_on.store(false, Ordering::Release);
         self.d.radio_hands_asleep.store(false, Ordering::Release);
         for settled in &self.d.hand_settled_standby {
@@ -9010,8 +9011,7 @@ fn make_usb_thread_high_priority(d: &Daemon) {
     if let Err(err) = set_rt_affinity(tid) {
         log!("cv1t-usb keeps the process's CPUs ({err})");
     }
-    watch_thread_priority(d, USB_THREAD, tid);
-    match system::make_high_priority(tid, USB_NICE_LEVEL) {
+    match first_priority_request(d, USB_THREAD, tid, system::make_high_priority) {
         Ok(how) => log!("cv1t-usb high-priority ({how})"),
         Err(err) => log!("cv1t-usb stays normal priority ({err})"),
     }
@@ -9056,13 +9056,27 @@ impl ThreadPriority {
     }
 }
 
-/// Has `check_thread_priorities` watch `thread`, whose first request is about to be made.
-fn watch_thread_priority(d: &Daemon, which: usize, thread: system::ThreadId) {
+/// Makes `thread`'s first request, in flight to `check_thread_priorities`, which watches it.
+fn first_priority_request<T>(
+    d: &Daemon,
+    which: usize,
+    thread: system::ThreadId,
+    request: impl FnOnce(system::ThreadId, i32) -> T,
+) -> T {
     d.priorities.lock().unwrap()[which] = ThreadPriority {
         thread: Some(thread),
+        requesting: true,
         next_try_ns: shm::now_ns() + PRIORITY_RETRY_NS,
         ..Default::default()
     };
+    let result = request(thread, THREAD_NICE_LEVELS[which]);
+    d.priorities.lock().unwrap()[which].requesting = false;
+    result
+}
+
+/// The thread ended: nothing is watched or reported until the next one's first request.
+fn forget_thread_priority(d: &Daemon, which: usize) {
+    d.priorities.lock().unwrap_or_else(PoisonError::into_inner)[which] = ThreadPriority::default();
 }
 
 /// Requests a demoted transport thread's priority again, on a thread of its own: rtkit's answer
@@ -21984,6 +21998,7 @@ mod tests {
         assert_eq!(held.ang_vel, held.gyro_bias);
         // back
         c.device_time_ns += 600_000_000;
+        c.last_pose_fix_device_ns = c.device_time_ns;
         c.received_host_ns = now + 600_000_000;
         let back = publish(&c, now + 600_000_000);
         assert_eq!(back.flags & ffi::CV1T_FLAG_RADIO_GAP, 0);
@@ -24931,6 +24946,44 @@ mod tests {
             (0, 0),
             "the engine's fix times are on another clock"
         );
+    }
+
+    #[test]
+    fn a_thread_s_first_priority_request_is_in_flight_until_it_returns() {
+        let d = status_daemon();
+        for which in [RADIO_THREAD, USB_THREAD] {
+            let me = system::current_thread();
+            first_priority_request(&d, which, me, |thread, target| {
+                assert_eq!((thread, target), (me, THREAD_NICE_LEVELS[which]));
+                check_thread_priorities(&d, shm::now_ns() + 10 * PRIORITY_RETRY_NS);
+                let p = &d.priorities.lock().unwrap()[which];
+                assert!(p.requesting);
+                assert_eq!((p.backoff_ns, p.reapplied), (0, 0), "no second request");
+            });
+            let p = &d.priorities.lock().unwrap()[which];
+            assert!(!p.requesting);
+            assert_eq!(p.reapplied, 0);
+        }
+    }
+
+    #[test]
+    fn an_ended_thread_s_priority_is_not_reported() {
+        let d = status_daemon();
+        for p in d.priorities.lock().unwrap().iter_mut() {
+            p.thread = Some(system::current_thread());
+            assert!(p.due(PRIORITY_RETRY_NS, -20, Some(0)));
+        }
+        let link = RadioLink::default();
+        drop(RadioExit { d: &d, link: &link });
+        let json = priority_json(&d);
+        assert!(json["radio"]["actual"].is_null());
+        assert_eq!(json["radio"]["demoted"], false);
+        assert_eq!(json["usb"]["demoted"], true, "the engine is still open");
+        forget_thread_priority(&d, USB_THREAD);
+        check_thread_priorities(&d, 9 * PRIORITY_RETRY_NS);
+        let json = priority_json(&d);
+        assert!(json["usb"]["actual"].is_null());
+        assert_eq!(json["usb"]["demoted"], false);
     }
 
     #[test]

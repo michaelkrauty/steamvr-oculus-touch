@@ -96,6 +96,11 @@ pub const CORROBORATION_ROT_RAD: f64 = 20.0 * std::f64::consts::PI / 180.0;
 /// Minimum inter-exposure separation (seconds) required before finite-differencing poses for
 /// velocity estimation; shorter intervals amplify millimetre pose noise into spikes.
 const VEL_MIN_DT_S: f64 = 0.010;
+/// Smoothing factor and bounds of the velocity that predicts the next pose.
+const VEL_DAMP_ALPHA: f64 = 0.35;
+const VEL_INIT_SCALE: f64 = 0.7;
+const VEL_CLAMP_LIN_M_S: f64 = 3.0;
+const VEL_CLAMP_ANG_RAD_S: f64 = 15.0;
 /// Default optical-only fit parameters for the overlap bridge: require at least 4 LEDs to avoid
 /// single-camera P3P flips without an IMU prior, and use a 1.0 px measurement sigma so multi-camera
 /// sequential fusion absorbs millimetre-scale inter-camera calibration residuals cleanly.
@@ -181,21 +186,77 @@ pub struct BridgePose {
     pub rot_stddev: Vector3<f64>,
 }
 
+impl BridgePose {
+    fn velocity(&self) -> Velocity {
+        Velocity {
+            lin: self.lin_vel,
+            ang: self.ang_vel,
+        }
+    }
+}
+
+/// Linear and world-frame angular velocity.
+#[derive(Debug, Default, Clone, Copy)]
+struct Velocity {
+    lin: Vector3<f64>,
+    ang: Vector3<f64>,
+}
+
+impl Velocity {
+    fn between(prev: &Isometry3<f64>, next: &Isometry3<f64>, dt_s: f64) -> Self {
+        Self {
+            lin: (next.translation.vector - prev.translation.vector) / dt_s,
+            ang: (next.rotation * prev.rotation.inverse()).scaled_axis() / dt_s,
+        }
+    }
+
+    fn bounded(self) -> Self {
+        Self {
+            lin: self.lin.cap_magnitude(VEL_CLAMP_LIN_M_S),
+            ang: self.ang.cap_magnitude(VEL_CLAMP_ANG_RAD_S),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Anchor {
     host_ns: u64,
     pose: Isometry3<f64>,
-    lin_vel: Vector3<f64>,
-    ang_vel: Vector3<f64>,
+    velocity: Velocity,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ReferenceState {
     host_ns: u64,
     pose: Isometry3<f64>,
-    lin_vel: Vector3<f64>,
-    ang_vel: Vector3<f64>,
+    /// Damped and bounded: predicts the next pose.
+    velocity: Velocity,
+    published: Velocity,
     has_velocity: bool,
+}
+
+impl ReferenceState {
+    /// The unshaped and the damped velocity at `cand`, and that they are grounded; none when it
+    /// follows too soon to measure them.
+    fn velocities_to(&self, cand: &OpticalCandidate) -> Option<(Velocity, Velocity, bool)> {
+        let dt_s = cand.exposure_host_ns.saturating_sub(self.host_ns) as f64 * 1e-9;
+        if dt_s < VEL_MIN_DT_S {
+            return None;
+        }
+        let measured = Velocity::between(&self.pose, &cand.world_from_model, dt_s);
+        let damped = if self.has_velocity {
+            Velocity {
+                lin: self.velocity.lin.lerp(&measured.lin, VEL_DAMP_ALPHA),
+                ang: self.velocity.ang.lerp(&measured.ang, VEL_DAMP_ALPHA),
+            }
+        } else {
+            Velocity {
+                lin: measured.lin * VEL_INIT_SCALE,
+                ang: measured.ang * VEL_INIT_SCALE,
+            }
+        };
+        Some((measured, damped.bounded(), true))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -204,6 +265,8 @@ struct ActiveState {
     filter: Option<Filter>,
     revision: u64,
     cameras_mask: u64,
+    /// Damped and bounded velocity that predicts the next pose; `pose` has the published one.
+    predicted: Velocity,
     /// Finalized pose/velocity from the exposure (or live anchor) strictly before
     /// `pose.exposure_host_ns`, used to recompute velocity as additional cameras fuse
     /// into this same exposure without double-filtering.
@@ -295,8 +358,10 @@ impl OverlapBridge {
         self.anchor = Some(Anchor {
             host_ns,
             pose: world_from_model,
-            lin_vel,
-            ang_vel: ang_vel_world,
+            velocity: Velocity {
+                lin: lin_vel,
+                ang: ang_vel_world,
+            },
         });
         self.active = None;
         self.pending_jumps = [None; PENDING_JUMP_SLOTS];
@@ -555,26 +620,14 @@ impl OverlapBridge {
                             *slot = None;
                         }
                     }
-                    let (lin_vel, ang_vel, has_velocity) = if let Some(prev) = active.prev_ref {
-                        let dt_prev =
-                            cand.exposure_host_ns.saturating_sub(prev.host_ns) as f64 * 1e-9;
-                        if dt_prev >= VEL_MIN_DT_S {
-                            let (v, w) = velocity(&prev.pose, &cand.world_from_model, dt_prev);
-                            (v, w, true)
-                        } else {
-                            (
-                                active.pose.lin_vel,
-                                active.pose.ang_vel,
-                                active.pose.has_velocity,
-                            )
-                        }
-                    } else {
-                        (
-                            active.pose.lin_vel,
-                            active.pose.ang_vel,
+                    let (published, predicted, has_velocity) = active
+                        .prev_ref
+                        .and_then(|prev| prev.velocities_to(&cand))
+                        .unwrap_or((
+                            active.pose.velocity(),
+                            active.predicted,
                             active.pose.has_velocity,
-                        )
-                    };
+                        ));
                     let filter = cand.posterior.or(active.filter);
                     let (pos_stddev, rot_stddev) = filter_stddevs(filter.as_ref());
                     self.next_revision = self.next_revision.wrapping_add(1).max(1);
@@ -590,14 +643,15 @@ impl OverlapBridge {
                             camera_id: cand.camera_id,
                             matched_leds,
                             camera_count: active.pose.camera_count.saturating_add(1),
-                            lin_vel,
-                            ang_vel,
+                            lin_vel: published.lin,
+                            ang_vel: published.ang,
                             has_velocity,
                             pos_stddev,
                             rot_stddev,
                         },
                         filter,
                         revision: self.next_revision,
+                        predicted,
                         cameras_mask: active.cameras_mask | cam_bit,
                         prev_ref: active.prev_ref,
                     });
@@ -613,7 +667,7 @@ impl OverlapBridge {
         let reference = self.reference_state();
         let (needs_corroboration, dt_s) = if let Some(r) = reference {
             let dt_s = cand.exposure_host_ns.saturating_sub(r.host_ns) as f64 * 1e-9;
-            let predicted = predict_pose(&r.pose, &r.lin_vel, &r.ang_vel, dt_s);
+            let predicted = predict_pose(&r.pose, &r.velocity.lin, &r.velocity.ang, dt_s);
             let dp_raw =
                 (cand.world_from_model.translation.vector - r.pose.translation.vector).norm();
             let dr_raw = r.pose.rotation.angle_to(&cand.world_from_model.rotation);
@@ -733,6 +787,7 @@ impl OverlapBridge {
                     },
                     filter: cand.posterior,
                     revision: self.next_revision,
+                    predicted: Velocity::default(),
                     cameras_mask: cam_bit | pending_bit,
                     prev_ref: None,
                 });
@@ -751,12 +806,11 @@ impl OverlapBridge {
                 *slot = None;
             }
         }
-        let (lin_vel, ang_vel, has_velocity) = if dt_s >= VEL_MIN_DT_S {
-            let (v, w) = velocity(&reference.pose, &cand.world_from_model, dt_s);
-            (v, w, true)
-        } else {
-            (reference.lin_vel, reference.ang_vel, reference.has_velocity)
-        };
+        let (published, predicted, has_velocity) = reference.velocities_to(&cand).unwrap_or((
+            reference.published,
+            reference.velocity,
+            reference.has_velocity,
+        ));
         let (pos_stddev, rot_stddev) = filter_stddevs(cand.posterior.as_ref());
         self.next_revision = self.next_revision.wrapping_add(1).max(1);
         self.active = Some(ActiveState {
@@ -766,14 +820,15 @@ impl OverlapBridge {
                 camera_id: cand.camera_id,
                 matched_leds: cand.matched_leds,
                 camera_count: 1,
-                lin_vel,
-                ang_vel,
+                lin_vel: published.lin,
+                ang_vel: published.ang,
                 has_velocity,
                 pos_stddev,
                 rot_stddev,
             },
             filter: cand.posterior,
             revision: self.next_revision,
+            predicted,
             cameras_mask: cam_bit,
             prev_ref: Some(reference),
         });
@@ -845,8 +900,8 @@ impl OverlapBridge {
             Some(ReferenceState {
                 host_ns: active.pose.exposure_host_ns,
                 pose: active.pose.world_from_model,
-                lin_vel: active.pose.lin_vel,
-                ang_vel: active.pose.ang_vel,
+                velocity: active.predicted,
+                published: active.pose.velocity(),
                 has_velocity: active.pose.has_velocity,
             })
         } else {
@@ -854,8 +909,8 @@ impl OverlapBridge {
             Some(ReferenceState {
                 host_ns: anchor.host_ns,
                 pose: anchor.pose,
-                lin_vel: anchor.lin_vel,
-                ang_vel: anchor.ang_vel,
+                velocity: anchor.velocity.bounded(),
+                published: anchor.velocity,
                 has_velocity: true,
             })
         }
@@ -901,8 +956,8 @@ pub fn fit_optical_candidate(
                 * 1e-9;
             let predicted = predict_pose(
                 &reference.pose,
-                &reference.lin_vel,
-                &reference.ang_vel,
+                &reference.velocity.lin,
+                &reference.velocity.ang,
                 dt_s,
             );
             (dt_s, predicted)
@@ -925,7 +980,7 @@ pub fn fit_optical_candidate(
                 (f, Some(plan.active_revision))
             } else {
                 (
-                    make_optical_prior(body, &predicted, &reference.lin_vel, 0.0),
+                    make_optical_prior(body, &predicted, &reference.velocity.lin, 0.0),
                     None,
                 )
             }
@@ -936,7 +991,7 @@ pub fn fit_optical_candidate(
                     &prev_f,
                     &reference.pose,
                     &predicted,
-                    &reference.lin_vel,
+                    &reference.velocity.lin,
                     reference.has_velocity,
                     dt_s,
                 ),
@@ -944,7 +999,7 @@ pub fn fit_optical_candidate(
             )
         } else {
             (
-                make_optical_prior(body, &predicted, &reference.lin_vel, dt_s),
+                make_optical_prior(body, &predicted, &reference.velocity.lin, dt_s),
                 None,
             )
         };
@@ -1132,18 +1187,6 @@ fn filter_stddevs(filter: Option<&Filter>) -> (Vector3<f64>, Vector3<f64>) {
     } else {
         (Vector3::repeat(0.01), Vector3::repeat(0.05))
     }
-}
-
-/// The linear and world-frame angular velocity between two poses.
-fn velocity(
-    prev: &Isometry3<f64>,
-    next: &Isometry3<f64>,
-    dt_s: f64,
-) -> (Vector3<f64>, Vector3<f64>) {
-    (
-        (next.translation.vector - prev.translation.vector) / dt_s,
-        (next.rotation * prev.rotation.inverse()).scaled_axis() / dt_s,
-    )
 }
 
 #[cfg(test)]
@@ -1672,6 +1715,23 @@ mod tests {
         let pose = bridge.active_pose().unwrap();
         assert!((pose.lin_vel - Vector3::new(5.0, 0.0, 0.0)).norm() < 1e-9);
         assert!((pose.ang_vel - Vector3::new(0.0, 20.0, 0.0)).norm() < 1e-9);
+    }
+
+    #[test]
+    fn unshaped_velocity_does_not_reject_a_single_camera_pose() {
+        let t0 = 11_000_000_000u64;
+        let mut bridge = OverlapBridge::new();
+        bridge.note_live_pose(t0, Isometry3::translation(0.0, 0.0, 1.0));
+        let moved = Isometry3::translation(0.05, 0.0, 1.0);
+        for (t, speed) in [(t0 + 10_000_000, 5.0), (t0 + 50_000_000, 0.0)] {
+            let cand = OpticalCandidate::from_pose(t, moved, 0, 8);
+            assert_eq!(
+                bridge.observe_candidate(true, false, cand, None, t + 1_000_000),
+                ObserveOutcome::Accepted
+            );
+            let pose = bridge.active_pose().unwrap();
+            assert!((pose.lin_vel - Vector3::new(speed, 0.0, 0.0)).norm() < 1e-9);
+        }
     }
 
     #[test]

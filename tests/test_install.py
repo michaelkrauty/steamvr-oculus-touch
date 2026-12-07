@@ -516,6 +516,18 @@ class InstallTests(unittest.TestCase):
             self.assertIn(f"sudo install -D -m 0644 {shlex.quote(str(source))}", steps)
         self.assertNotIn("sudo", "\n".join(INSTALLER.next_steps(self.prefix, True, **limited)))
         self.assertNotIn("sudo", "\n".join(INSTALLER.next_steps(self.prefix, False, upgrade=True, **limited)))
+        systemd = self.prefix / "systemd"
+        dropins = [systemd / unit / "cv1touch-limits.conf"
+                   for unit in ("user/cv1touchd.service.d", f"system/user@{os.getuid()}.service.d")]
+        limited["limits"] = lambda: INSTALLER.limits_installed(systemd)
+        for present in ((), dropins[:1], dropins[1:], dropins):
+            for dropin in dropins:
+                dropin.unlink(missing_ok=True)
+            for dropin in present:
+                dropin.parent.mkdir(parents=True, exist_ok=True)
+                dropin.touch()
+            check = self.assertNotIn if len(present) == 2 else self.assertIn
+            check("sudo", "\n".join(INSTALLER.next_steps(self.prefix, False, **limited)))
         (rules / "69-distribution.rules").write_text("# another name and comment\n" + rule.read_text())
         steps = "\n".join(INSTALLER.next_steps(self.prefix, True, path=f"/usr/bin:{binaries}", **unusable))
         self.assertNotIn("PATH", steps)
