@@ -453,7 +453,7 @@ pub mod hid {
 
 pub mod system {
     //! The daemon's hold on the machine: its threads' priority and CPUs, its memory, and its
-    //! power setting. On Linux: SCHED_OTHER high priority (or SCHED_RR) through rtkit,
+    //! power setting. On Linux: SCHED_OTHER high priority through setpriority or rtkit,
     //! sched_setaffinity and mlockall. On Windows: thread priorities and affinity masks, opting
     //! out of power throttling, and no memory locking.
     use std::io;
@@ -473,24 +473,19 @@ pub mod system {
         os::thread_named(name)
     }
 
-    /// Runs `thread` ahead of normal threads, so the report or transfer it waits on wakes it at
-    /// once. On Linux: SCHED_RR at `priority` through rtkit (no privileges needed; threads it
-    /// starts afterwards stay normal), ahead of every normal thread. On Windows: for `priority`
-    /// 10 and up the time-critical priority, the top of the normal range, which a normal thread
-    /// only ties during a passing boost; below, the highest normal one, which a boosted normal
-    /// thread can pass. Says what it set, for the log.
-    pub fn make_realtime(thread: ThreadId, priority: u32) -> Result<String, String> {
-        os::make_realtime(thread, priority)
-    }
-
     /// Gives `thread` elevated normal-class scheduling priority without real-time preemption.
-    /// On Linux: `SCHED_OTHER` at `nice_level` (typically `-15`..`-10`) through rtkit's
-    /// `MakeThreadHighPriorityWithPID`, avoiding hard `SCHED_RR` preemption of VR render/game
-    /// threads and priority inversion on mutexes shared with normal threads. On Windows: maps
+    /// On Linux: `SCHED_OTHER` at `nice_level` (typically `-15`..`-10`) through `setpriority`
+    /// where RLIMIT_NICE allows it, else rtkit's `MakeThreadHighPriorityWithPID`, avoiding hard
+    /// `SCHED_RR` preemption of VR render/game threads and priority inversion on mutexes shared with normal threads. On Windows: maps
     /// `nice_level <= -15` to time-critical priority and higher values to highest normal priority.
     /// Says what it set, for the log.
     pub fn make_high_priority(thread: ThreadId, nice_level: i32) -> Result<String, String> {
         os::make_high_priority(thread, nice_level)
+    }
+
+    /// The nice level `thread` of this process runs at; None on Windows or once it has ended.
+    pub fn nice_level(thread: ThreadId) -> Option<i32> {
+        os::nice_level(thread)
     }
 
     /// The CPUs `thread` may run on (on Windows, within processor group 0: the first 64).
@@ -506,14 +501,9 @@ pub mod system {
     /// Keeps the process's pages in RAM once touched, where the platform can: a page swapped out
     /// costs a disk read on whichever thread touches it next. Only touched pages, not the whole
     /// address space (the mapped libraries reserve far more than they use).
-    pub fn lock_memory() -> io::Result<()> {
+    /// Ok(false): skipped, because a finite RLIMIT_MEMLOCK would make later mappings fail.
+    pub fn lock_memory() -> io::Result<bool> {
         os::lock_memory()
-    }
-
-    /// The calling thread's voluntary context switches (it blocked or slept), where the platform
-    /// counts them.
-    pub fn voluntary_switches() -> Option<i64> {
-        os::voluntary_switches()
     }
 
     /// The operating system and its version, for a report: "Arch Linux, Linux 7.2.9-arch1-1
@@ -2512,7 +2502,7 @@ mod tests {
             GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
         };
         std::thread::spawn(|| {
-            let how = system::make_realtime(system::current_thread(), 10).unwrap();
+            let how = system::make_high_priority(system::current_thread(), -15).unwrap();
             assert_eq!(how, "time-critical priority");
             // SAFETY: the calling thread's pseudo-handle.
             assert_eq!(

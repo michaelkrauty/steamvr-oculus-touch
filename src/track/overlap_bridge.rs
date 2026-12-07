@@ -26,12 +26,6 @@ pub const BRIDGE_MAX_AGE_NS: u64 = 100_000_000;
 /// across all cameras without false long-analysis stalls while waking full search 30 ms before
 /// `BRIDGE_MAX_AGE_NS` expiry if the bridge genuinely loses sight of the controller.
 pub const BRIDGE_LOCK_SKIP_MAX_AGE_NS: u64 = 70_000_000;
-/// Gentle Ornstein-Uhlenbeck velocity decay time constants (seconds) for published optical bridge
-/// velocities (`v_eff = v * tau/dt * (1 - exp(-dt/tau))`). Preserves >90% of linear/angular
-/// prediction at normal 20 ms latency while smoothly curbing 60–95 ms angular overshoots without
-/// braking real arm swings.
-const PUB_LIN_TAU_S: f64 = 0.200;
-const PUB_ANG_TAU_S: f64 = 0.100;
 /// Maximum wait for a second camera to fuse into a new exposure before publishing a single-camera
 /// bridge pose (5 ms). Multi-camera exposures (2+ sensors) publish immediately.
 pub const BRIDGE_SINGLE_CAM_COALESCE_NS: u64 = 5_000_000;
@@ -99,16 +93,9 @@ pub const CORROBORATION_POS_M: f64 = 0.08;
 /// Maximum rotation disagreement between two corroborating cameras (radians, 20 deg).
 pub const CORROBORATION_ROT_RAD: f64 = 20.0 * std::f64::consts::PI / 180.0;
 
-/// Exponential smoothing factor for damped velocity estimation.
-pub const VEL_DAMP_ALPHA: f64 = 0.35;
 /// Minimum inter-exposure separation (seconds) required before finite-differencing poses for
-/// velocity estimation; shorter intervals amplify millimetre pose noise into clamped spikes.
+/// velocity estimation; shorter intervals amplify millimetre pose noise into spikes.
 const VEL_MIN_DT_S: f64 = 0.010;
-/// Maximum clamped linear velocity for prior prediction (m/s).
-pub const VEL_CLAMP_LIN_M_S: f64 = 3.0;
-/// Maximum clamped angular velocity for prior prediction (rad/s).
-pub const VEL_CLAMP_ANG_RAD_S: f64 = 15.0;
-
 /// Default optical-only fit parameters for the overlap bridge: require at least 4 LEDs to avoid
 /// single-camera P3P flips without an IMU prior, and use a 1.0 px measurement sigma so multi-camera
 /// sequential fusion absorbs millimetre-scale inter-camera calibration residuals cleanly.
@@ -185,33 +172,13 @@ pub struct BridgePose {
     pub matched_leds: usize,
     /// Number of distinct cameras fused into `exposure_host_ns` (1 for single-camera, 2+ stereo).
     pub camera_count: u8,
-    pub damped_lin_vel: Vector3<f64>,
-    pub damped_ang_vel: Vector3<f64>,
-    /// Whether `damped_lin_vel` / `damped_ang_vel` are grounded by consecutive observations or a
+    pub lin_vel: Vector3<f64>,
+    pub ang_vel: Vector3<f64>,
+    /// Whether `lin_vel` / `ang_vel` are grounded by consecutive observations or a
     /// live anchor (false immediately after a cold corroborated jump).
     pub has_velocity: bool,
     pub pos_stddev: Vector3<f64>,
     pub rot_stddev: Vector3<f64>,
-}
-
-impl BridgePose {
-    /// Effective (linear, world-angular) velocities to publish at `now_ns`.
-    /// Applies gentle Ornstein-Uhlenbeck attenuation (`tau/age * (1 - exp(-age/tau))`) so normal
-    /// 20 ms frames extrapolate crisply while delayed 60–95 ms exposures curb angular overshoot.
-    pub fn published_velocities(&self, now_ns: u64) -> (Vector3<f64>, Vector3<f64>) {
-        if !self.has_velocity {
-            return (Vector3::zeros(), Vector3::zeros());
-        }
-        let age_s = now_ns.saturating_sub(self.exposure_host_ns) as f64 * 1e-9;
-        if age_s <= 1e-6 {
-            return (self.damped_lin_vel, self.damped_ang_vel);
-        }
-        let ou = |tau: f64| ((tau / age_s) * (1.0 - (-age_s / tau).exp())).clamp(0.0, 1.0);
-        (
-            self.damped_lin_vel * ou(PUB_LIN_TAU_S),
-            self.damped_ang_vel * ou(PUB_ANG_TAU_S),
-        )
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -238,7 +205,7 @@ struct ActiveState {
     revision: u64,
     cameras_mask: u64,
     /// Finalized pose/velocity from the exposure (or live anchor) strictly before
-    /// `pose.exposure_host_ns`, used to recompute damped velocity as additional cameras fuse
+    /// `pose.exposure_host_ns`, used to recompute velocity as additional cameras fuse
     /// into this same exposure without double-filtering.
     prev_ref: Option<ReferenceState>,
 }
@@ -328,8 +295,8 @@ impl OverlapBridge {
         self.anchor = Some(Anchor {
             host_ns,
             pose: world_from_model,
-            lin_vel: clamp_vec(lin_vel, VEL_CLAMP_LIN_M_S),
-            ang_vel: clamp_vec(ang_vel_world, VEL_CLAMP_ANG_RAD_S),
+            lin_vel,
+            ang_vel: ang_vel_world,
         });
         self.active = None;
         self.pending_jumps = [None; PENDING_JUMP_SLOTS];
@@ -588,35 +555,23 @@ impl OverlapBridge {
                             *slot = None;
                         }
                     }
-                    let (damped_lin_vel, damped_ang_vel, has_velocity) = if let Some(prev) =
-                        active.prev_ref
-                    {
+                    let (lin_vel, ang_vel, has_velocity) = if let Some(prev) = active.prev_ref {
                         let dt_prev =
                             cand.exposure_host_ns.saturating_sub(prev.host_ns) as f64 * 1e-9;
                         if dt_prev >= VEL_MIN_DT_S {
-                            let (v, w) = if prev.has_velocity {
-                                update_damped_velocity(
-                                    &prev.pose,
-                                    &cand.world_from_model,
-                                    dt_prev,
-                                    &prev.lin_vel,
-                                    &prev.ang_vel,
-                                )
-                            } else {
-                                init_damped_velocity(&prev.pose, &cand.world_from_model, dt_prev)
-                            };
+                            let (v, w) = velocity(&prev.pose, &cand.world_from_model, dt_prev);
                             (v, w, true)
                         } else {
                             (
-                                active.pose.damped_lin_vel,
-                                active.pose.damped_ang_vel,
+                                active.pose.lin_vel,
+                                active.pose.ang_vel,
                                 active.pose.has_velocity,
                             )
                         }
                     } else {
                         (
-                            active.pose.damped_lin_vel,
-                            active.pose.damped_ang_vel,
+                            active.pose.lin_vel,
+                            active.pose.ang_vel,
                             active.pose.has_velocity,
                         )
                     };
@@ -635,8 +590,8 @@ impl OverlapBridge {
                             camera_id: cand.camera_id,
                             matched_leds,
                             camera_count: active.pose.camera_count.saturating_add(1),
-                            damped_lin_vel,
-                            damped_ang_vel,
+                            lin_vel,
+                            ang_vel,
                             has_velocity,
                             pos_stddev,
                             rot_stddev,
@@ -770,8 +725,8 @@ impl OverlapBridge {
                         camera_id: cand.camera_id,
                         matched_leds: cand.matched_leds,
                         camera_count: if same_exp { 2 } else { 1 },
-                        damped_lin_vel: Vector3::zeros(),
-                        damped_ang_vel: Vector3::zeros(),
+                        lin_vel: Vector3::zeros(),
+                        ang_vel: Vector3::zeros(),
                         has_velocity: false,
                         pos_stddev,
                         rot_stddev,
@@ -796,25 +751,11 @@ impl OverlapBridge {
                 *slot = None;
             }
         }
-        let (damped_lin_vel, damped_ang_vel, has_velocity) = if dt_s >= VEL_MIN_DT_S {
-            let (v, w) = if reference.has_velocity {
-                update_damped_velocity(
-                    &reference.pose,
-                    &cand.world_from_model,
-                    dt_s,
-                    &reference.lin_vel,
-                    &reference.ang_vel,
-                )
-            } else {
-                init_damped_velocity(&reference.pose, &cand.world_from_model, dt_s)
-            };
+        let (lin_vel, ang_vel, has_velocity) = if dt_s >= VEL_MIN_DT_S {
+            let (v, w) = velocity(&reference.pose, &cand.world_from_model, dt_s);
             (v, w, true)
         } else {
-            (
-                clamp_vec(reference.lin_vel, VEL_CLAMP_LIN_M_S),
-                clamp_vec(reference.ang_vel, VEL_CLAMP_ANG_RAD_S),
-                reference.has_velocity,
-            )
+            (reference.lin_vel, reference.ang_vel, reference.has_velocity)
         };
         let (pos_stddev, rot_stddev) = filter_stddevs(cand.posterior.as_ref());
         self.next_revision = self.next_revision.wrapping_add(1).max(1);
@@ -825,8 +766,8 @@ impl OverlapBridge {
                 camera_id: cand.camera_id,
                 matched_leds: cand.matched_leds,
                 camera_count: 1,
-                damped_lin_vel,
-                damped_ang_vel,
+                lin_vel,
+                ang_vel,
                 has_velocity,
                 pos_stddev,
                 rot_stddev,
@@ -904,8 +845,8 @@ impl OverlapBridge {
             Some(ReferenceState {
                 host_ns: active.pose.exposure_host_ns,
                 pose: active.pose.world_from_model,
-                lin_vel: active.pose.damped_lin_vel,
-                ang_vel: active.pose.damped_ang_vel,
+                lin_vel: active.pose.lin_vel,
+                ang_vel: active.pose.ang_vel,
                 has_velocity: active.pose.has_velocity,
             })
         } else {
@@ -1193,51 +1134,15 @@ fn filter_stddevs(filter: Option<&Filter>) -> (Vector3<f64>, Vector3<f64>) {
     }
 }
 
-fn init_damped_velocity(
-    prev_pose: &Isometry3<f64>,
-    next_pose: &Isometry3<f64>,
+/// The linear and world-frame angular velocity between two poses.
+fn velocity(
+    prev: &Isometry3<f64>,
+    next: &Isometry3<f64>,
     dt_s: f64,
 ) -> (Vector3<f64>, Vector3<f64>) {
-    if dt_s < VEL_MIN_DT_S {
-        return (Vector3::zeros(), Vector3::zeros());
-    }
-    let raw_lin = (next_pose.translation.vector - prev_pose.translation.vector) / dt_s;
-    let raw_ang = (next_pose.rotation * prev_pose.rotation.inverse()).scaled_axis() / dt_s;
     (
-        clamp_vec(raw_lin * 0.7, VEL_CLAMP_LIN_M_S),
-        clamp_vec(raw_ang * 0.7, VEL_CLAMP_ANG_RAD_S),
-    )
-}
-
-fn clamp_vec(v: Vector3<f64>, max_norm: f64) -> Vector3<f64> {
-    let n = v.norm();
-    if n > max_norm && n > 0.0 {
-        v * (max_norm / n)
-    } else {
-        v
-    }
-}
-
-fn update_damped_velocity(
-    prev_pose: &Isometry3<f64>,
-    next_pose: &Isometry3<f64>,
-    dt_s: f64,
-    prev_lin_vel: &Vector3<f64>,
-    prev_ang_vel: &Vector3<f64>,
-) -> (Vector3<f64>, Vector3<f64>) {
-    if dt_s < 1e-4 {
-        return (
-            clamp_vec(*prev_lin_vel, VEL_CLAMP_LIN_M_S),
-            clamp_vec(*prev_ang_vel, VEL_CLAMP_ANG_RAD_S),
-        );
-    }
-    let raw_lin = (next_pose.translation.vector - prev_pose.translation.vector) / dt_s;
-    let raw_ang = (next_pose.rotation * prev_pose.rotation.inverse()).scaled_axis() / dt_s;
-    let lin = prev_lin_vel * (1.0 - VEL_DAMP_ALPHA) + raw_lin * VEL_DAMP_ALPHA;
-    let ang = prev_ang_vel * (1.0 - VEL_DAMP_ALPHA) + raw_ang * VEL_DAMP_ALPHA;
-    (
-        clamp_vec(lin, VEL_CLAMP_LIN_M_S),
-        clamp_vec(ang, VEL_CLAMP_ANG_RAD_S),
+        (next.translation.vector - prev.translation.vector) / dt_s,
+        (next.rotation * prev.rotation.inverse()).scaled_axis() / dt_s,
     )
 }
 
@@ -1461,7 +1366,7 @@ mod tests {
         );
         let pose = bridge.current(true, true, t0, t0 + 80_000_000).unwrap();
         assert!((pose.world_from_model.translation.x - 0.51).abs() < 1e-9);
-        assert_eq!(pose.damped_lin_vel, Vector3::zeros());
+        assert_eq!(pose.lin_vel, Vector3::zeros());
     }
 
     #[test]
@@ -1499,22 +1404,6 @@ mod tests {
         let err =
             (fitted.world_from_model.translation.vector - active_next.translation.vector).norm();
         assert!(err < 0.005, "expected fit near active_next, got err={err}");
-        assert!(fitted.damped_lin_vel.norm() <= VEL_CLAMP_LIN_M_S);
-    }
-
-    #[test]
-    fn damped_velocity_clamps_to_bounds() {
-        let p0 = Isometry3::translation(0.0, 0.0, 1.0);
-        let p1 = Isometry3::translation(0.10, 0.0, 1.0);
-        let (v, w) = update_damped_velocity(
-            &p0,
-            &p1,
-            0.005,
-            &Vector3::new(3.0, 0.0, 0.0),
-            &Vector3::new(0.0, 0.0, 15.0),
-        );
-        assert!(v.norm() <= VEL_CLAMP_LIN_M_S + 1e-9);
-        assert!(w.norm() <= VEL_CLAMP_ANG_RAD_S + 1e-9);
     }
 
     #[test]
@@ -1763,6 +1652,29 @@ mod tests {
     }
 
     #[test]
+    fn velocities_are_the_unshaped_motion_between_exposures() {
+        let t0 = 11_000_000_000u64;
+        let mut bridge = OverlapBridge::new();
+        bridge.note_live_state(
+            t0,
+            Isometry3::translation(0.0, 0.0, 1.0),
+            Vector3::new(4.5, 0.0, 0.0),
+            Vector3::new(0.0, 18.0, 0.0),
+        );
+        let turn = UnitQuaternion::from_scaled_axis(Vector3::new(0.0, 0.4, 0.0));
+        let moved = Isometry3::from_parts(Translation3::new(0.1, 0.0, 1.0), turn);
+        let t = t0 + 20_000_000;
+        let cand = OpticalCandidate::from_pose(t, moved, 0, 8);
+        assert_eq!(
+            bridge.observe_candidate(true, true, cand, None, t0 + 45_000_000),
+            ObserveOutcome::Accepted
+        );
+        let pose = bridge.active_pose().unwrap();
+        assert!((pose.lin_vel - Vector3::new(5.0, 0.0, 0.0)).norm() < 1e-9);
+        assert!((pose.ang_vel - Vector3::new(0.0, 20.0, 0.0)).norm() < 1e-9);
+    }
+
+    #[test]
     fn live_velocity_anchor_predicts_fast_swing_across_gap() {
         let mut bridge = OverlapBridge::new();
         let t0 = 11_000_000_000u64;
@@ -1785,9 +1697,9 @@ mod tests {
             .expect("active pose after fast swing");
         assert!(active.has_velocity);
         assert!(
-            (active.damped_lin_vel.x - 2.0).abs() < 0.05,
-            "expected damped velocity near 2.0 m/s, got {:?}",
-            active.damped_lin_vel
+            (active.lin_vel.x - 2.0).abs() < 0.05,
+            "expected velocity near 2.0 m/s, got {:?}",
+            active.lin_vel
         );
     }
 
@@ -1850,9 +1762,9 @@ mod tests {
         let after_short = bridge
             .current(true, false, t0, t0 + 8_000_000)
             .expect("accepted short-dt pose");
-        assert!((after_short.damped_lin_vel - v0).norm() < 1e-9);
+        assert!((after_short.lin_vel - v0).norm() < 1e-9);
 
-        // Normal dt (>= VEL_MIN_DT_S) updates damped velocity smoothly.
+        // Normal dt (>= VEL_MIN_DT_S) takes the new finite difference.
         let normal_dt = OpticalCandidate::from_pose(
             t0 + 24_000_000,
             Isometry3::translation(0.045, 0.0, 1.0),
@@ -1873,8 +1785,7 @@ mod tests {
         let after_normal = bridge
             .current(true, false, t0, t0 + 28_000_000)
             .expect("accepted normal-dt pose");
-        assert!(after_normal.damped_lin_vel.x > v0.x);
-        assert!(after_normal.damped_lin_vel.x < 1.2);
+        assert!((after_normal.lin_vel.x - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1981,43 +1892,6 @@ mod tests {
         assert_eq!(
             bridge.observe_candidate(true, true, recover_cam2, None, t0 + 68_000_000),
             ObserveOutcome::CorroboratedJumpAccepted
-        );
-    }
-
-    #[test]
-    fn published_velocities_decay_smoothly_with_exposure_age() {
-        let t_exp = 10_000_000_000u64;
-        let bp = BridgePose {
-            exposure_host_ns: t_exp,
-            world_from_model: Isometry3::identity(),
-            camera_id: 0,
-            matched_leds: 10,
-            camera_count: 2,
-            damped_lin_vel: Vector3::new(2.0, 0.0, 0.0),
-            damped_ang_vel: Vector3::new(0.0, 10.0, 0.0),
-            has_velocity: true,
-            pos_stddev: Vector3::repeat(0.005),
-            rot_stddev: Vector3::repeat(0.02),
-        };
-        let (v0, w0) = bp.published_velocities(t_exp);
-        assert!((v0.x - 2.0).abs() < 1e-9);
-        assert!((w0.y - 10.0).abs() < 1e-9);
-
-        let (v20, w20) = bp.published_velocities(t_exp + 20_000_000);
-        assert!(v20.x > 1.85 && v20.x < 2.0, "20 ms linear={}", v20.x);
-        assert!(w20.y > 9.0 && w20.y < 10.0, "20 ms angular={}", w20.y);
-
-        let (v80, w80) = bp.published_velocities(t_exp + 80_000_000);
-        assert!(v80.x < v20.x && v80.x > 1.5, "80 ms linear={}", v80.x);
-        assert!(w80.y < w20.y && w80.y > 6.5, "80 ms angular={}", w80.y);
-
-        let cold = BridgePose {
-            has_velocity: false,
-            ..bp
-        };
-        assert_eq!(
-            cold.published_velocities(t_exp + 20_000_000),
-            (Vector3::zeros(), Vector3::zeros())
         );
     }
 

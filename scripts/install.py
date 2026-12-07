@@ -552,7 +552,11 @@ def devices_usable(sysfs=Path("/sys"), dev=Path("/dev"), usable=lambda node: os.
     return bool(nodes) and all(usable(node) for node in nodes)
 
 
-def next_steps(prefix, no_service, upgrade=False, unit=None, path=None, rule_dirs=UDEV_RULE_DIRS, usable=devices_usable, gui=False, gui_skipped_rust=None):
+def limits_installed(directory=Path("/etc/systemd/user/cv1touchd.service.d")):
+    return (directory / "cv1touch-limits.conf").is_file()
+
+
+def next_steps(prefix, no_service, upgrade=False, unit=None, path=None, rule_dirs=UDEV_RULE_DIRS, usable=devices_usable, limits=limits_installed, gui=False, gui_skipped_rust=None):
     lines = [""]
     binaries = prefix / "bin"
     path = os.environ.get("PATH", "") if path is None else path
@@ -591,6 +595,12 @@ def next_steps(prefix, no_service, upgrade=False, unit=None, path=None, rule_dir
         if gui:
             lines.append("If cv1touch-gui is open in the system tray, quit and reopen it to use the updated desktop app.")
         return lines
+    if not no_service and not limits():
+        user, service = (shlex.quote(str(ROOT / "systemd" / name)) for name in ("cv1touch-user-limits.conf", "cv1touchd-limits.conf"))
+        lines += ["Optional: to let cv1touchd keep its priority and memory when the computer is busy, run these two commands",
+                  "once (they ask for your password), then restart the computer:",
+                  f'  sudo install -D -m 0644 {user} "/etc/systemd/system/user@$(id -u).service.d/cv1touch-limits.conf"',
+                  f"  sudo install -D -m 0644 {service} /etc/systemd/user/cv1touchd.service.d/cv1touch-limits.conf", ""]
     if gui:
         lines.append("Next: open cv1touch from your application menu (or run cv1touch-gui --open) to pair controllers "
                      "and run guided setup. You can also run cv1touch setup or cv1touch doctor from the terminal.")

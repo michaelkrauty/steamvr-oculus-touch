@@ -1283,8 +1283,13 @@ impl Hand {
         out.received_host_ns = c.received_host_ns;
         out.sample_host_ns = self.clock.to_host(c.device_time_ns).unwrap_or(0);
         out.last_position_fix_host_ns = self.clock.to_host(c.last_pose_fix_device_ns).unwrap_or(0);
-        out.orient = c.view_orient;
-        out.pos = c.view_pos;
+        out.orient = c.raw_orient;
+        // without a recent fix the raw position drifts with the accelerometer; OpenHMD's is held
+        out.pos = if out.flags & FLAG_POSITION != 0 {
+            c.raw_pos
+        } else {
+            c.view_pos
+        };
         out.raw_orient = c.raw_orient;
         out.raw_pos = c.raw_pos;
         out.lin_vel = c.view_lin_vel;
@@ -3081,9 +3086,27 @@ mod native_clock_tests {
             device_time_ns: 1_000_000_000,
             received_host_ns: 11_000_000_000,
             last_pose_fix_device_ns: 800_000_000,
-            view_orient: [0., 0., 0., 1.],
+            raw_orient: [0., 0., 0., 1.],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn publishes_the_unfiltered_pose() {
+        let mut hand = Hand::new(HAND_LEFT, HandConfig::default());
+        let mut c = snapshot();
+        c.view_orient = [0.0, 0.6, 0.0, 0.8];
+        c.raw_orient = [0.0, 0.8, 0.0, 0.6];
+        c.view_pos = [1.0, 2.0, 3.0];
+        c.raw_pos = [1.1, 2.1, 3.1];
+        let out = hand.update(&c, c.received_host_ns);
+        assert_eq!((out.orient, out.pos), (c.raw_orient, c.raw_pos));
+        // no recent fix: the position OpenHMD holds, since the raw one drifts
+        c.last_pose_fix_device_ns = 0;
+        c.device_time_ns += 2_000_000;
+        c.received_host_ns += 2_000_000;
+        let out = hand.update(&c, c.received_host_ns);
+        assert_eq!((out.orient, out.pos), (c.raw_orient, c.view_pos));
     }
 
     #[test]
