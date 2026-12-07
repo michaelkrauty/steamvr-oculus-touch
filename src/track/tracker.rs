@@ -221,8 +221,16 @@ pub struct Params {
     /// Standard deviations at acquisition (rad, m, m/s, rad/s, m/s^2); biases carried over from
     /// an earlier track keep their own.
     pub acquire_sd: [f64; 5],
-    /// An acquisition this soon after a confirmed track's last update starts from the velocity
-    /// dead reckoned since.
+    /// The velocity's standard deviation (m/s) instead at an acquisition in fast motion: one with
+    /// an IMU sample in the `fast_window_ns` before it above `fast_gyro` rad/s, or whose
+    /// accelerometer reads further than `fast_accel` m/s^2 from g. A slow controller keeps the
+    /// tighter one, with which a bad fit runs less far off.
+    pub acquire_fast_vel_sd: f64,
+    pub fast_window_ns: u64,
+    pub fast_gyro: f64,
+    pub fast_accel: f64,
+    /// An acquisition in fast motion this soon after a confirmed track's last update starts from
+    /// the velocity dead reckoned since, with `acquire_sd` added to its covariance.
     pub velocity_memory_ns: u64,
     /// For this long after the last fix the propagated orientation is trusted to vet the engine's
     /// pose at re-acquisition, which may turn from it by at most `acquire_max_turn_rad`.
@@ -303,9 +311,12 @@ impl Default for Params {
             history_ns: 400_000_000,
             lost_after_ns: 500_000_000,
             acquire_min_leds: 5,
-            // hands move at up to about 6 m/s, which the frame after an acquisition must still match;
-            // a controller at rest is held there by its zero-velocity updates
-            acquire_sd: [0.05, 0.03, 1.4, 0.02, 0.5],
+            acquire_sd: [0.05, 0.03, 0.5, 0.02, 0.5],
+            // hands move at up to about 6 m/s, which the frame after an acquisition must still match
+            acquire_fast_vel_sd: 1.4,
+            fast_window_ns: 100_000_000,
+            fast_gyro: 5.0,
+            fast_accel: 5.0,
             velocity_memory_ns: 1_000_000_000,
             orientation_memory_ns: 30_000_000_000,
             acquire_max_turn_rad: 10f64.to_radians(),
@@ -1279,6 +1290,17 @@ impl Tracker {
                 (x.gyro - gm).norm() < p.still_gyro_spread
                     && (x.accel - am).norm() < p.still_accel_spread
             })
+    }
+
+    /// Whether the IMU shows fast motion just before `t` (see `Params::acquire_fast_vel_sd`).
+    fn moving_fast(&self, t: u64) -> bool {
+        let p = &self.params;
+        let from = t.saturating_sub(p.fast_window_ns);
+        self.imu.iter().any(|s| {
+            (from..=t).contains(&s.t)
+                && (s.gyro.norm() > p.fast_gyro
+                    || (s.accel.norm() - p.gravity).abs() > p.fast_accel)
+        })
     }
 
     /// The zero-velocity update for the step from `t0` to `t1` (see `Params::zupt_sigma`).
@@ -2456,13 +2478,26 @@ impl Tracker {
         let mut posterior = fit.updated.filter;
         let recent = self.last_confirmed != 0
             && t_e.saturating_sub(self.last_confirmed) <= self.params.velocity_memory_ns;
-        // a refuted track's velocity is part of what ran off
-        if let Some(f) =
-            carried.filter(|_| recent && !refuted && engine.is_none_or(|e| e.initial_vel.is_none()))
-        {
-            posterior.x.v = f.x.v;
-            let mut vel = posterior.cov.fixed_view_mut::<3, 3>(VEL, VEL);
-            vel += f.cov.fixed_view::<3, 3>(VEL, VEL);
+        // a refuted track's velocity is part of what ran off, and the engine can refute the next
+        // one too: it starts over tight. The fit leaves the velocity uncorrelated with the pose.
+        if !refuted && self.moving_fast(t_e) && engine.is_none_or(|e| e.initial_vel.is_none()) {
+            let (v, cov, sd) = match carried.filter(|_| recent) {
+                Some(f) => (
+                    f.x.v,
+                    f.cov.fixed_view::<3, 3>(VEL, VEL).into_owned(),
+                    self.params.acquire_sd[2],
+                ),
+                None => (
+                    Vector3::zeros(),
+                    Matrix3::zeros(),
+                    self.params.acquire_fast_vel_sd,
+                ),
+            };
+            posterior.x.v = v;
+            posterior
+                .cov
+                .fixed_view_mut::<3, 3>(VEL, VEL)
+                .copy_from(&(cov + Matrix3::identity() * sd.powi(2)));
         }
         self.rebuild(k, applied, posterior);
         if fresh {
@@ -3518,8 +3553,9 @@ mod tests {
         }
     }
 
-    /// An acquisition starts from the velocity dead reckoned since a confirmed track's last
-    /// update, unless that is too long ago.
+    /// An acquisition in fast motion starts from the velocity dead reckoned since a confirmed
+    /// track's last update, or from a wide one when that is too long ago. A slow one starts near
+    /// rest.
     #[test]
     fn an_acquisition_keeps_a_recent_velocity() {
         let mut w = touch_world(3);
@@ -3535,8 +3571,18 @@ mod tests {
             .map(|c| (c, sight(&w, &w.cams[c], at, &mut Rng::new(1), 0.3)))
             .max_by_key(|(_, blobs)| blobs.len())
             .unwrap();
-        for (memory, kept) in [(0, 0.0), (1_000_000_000, 1.0)] {
+        for (memory, fast, kept, sds) in [
+            (0, true, 0.0, 1.35..1.45),
+            (1_000_000_000, true, 1.0, 0.5..0.6),
+            (1_000_000_000, false, 0.0, 0.45..0.55),
+        ] {
             let mut tr = tr.clone();
+            if !fast {
+                for s in &mut tr.imu {
+                    s.gyro = Vector3::zeros();
+                    s.accel = truth.rotation.inverse() * Vector3::y() * tr.params.gravity;
+                }
+            }
             tr.params.velocity_memory_ns = memory;
             let outcome = tr.frame(
                 t,
@@ -3547,7 +3593,10 @@ mod tests {
                 &[],
             );
             assert!(matches!(outcome, Outcome::Acquired(_)), "{outcome:?}");
-            assert_eq!(tr.state_at(t).unwrap().1.x.v, before * kept);
+            let f = tr.state_at(t).unwrap().1;
+            assert_eq!(f.x.v, before * kept);
+            let sd = f.cov[(VEL, VEL)].sqrt();
+            assert!(sds.contains(&sd), "{sd}");
         }
     }
 
