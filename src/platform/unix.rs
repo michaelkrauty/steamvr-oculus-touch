@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub fn dylib_open(path: &Path) -> *mut std::ffi::c_void {
     let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -1100,22 +1101,31 @@ pub fn make_high_priority(thread: ThreadId, nice_level: i32) -> Result<String, S
 /// Sets the nice level directly, which RLIMIT_NICE must allow. As with rtkit, threads this one
 /// starts afterwards stay normal.
 fn set_nice_level(thread: ThreadId, level: i32) -> bool {
-    if nice_level(thread).is_none() {
+    set_nice_level_with(thread, level, reset_on_fork)
+}
+
+fn set_nice_level_with(
+    thread: ThreadId,
+    level: i32,
+    reset_on_fork: impl FnOnce(ThreadId) -> bool,
+) -> bool {
+    if nice_level(thread).is_none() || !reset_on_fork(thread) {
         return false;
     }
-    // SAFETY: plain calls on a thread of this process; the zeroed parameter is SCHED_OTHER's.
+    // SAFETY: a plain call on a thread of this process.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, thread as libc::id_t, level) == 0 }
+}
+
+fn reset_on_fork(thread: ThreadId) -> bool {
+    // SAFETY: a plain call; the zeroed parameter is SCHED_OTHER's.
     unsafe {
-        if libc::setpriority(libc::PRIO_PROCESS, thread as libc::id_t, level) != 0 {
-            return false;
-        }
         let param: libc::sched_param = std::mem::zeroed();
         libc::sched_setscheduler(
             thread,
             libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK,
             &param,
-        );
+        ) == 0
     }
-    true
 }
 
 pub fn nice_level(thread: ThreadId) -> Option<i32> {
@@ -1131,17 +1141,29 @@ pub fn nice_level(thread: ThreadId) -> Option<i32> {
     }
 }
 
+/// How long rtkit may take to answer: an ending transport thread waits for its request.
+const RTKIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn make_high_priority_with(
     busctl: &str,
     thread: ThreadId,
     nice_level: i32,
+) -> Result<String, String> {
+    make_high_priority_within(busctl, thread, nice_level, RTKIT_TIMEOUT)
+}
+
+fn make_high_priority_within(
+    busctl: &str,
+    thread: ThreadId,
+    nice_level: i32,
+    timeout: Duration,
 ) -> Result<String, String> {
     if !(-20..=19).contains(&nice_level) {
         return Err(format!("invalid nice level {nice_level}"));
     }
     // `--` stops option parsing before the verb so negative nice levels (e.g. `-15`) are not
     // interpreted as flags by busctl.
-    let out = std::process::Command::new(busctl)
+    let mut child = std::process::Command::new(busctl)
         .args([
             "--",
             "call",
@@ -1156,7 +1178,31 @@ fn make_high_priority_with(
             thread.to_string(),
             nice_level.to_string(),
         ])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("busctl: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            waited => {
+                // rtkit refuses a request whose sender has left the bus
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match waited {
+                    Err(e) => format!("busctl: {e}"),
+                    _ => "rtkit: no answer".into(),
+                });
+            }
+        }
+    }
+    let out = child
+        .wait_with_output()
         .map_err(|e| format!("busctl: {e}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -2311,11 +2357,44 @@ mod container_control_tests {
             let me = current_thread();
             assert!(set_nice_level(me, 19));
             assert_eq!(nice_level(me), Some(19));
+            // SAFETY: a plain query of this thread.
+            let policy = unsafe { libc::sched_getscheduler(me) };
+            assert_eq!(policy, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK);
         })
         .join()
         .unwrap();
         assert_eq!(nice_level(1), None);
         assert!(!set_nice_level(1, 19));
+    }
+
+    #[test]
+    fn a_thread_that_cannot_reset_on_fork_keeps_its_nice_level() {
+        std::thread::spawn(|| {
+            let me = current_thread();
+            let before = nice_level(me);
+            assert_ne!(before, Some(19));
+            assert!(!set_nice_level_with(me, 19, |_| false));
+            assert_eq!(nice_level(me), before);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn an_rtkit_request_without_an_answer_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("busctl-slow.sh");
+        std::fs::write(&slow, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let started = std::time::Instant::now();
+        let result = make_high_priority_within(
+            slow.to_str().unwrap(),
+            current_thread(),
+            -10,
+            Duration::from_millis(50),
+        );
+        assert_eq!(result.unwrap_err(), "rtkit: no answer");
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

@@ -3188,7 +3188,6 @@ fn engine_main(d: Arc<Daemon>) {
         watch_worker_resources(&d.failed_worker, ENGINE_WORKER, true, e, |e| {
             engine_session(&d, &opts, revision, e, &mut reopening_since);
         });
-        forget_thread_priority(&d, USB_THREAD);
     }
 }
 
@@ -3291,6 +3290,7 @@ fn engine_session(
     );
     begin_engine_session(d);
     log!("engine running with {} sensor(s)", e.sensors().len());
+    let _usb_priority = UsbPriority(d);
     make_usb_thread_high_priority(d);
     let open: Vec<String> = e.sensors().iter().map(engine::sensor_serial).collect();
     let admitted: Vec<(String, u64)> = {
@@ -6516,7 +6516,7 @@ fn observe_overlap_bridge_frame(
         ) else {
             continue;
         };
-        let (outcome, active_bp) = {
+        let (outcome, active) = {
             let mut bridge = d.overlap_bridges[h].lock().unwrap();
             let outcome = bridge.observe_candidate_with_other(
                 true,
@@ -6526,35 +6526,25 @@ fn observe_overlap_bridge_frame(
                 other_pose,
                 now_ns,
             );
-            let bp = if matches!(
+            let active = if matches!(
                 outcome,
                 cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
                     | cv1touch::track::overlap_bridge::ObserveOutcome::CorroboratedJumpAccepted
             ) {
-                bridge.active_pose()
+                bridge.active_pose().zip(bridge.tracker_hint(&body.imu_pos))
             } else {
                 None
             };
-            (outcome, bp)
+            (outcome, active)
         };
         if matches!(
             outcome,
             cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
                 | cv1touch::track::overlap_bridge::ObserveOutcome::CorroboratedJumpAccepted
         ) {
-            updated[h] = active_bp.map_or(1, |bp| bp.camera_count.max(1));
+            updated[h] = active.map_or(1, |(bp, _)| bp.camera_count.max(1));
             if !tracker_tracking {
-                if let Some(bp) = active_bp {
-                    let imu_vel = bp.has_velocity.then(|| {
-                        bp.lin_vel
-                            + bp.ang_vel
-                                .cross(&(bp.world_from_model.rotation * body.imu_pos))
-                    });
-                    *slot = Some(pipeline::OverlapHint {
-                        world_from_model: bp.world_from_model,
-                        imu_vel,
-                    });
-                }
+                *slot = active.map(|(_, hint)| hint);
             }
         }
     }
@@ -7281,7 +7271,6 @@ struct RadioExit<'a> {
 impl Drop for RadioExit<'_> {
     fn drop(&mut self) {
         self.link.hands.radio_exit();
-        forget_thread_priority(self.d, RADIO_THREAD);
         self.d.radio_on.store(false, Ordering::Release);
         self.d.radio_hands_asleep.store(false, Ordering::Release);
         for settled in &self.d.hand_settled_standby {
@@ -7296,6 +7285,8 @@ impl Drop for RadioExit<'_> {
         if !self.link.stop.load(Ordering::Acquire) {
             self.d.reopen.store(true, Ordering::Release);
         }
+        // last: it may wait for rtkit
+        forget_thread_priority(self.d, RADIO_THREAD);
     }
 }
 
@@ -9033,6 +9024,8 @@ struct ThreadPriority {
     demoted: bool,
     reapplied: u32,
     requesting: bool,
+    /// The last retry, joined before the thread ends: its ID may then name another thread.
+    retry: Option<thread::JoinHandle<()>>,
     next_try_ns: u64,
     backoff_ns: u64,
 }
@@ -9074,44 +9067,70 @@ fn first_priority_request<T>(
     result
 }
 
-/// The thread ended: nothing is watched or reported until the next one's first request.
+/// The thread is about to end: no request targets it once this returns, and nothing is watched
+/// or reported until the next one's first request.
 fn forget_thread_priority(d: &Daemon, which: usize) {
-    d.priorities.lock().unwrap_or_else(PoisonError::into_inner)[which] = ThreadPriority::default();
+    let ended = mem::take(&mut d.priorities.lock().unwrap_or_else(PoisonError::into_inner)[which]);
+    if let Some(retry) = ended.retry {
+        let _ = retry.join();
+    }
 }
 
-/// Requests a demoted transport thread's priority again, on a thread of its own: rtkit's answer
-/// can take seconds.
+/// Ends the USB thread's requests, normally or not, before the engine that owns it closes.
+struct UsbPriority<'a>(&'a Daemon);
+
+impl Drop for UsbPriority<'_> {
+    fn drop(&mut self) {
+        forget_thread_priority(self.0, USB_THREAD);
+    }
+}
+
+/// Requests a demoted transport thread's priority again.
 fn check_thread_priorities(d: &Daemon, now: u64) {
     for (which, target) in THREAD_NICE_LEVELS.into_iter().enumerate() {
-        let thread = {
-            let p = &mut d.priorities.lock().unwrap()[which];
-            let Some(thread) = p.thread else { continue };
-            if !p.due(now, target, system::nice_level(thread)) {
-                continue;
-            }
-            thread
-        };
-        let shared = Arc::clone(&d.priorities);
-        let spawned = thread::Builder::new()
-            .name("cv1t-priority".into())
-            .spawn(move || {
-                let result = system::make_high_priority(thread, target);
-                let p = &mut shared.lock().unwrap()[which];
-                if p.thread != Some(thread) {
-                    return;
-                }
-                p.requesting = false;
-                if result.is_ok() {
-                    p.reapplied += 1;
-                    log!(
-                        "{} thread had lost its priority: nice {target} again",
-                        ["radio", "USB"][which]
-                    );
-                }
-            });
-        if spawned.is_err() {
-            d.priorities.lock().unwrap()[which].requesting = false;
+        let p = &mut d.priorities.lock().unwrap()[which];
+        let Some(thread) = p.thread else { continue };
+        if p.due(now, target, system::nice_level(thread)) {
+            retry_priority(&d.priorities, p, which, thread, system::make_high_priority);
         }
+    }
+}
+
+/// Makes the request on a thread of its own: rtkit's answer can take seconds. `p` is the locked
+/// entry of `shared`, so the thread cannot be forgotten before its retry is stored.
+fn retry_priority(
+    shared: &Arc<Mutex<[ThreadPriority; 2]>>,
+    p: &mut ThreadPriority,
+    which: usize,
+    thread: system::ThreadId,
+    request: impl FnOnce(system::ThreadId, i32) -> Result<String, String> + Send + 'static,
+) {
+    let target = THREAD_NICE_LEVELS[which];
+    let shared = Arc::clone(shared);
+    let spawned = thread::Builder::new()
+        .name("cv1t-priority".into())
+        .spawn(move || {
+            // Forgotten already? Otherwise the thread waits for this one before it ends.
+            if shared.lock().unwrap()[which].thread != Some(thread) {
+                return;
+            }
+            let result = request(thread, target);
+            let p = &mut shared.lock().unwrap()[which];
+            if p.thread != Some(thread) {
+                return;
+            }
+            p.requesting = false;
+            if result.is_ok() {
+                p.reapplied += 1;
+                log!(
+                    "{} thread had lost its priority: nice {target} again",
+                    ["radio", "USB"][which]
+                );
+            }
+        });
+    match spawned {
+        Ok(retry) => p.retry = Some(retry),
+        Err(_) => p.requesting = false,
     }
 }
 
@@ -24984,6 +25003,53 @@ mod tests {
         let json = priority_json(&d);
         assert!(json["usb"]["actual"].is_null());
         assert_eq!(json["usb"]["demoted"], false);
+    }
+
+    #[test]
+    fn a_thread_ends_only_after_its_priority_retry() {
+        let d = status_daemon();
+        for which in [RADIO_THREAD, USB_THREAD] {
+            let tid = system::current_thread();
+            let (started_tx, started) = std::sync::mpsc::channel();
+            let (answer, answered) = std::sync::mpsc::channel();
+            {
+                let p = &mut d.priorities.lock().unwrap()[which];
+                p.thread = Some(tid);
+                p.requesting = true;
+                retry_priority(&d.priorities, p, which, tid, move |_, _| {
+                    started_tx.send(()).unwrap();
+                    answered.recv().unwrap();
+                    Ok(String::new())
+                });
+            }
+            started.recv().unwrap();
+            thread::scope(|scope| {
+                let ending = scope.spawn(|| {
+                    if which == RADIO_THREAD {
+                        let link = RadioLink::default();
+                        drop(RadioExit { d: &d, link: &link });
+                    } else {
+                        drop(UsbPriority(&d));
+                    }
+                });
+                while d.priorities.lock().unwrap()[which].thread.is_some() {
+                    thread::yield_now();
+                }
+                thread::sleep(Duration::from_millis(50));
+                let waited = !ending.is_finished();
+                answer.send(()).unwrap();
+                ending.join().unwrap();
+                assert!(waited, "the thread ended during its request");
+            });
+            // a retry that starts after the thread was forgotten requests nothing
+            let mut stale = ThreadPriority::default();
+            retry_priority(&d.priorities, &mut stale, which, tid, |_, _| {
+                panic!("requested for a thread that ended")
+            });
+            stale.retry.unwrap().join().unwrap();
+            let p = &d.priorities.lock().unwrap()[which];
+            assert!(!p.requesting && p.reapplied == 0);
+        }
     }
 
     #[test]

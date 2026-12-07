@@ -12,6 +12,7 @@ use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
 
 use super::eskf::UpdateParams;
 use super::eskf::{Cov, Filter, Nominal, POS, ROT};
+use super::pipeline::OverlapHint;
 use super::vision::{self, Blob, Body, Camera, FitParams};
 
 /// Minimum radio silence before the optical bridge may publish (40 ms).
@@ -855,6 +856,23 @@ impl OverlapBridge {
         {
             *oldest = Some(cand);
         }
+    }
+
+    /// The active pose as a hint for the tracker, with the IMU's velocity when grounded: the
+    /// damped, bounded one, as the tracker predicts with it. `imu_pos` is in the model frame.
+    pub fn tracker_hint(&self, imu_pos: &Vector3<f64>) -> Option<OverlapHint> {
+        self.active.map(|a| {
+            let world_from_model = a.pose.world_from_model;
+            OverlapHint {
+                world_from_model,
+                imu_vel: a.pose.has_velocity.then(|| {
+                    a.predicted.lin
+                        + a.predicted
+                            .ang
+                            .cross(&(world_from_model.rotation * imu_pos))
+                }),
+            }
+        })
     }
 
     /// Returns the most recently accepted bridge pose (without re-evaluating quiet window),
@@ -1715,6 +1733,16 @@ mod tests {
         let pose = bridge.active_pose().unwrap();
         assert!((pose.lin_vel - Vector3::new(5.0, 0.0, 0.0)).norm() < 1e-9);
         assert!((pose.ang_vel - Vector3::new(0.0, 20.0, 0.0)).norm() < 1e-9);
+
+        // the tracker predicts with the bounded velocity, the lever arm's included
+        let at_origin = bridge.tracker_hint(&Vector3::zeros()).unwrap();
+        assert_eq!(at_origin.world_from_model, pose.world_from_model);
+        let lin = at_origin.imu_vel.unwrap();
+        assert!(lin.x > 0.0 && lin.norm() <= VEL_CLAMP_LIN_M_S + 1e-9);
+        let imu_pos = Vector3::new(0.0, 0.0, 0.05);
+        let arm = bridge.tracker_hint(&imu_pos).unwrap().imu_vel.unwrap() - lin;
+        let bound = VEL_CLAMP_ANG_RAD_S * imu_pos.norm();
+        assert!(arm.norm() > 0.0 && arm.norm() <= bound + 1e-9);
     }
 
     #[test]
