@@ -2259,7 +2259,7 @@ impl Tracker {
             Some((k, f)) => (k, Some(f)),
             // after an IMU reset only the samples since it can carry a state to the present
             None if self.history.is_empty()
-                && self.imu.front().is_some_and(|s| s.t <= t_e)
+                && self.history_imu_start().is_some_and(|t0| t0 <= t_e)
                 && self
                     .newest_imu()
                     .is_some_and(|n| n.saturating_sub(t_e) <= self.params.history_ns) =>
@@ -2987,13 +2987,24 @@ impl Tracker {
     }
 
     /// Gravity's direction in the controller at controller time `t`, less the bias `ba`, alongside
+    /// the first IMU sample the history needs, before the extra lookback kept for `moving_fast`
+    fn history_imu_start(&self) -> Option<u64> {
+        let cutoff = self.newest_imu()?.saturating_sub(self.params.history_ns);
+        let oldest = self.history.front().map_or(cutoff, |h| h.0.min(cutoff));
+        let keep = self
+            .imu
+            .partition_point(|s| s.t <= oldest)
+            .saturating_sub(2);
+        self.imu.get(keep).map(|s| s.t)
+    }
+
     /// the raw steady acceleration direction, when the accelerometer held steady before `t` (see
     /// `Params::still_max_tilt_rad`).
     fn steady_up_with_raw(&self, t: u64, ba: Vector3<f64>) -> Option<(Vector3<f64>, Vector3<f64>)> {
         let k = self.imu.partition_point(|s| s.t <= t);
         let from = t.saturating_sub(self.params.steady_window_ns);
         // the window must be covered: a sample at or before its start
-        if k == 0 || self.imu.front().is_none_or(|s| s.t > from) {
+        if k == 0 || self.history_imu_start().is_none_or(|t0| t0 > from) {
             return None;
         }
         let start = self.imu.partition_point(|s| s.t < from);
@@ -4112,6 +4123,31 @@ mod tests {
                 assert!(matches!(out, Outcome::TooOld), "{out:?}");
             }
         }
+    }
+
+    /// A frame 350 ms late is past the window the tilt check covers, so steady sideways
+    /// acceleration against a verified bias does not refuse its correct pose.
+    #[test]
+    fn a_late_frame_skips_the_tilt_check() {
+        let w = touch_world(3);
+        let (at, delay) = (1.0, 0.35);
+        let truth = w.motion.pose(at);
+        let mut tr = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        tr.aliases.clear();
+        tr.seed_verified_accel(Vector3::zeros(), 0.01);
+        // about 11.5 degrees from gravity
+        let accel = truth.rotation.inverse() * (Vector3::y() * G + Vector3::x() * 2.0);
+        for k in 0..=((at + delay) * 500.0f64).round() as u32 {
+            tr.imu(ImuSample {
+                accel,
+                ..imu(&w, f64::from(k) * 0.002)
+            });
+        }
+        let t = 1_000_000_000 + (at * 1e9) as u64;
+        let (c, blobs) = best_sight(&w, at);
+        let strong = Some(EnginePose::strong(truth));
+        let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+        assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
     }
 
     /// A refused bridge pose's velocity does not stand in for the kept one when the kept
