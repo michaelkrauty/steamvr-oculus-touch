@@ -194,7 +194,7 @@ void Provider::pose_loop()
 		for (int h = 0; h < 2; h++) {
 			cv1t_controller_state st{};
 			const bool ok = alive && shm_.hand(h, &st);
-			devices_[h]->update(ok ? &st : nullptr, have_al ? &al : nullptr, now);
+			devices_[h]->update(ok ? &st : nullptr, have_al ? &al : nullptr, cv1t_now_ns());
 		}
 	}
 }
