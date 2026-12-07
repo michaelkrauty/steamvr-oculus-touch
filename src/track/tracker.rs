@@ -221,6 +221,9 @@ pub struct Params {
     /// Standard deviations at acquisition (rad, m, m/s, rad/s, m/s^2); biases carried over from
     /// an earlier track keep their own.
     pub acquire_sd: [f64; 5],
+    /// An acquisition this soon after a confirmed track's last update starts from the velocity
+    /// dead reckoned since.
+    pub velocity_memory_ns: u64,
     /// For this long after the last fix the propagated orientation is trusted to vet the engine's
     /// pose at re-acquisition, which may turn from it by at most `acquire_max_turn_rad`.
     pub orientation_memory_ns: u64,
@@ -300,7 +303,10 @@ impl Default for Params {
             history_ns: 400_000_000,
             lost_after_ns: 500_000_000,
             acquire_min_leds: 5,
-            acquire_sd: [0.05, 0.03, 0.5, 0.02, 0.5],
+            // hands move at up to about 6 m/s, which the frame after an acquisition must still match;
+            // a controller at rest is held there by its zero-velocity updates
+            acquire_sd: [0.05, 0.03, 1.4, 0.02, 0.5],
+            velocity_memory_ns: 1_000_000_000,
             orientation_memory_ns: 30_000_000_000,
             acquire_max_turn_rad: 10f64.to_radians(),
             max_imu_gap_ns: 100_000_000,
@@ -1980,6 +1986,7 @@ impl Tracker {
                 }
             }
         }
+        let mut refuted = false;
         let relock = !self.has_track()
             && self.last_fix != 0
             && t_e.saturating_sub(self.last_fix) <= self.params.relock_ns;
@@ -2145,6 +2152,7 @@ impl Tracker {
                         return Outcome::Missed;
                     }
                     self.stats.refuted += 1;
+                    refuted = true;
                 }
                 Err(_)
                     if vision::visible_leds(cam, &self.body, &prior.x, &self.params.fit.assoc)
@@ -2445,7 +2453,18 @@ impl Tracker {
         self.acquired_bias = carried;
         // later measurements were made under the lost state: start clean from here
         self.applied.retain(|a| a.t <= t_e);
-        self.rebuild(k, applied, fit.updated.filter);
+        let mut posterior = fit.updated.filter;
+        let recent = self.last_confirmed != 0
+            && t_e.saturating_sub(self.last_confirmed) <= self.params.velocity_memory_ns;
+        // a refuted track's velocity is part of what ran off
+        if let Some(f) =
+            carried.filter(|_| recent && !refuted && engine.is_none_or(|e| e.initial_vel.is_none()))
+        {
+            posterior.x.v = f.x.v;
+            let mut vel = posterior.cov.fixed_view_mut::<3, 3>(VEL, VEL);
+            vel += f.cov.fixed_view::<3, 3>(VEL, VEL);
+        }
+        self.rebuild(k, applied, posterior);
         if fresh {
             self.history.pop_front();
         }
@@ -3159,6 +3178,8 @@ mod tests {
         measure_after: Option<f64>,
         /// The track is dropped as a wrong lock at this time.
         drop_at: Option<f64>,
+        /// The track's fix is given up at this time.
+        give_up_at: Option<f64>,
         /// At this time the kept state is turned by this rotation vector (rad), as a gyro gone
         /// wrong would leave it.
         turn_memory_at: Option<(f64, Vector3<f64>)>,
@@ -3330,6 +3351,9 @@ mod tests {
                 dropped = true;
                 tr.drop_wrong_lock();
             }
+            if opts.give_up_at.is_some_and(|g| t >= g && t < g + dt_imu) {
+                tr.give_up_fix();
+            }
             assert_shows_nothing_unconfirmed(&tr);
             if let Some((_, turn)) = opts.turn_memory_at.filter(|(at, _)| t >= *at && !turned) {
                 turned = true;
@@ -3455,6 +3479,76 @@ mod tests {
         let mut s = v.to_vec();
         s.sort_by(|a, b| a.total_cmp(b));
         s[((s.len() - 1) as f64 * p) as usize]
+    }
+
+    /// A controller first seen while swung at up to 6 m/s and turned at 26 rad/s, and given up and
+    /// acquired again 0.3 s later, misses no frame and is shown where it is. The second acquisition
+    /// starts from the velocity the track had.
+    #[test]
+    fn a_fast_controller_is_acquired_and_acquired_again_in_motion() {
+        for speed in [3.0, 4.5, 6.0] {
+            for k in 0..5 {
+                let mut w = touch_world(3);
+                w.motion = Motion::fast(speed, 26.0);
+                let seen = 0.95 + 0.025 * k as f64;
+                let (tr, errors) = run_with(
+                    &w,
+                    seen + 0.6,
+                    0.3,
+                    &Run {
+                        blackout: Some((0.0, seen)),
+                        give_up_at: Some(seen + 0.3),
+                        measure_after: Some(seen + 0.1),
+                        ..Run::default()
+                    },
+                );
+                let st = tr.stats;
+                assert_eq!(st.acquisitions, 2, "{speed} m/s, {seen} s: {st:?}");
+                assert_eq!(
+                    st.too_few + st.rejected + st.refuted + st.wrong_locks + st.alias_turns,
+                    0,
+                    "{speed} m/s, {seen} s: {st:?}"
+                );
+                let worst = pct(&errors, 1.0);
+                assert!(
+                    errors.len() > 200 && worst < 0.015,
+                    "{speed} m/s: {worst} m"
+                );
+            }
+        }
+    }
+
+    /// An acquisition starts from the velocity dead reckoned since a confirmed track's last
+    /// update, unless that is too long ago.
+    #[test]
+    fn an_acquisition_keeps_a_recent_velocity() {
+        let mut w = touch_world(3);
+        w.motion = Motion::fast(6.0, 26.0);
+        let (mut tr, _) = run_with(&w, 1.0, 0.3, &Run::default());
+        let t = tr.newest_imu().unwrap();
+        let at = (t - 1_000_000_000) as f64 * 1e-9;
+        let truth = w.motion.pose(at);
+        let before = tr.state_at(t).unwrap().1.x.v;
+        assert!(before.norm() > 4.0, "{before}");
+        tr.give_up_fix();
+        let (c, blobs) = (0..3)
+            .map(|c| (c, sight(&w, &w.cams[c], at, &mut Rng::new(1), 0.3)))
+            .max_by_key(|(_, blobs)| blobs.len())
+            .unwrap();
+        for (memory, kept) in [(0, 0.0), (1_000_000_000, 1.0)] {
+            let mut tr = tr.clone();
+            tr.params.velocity_memory_ns = memory;
+            let outcome = tr.frame(
+                t,
+                c,
+                &w.cams[c],
+                &blobs,
+                Some(EnginePose::strong(truth)),
+                &[],
+            );
+            assert!(matches!(outcome, Outcome::Acquired(_)), "{outcome:?}");
+            assert_eq!(tr.state_at(t).unwrap().1.x.v, before * kept);
+        }
     }
 
     #[test]

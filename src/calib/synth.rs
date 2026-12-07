@@ -465,6 +465,14 @@ impl Motion {
         })
     }
 
+    /// Swung through the middle of the room at up to `speed` m/s while turning at `rate` rad/s.
+    pub fn fast(speed: f64, rate: f64) -> Motion {
+        let hz = 2.0;
+        let amp = Vector3::new(0.7, 0.3, 0.65) * (speed / (std::f64::consts::TAU * hz));
+        Motion::sway(Vector3::new(0.0, 1.2, 0.0), amp, hz, [0.3, 0.2, 0.1])
+            .with_flick(0.0, 0.2, 10.0, rate)
+    }
+
     /// Specific force at the IMU (`lever` in the model frame): R^T (p_imu'' + G), by central differences.
     pub fn accel(&self, t: f64, lever: &Vector3<f64>, gravity: &Vector3<f64>) -> Vector3<f64> {
         let h = 1e-3;

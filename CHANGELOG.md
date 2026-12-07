@@ -20,6 +20,7 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - Controllers without a tracked pose are shown with OpenHMD's unfiltered orientation, and its unfiltered position, held when the last camera fix expires, so they no longer lag turns by about 5 ms.
 - Controller calibrations with more than 64 LEDs are rejected; they could overflow memory in the pose code.
 - The SteamVR driver reads the clock separately for each hand, so the second hand's pose age is exact.
+- A controller first seen, or found again, while it is moving fast no longer starts from the assumption that it is nearly at rest, which made the tracker miss the next frames and show the controller in the wrong place. It starts from the velocity it had when that is less than a second old, and otherwise allows for hand speeds up to about 6 m/s.
 
 ## [0.8.4](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.4) - 2026-12-07
 

@@ -2764,10 +2764,33 @@ mod tests {
         frame_mode: (u32, Option<u64>),
         lifecycle: Option<(State, bool, bool)>,
     ) -> Simulation {
-        let (match_flags, inspection_delay) = frame_mode;
-        use crate::recorder::{self, as_bytes, slice_bytes};
         let mut rng = Rng::new(5);
         let motion = Motion::random(&mut rng, Vector3::new(0.0, 1.0, 0.0));
+        run_moving(
+            (rng, motion),
+            seconds,
+            gap,
+            imu_delay,
+            camera_count,
+            recording,
+            frame_mode,
+            lifecycle,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_moving(
+        (mut rng, motion): (Rng, Motion),
+        seconds: f64,
+        gap: Option<(f64, f64)>,
+        imu_delay: u64,
+        camera_count: usize,
+        recording: Option<&crate::recorder::Recorder>,
+        frame_mode: (u32, Option<u64>),
+        lifecycle: Option<(State, bool, bool)>,
+    ) -> Simulation {
+        let (match_flags, inspection_delay) = frame_mode;
+        use crate::recorder::{self, as_bytes, slice_bytes};
         let leds = synth::touch_leds();
         let imu_pos = Vector3::new(0.015, -0.012, 0.008);
         let target = Vector3::new(0.0, 1.0, 0.0);
@@ -3429,6 +3452,64 @@ mod tests {
                 .is_none_or(|s| !s.output.tracking && s.last_fix_host_ns == 0),
             "{st:?}"
         );
+    }
+
+    /// A recording of a controller at 6 m/s and 26 rad/s whose radio drops out in mid-swing
+    /// replays with the frames after it wakes followed, and is shown where it is.
+    #[test]
+    fn a_fast_controller_is_acquired_again_in_a_replay() {
+        for wakes in [0.95, 1.0, 1.05] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("cv1t-fast-replay.rec");
+            let recorder = crate::recorder::Recorder::new(4 << 20);
+            recorder.start(&path, H0).unwrap();
+            let motion = Motion::fast(6.0, 26.0);
+            let (_, _, p, calibration) = run_moving(
+                (Rng::new(5), motion.clone()),
+                wakes + 0.4,
+                Some((wakes - 0.3, wakes)),
+                IMU_DELAY,
+                3,
+                Some(&recorder),
+                (MATCH_GOOD | MATCH_STRONG, None),
+                None,
+            );
+            assert_eq!(recorder.stop().dropped, 0);
+            let replay = super::super::replay::replay(
+                &path,
+                &calibration,
+                &|_| Some(Vector3::new(0.015, -0.012, 0.008).into()),
+                &p.opts,
+            )
+            .unwrap();
+            let st = replay.stats[HAND_RIGHT];
+            assert_eq!(
+                (st.imu_gaps, st.wrong_locks, st.refuted),
+                (1, 0, 0),
+                "{st:?}"
+            );
+            let woke = H0 + (wakes * 1e9) as u64;
+            let missed = replay
+                .events
+                .iter()
+                .filter(|e| (woke..woke + 100_000_000).contains(&e.exposure_host_ns))
+                .filter(|e| e.outcome == Outcome::Missed)
+                .count();
+            assert!(missed <= 1, "woken at {wakes} s: {missed} frames missed");
+            let late: Vec<f64> = replay.hands[HAND_RIGHT]
+                .iter()
+                .filter(|o| o.t_ns > woke + 100_000_000)
+                .map(|o| {
+                    let t = (o.t_ns - HMD_DELAY - H0) as f64 * 1e-9;
+                    (o.pose.translation.vector - motion.pose(t).translation.vector).norm()
+                })
+                .collect();
+            let worst = late.iter().fold(0.0f64, |a, &b| a.max(b));
+            assert!(
+                late.len() > 100 && worst < 0.01,
+                "woken at {wakes} s: {worst} m"
+            );
+        }
     }
 
     #[test]
