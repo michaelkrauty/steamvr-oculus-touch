@@ -125,6 +125,10 @@ pub(super) fn redo_menu(reports: &[StageReport], g: &Glyphs) -> String {
             let mut after = String::new();
             for &s in setup::redone_after(r.stage) {
                 after += &format!(", then {} {}", stage_name(s), stage_minutes(s));
+                if s == Stage::Registration {
+                    // kept when the sensors that stayed put carry its world frame
+                    after += " if a sensor moved";
+                }
             }
             format!(
                 "{line}   {}: redo ({}{after})",
@@ -526,6 +530,10 @@ mod tests {
             ("requires valid camera calibration", "finish Sensor positions first"),
             ("place connected sensors before completing setup", "finish Sensor positions first"),
             (
+                "finish Sensor positions first; artifact is missing",
+                "finish Sensor positions first",
+            ),
+            (
                 "requires valid controller geometry and source meshes",
                 "SteamVR's Rift controller models are missing or damaged: have Steam verify SteamVR's files (its Properties, Installed Files)",
             ),
@@ -570,7 +578,7 @@ mod tests {
         .collect();
         assert_eq!(
             redo_menu(&done, &Glyphs::for_terminal(false)),
-            "  ✓ Sensor positions    done   1: redo (~2 min, then Headset alignment ~3 min)\n  \
+            "  ✓ Sensor positions    done   1: redo (~2 min, then Headset alignment ~3 min if a sensor moved)\n  \
              ✓ Floor level         done   2: redo (~1 min)\n  \
              ✓ Controller model    done   3: redo (~1 min)\n  \
              ✓ Buttons and sticks  done   4: redo (~1 min)\n  \

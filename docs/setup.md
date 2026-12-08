@@ -112,11 +112,11 @@ In the terminal, press Enter to start each stage or `q` to quit; with your hands
 3. **Controller model** (5 s): keep both controllers awake. This lines up the controller drawn in VR with the real one.
 4. **Buttons and sticks**: release everything, pull both triggers fully, squeeze both grips fully, then circle both sticks against their edges. See [input calibration](input-calibration.md).
 5. **Headset alignment**: needs SteamVR running with your headset tracking. The guide checks the buttons and haptics first, then explains the whole procedure, since you will not see the screen:
-   1. Put on the headset and press the controllers firmly against its sides, left on the left, right on the right, without covering its sensors or cameras. Keep them from sliding or twisting.
-   2. Press A. A 10-second countdown of pulses follows; use it to settle the controllers back in place.
+   1. Put on the headset and press A on the right controller. A 10-second countdown of pulses follows; nothing is logged yet.
+   2. During the countdown, press the controllers firmly against the headset's sides, left on the left, right on the right, without covering its sensors or cameras. From the end of the countdown, keep them from sliding or twisting.
    3. After two quick pulses, slowly turn on the spot: two full circles to the left, then two to the right, 5 to 10 s per circle.
    4. After one pulse, look up and down and tilt your head toward each shoulder a few times.
-   5. One long pulse ends logging. B cancels at any time.
+   5. One long pulse ends logging. To cancel at any time, take a controller off the headset and press B on the right controller.
 
    If a controller turns on the headset by more than about 3 degrees, logging stops with three pulses and the guide offers to try again. `cv1touch setup --no-slip-check` turns that check off.
 
@@ -124,8 +124,8 @@ Other forms:
 
 - `cv1touch setup --check` lists each stage's state without starting anything (`--json` for scripts).
 - `cv1touch setup --events` runs the same guide for a graphical front end: one JSON object per line on standard output and line commands such as `run sensors` or `quit` on standard input.
-- `cv1touch setup --redo STAGE` redoes `sensors`, `floor`, `model`, `buttons` or `headset`. Once setup is complete, plain `cv1touch setup` also offers each stage by number. Redoing Sensor positions also requires Headset alignment again.
-- `cv1touch setup --redo headset --quick` is a 15-second alignment for a new headset or when the headset's tracking has moved: controllers anywhere on the headset, then look down and up, tilt toward each shoulder and look over each shoulder.
+- `cv1touch setup --redo STAGE` redoes `sensors`, `floor`, `model`, `buttons` or `headset`. Once setup is complete, plain `cv1touch setup` also offers each stage by number. Redoing Sensor positions keeps Headset alignment when the sensors are where they were; if one moved, Headset alignment is needed again.
+- `cv1touch setup --redo headset --quick` is a 15-second alignment for a new headset or when the headset's tracking has moved: press A, hold the controllers anywhere on the headset during the countdown, then look down and up, tilt toward each shoulder and look over each shoulder.
 
 A stage saved before you used the guide shows as "saved earlier, not verified". Choose **Keep saved** (or press `k` in the terminal) only if tracking already looks right; otherwise redo it.
 

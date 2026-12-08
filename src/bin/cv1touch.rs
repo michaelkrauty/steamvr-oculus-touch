@@ -3934,6 +3934,10 @@ trait CaptureFeedback {
     fn started(&mut self) -> Result<(), String>;
     fn poll(&mut self) -> Result<bool, String>;
     fn stopped(&mut self) -> Result<(), String>;
+    /// The capture ran out of time before `poll` ended it; an error makes that a failure.
+    fn timed_out(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// How far the capture has got, for `setup --events` to show.
     fn metrics(&self) -> serde_json::Value {
         serde_json::Value::Null
@@ -4088,6 +4092,9 @@ fn capture_free_named_with_feedback(
         }
         let now = shm::now_ns();
         if now >= deadline {
+            if let Some(hook) = feedback.as_mut() {
+                feedback_error = hook.timed_out().err();
+            }
             break;
         }
         if events::on() {
@@ -4884,6 +4891,63 @@ fn carried_now(
         p.ang_vel_world = change.rotation * p.ang_vel_world;
     }
     Ok(hands)
+}
+
+/// The headset alignment `reg`, measured in the world frame of the calibration created at
+/// `then_created`, carried by `change` (world_now <- world_then) into the frame of the one created
+/// at `now_created`. Stations measured against other calibrations stay as they were.
+fn carry_registration(
+    reg: &mut align::Registration,
+    change: &nalgebra::Isometry3<f64>,
+    then_created: u64,
+    now_created: u64,
+) {
+    reg.lighthouse_from_world =
+        align::PoseEntry::from_iso(&(reg.lighthouse_from_world.iso() * change.inverse()));
+    for m in reg
+        .measured
+        .iter_mut()
+        .filter(|m| m.calibration_unix_s == then_created)
+    {
+        m.world_from_station = align::PoseEntry::from_iso(&(change * m.world_from_station.iso()));
+        m.calibration_unix_s = now_created;
+    }
+}
+
+/// The change of world frame from `then` to `now`, when the sensors both place (leaving out one
+/// the newer calibration moved) agree within tolerance; else None.
+fn unmoved_world_change(
+    then: &file::CalibrationFile,
+    now: &file::CalibrationFile,
+) -> Option<file::WorldChange> {
+    file::world_change(&file::sensor_poses(then), &file::sensor_poses(now))
+        .filter(file::WorldChange::within_tolerance)
+}
+
+/// Carries the saved headset alignment at `reg_path` from calibration `then` into the one at
+/// `cal_path`, when the sensors that stayed put agree. The hash of the file written, if it was.
+fn carry_registration_file(
+    then: &file::CalibrationFile,
+    cal_path: &Path,
+    reg_path: &Path,
+) -> Result<Option<String>, String> {
+    let now = file::load(cal_path)?;
+    let Some(w) = unmoved_world_change(then, &now) else {
+        println!("the sensors moved against each other: headset alignment must be redone");
+        return Ok(None);
+    };
+    let mut reg = align::load_registration(reg_path)?;
+    carry_registration(&mut reg, &w.change, then.created_unix_s, now.created_unix_s);
+    align::save(reg_path, &reg)?;
+    let written = cv1touch::setup::fingerprint(reg_path).map_err(|e| e.to_string())?;
+    println!(
+        "headset alignment carried into the new sensor calibration ({:.1} mm, {:.2} deg; sensors within {:.1} mm, {:.2} deg)",
+        w.change.translation.vector.norm() * 1e3,
+        w.change.rotation.angle().to_degrees(),
+        w.worst_m * 1e3,
+        w.worst_rad.to_degrees()
+    );
+    Ok(Some(written))
 }
 
 /// Whether the poses the daemon published during a capture (last written at `captured`) are in
@@ -7900,6 +7964,79 @@ mod tests {
         assert!(super::request_stop_file(tmp.path()));
         assert_eq!(std::fs::read(&file).unwrap(), b"kept");
         assert!(!super::request_stop_file(&tmp.path().join("missing")));
+    }
+
+    #[test]
+    fn redoing_sensor_positions_keeps_the_alignment_only_while_unmoved_sensors_agree() {
+        use super::*;
+        use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
+        let sensor = |serial: &str, orient: [f64; 4], pos: [f64; 3]| {
+            serde_json::json!({"serial": serial, "orient_xyzw": orient, "pos": pos,
+                "rms_px": 0.1, "observations": 100})
+        };
+        let then: file::CalibrationFile = serde_json::from_value(serde_json::json!({
+            "format": file::FORMAT, "version": 1, "created_unix_s": 1,
+            "world": "test", "source": "synthetic recording",
+            "sensors": [
+                sensor("WMTD1", [0.0, 0.38268343, 0.0, 0.9238795], [0.3, 2.2, -2.6]),
+                sensor("WMTD2", [0.0, -0.38268343, 0.0, 0.9238795], [-2.0, 2.3, -1.8]),
+                sensor("WMTD3", [0.25881905, 0.0, 0.0, 0.96592583], [1.5, 0.8, 2.0]),
+            ],
+            "stats": {"reference": "WMTD1", "gravity_mps2": 9.81, "gravity_spread_deg": 0,
+                "motion_segments": 10, "samples": 1000, "rejected_views": 0}
+        }))
+        .unwrap();
+        let change = Isometry3::from_parts(
+            Translation3::new(0.3, -0.1, 0.2),
+            UnitQuaternion::from_scaled_axis(Vector3::new(0.01, 1.2, -0.02)),
+        );
+        let moved = |cal: &file::CalibrationFile, by: &dyn Fn(usize) -> Isometry3<f64>| {
+            let mut cal = cal.clone();
+            for (i, s) in cal.sensors.iter_mut().enumerate() {
+                let p = by(i) * calib::iso_from_xyzw(s.orient_xyzw, s.pos);
+                let q = p.rotation.coords;
+                s.orient_xyzw = [q.x as f32, q.y as f32, q.z as f32, q.w as f32];
+                let t = p.translation.vector;
+                s.pos = [t.x as f32, t.y as f32, t.z as f32];
+            }
+            cal.created_unix_s += 1;
+            cal
+        };
+        // a new solve: the same sensors in a new world frame
+        let now = moved(&then, &|_| change);
+        let w = unmoved_world_change(&then, &now).expect("unmoved sensors agree");
+        let d = w.change.inverse() * change;
+        assert!(d.translation.vector.norm() < 1e-4 && d.rotation.angle() < 1e-4);
+        // a sensor moved against the others, with no others to outvote it: realign
+        let bump = Isometry3::translation(0.0, 0.0, 0.3);
+        let bumped = moved(&then, &|i| if i == 0 { change * bump } else { change });
+        assert!(unmoved_world_change(&then, &bumped).is_none());
+
+        // the alignment maps every pose in the new world where it mapped it in the old one
+        let lfw = Isometry3::from_parts(
+            Translation3::new(1.0, 2.0, 3.0),
+            UnitQuaternion::from_scaled_axis(Vector3::new(0.2, -0.4, 0.1)),
+        );
+        let station = Isometry3::translation(2.0, 2.5, -1.0);
+        let mut reg: align::Registration = serde_json::from_value(serde_json::json!({
+            "format": align::REGISTRATION_FORMAT, "version": align::VERSION, "created_unix_s": 1,
+            "lighthouse_from_world": align::PoseEntry::from_iso(&lfw),
+            "universe_id": 1, "touch": "left", "reference": "LHR-1", "pairs": 1,
+            "pos_rms_mm": 1.0, "rot_rms_deg": 1.0,
+            "measured": [
+                align::MeasuredStation::from_fit("LHB-1", &Isometry3::identity(), &station, 1, then.created_unix_s),
+                align::MeasuredStation::from_fit("LHB-2", &Isometry3::identity(), &station, 1, 7),
+            ],
+        }))
+        .unwrap();
+        carry_registration(&mut reg, &change, then.created_unix_s, now.created_unix_s);
+        let pose = Isometry3::translation(0.5, 1.0, -0.5);
+        let e = (reg.lighthouse_from_world.iso() * change * pose).inverse() * (lfw * pose);
+        assert!(e.translation.vector.norm() < 1e-5 && e.rotation.angle() < 1e-5);
+        assert_eq!(reg.measured[0].calibration_unix_s, now.created_unix_s);
+        let e = reg.measured[0].world_from_station.iso().inverse() * (change * station);
+        assert!(e.translation.vector.norm() < 1e-5);
+        assert_eq!(reg.measured[1].calibration_unix_s, 7);
     }
 
     /// Through a running daemon the command is passed on and its reply worded; with none it is

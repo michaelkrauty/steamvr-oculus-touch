@@ -13,11 +13,17 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ### Changed
 
+- Headset alignment asks you to press A first and then hold the controllers against the headset during the 10-second countdown, so pressing A cannot move them. To cancel, take a controller off the headset and press B.
+- Redoing Sensor positions keeps Headset alignment when the sensors are where they were, instead of always asking for it again.
+- Setup keeps only the newest recording of each stage and its five newest logs, so old setup recordings no longer fill the disk.
 - The optical overlap bridge publishes velocities as measured between exposures, without smoothing, attenuation or clamping.
 - On Linux, `cv1touchd` locks its memory only when the locked-memory limit is unlimited. Under a finite limit, locking could make later allocations fail.
 
 ### Fixed
 
+- Headset alignment checks that SteamVR is running and tracking the headset before you put it on, and says which of the two is wrong, instead of failing after the countdown.
+- A headset alignment that runs out of time is a failure: it ends with three quick pulses and says what was missing, instead of the one long pulse that means success.
+- Setup says "finish Sensor positions first" where it said "load the saved sensor calibration before this stage". When its progress file cannot be read, it names the file and says to delete it and run setup again; your calibration is unchanged.
 - On Linux, the radio and USB threads regain their priority after rtkit takes it away.
 - Controllers without a tracked pose are shown with OpenHMD's unfiltered orientation, and its unfiltered position, held when the last camera fix expires, so they no longer lag turns by about 5 ms.
 - Controller calibrations with more than 64 LEDs are rejected; they could overflow memory in the pose code.
