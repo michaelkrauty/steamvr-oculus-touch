@@ -855,15 +855,18 @@ fn redact_report(
     });
 }
 
-/// The login name, from the environment and the last part of each home directory.
+/// The login name, from the environment and from standard user home directories
+/// (`/home/<name>`, `/Users/<name>`, `C:\Users\<name>`).
 fn local_user_names(homes: &[String]) -> Vec<String> {
     let mut users: Vec<String> = Vec::new();
     let from_env = ["USER", "LOGNAME", "USERNAME"]
         .into_iter()
         .filter_map(|var| std::env::var(var).ok());
-    let from_homes = homes
-        .iter()
-        .filter_map(|h| h.rsplit(['/', '\\']).next().map(str::to_string));
+    let from_homes = homes.iter().filter_map(|h| {
+        let trimmed = h.trim().trim_end_matches(['/', '\\']);
+        let sep = trimmed.rfind(['/', '\\'])?;
+        is_user_container_dir(&trimmed[..sep]).then(|| trimmed[sep + 1..].to_string())
+    });
     for name in from_env.chain(from_homes) {
         let name = name.trim();
         if !name.is_empty() && !users.iter().any(|u| u.eq_ignore_ascii_case(name)) {
@@ -930,6 +933,7 @@ fn replace_user(input: &str, user: &str) -> String {
             let ok = if path_only {
                 matches!(prev, Some(b'/' | b'\\'))
                     && next.is_none_or(|b| matches!(b, b'/' | b'\\') || !is_path_name_byte(b))
+                    && !is_user_container_segment(bytes, i, n)
             } else {
                 !prev.is_some_and(word) && !next.is_some_and(word)
             };
@@ -944,6 +948,28 @@ fn replace_user(input: &str, user: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Standard top-level user container segments (`/home/...`, `/Users/...`, `C:\Users\...`)
+/// must stay intact even when the login name happens to be `home` or `users`.
+fn is_user_container_segment(bytes: &[u8], i: usize, n: usize) -> bool {
+    if !matches!(bytes.get(i + n), Some(b'/' | b'\\')) {
+        return false;
+    }
+    let seg = &bytes[i..i + n];
+    if seg.eq_ignore_ascii_case(b"home") {
+        return i >= 1 && bytes[i - 1] == b'/' && (i == 1 || !is_path_name_byte(bytes[i - 2]));
+    }
+    if seg.eq_ignore_ascii_case(b"users") {
+        let unix = i >= 1 && bytes[i - 1] == b'/' && (i == 1 || !is_path_name_byte(bytes[i - 2]));
+        let win = i >= 3
+            && bytes[i - 3].is_ascii_alphabetic()
+            && bytes[i - 2] == b':'
+            && matches!(bytes[i - 1], b'/' | b'\\')
+            && (i == 3 || !bytes[i - 4].is_ascii_alphanumeric());
+        return unix || win;
+    }
+    false
 }
 
 fn is_path_name_byte(b: u8) -> bool {
@@ -2373,9 +2399,25 @@ mod tests {
 
     #[test]
     fn login_names_come_from_home_directories_too() {
-        let users = local_user_names(&["/home/somebody".into(), r"C:\Users\Other".into()]);
+        let users = local_user_names(&[
+            "/home/somebody".into(),
+            r"C:\Users\Other".into(),
+            "/tmp/sandbox/home".into(),
+        ]);
         assert!(users.iter().any(|u| u == "somebody"));
         assert!(users.iter().any(|u| u == "Other"));
+        assert!(!users.iter().any(|u| u.eq_ignore_ascii_case("home")));
+        assert_eq!(
+            replace_user("at /home/<USER>/work and /run/media/home/usb", "home"),
+            "at /home/<USER>/work and /run/media/<USER>/usb"
+        );
+        assert_eq!(
+            replace_user(
+                r"at /Users/<USER>/doc and C:\Users\<USER>\doc and /run/media/users/usb",
+                "users"
+            ),
+            r"at /Users/<USER>/doc and C:\Users\<USER>\doc and /run/media/<USER>/usb"
+        );
     }
 
     #[test]
