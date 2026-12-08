@@ -275,8 +275,8 @@ pub fn spot_offsets(
                             && within(m, x, WIDE_SEARCH_PX)
                             && !spots.iter().any(|s| within(s, &(x + d), SPOT_RADIUS_PX))
                     };
-                    !others.iter().any(|x| within(m, x, COLLECTION_RADIUS_PX))
-                        && !(far && lone.iter().any(|x| claims(x)))
+                    !(others.iter().any(|x| within(m, x, COLLECTION_RADIUS_PX))
+                        || (far && lone.iter().any(|x| claims(x))))
                 })
             };
             let found: Vec<Vector2<f64>> = spots
