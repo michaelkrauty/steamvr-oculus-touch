@@ -112,6 +112,10 @@ ohmd_thread* ohmd_create_thread(ohmd_context* ctx, unsigned int (*routine)(void*
 	thread->arg = arg;
 
 	thread->handle = CreateThread(NULL, 0, ohmd_thread_wrapper, thread, 0, NULL);
+	if(!thread->handle){
+		free(thread);
+		return NULL;
+	}
 
 	return thread;
 }

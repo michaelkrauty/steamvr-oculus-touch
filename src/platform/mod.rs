@@ -147,7 +147,6 @@ pub fn now_ns() -> u64 {
 /// The named pipe for a control endpoint path (UTF-16, no NUL): `\\.\pipe\cv1touch-` and the path
 /// with `\` written as `/`, since a pipe name may hold any character but `\`. None if it would pass
 /// the 256-character limit. The SteamVR driver builds the same name (driver/src/haptics.cpp).
-#[cfg_attr(unix, allow(dead_code))]
 pub(crate) fn pipe_name(path: &[u16]) -> Option<Vec<u16>> {
     let mut name: Vec<u16> = r"\\.\pipe\cv1touch-".encode_utf16().collect();
     name.extend(path.iter().map(|&c| {

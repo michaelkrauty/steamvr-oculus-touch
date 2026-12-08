@@ -6,6 +6,7 @@ Documentation=https://github.com/michaelkrauty/steamvr-oculus-touch
 ExecStart=%h/.local/bin/cv1touchd
 Restart=on-failure
 RestartSec=2
+RestartPreventExitStatus=2
 
 [Install]
 WantedBy=default.target

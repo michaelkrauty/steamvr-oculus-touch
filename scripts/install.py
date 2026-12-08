@@ -143,7 +143,7 @@ def service_text(binary):
         "[Unit]\nDescription=Rift CV1 Touch controller tracking\n"
         "Documentation=https://github.com/michaelkrauty/steamvr-oculus-touch\n\n"
         f'[Service]\nExecStart=:"{executable}"\n'
-        "Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n"
+        "Restart=on-failure\nRestartSec=2\nRestartPreventExitStatus=2\n\n[Install]\nWantedBy=default.target\n"
     )
 
 

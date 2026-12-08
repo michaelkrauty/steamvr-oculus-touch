@@ -124,11 +124,57 @@ pub fn status() -> StatusResult {
     }
     match invoke_at(&executable(), "status", Duration::from_secs(10)) {
         Ok(value) => Ok(value),
-        Err(message) => Err(StatusError {
-            down: message.starts_with("cv1touch: cv1touchd isn't running"),
-            message,
-        }),
+        Err(message) => Err(supervised(
+            StatusError {
+                down: message.starts_with("cv1touch: cv1touchd isn't running"),
+                message,
+            },
+            supervisor_waiting,
+        )),
     }
+}
+
+/// A daemon that is down while its supervisor still runs, waiting to start it again, is not
+/// stopped: Stop and Restart must reach the supervisor, and Start would do nothing.
+fn supervised(error: StatusError, supervisor_waiting: impl FnOnce() -> bool) -> StatusError {
+    if error.down && supervisor_waiting() {
+        StatusError {
+            down: false,
+            message: SUPERVISOR_WAITING.into(),
+        }
+    } else {
+        error
+    }
+}
+
+/// The named mutex a Windows supervisor holds for its lifetime (src/bin/cv1touchd.rs).
+#[cfg(windows)]
+const SUPERVISOR_MUTEX: &str = "Local\\cv1touch-supervisor";
+
+/// The message of a down daemon whose supervisor will start it again.
+pub const SUPERVISOR_WAITING: &str = "cv1touchd is down; its supervisor will start it again";
+
+/// Whether a Windows supervisor runs. Opening its mutex never takes it, so this cannot get in a
+/// starting supervisor's way.
+#[cfg(windows)]
+fn supervisor_waiting() -> bool {
+    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::OpenMutexW};
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name: Vec<u16> = SUPERVISOR_MUTEX.encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name; a handle opened here is closed at once.
+    unsafe {
+        let handle = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+        if handle.is_null() {
+            return false;
+        }
+        CloseHandle(handle);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn supervisor_waiting() -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -288,6 +334,24 @@ fn invoke_at(path: &Path, subcommand: &str, timeout: Duration) -> Result<Value, 
         return Err(format!("cv1touch {subcommand} returned invalid data"));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod supervisor_tests {
+    use super::*;
+
+    #[test]
+    fn a_down_daemon_with_a_waiting_supervisor_is_not_stopped() {
+        let down = || StatusError {
+            down: true,
+            message: "cv1touch: cv1touchd isn't running".into(),
+        };
+        assert!(supervised(down(), || true).message.contains("supervisor"));
+        assert!(!supervised(down(), || true).down);
+        assert_eq!(supervised(down(), || false), down());
+        let other: StatusError = "timed out".into();
+        assert_eq!(supervised(other.clone(), || panic!("not consulted")), other);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -4,8 +4,9 @@
 //! Supervising the daemon where no service manager does (Windows): the daemon runs as a child
 //! process whose output goes to a log file, each line stamped with the time it arrived. After a
 //! failure it is started again 2 s later, as systemd's Restart=on-failure and RestartSec=2 do on
-//! Linux, unless it refused its arguments or has failed five times in a row within 30 s of
-//! starting. Asked to stop, the supervisor asks the daemon to stop and waits for it.
+//! Linux, unless it refused its arguments. Each further failure within 30 s of starting doubles
+//! the wait, up to 60 s, so a daemon that cannot run yet keeps being tried without spinning.
+//! Asked to stop, the supervisor asks the daemon to stop and waits for it.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -552,18 +553,19 @@ pub fn utc(at: SystemTime) -> String {
 /// When the daemon is started again after it fails.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
-    /// The wait before starting it again.
+    /// The wait before starting it again after a failure that was not quick.
     pub delay: Duration,
-    /// A run that fails sooner than this after its start is a quick failure.
+    /// The longest wait, however many quick failures came in a row.
+    pub max_delay: Duration,
+    /// A run that fails sooner than this after its start is a quick failure, which doubles the
+    /// wait.
     pub quick: Duration,
-    /// After this many quick failures in a row the supervisor gives up.
-    pub quick_failures: usize,
 }
 
 pub const POLICY: Policy = Policy {
     delay: Duration::from_secs(2),
+    max_delay: Duration::from_secs(60),
     quick: Duration::from_secs(30),
-    quick_failures: 5,
 };
 
 /// The exit status the daemon gives for arguments it does not take: starting it again would not
@@ -584,14 +586,15 @@ impl Failures {
         }
     }
 
-    /// Counts a failed run that lasted `ran`; whether the daemon may start again.
-    pub fn failed(&mut self, ran: Duration) -> bool {
+    /// Counts a failed run that lasted `ran`; the wait before starting the daemon again.
+    pub fn failed(&mut self, ran: Duration) -> Duration {
         self.in_a_row = if ran < self.policy.quick {
             self.in_a_row + 1
         } else {
             0
         };
-        self.in_a_row < self.policy.quick_failures
+        let doublings = self.in_a_row.saturating_sub(1).min(16) as u32;
+        (self.policy.delay * (1 << doublings)).min(self.policy.max_delay)
     }
 }
 
@@ -1135,6 +1138,17 @@ pub struct Stopping<'a> {
 /// How often a daemon not yet taking requests (it is just starting) is asked again.
 const ASK_AGAIN: Duration = Duration::from_millis(250);
 
+/// The file in the runtime directory by which `cv1touch stop` asks the supervisor to stop when
+/// no daemon answers, as while it waits to start a failing daemon again.
+pub const STOP_FILE: &str = "supervisor.stop";
+
+/// Takes a stop request left at `path`, removing it so that it is acted on once.
+pub fn take_stop_file(path: &Path) -> Option<String> {
+    std::fs::remove_file(path)
+        .is_ok()
+        .then(|| "cv1touch stop".to_string())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum StopAction {
     Wait,
@@ -1292,10 +1306,10 @@ fn run_once(
 /// Runs the daemons `command` makes, one at a time, until one stops cleanly (exit status 0) or
 /// the supervisor is asked to stop, each line the daemon writes to its standard output or error
 /// going to `log`; each ends with the thread that calls this, so call it from the main thread.
-/// After a failure the next starts once `policy.delay` has passed, unless the daemon refused its
-/// arguments (exit status 2) or the policy allows no more quick failures. What the supervisor has
-/// to say goes to the log as "cv1touchd supervisor: ...". The exit code for the supervisor: 0
-/// once the daemon stopped, 1 when it gave up.
+/// After a failure the next starts once the wait `Failures` gives has passed, unless the daemon
+/// refused its arguments (exit status 2). What the supervisor has to say goes to the log as
+/// "cv1touchd supervisor: ...". The exit code for the supervisor: 0 once the daemon stopped, 1
+/// when it refused its arguments.
 pub fn run(
     command: impl FnMut() -> Command,
     log: &mut Writer,
@@ -1326,10 +1340,9 @@ fn run_children(
     clock: impl Fn() -> Instant,
 ) -> (i32, Option<Instant>) {
     let mut failures = Failures::new(policy);
-    let delay = policy.delay.as_secs_f64();
     loop {
         let started = clock();
-        let ended = match run_once(&mut command(), log, stopping, &clock) {
+        match run_once(&mut command(), log, stopping, &clock) {
             Ok(Ended { status, asked, at }) if asked || status.success() => {
                 log.note(&format!("the daemon stopped ({status})"));
                 return (0, Some(at));
@@ -1340,26 +1353,14 @@ fn run_children(
                 ));
                 return (1, Some(at));
             }
-            Ok(Ended { status, at, .. }) => {
+            Ok(Ended { status, .. }) => {
                 log.note(&format!("the daemon ended ({status})"));
-                Some(at)
             }
-            Err(e) => {
-                log.note(&format!("cannot start the daemon ({e})"));
-                None
-            }
-        };
-        if !failures.failed(clock().saturating_duration_since(started)) {
-            log.note(&format!(
-                "the daemon failed {} times in a row within {} s of starting; not starting \
-                     it again",
-                policy.quick_failures,
-                policy.quick.as_secs_f64()
-            ));
-            return (1, ended);
+            Err(e) => log.note(&format!("cannot start the daemon ({e})")),
         }
-        log.note(&format!("starting it again in {delay} s"));
-        let until = Instant::now() + policy.delay;
+        let delay = failures.failed(clock().saturating_duration_since(started));
+        log.note(&format!("starting it again in {} s", delay.as_secs_f64()));
+        let until = Instant::now() + delay;
         while let Some(left) = until.checked_duration_since(Instant::now()) {
             log.poll(Instant::now());
             if let Some(why) = (stopping.requested)() {
@@ -1409,7 +1410,7 @@ mod tests {
                     command
                 },
                 &mut log,
-                quick(10, 5),
+                quick(10),
                 &mut never(),
             )
         });
@@ -1586,7 +1587,7 @@ mod tests {
                 }
             },
             &mut log,
-            quick(10, 5),
+            quick(10),
             &mut never(),
         );
         assert_eq!(code, 0);
@@ -2143,7 +2144,7 @@ mod tests {
                     }
                 },
                 &mut writer,
-                quick(10, 5),
+                quick(10),
                 &mut never(),
             );
             done.send((code, runs)).unwrap();
@@ -2226,12 +2227,7 @@ mod tests {
         drop(other);
         let mut other = Writer::open(&d);
         assert_eq!(
-            run(
-                || shell("echo lost"),
-                &mut other,
-                quick(10, 5),
-                &mut never()
-            ),
+            run(|| shell("echo lost"), &mut other, quick(10), &mut never()),
             0
         );
         assert_eq!(other.dropped.load(Ordering::Relaxed), 1);
@@ -2375,7 +2371,7 @@ mod tests {
                     }
                 },
                 &mut writer,
-                quick(10, 5),
+                quick(10),
                 &mut never()
             ),
             0
@@ -2501,7 +2497,7 @@ mod tests {
                     }
                 },
                 &mut writer,
-                quick(10, 5),
+                quick(10),
                 &mut never()
             ),
             0
@@ -2726,7 +2722,7 @@ mod tests {
                     }
                 },
                 &mut log,
-                quick(10, 5),
+                quick(10),
                 &mut never()
             ),
             0
@@ -3015,7 +3011,7 @@ mod tests {
             PathBuf::from(std::env::var_os("CV1TOUCH_TEST_UNAVAILABLE_LOG").expect("fixture path"));
         let mut log = Writer::open(&d);
         assert_eq!(
-            run(|| shell("echo lost"), &mut log, quick(10, 5), &mut never()),
+            run(|| shell("echo lost"), &mut log, quick(10), &mut never()),
             0
         );
     }
@@ -3702,18 +3698,24 @@ mod tests {
     }
 
     #[test]
-    fn quick_failures_in_a_row_end_the_restarts() {
+    fn quick_failures_in_a_row_lengthen_the_wait_up_to_the_cap() {
         let mut failures = Failures::new(POLICY);
         let s = Duration::from_secs;
-        for _ in 0..4 {
-            assert!(failures.failed(s(1)));
+        for wait in [2, 4, 8, 16, 32, 60, 60] {
+            assert_eq!(failures.failed(s(1)), s(wait));
         }
         // a run of a while starts the count again
-        assert!(failures.failed(s(60)));
-        for _ in 0..4 {
-            assert!(failures.failed(s(29)));
+        assert_eq!(failures.failed(s(30)), s(2));
+        assert_eq!(failures.failed(s(29)), s(2));
+        assert_eq!(failures.failed(s(29)), s(4));
+    }
+
+    #[test]
+    fn the_wait_never_overflows() {
+        let mut failures = Failures::new(POLICY);
+        for _ in 0..1000 {
+            assert!(failures.failed(Duration::ZERO) <= POLICY.max_delay);
         }
-        assert!(!failures.failed(s(29)));
     }
 
     /// The shell running `script` (sh on Linux, cmd on Windows).
@@ -3813,7 +3815,7 @@ mod tests {
             move || std::fs::write(&asked, b"").unwrap(),
             Duration::from_secs(20),
         );
-        let code = run(|| stand_in(&file), &mut log, quick(10, 5), &mut stopping);
+        let code = run(|| stand_in(&file), &mut log, quick(10), &mut stopping);
         assert_eq!(code, 0);
         let lines = texts(log.path());
         assert!(
@@ -3849,7 +3851,7 @@ mod tests {
             }),
             within: Duration::from_secs(20),
         };
-        let code = run(|| stand_in(&file), &mut log, quick(10, 5), &mut stopping);
+        let code = run(|| stand_in(&file), &mut log, quick(10), &mut stopping);
         assert_eq!(code, 0);
         let lines = texts(log.path());
         let not_yet = "cv1touchd supervisor: cannot ask it yet (no daemon there yet); asking again";
@@ -3869,7 +3871,7 @@ mod tests {
         let mut log = Writer::open(d);
         let file = d.join("never");
         let mut stopping = stop_when_ready(&file, || Ok(()), Duration::from_secs(10));
-        let code = run(|| stand_in(&file), &mut log, quick(10, 5), &mut stopping);
+        let code = run(|| stand_in(&file), &mut log, quick(10), &mut stopping);
         assert_eq!(code, 0);
         let lines = texts(log.path());
         assert!(
@@ -3989,7 +3991,7 @@ mod tests {
                 shell("exit 1")
             },
             &mut log,
-            quick(20_000, 5),
+            quick(20_000),
             &mut stopping,
         );
         assert_eq!(code, 0);
@@ -4004,16 +4006,42 @@ mod tests {
         drop(log);
     }
 
-    fn quick(delay_ms: u64, quick_failures: usize) -> Policy {
+    /// A fixed wait of `delay_ms`, so tests take a known time.
+    fn quick(delay_ms: u64) -> Policy {
         Policy {
             delay: Duration::from_millis(delay_ms),
+            max_delay: Duration::from_millis(delay_ms),
             quick: Duration::from_secs(60),
-            quick_failures,
         }
     }
 
     #[test]
-    fn a_failing_daemon_runs_again_after_the_delay_until_the_limit() {
+    fn a_stop_file_ends_a_long_wait_to_start_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let mut log = Writer::open(&d.join("logs"));
+        let file = d.join(STOP_FILE);
+        let polled = file.clone();
+        let mut stopping = Stopping {
+            requested: Box::new(move || take_stop_file(&polled)),
+            ask: Box::new(|_| Ok(())),
+            within: Duration::from_secs(10),
+        };
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::write(&file, b"").unwrap();
+            file
+        });
+        let start = Instant::now();
+        let code = run(|| shell("exit 1"), &mut log, quick(60_000), &mut stopping);
+        let file = writer.join().unwrap();
+        assert_eq!(code, 0);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(!file.exists(), "the request was not taken");
+    }
+
+    #[test]
+    fn a_failing_daemon_runs_again_after_the_delay() {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path().join("logs");
         let mut log = Writer::open(&d);
@@ -4030,10 +4058,10 @@ mod tests {
         let code = run_with_clock(
             || {
                 runs += 1;
-                shell(script)
+                shell(if runs < 3 { script } else { "exit 2" })
             },
             &mut log,
-            quick(150, 3),
+            quick(150),
             &mut never(),
             || at,
         );
@@ -4045,16 +4073,15 @@ mod tests {
             .iter()
             .filter(|l| l.starts_with("cv1touchd supervisor: the daemon ended"))
             .count();
-        assert_eq!(ended, 3, "{lines:?}");
+        assert_eq!(ended, 2, "{lines:?}");
         for text in ["out", "err", "last"] {
             let n = lines.iter().filter(|l| l.trim_end() == text).count();
-            assert_eq!(n, 3, "{text}: {lines:?}");
+            assert_eq!(n, 2, "{text}: {lines:?}");
         }
-        assert_eq!(
-            lines.last().unwrap(),
-            "cv1touchd supervisor: the daemon failed 3 times in a row within 60 s of starting; \
-             not starting it again"
-        );
+        assert!(lines
+            .last()
+            .unwrap()
+            .starts_with("cv1touchd supervisor: the daemon refused its arguments"));
         drop(log);
     }
 
@@ -4070,7 +4097,7 @@ mod tests {
                 shell(if runs == 1 { "exit 1" } else { "exit 0" })
             },
             &mut log,
-            quick(10, 5),
+            quick(10),
             &mut never(),
         );
         assert_eq!((code, runs), (0, 2));
@@ -4093,7 +4120,7 @@ mod tests {
                 shell("exit 2")
             },
             &mut log,
-            quick(10, 5),
+            quick(10),
             &mut never(),
         );
         assert_eq!((code, runs), (1, 1));
@@ -4105,10 +4132,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path().join("logs");
         let mut log = Writer::open(&d);
+        let mut runs = 0;
         let code = run(
-            || Command::new(d.join("no-such-daemon")),
+            || {
+                runs += 1;
+                if runs < 3 {
+                    Command::new(d.join("no-such-daemon"))
+                } else {
+                    shell("exit 2")
+                }
+            },
             &mut log,
-            quick(10, 2),
+            quick(10),
             &mut never(),
         );
         assert_eq!(code, 1);
@@ -4150,7 +4185,7 @@ mod tests {
                     }
                 },
                 &mut log,
-                quick(10, 5),
+                quick(10),
                 &mut never(),
             ),
             0

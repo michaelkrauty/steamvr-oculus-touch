@@ -416,6 +416,20 @@ pub fn socket_path() -> PathBuf {
     runtime_dir().join("control.sock")
 }
 
+/// Whether `runtime` names the same Windows control pipe as the default runtime directory,
+/// however its separators or case are spelled.
+pub fn is_default_runtime(runtime: &Path) -> bool {
+    same_pipe(&runtime.join("control.sock"), &socket_path())
+}
+
+fn same_pipe(a: &Path, b: &Path) -> bool {
+    let name = |p: &Path| {
+        let wide: Vec<u16> = p.to_string_lossy().to_lowercase().encode_utf16().collect();
+        crate::platform::pipe_name(&wide)
+    };
+    name(a).is_some_and(|n| Some(n) == name(b))
+}
+
 /// Serves complete requests indefinitely, allowing two seconds to send each next request.
 /// The driver opens a new connection for each haptic or station report; persistent clients
 /// also work while they keep sending complete requests. Partial bytes do not extend a deadline.
@@ -1268,5 +1282,20 @@ mod tests {
         for command in ["inputs reset", "inputs reload extra", "inputs write"] {
             assert!(parse(command).is_err());
         }
+    }
+
+    #[test]
+    fn a_runtime_dir_matches_by_its_pipe_name() {
+        let a = Path::new(r"C:\Users\A\AppData\Local\cv1touch\control.sock");
+        assert!(same_pipe(
+            a,
+            Path::new("c:/users/a/appdata/local/cv1touch/control.sock")
+        ));
+        assert!(!same_pipe(
+            a,
+            Path::new(r"C:\Users\B\AppData\Local\cv1touch\control.sock")
+        ));
+        let long = Path::new(&"x".repeat(300)).to_path_buf();
+        assert!(!same_pipe(&long, &long));
     }
 }

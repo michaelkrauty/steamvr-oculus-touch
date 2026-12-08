@@ -204,7 +204,7 @@ class InstallTests(unittest.TestCase):
         service = INSTALLER.service_text(binary)
         self.assertEqual(service, template.replace('ExecStart=%h/.local/bin/cv1touchd', 'ExecStart=:"/example path/cv1touchd"'))
         self.assertIn('ExecStart=:"/example path/cv1touchd"\n', service)
-        self.assertIn("Restart=on-failure\nRestartSec=2\n", service)
+        self.assertIn("Restart=on-failure\nRestartSec=2\nRestartPreventExitStatus=2\n", service)
         self.assertNotIn("StartLimit", service)
 
     def setUp(self):
