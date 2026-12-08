@@ -67,7 +67,7 @@ pub struct RefitEpoch {
 
 /// Rigid SE(3) alignment of fitted sensor poses back onto the prior calibration frame.
 #[derive(Debug, Clone, PartialEq)]
-pub struct AlignResult {
+pub(crate) struct AlignResult {
     /// Rigid transform mapping the fitted BA frame into the prior world frame
     /// (`world_prior <- world_ba`).
     pub world_from_ba: Isometry3<f64>,
@@ -243,7 +243,10 @@ impl RefitResult {
 /// Minimises `sum_i ||R p_i + t - q_i||^2 + ALIGN_ROT_WEIGHT * ||R R_i - Q_i||_F^2`, giving the
 /// exact camera-center centroid for `t` while keeping rotation well-conditioned even for 1 or 2
 /// sensors (where camera centers alone are degenerate or collinear).
-pub fn align_se3(fitted: &[Isometry3<f64>], prior: &[Isometry3<f64>]) -> Option<Isometry3<f64>> {
+pub(crate) fn align_se3(
+    fitted: &[Isometry3<f64>],
+    prior: &[Isometry3<f64>],
+) -> Option<Isometry3<f64>> {
     if fitted.is_empty() || fitted.len() != prior.len() {
         return None;
     }
@@ -325,7 +328,10 @@ fn normalized_score(dm: f64, dr: f64) -> f64 {
 /// Aligns `fitted` sensor poses to `prior` by rigid SE(3) Procrustes. When three or more sensors
 /// are present and one sensor moved clearly against a tightly consistent remainder, anchors the
 /// world frame to the unmoved remainder and reports the moved sensor in `outlier`.
-pub fn align_to_prior(fitted: &[Isometry3<f64>], prior: &[Isometry3<f64>]) -> Option<AlignResult> {
+pub(crate) fn align_to_prior(
+    fitted: &[Isometry3<f64>],
+    prior: &[Isometry3<f64>],
+) -> Option<AlignResult> {
     let t_all = align_se3(fitted, prior)?;
     let (poses_all, dm_all, dr_all) = pose_deltas(&t_all, fitted, prior);
     let worst_all = dm_all
@@ -448,6 +454,7 @@ fn finish_heldout_stats(
     }
 }
 
+#[cfg(test)]
 fn heldout_stats_from_state(p: &Problem, s: &State) -> HeldoutStats {
     let n = p.cameras.len();
     let mut sum_sq = vec![0.0_f64; n];
@@ -587,9 +594,10 @@ fn heldout_stats_pair(
     )
 }
 
+#[cfg(test)]
 /// Evaluates fixed camera poses against multi-camera exposures by fitting a fresh 6-DoF
 /// controller pose per exposure.
-pub fn eval_heldout(
+pub(crate) fn eval_heldout(
     cameras: &[CameraModel],
     leds: &BTreeMap<i32, Vec<Led>>,
     poses: &[Isometry3<f64>],

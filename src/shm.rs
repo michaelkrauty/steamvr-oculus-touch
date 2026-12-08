@@ -702,7 +702,7 @@ mod tests {
         assert!(matches!(ShmReader::open(&name), Err(ShmError::NotRunning)));
     }
 
-    /// Review Focus 2: a reader holding the old mapping must see the daemon go away and a restart.
+    /// A reader holding the old mapping must see the daemon go away and a restart.
     #[test]
     fn close_zeroes_magic_and_new_generation_is_detected() {
         let name = test_name("restart");

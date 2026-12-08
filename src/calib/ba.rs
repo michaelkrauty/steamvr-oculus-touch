@@ -4,7 +4,7 @@
 //! Bundle adjustment over sensor poses and per-sample controller poses, all in the reference
 //! sensor's frame (fixed at identity: no gauge freedom; metric scale from the factory LED model).
 //! Residuals: LED reprojection (Huber). Gravity is not part of it: the solve takes it from the
-//! controllers' motion afterwards (see `motion`). Levenberg-Marquardt with numeric Jacobians;
+//! controllers' motion afterwards (see `motion`). Levenberg-Marquardt with analytical Jacobians;
 //! per-sample blocks eliminated by Schur complement.
 
 use std::collections::BTreeMap;
@@ -17,7 +17,8 @@ use nalgebra::{
 use super::camera::CameraModel;
 use super::capture::{Led, WandSample};
 
-/// Central-difference step for the numeric Jacobians (metres, radians).
+/// Central-difference step for the test oracles' numeric Jacobians (metres, radians).
+#[cfg(test)]
 const H: f64 = 1e-6;
 /// Residual charged for an observation that no longer projects (pixels).
 const LOST_PX: f64 = 100.0;
@@ -89,6 +90,7 @@ fn retract(t: &Isometry3<f64>, d: &[f64]) -> Isometry3<f64> {
     )
 }
 
+#[cfg(test)]
 fn unit<const N: usize>(a: usize, h: f64) -> [f64; N] {
     let mut d = [0.0; N];
     d[a] = h;
@@ -123,7 +125,54 @@ fn huber_cost(n: f64, delta: f64) -> f64 {
     }
 }
 
+/// Residual columns for the `retract` parameters of the sample pose `w` and of the sensor pose
+/// `t_cam`, each `[d0..d5]` as translation then rotation.
+type PoseCols = [[f64; 2]; 6];
+
+/// Reprojection residual with its exact Jacobians wrt the sample and sensor poses.
+fn reprojection_jac(
+    cam: &CameraModel,
+    ref_from_cam: &Isometry3<f64>,
+    ref_from_obj: &Isometry3<f64>,
+    led: &Vector3<f64>,
+    xy: &Vector2<f64>,
+) -> Option<([f64; 2], PoseCols, PoseCols)> {
+    let p_ref = ref_from_obj * Point3::from(*led);
+    let pc = ref_from_cam.inverse_transform_point(&p_ref).coords;
+    let (uv, duv) = cam.project_with_jacobian(&pc)?;
+    let rc_t = ref_from_cam
+        .rotation
+        .inverse()
+        .to_rotation_matrix()
+        .into_inner();
+    let rw = ref_from_obj.rotation.to_rotation_matrix().into_inner();
+    let d_ref = duv * rc_t;
+    // obj: dp_ref = dt - Rw [led]x dw ; cam: dpc = -Rc^T dt + [pc]x dw
+    let jw_t = d_ref;
+    let jw_r = -d_ref * rw * led.cross_matrix();
+    let jc_r = duv * pc.cross_matrix();
+    let col = |m: &nalgebra::Matrix2x3<f64>, k: usize| [m[(0, k)], m[(1, k)]];
+    let jw = std::array::from_fn(|a| {
+        if a < 3 {
+            col(&jw_t, a)
+        } else {
+            col(&jw_r, a - 3)
+        }
+    });
+    let jc = std::array::from_fn(|a| {
+        if a < 3 {
+            let c = col(&d_ref, a);
+            [-c[0], -c[1]]
+        } else {
+            col(&jc_r, a - 3)
+        }
+    });
+    let r = uv - xy;
+    Some(([r.x, r.y], jw, jc))
+}
+
 /// Central-difference columns for a six-parameter pose, in callback order.
+#[cfg(test)]
 fn numeric<const R: usize>(
     mut f: impl FnMut(usize, f64) -> Option<[f64; R]>,
 ) -> Option<[[f64; R]; 6]> {
@@ -205,23 +254,11 @@ fn build(p: &Problem, s: &State, o: &Options, l: &Layout) -> Normal {
                 let Some(led) = model.get(ob.led) else {
                     continue;
                 };
-                let residual = |t_cam: &Isometry3<f64>, w: &Isometry3<f64>| {
-                    reprojection(cam, t_cam, w, &led.pos, &ob.xy).map(|e| [e.x, e.y])
-                };
-                let Some(r) = residual(&t_cam, &w) else {
-                    continue;
-                };
-                let Some(jw) = numeric(|a, h| residual(&t_cam, &retract(&w, &unit::<6>(a, h))))
-                else {
+                let Some((r, jw, jc)) = reprojection_jac(cam, &t_cam, &w, &led.pos, &ob.xy) else {
                     continue;
                 };
                 let (jg, cols, len) = match l.cam[v.camera] {
-                    Some(off) => {
-                        match numeric(|a, h| residual(&retract(&t_cam, &unit::<6>(a, h)), &w)) {
-                            Some(j) => (j, std::array::from_fn::<_, 6, _>(|i| off + i), 6),
-                            None => continue,
-                        }
-                    }
+                    Some(off) => (jc, std::array::from_fn::<_, 6, _>(|i| off + i), 6),
                     None => ([[0.0; 2]; 6], [0; 6], 0),
                 };
                 let norm = (r[0] * r[0] + r[1] * r[1]).sqrt() / o.sigma_px;
@@ -465,13 +502,8 @@ pub fn solve_poses(p: &Problem, s: &mut State, o: &Options) -> Report {
                     let Some(led) = model.get(ob.led) else {
                         continue;
                     };
-                    let residual = |pose: &Isometry3<f64>| {
-                        reprojection(cam, t_cam, pose, &led.pos, &ob.xy).map(|e| [e.x, e.y])
-                    };
-                    let Some(r) = residual(&w) else {
-                        continue;
-                    };
-                    let Some(jw) = numeric(|a, h| residual(&retract(&w, &unit::<6>(a, h)))) else {
+                    let Some((r, jw, _)) = reprojection_jac(cam, t_cam, &w, &led.pos, &ob.xy)
+                    else {
                         continue;
                     };
                     let norm = (r[0] * r[0] + r[1] * r[1]).sqrt() / o.sigma_px;
@@ -535,6 +567,44 @@ mod tests {
     use super::*;
     use crate::calib::init;
     use crate::calib::synth::{self, Scene, SceneParams};
+
+    #[test]
+    fn analytical_pose_jacobians_match_central_differences() {
+        let model = synth::camera_model();
+        let tc = Isometry3::new(
+            Vector3::new(0.1, -0.03, 0.02),
+            Vector3::new(0.03, -0.07, 0.1),
+        );
+        let xy = Vector2::new(610.0, 455.0);
+        for (t, rot, led) in [
+            (
+                [0.2, -0.15, 1.8],
+                [-0.2, 0.15, 0.05],
+                [0.035, -0.012, 0.023],
+            ),
+            ([-0.1, 0.02, 2.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([1.5, -1.2, 0.9], [0.4, -0.3, 1.1], [0.05, 0.02, -0.03]),
+        ] {
+            let w = Isometry3::new(Vector3::from(t), Vector3::from(rot));
+            let led = Vector3::from(led);
+            let (_, jw, jc) = reprojection_jac(&model, &tc, &w, &led, &xy).unwrap();
+            let r = |t: &Isometry3<f64>, w: &Isometry3<f64>| {
+                reprojection(&model, t, w, &led, &xy).map(|e| [e.x, e.y])
+            };
+            let nw = numeric(|a, h| r(&tc, &retract(&w, &unit::<6>(a, h)))).unwrap();
+            let nc = numeric(|a, h| r(&retract(&tc, &unit::<6>(a, h)), &w)).unwrap();
+            for (exact, num) in [(jw, nw), (jc, nc)] {
+                for (e, n) in exact.iter().zip(&num) {
+                    for k in 0..2 {
+                        assert!(
+                            (e[k] - n[k]).abs() < 1e-4 * (1.0 + n[k].abs()),
+                            "{e:?} {n:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn setup(sc: &Scene) -> (usize, State) {
         let initial = init::initialize(&sc.samples, &sc.serials, 20).unwrap();

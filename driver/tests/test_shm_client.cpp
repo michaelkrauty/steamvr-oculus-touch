@@ -42,7 +42,7 @@ static void reads_hands_and_alignment()
 	fake_unmap(d);
 }
 
-/* Review Focus 2: a daemon of another ABI version is refused, every time. */
+/* a daemon of another ABI version is refused, every time. */
 static void refuses_another_version()
 {
 	const std::string n = name("v2");
@@ -66,7 +66,7 @@ static void stale_heartbeat_is_not_alive()
 	fake_unmap(d);
 }
 
-/* Review Focus 1: the daemon exits (magic zeroed) and a new one creates a fresh segment under the
+/* the daemon exits (magic zeroed) and a new one creates a fresh segment under the
  * same name: the client drops the old mapping and picks up the new generation. */
 static void reopens_a_restarted_daemon()
 {

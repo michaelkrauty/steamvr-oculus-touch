@@ -151,8 +151,8 @@ fn arithmetic_controls() -> String {
                 ref_from_cam: vec![Isometry3::identity(); 2],
                 ref_from_obj: vec![Some(Isometry3::translation(0.0, 0.0, z))],
             };
+            let w = s.ref_from_obj[0].unwrap();
             if name == "behind" || name == "boundary" {
-                let w = s.ref_from_obj[0].unwrap();
                 let project = |w: &Isometry3<f64>| {
                     reprojection(
                         &cameras[0],
@@ -164,27 +164,51 @@ fn arithmetic_controls() -> String {
                 };
                 assert_eq!(project(&w).is_some(), name == "boundary");
                 if name == "boundary" {
+                    // The central-difference stencil steps behind the plane; the exact one does not.
                     assert!(project(&retract(&w, &unit::<6>(2, -H))).is_none());
                 }
             }
-            let n = build(&p, &s, &Options::default(), &Layout::new(&p));
-            if name == "behind" || name == "boundary" {
-                assert!(n.hww[0].iter().all(|x| *x == 0.0));
-                assert!(n.hgg.iter().all(|x| *x == 0.0));
-            } else {
-                assert!(n.hww[0].norm() > 0.0 && n.hgg.norm() > 0.0);
+            let layout = Layout::new(&p);
+            let legacy = with_legacy(true, || build(&p, &s, &Options::default(), &layout));
+            let n = with_legacy(false, || build(&p, &s, &Options::default(), &layout));
+            let all = |n: &Normal| -> Vec<f64> {
+                n.hww
+                    .iter()
+                    .flat_map(|m| m.iter())
+                    .chain(n.bw.iter().flat_map(|v| v.iter()))
+                    .chain(n.hwg.iter().flat_map(|m| m.iter()))
+                    .chain(n.hgg.iter())
+                    .chain(n.bg.iter())
+                    .copied()
+                    .collect()
+            };
+            assert!(all(&n).iter().all(|v| v.is_finite()));
+            match name {
+                "behind" => assert!(all(&n).iter().all(|x| *x == 0.0)),
+                "boundary" => {
+                    assert!(all(&legacy).iter().all(|x| *x == 0.0));
+                    assert!(n.hww[0].norm() > 0.0 && n.hgg.norm() > 0.0);
+                    // On the optical axis the depth columns vanish; the lateral ones scale as 1/z.
+                    let (_, jw, _) = reprojection_jac(
+                        &cameras[0],
+                        &Isometry3::identity(),
+                        &w,
+                        &Vector3::zeros(),
+                        &Vector2::zeros(),
+                    )
+                    .unwrap();
+                    let f = cameras[0].fx / 1.5e-6;
+                    assert!((jw[0][0] - f).abs() < 1e-9 * f && jw[2] == [0.0, 0.0]);
+                }
+                _ => {
+                    assert!(n.hww[0].norm() > 0.0 && n.hgg.norm() > 0.0);
+                    let scale = all(&legacy).iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                    for (x, y) in all(&legacy).iter().zip(all(&n)) {
+                        assert!((x - y).abs() <= 1e-6 * scale, "{name}: {x} vs {y}");
+                    }
+                }
             }
-            let bits: Vec<_> = n
-                .hww
-                .iter()
-                .flat_map(|m| m.iter())
-                .chain(n.bw.iter().flat_map(|v| v.iter()))
-                .chain(n.hwg.iter().flat_map(|m| m.iter()))
-                .chain(n.hgg.iter())
-                .chain(n.bg.iter())
-                .map(|v| v.to_bits())
-                .collect();
-            output += &format!("normal ref={reference} case={name} bits={bits:?}\n");
+            output += &format!("normal ref={reference} case={name}\n");
         }
     }
     // Nonzero translations/rotations and off-axis LEDs exercise every numeric pose column.
@@ -267,8 +291,17 @@ fn fixed_storage_whole_solve() {
         let fixed = fixed.unwrap();
         solve::check(&baseline, &Default::default()).unwrap();
         solve::check(&fixed, &Default::default()).unwrap();
-        // Derived Debug includes every Solution field; f64 formatting round-trips.
-        assert_eq!(format!("{baseline:?}"), format!("{fixed:?}"));
+        // Analytical and central-difference Jacobians converge to the same solution.
+        assert_eq!(baseline.reference, fixed.reference);
+        assert_eq!(baseline.sensors.len(), fixed.sensors.len());
+        for (x, y) in baseline.sensors.iter().zip(&fixed.sensors) {
+            let d = x.world_from_cam.inverse() * y.world_from_cam;
+            assert!(d.translation.vector.norm() < 1e-4, "{x:?} vs {y:?}");
+            assert!(d.rotation.angle() < 1e-4, "{x:?} vs {y:?}");
+            assert!((x.rms_px - y.rms_px).abs() < 1e-3);
+            assert_eq!(x.observations, y.observations);
+        }
+        assert_eq!(baseline.rejected_views, fixed.rejected_views);
         assert!(requests < old_requests && bytes < old_bytes);
         println!("fixed_storage seed={seed} baseline_requests={old_requests} requests={requests} baseline_requested_bytes={old_bytes} requested_bytes={bytes}");
     }

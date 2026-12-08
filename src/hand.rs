@@ -2640,7 +2640,7 @@ mod tests {
         assert_eq!(out.publish_host_ns, 1000);
     }
 
-    /// Review Focus 1: standby must not be published as a live, positioned controller.
+    /// standby must not be published as a live, positioned controller.
     #[test]
     fn standby_and_wake() {
         let mut h = Hand::new(HAND_RIGHT, HandConfig::default());

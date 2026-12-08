@@ -757,7 +757,7 @@ mod tests {
     /// An absolute directory on this platform; `C:/` needs no escaping in the JSON-quoted form.
     const TMP: &str = if cfg!(windows) { "C:/tmp" } else { "/tmp" };
 
-    /// Review Focus 5: values the engine would silently mangle must be rejected.
+    /// Values the engine would silently mangle must be rejected.
     #[test]
     fn scoped_stop_quotes_paths_and_rejects_malformed_arguments() {
         let path = &PathBuf::from(format!("{TMP}/a \"quoted\" \\name\nframes.rec"));
@@ -1172,7 +1172,7 @@ mod tests {
         assert!(parse("frobnicate").unwrap_err().contains("unknown"));
     }
 
-    /// Review Focus 3: a second daemon must not get the lock.
+    /// A second daemon must not get the lock.
     #[test]
     fn single_instance_lock() {
         let tmp = tempfile::tempdir().unwrap();

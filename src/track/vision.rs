@@ -49,21 +49,17 @@ pub struct Projection {
     pub facing: f64,
 }
 
-/// A camera-frame point's pixel position and its derivative (central differences).
+/// A camera-frame point's pixel position and its exact derivative. Keeps the camera-plane
+/// margin the former central-difference stencil imposed, so `pixel` rejects the same points.
 pub fn project_with_jacobian(
     model: &CameraModel,
     pc: &Vector3<f64>,
 ) -> Option<(Vector2<f64>, SMatrix<f64, 2, 3>)> {
-    let uv = model.project(pc)?;
     let h = 1e-6 * pc.norm().max(1e-3);
-    let mut duv = SMatrix::<f64, 2, 3>::zeros();
-    for k in 0..3 {
-        let (mut a, mut b) = (*pc, *pc);
-        a[k] += h;
-        b[k] -= h;
-        duv.set_column(k, &((model.project(&a)? - model.project(&b)?) / (2.0 * h)));
+    if pc.z + h <= 1e-6 || pc.z - h <= 1e-6 {
+        return None;
     }
-    Some((uv, duv))
+    model.project_with_jacobian(pc)
 }
 
 /// LED `i` in the image, with its Jacobian. None at or behind the camera plane.

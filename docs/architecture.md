@@ -59,7 +59,7 @@ The daemon compares each sensor with the others. When a sensor's view of the LED
 
 Once static infrared light sources in the sensors' views have been learned with `cv1touch landmarks learn REC --write`, the daemon watches them and warns when a sensor's view of them shifts for two one-minute windows in a row; this only reports, and changes no tracking.
 
-Sensors are added and removed while the daemon runs. Each USB attachment gets one video-start attempt per engine; a sensor that failed to start needs to be plugged in again.
+Sensors are added and removed while the daemon runs. A sensor that is not ready yet, or busy for a moment, is tried again a second later, up to three times; a sensor that still fails to start needs to be plugged in again.
 
 ## Tracking logs
 

@@ -16,17 +16,17 @@ use super::pipeline::OverlapHint;
 use super::vision::{self, Blob, Body, Camera, FitParams};
 
 /// Minimum radio silence before the optical bridge may publish (40 ms).
-pub const BRIDGE_QUIET_MIN_NS: u64 = 40_000_000;
+pub(crate) const BRIDGE_QUIET_MIN_NS: u64 = 40_000_000;
 /// Maximum radio silence for which the optical bridge may publish (10 s, matching `Hand`'s
 /// radio-gap ride-through window).
 pub const BRIDGE_QUIET_MAX_NS: u64 = 10_000_000_000;
 /// Maximum age of an accepted optical observation before it expires (100 ms, matching SteamVR kStaleSampleNs).
-pub const BRIDGE_MAX_AGE_NS: u64 = 100_000_000;
+pub(crate) const BRIDGE_MAX_AGE_NS: u64 = 100_000_000;
 /// Maximum age of an active optical bridge lock for suppressing OpenHMD's blocking brute-force
 /// correspondence search during overlap (70 ms). Tolerates two consecutive missed 52 Hz frames
 /// across all cameras without false long-analysis stalls while waking full search 30 ms before
 /// `BRIDGE_MAX_AGE_NS` expiry if the bridge genuinely loses sight of the controller.
-pub const BRIDGE_LOCK_SKIP_MAX_AGE_NS: u64 = 70_000_000;
+pub(crate) const BRIDGE_LOCK_SKIP_MAX_AGE_NS: u64 = 70_000_000;
 /// Maximum wait for a second camera to fuse into a new exposure before publishing a single-camera
 /// bridge pose (5 ms). Multi-camera exposures (2+ sensors) publish immediately.
 pub const BRIDGE_SINGLE_CAM_COALESCE_NS: u64 = 5_000_000;
@@ -35,40 +35,40 @@ pub const BRIDGE_SINGLE_CAM_COALESCE_NS: u64 = 5_000_000;
 const PENDING_JUMP_SLOTS: usize = 8;
 
 /// Parked-controller rejection radius (meters).
-pub const PARKED_POS_M: f64 = 0.15;
+pub(crate) const PARKED_POS_M: f64 = 0.15;
 /// Position-only parked-controller rejection radius for jumps/re-locks (meters, blocks ring aliases).
-pub const PARKED_JUMP_POS_M: f64 = 0.22;
+pub(crate) const PARKED_JUMP_POS_M: f64 = 0.22;
 /// Parked-controller rejection angle (radians, 25 deg).
-pub const PARKED_ROT_RAD: f64 = 25.0 * std::f64::consts::PI / 180.0;
+pub(crate) const PARKED_ROT_RAD: f64 = 25.0 * std::f64::consts::PI / 180.0;
 /// Pixel radius around projected parked LEDs used to mask foreign blobs.
-pub const PARKED_FOREIGN_MASK_PX: f64 = 12.0;
+pub(crate) const PARKED_FOREIGN_MASK_PX: f64 = 12.0;
 /// Minimum physical separation from the other hand's tracked pose (meters).
-pub const OTHER_HAND_POS_M: f64 = 0.06;
+pub(crate) const OTHER_HAND_POS_M: f64 = 0.06;
 /// Maximum disagreement between OpenHMD's engine seed and our predicted pose before ignoring
 /// OpenHMD's blob hints during trajectory fitting.
-pub const HINT_MAX_POS_M: f64 = 0.12;
-pub const HINT_MAX_ROT_RAD: f64 = 25.0 * std::f64::consts::PI / 180.0;
+pub(crate) const HINT_MAX_POS_M: f64 = 0.12;
+pub(crate) const HINT_MAX_ROT_RAD: f64 = 25.0 * std::f64::consts::PI / 180.0;
 /// Tighter single-camera acceptance bounds for fallback fits seeded by OpenHMD when trajectory
 /// prediction failed to fit.
-pub const SEED_MAX_POS_M: f64 = 0.06;
-pub const SEED_MAX_ROT_RAD: f64 = 20.0 * std::f64::consts::PI / 180.0;
+pub(crate) const SEED_MAX_POS_M: f64 = 0.06;
+pub(crate) const SEED_MAX_ROT_RAD: f64 = 20.0 * std::f64::consts::PI / 180.0;
 /// Small inter-camera calibration floor added to covariance when fusing another camera at the
 /// exact same exposure (meters, radians).
 const SAME_EXPOSURE_POS_FLOOR_M: f64 = 0.002;
 const SAME_EXPOSURE_ROT_FLOOR_RAD: f64 = 0.01;
 
 /// Base linear jump allowance (meters) before speed scaling.
-pub const JUMP_BASE_POS_M: f64 = 0.05;
+pub(crate) const JUMP_BASE_POS_M: f64 = 0.05;
 /// Maximum plausible linear speed without 2-camera corroboration (m/s).
-pub const JUMP_MAX_LIN_SPEED_M_S: f64 = 4.0;
+pub(crate) const JUMP_MAX_LIN_SPEED_M_S: f64 = 4.0;
 /// Hard single-camera linear step cap (meters); larger steps require 2-camera corroboration.
-pub const JUMP_HARD_POS_M: f64 = 0.22;
+pub(crate) const JUMP_HARD_POS_M: f64 = 0.22;
 /// Base angular jump allowance (radians, 10 deg) before speed scaling.
-pub const JUMP_BASE_ROT_RAD: f64 = 10.0 * std::f64::consts::PI / 180.0;
+pub(crate) const JUMP_BASE_ROT_RAD: f64 = 10.0 * std::f64::consts::PI / 180.0;
 /// Maximum plausible angular speed without 2-camera corroboration (rad/s).
-pub const JUMP_MAX_ANG_SPEED_RAD_S: f64 = 20.0;
+pub(crate) const JUMP_MAX_ANG_SPEED_RAD_S: f64 = 20.0;
 /// Hard single-camera angular step cap (radians, 45 deg); larger turns require 2-camera corroboration.
-pub const JUMP_HARD_ROT_RAD: f64 = 45.0 * std::f64::consts::PI / 180.0;
+pub(crate) const JUMP_HARD_ROT_RAD: f64 = 45.0 * std::f64::consts::PI / 180.0;
 /// Innovation bounds relative to the velocity-predicted pose when velocity is grounded.
 const PRED_BASE_POS_M: f64 = 0.045;
 const PRED_MAX_ACCEL_ERR_M_S: f64 = 2.2;
@@ -85,14 +85,14 @@ const ALIAS_FLIP_ROT_RAD: f64 = 75.0 * std::f64::consts::PI / 180.0;
 const ALIAS_FLIP_POS_M: f64 = 0.15;
 const ALIAS_FLIP_GUARD_S: f64 = 0.08;
 /// Maximum reference age (seconds) for single-camera continuity without 2-camera corroboration.
-pub const REFERENCE_MAX_DT_S: f64 = 0.25;
+pub(crate) const REFERENCE_MAX_DT_S: f64 = 0.25;
 
 /// Time window for 2-camera corroboration of an implausible jump (30 ms).
-pub const CORROBORATION_WINDOW_NS: u64 = 30_000_000;
+pub(crate) const CORROBORATION_WINDOW_NS: u64 = 30_000_000;
 /// Maximum translation disagreement between two corroborating cameras (meters).
-pub const CORROBORATION_POS_M: f64 = 0.08;
+pub(crate) const CORROBORATION_POS_M: f64 = 0.08;
 /// Maximum rotation disagreement between two corroborating cameras (radians, 20 deg).
-pub const CORROBORATION_ROT_RAD: f64 = 20.0 * std::f64::consts::PI / 180.0;
+pub(crate) const CORROBORATION_ROT_RAD: f64 = 20.0 * std::f64::consts::PI / 180.0;
 
 /// Minimum inter-exposure separation (seconds) required before finite-differencing poses for
 /// velocity estimation; shorter intervals amplify millimetre pose noise into spikes.
@@ -323,7 +323,7 @@ impl OverlapBridge {
     }
 
     /// Clears only active bridge outputs while keeping the live anchor.
-    pub fn clear_active(&mut self) {
+    pub(crate) fn clear_active(&mut self) {
         self.active = None;
         self.pending_jumps = [None; PENDING_JUMP_SLOTS];
     }
@@ -369,7 +369,7 @@ impl OverlapBridge {
     }
 
     /// Returns whether the radio quiet duration is within the active bridge window [40 ms, 10 s].
-    pub fn in_quiet_window(last_radio_received_host_ns: u64, now_ns: u64) -> bool {
+    pub(crate) fn in_quiet_window(last_radio_received_host_ns: u64, now_ns: u64) -> bool {
         if last_radio_received_host_ns == 0 {
             return false;
         }
@@ -380,7 +380,7 @@ impl OverlapBridge {
     /// Whether the bridge should actively observe/publish: either radio is in the quiet window,
     /// or the tracker currently lacks a confirmed position during overlap (e.g. re-acquiring
     /// after an IMU gap) while radio silence has not exceeded `BRIDGE_QUIET_MAX_NS`.
-    pub fn should_bridge(
+    pub(crate) fn should_bridge(
         tracker_tracking: bool,
         last_radio_received_host_ns: u64,
         now_ns: u64,
@@ -393,7 +393,7 @@ impl OverlapBridge {
     }
 
     /// Returns true if `pose` is within `0.15 m` translation AND `25 deg` rotation of `parked`.
-    pub fn is_parked_pose(pose: &Isometry3<f64>, parked: Option<Isometry3<f64>>) -> bool {
+    pub(crate) fn is_parked_pose(pose: &Isometry3<f64>, parked: Option<Isometry3<f64>>) -> bool {
         parked.is_some_and(|p| {
             (p.translation.vector - pose.translation.vector).norm() <= PARKED_POS_M
                 && p.rotation.angle_to(&pose.rotation) <= PARKED_ROT_RAD
@@ -402,7 +402,10 @@ impl OverlapBridge {
 
     /// Returns true if `pose` is within `PARKED_JUMP_POS_M` of `parked` regardless of rotation
     /// (catches ring-aliased or nudged poses at the parked controller's physical location).
-    pub fn near_parked_position(pose: &Isometry3<f64>, parked: Option<Isometry3<f64>>) -> bool {
+    pub(crate) fn near_parked_position(
+        pose: &Isometry3<f64>,
+        parked: Option<Isometry3<f64>>,
+    ) -> bool {
         parked.is_some_and(|p| {
             (p.translation.vector - pose.translation.vector).norm() <= PARKED_JUMP_POS_M
         })
@@ -469,10 +472,11 @@ impl OverlapBridge {
         })
     }
 
+    #[cfg(test)]
     /// Fits a pose from raw camera blobs with parked-controller LED foreign masking, then
     /// applies all bridge gates (overlap, anchor, staleness, parked rejection, jump/corroboration).
     #[allow(clippy::too_many_arguments)]
-    pub fn observe_frame(
+    pub(crate) fn observe_frame(
         &mut self,
         overlap: bool,
         tracker_tracking: bool,
@@ -1059,7 +1063,7 @@ pub fn fit_optical_candidate(
 
 /// Masks out blobs within `PARKED_FOREIGN_MASK_PX` of any visible projected LED of the parked
 /// controller, remapping hint indices accordingly.
-pub fn mask_parked_blobs(
+pub(crate) fn mask_parked_blobs(
     cam: &Camera,
     blobs: &[Blob],
     hints: &[(usize, usize)],

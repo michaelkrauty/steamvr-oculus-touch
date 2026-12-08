@@ -236,7 +236,7 @@ mod tests {
         assert_close(&init, &sc);
     }
 
-    /// Review Focus 2: wrong-but-confident sightings must not bend the initial poses.
+    /// Wrong-but-confident sightings must not bend the initial poses.
     #[test]
     fn robust_to_flipped_views() {
         let sc = synth::scene(&SceneParams {
@@ -247,7 +247,7 @@ mod tests {
         assert_close(&init, &sc);
     }
 
-    /// Review Focus 1: a sensor never seen together with another cannot be placed, and must be named.
+    /// A sensor never seen together with another cannot be placed, and must be named.
     #[test]
     fn unlinked_sensor_is_an_error() {
         let mut sc = synth::scene(&SceneParams::default());

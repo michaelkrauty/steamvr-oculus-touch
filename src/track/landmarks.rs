@@ -783,10 +783,11 @@ fn analyse(
     })
 }
 
+#[cfg(test)]
 /// The small rotation of a sensor (camera frame, axis * angle; world_from_cam is post-multiplied
 /// by it) that carries its landmarks from their reference pixels to where they are now. One
 /// landmark fixes pan and tilt only (the minimum-norm answer leaves roll alone).
-pub fn rotation_correction(
+pub(crate) fn rotation_correction(
     model: &crate::calib::camera::CameraModel,
     reference: &[Vector2<f64>],
     now: &[Vector2<f64>],

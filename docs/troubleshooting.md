@@ -9,7 +9,7 @@ The daemon's log:
 
 ## Reporting a problem
 
-Open **cv1touch** and choose **Save report** (or run `cv1touch report`). This saves one zip file with a summary of the system and the `doctor` checks, the ends of the daemon's and SteamVR's logs, cv1touch's settings and calibration, and the newest three dropout logs. Home paths, device serial numbers, hostnames, and network addresses are redacted automatically (the calibration still describes where your sensors stand in your room). Attach it to your issue with what you were doing.
+Open **cv1touch** and choose **Save report** (or run `cv1touch report`). This saves one zip file with a summary of the system, the installed cv1touch versions and the `doctor` checks, the ends of the daemon's and SteamVR's logs, the last 7 days of the daemon's journal, the newest setup stage logs and pairing record, cv1touch's settings, calibration and station layouts, and the newest three dropout logs. Home paths, your login name, device serial numbers, network addresses, and the hostname on daemon journal lines are redacted automatically. The calibration still describes where your sensors stand in your room, and SteamVR's log names your other VR devices and the VR applications that ran. Attach it to your issue with what you were doing.
 
 ## Symptoms
 
@@ -18,7 +18,7 @@ Open **cv1touch** and choose **Save report** (or run `cv1touch report`). This sa
 | `cv1touchd isn't running` | Open **cv1touch** and choose **Start daemon** (or on Linux, run `systemctl --user start cv1touchd`). If it stops again, the log says why. |
 | `error while loading shared libraries` after a system update | Quit SteamVR, then in the source folder run `cargo clean` and `python3 scripts/install.py`. Calibration and settings are kept. |
 | The controllers don't appear | Press a button on each to wake it, and check the batteries. They must be paired to the CV1 headset that is plugged in (use **Settings → Pair controllers** if they are not paired yet). **Overview** or `cv1touch status` shows whether each is awake. |
-| A sensor is missing or sends no video | `cv1touch doctor` names it. Check its cable, or move it to a different USB controller (not another port on the same hub). On Windows, `cv1touch sensors` checks its driver. |
+| A sensor is missing or sends no video | `cv1touch doctor` names it. Check its cable, or move it to a different USB controller (not another port on the same hub). `cv1touch sensors` says whether each sensor can be opened, and on Windows whether it has its driver. |
 | A new sensor is not used | `cv1touch status` says what it is waiting for. Once it sends video, [add it to the calibration](setup.md#add-or-remove-sensors). |
 | A sensor was bumped or moved | Keep playing with the controllers in its view; it is [placed again automatically](setup.md#sensors-that-move). Redo Sensor positions only if `cv1touch doctor` says to. |
 | Rotation works but position is lost | The sensors cannot see the controller. At least two sensors should see the play area. |
@@ -38,7 +38,7 @@ Open **cv1touch** and choose **Save report** (or run `cv1touch report`). This sa
 | `doctor` says `input_profile` is missing or out of date | SteamVR was updated. Quit SteamVR and run `cv1touch steamvr install`. On Windows, open **cv1touch** from the Start menu and choose **Finish driver & SteamVR setup** in **Settings**. If SteamVR's own profile is missing, have Steam verify SteamVR's files first. |
 | A trigger, grip or stick does not reach its end or center | Redo **Buttons and sticks** in **Set up…** (or **Settings → Calibrate buttons & sticks…**, or `cv1touch setup`). See [input calibration](input-calibration.md). |
 | Controllers track but haptics fail in Steam's Linux container | Update the daemon and driver to the same build and restart both. |
-| The log says real-time scheduling was denied | Nothing to do: normal scheduling works. |
+| The log says a thread `stays normal priority` | Nothing to do: tracking works at normal priority. For the higher priority, see Priority limits in [Priority limits](setup.md#priority-limits-optional). |
 | The installer or `doctor` cannot find SteamVR | Start SteamVR once, or set `CV1TOUCH_STEAMVR` to its folder and `CV1TOUCH_STEAM_ROOT` to Steam's folder. |
 | A calibration solver rejects a capture | Read the reason and capture the missing views or orientations again. |
 

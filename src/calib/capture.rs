@@ -420,7 +420,7 @@ mod tests {
         );
     }
 
-    /// Review Focus 5: the 16-bit counter wraps; equal counts far apart are different exposures,
+    /// The 16-bit counter wraps; equal counts far apart are different exposures,
     /// and a later-arriving frame of the same exposure still joins it.
     #[test]
     fn exposure_grouping_handles_wrap() {

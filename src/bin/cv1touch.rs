@@ -90,7 +90,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("report", "report [--out PATH] [--json] [--no-open]   (one file with the logs and settings, for someone helping you)"),
     ("stop", "stop   (stops the daemon, and its supervisor, and waits until they have ended)"),
     ("pair", "pair [--check [--json] | --listen | --normal | --events]   (pair Touch controllers to the CV1 headset)"),
-    ("sensors", "sensors | sensors install | sensors remove   (Windows: the sensors' USB driver)"),
+    ("sensors", "sensors | sensors install | sensors remove   (whether each sensor can be opened; install and remove: Windows, the sensors' USB driver)"),
     ("finish-setup", "finish-setup [--json]   (Windows: the sensors' driver and the SteamVR registration, as the installer does them)"),
     ("calibration", "calibration capture|provisional|load PATH"),
     ("alignment", "alignment reload"),
@@ -101,7 +101,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("rec-summary", "rec-summary PATH [--window NAME:START_NS:END_NS]..."),
     ("pace", "pace NAME:SECONDS..."),
     ("calibrate", "calibrate [--out PATH]"),
-    ("calibrate", "calibrate inputs [--out PATH | --reset]"),
+    ("calibrate", "calibrate inputs [--hand left|right] [--out PATH] | calibrate inputs --reset [--out PATH]"),
     ("inputs", "inputs --json | inputs reload"),
     ("calibrate", "calibrate solve REC [--out PATH] [--force]"),
     ("consistency", "consistency REC [--calibration PATH]"),
@@ -112,14 +112,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("universe", "universe"),
     ("universe-watch", "universe-watch [on|off]"),
     ("fit-render", "fit-render [REC]"),
-    ("steamvr", "steamvr install [--legacy-assets SO MANIFEST] | steamvr check [--legacy-assets SO MANIFEST] [--install-script] | steamvr uninstall"),
+    ("steamvr", "steamvr install [--legacy-assets SO MANIFEST] | steamvr check [--legacy-assets SO MANIFEST] [--install-script] | steamvr check-stopped | steamvr uninstall"),
     ("vr-devices", "vr-devices"),
     ("vr-pulse", "vr-pulse INDEX [MS]"),
     ("register", "register --headset"),
     ("register", "register [--force|--check] | register --solve FILE [--force]"),
     ("register", "register --jig | register --holds BASE [--reference SERIAL|hmd] [--write]"),
     ("register", "register --follow BASE --reference SERIAL|hmd [--tracking-base LHB-SERIAL] [--write] | register --stations REC [--write | --out PATH]"),
-    ("eval-capture", "eval-capture [--free [SECONDS]]"),
+    ("eval-capture", "eval-capture [--free [SECONDS [--frames]]]"),
     ("eval", "eval BASE"),
     ("eval-rig", "eval-rig BASE [--replay]"),
     ("eval-holds", "eval-holds BASE"),
@@ -132,7 +132,7 @@ fn user_help() -> String {
     let sensors = if cfg!(windows) {
         "  cv1touch sensors       show the sensors' USB driver, or install it\n"
     } else {
-        ""
+        "  cv1touch sensors       show whether each sensor can be opened\n"
     };
     format!(
         "cv1touch: Oculus Rift CV1 Touch controllers in SteamVR.\n\n\
@@ -8325,7 +8325,7 @@ mod tests {
             .find(|line| line.contains("steamvr uninstall"))
             .unwrap();
         assert!(
-            line.contains("steamvr install [--legacy-assets SO MANIFEST] | steamvr check [--legacy-assets SO MANIFEST] [--install-script] | steamvr uninstall"),
+            line.contains("steamvr install [--legacy-assets SO MANIFEST] | steamvr check [--legacy-assets SO MANIFEST] [--install-script] | steamvr check-stopped | steamvr uninstall"),
             "{line}"
         );
         assert!(!line.contains("install|check"), "{line}");
