@@ -97,10 +97,6 @@ int rift_sensor_esp770u_setup_radio(libusb_device_handle *handle, const uint8_t 
     return radio_result;
 }
 
-int mt9v034_setup(libusb_device_handle *handle) { (void)handle; return 0; }
-int mt9v034_set_sync(libusb_device_handle *handle, bool enabled)
-{ (void)handle; (void)enabled; return 0; }
-
 void ohmd_lock_mutex(ohmd_mutex *mutex)
 {
     CHECK(mutex != NULL);
@@ -229,14 +225,9 @@ int main(void)
     rift_sensor_stop(&sensor);
     CHECK(strcmp(steps, "px") == 0 && rift_sensor_video_state(&sensor) == suspended);
     device.base.usb_gone = false;
-    /* a stream that is not started, or a DK2 camera, has no standby: it is suspended */
+    /* a stream that is not started has no standby: it is suspended */
     sensor.video_state = active;
     CHECK(!transition(&sensor, true, suspended, ""));
-    device.stream_started = 1;
-    device.usb_pid = DK2_PID;
-    sensor.video_state = active;
-    CHECK(!transition(&sensor, true, suspended, "x"));
-    device.usb_pid = CV1_PID;
 
     /* freeing a sensor in standby leaves the streaming alternate setting too */
     rift_sensor_usb_device *freed = calloc(1, sizeof *freed);

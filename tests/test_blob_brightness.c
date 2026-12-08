@@ -3,11 +3,11 @@
 /* Full-frame production regression: moving a peak within a scanline run must
  * not change acceptance. Height accounting is intentionally not tested here. */
 #include "rift-sensor-blobwatch.c"
-#include "rift-sensor-flicker.c"
 #include "test_util.h"
 
 #define W 1280
 #define H 960
+#define ALTERNATE_BLOB_THRESHOLD 127
 static uint8_t frame[W * H];
 static int failures;
 
@@ -44,7 +44,7 @@ int main(void)
 			for (int py = 0; py < 4; py++)
 				for (int px = 0; px < 4; px++)
 					patch(BLOB_THRESHOLD_CV1, 100, 4, 4, 40, peak, px, py, peak >= 64);
-		const int thresholds[] = {BLOB_THRESHOLD_CV1, BLOB_THRESHOLD_DK2};
+		const int thresholds[] = {BLOB_THRESHOLD_CV1, ALTERNATE_BLOB_THRESHOLD};
 		for (unsigned t = 0; t < sizeof(thresholds) / sizeof(thresholds[0]); t++) {
 			int threshold = thresholds[t];
 			for (int px = 0; px < 2; px++)

@@ -147,6 +147,5 @@ bool rift_sensor_standby(rift_sensor_ctx *sensor);
 bool rift_sensor_wake(rift_sensor_ctx *sensor);
 /* The ohmd_cv1touch_video_state the last transition reached. Any thread. */
 int rift_sensor_video_state(rift_sensor_ctx *sensor);
-bool rift_sensor_has_video_viewers(rift_sensor_ctx *sensor);
 
 #endif

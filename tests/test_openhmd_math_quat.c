@@ -2,12 +2,12 @@
  * OpenHMD - Free and Open Source API and drivers for immersive technology.
  * Copyright (C) 2013 Fredrik Hultin.
  * Copyright (C) 2013 Jakob Bornecrantz.
- * Distributed under the Boost 1.0 licence, see LICENSE for full text.
+ * Distributed under the Boost 1.0 licence, see third_party/openhmd/LICENSE for full text.
  */
 
 /* Unit Tests - Quaternion Tests */
 
-#include "tests.h"
+#include "test_openhmd_math.h"
 
 static const float t = 0.001;
 
@@ -41,7 +41,7 @@ void test_oquatf_init_axis()
 
 	int sz = sizeof(vec_float_quat);
 
-	for(int i = 0; i < sizeof(list) / sz; i++){
+	for(size_t i = 0; i < sizeof(list) / sz; i++){
 		quatf q;
 		oquatf_init_axis(&q, &list[i].v, list[i].f);
 		//printf("%f %f %f %f\n", q.x, q.y, q.z, q.w);
@@ -68,7 +68,7 @@ void test_oquatf_get_rotated()
 
 	int sz = sizeof(quat_vec2);
 
-	for(int i = 0; i < sizeof(list) / sz; i++){
+	for(size_t i = 0; i < sizeof(list) / sz; i++){
 		vec3f vec;
 		oquatf_get_rotated(&list[i].q, &list[i].v1, &vec);
 		TAssert(vec3f_eq(vec, list[i].v2, t));
@@ -109,7 +109,7 @@ void test_oquatf_get_dot()
 
 	int sz = sizeof(quat2_float);
 
-	for(int i = 0; i < sizeof(list) / sz; i++){
+	for(size_t i = 0; i < sizeof(list) / sz; i++){
 		TAssert(float_eq(oquatf_get_dot(&list[i].q1, &list[i].q2), list[i].f, t));
 	}
 }
@@ -127,7 +127,7 @@ void test_oquatf_inverse()
 
 	int sz = sizeof(quat2);
 
-	for(int i = 0; i < sizeof(list) / sz; i++){
+	for(size_t i = 0; i < sizeof(list) / sz; i++){
 		oquatf_inverse(&list[i].q1);
 		TAssert(quatf_eq(list[i].q1, list[i].q2, t));
 	}
@@ -146,7 +146,7 @@ void test_oquatf_diff()
 
 	int sz = sizeof(quat3);
 
-	for(int i = 0; i < sizeof(list) / sz; i++){
+	for(size_t i = 0; i < sizeof(list) / sz; i++){
 		quatf q;
 		oquatf_diff(&list[i].q1, &list[i].q2, &q);
 		TAssert(quatf_eq(q, list[i].q3, t));

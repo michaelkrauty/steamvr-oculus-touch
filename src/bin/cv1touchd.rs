@@ -7413,7 +7413,7 @@ fn engine_loop(
                     log!("controller sleep: {err}");
                 }
             }
-            let wanted = !radio || video_wanted(d, video_started, now) || e.has_video_viewers();
+            let wanted = !radio || video_wanted(d, video_started, now);
             let target = video_idle.target(sleep, wanted, now);
             if let Some(released) = video_idle.step(d, &*e, target, now) {
                 if released > 0 {

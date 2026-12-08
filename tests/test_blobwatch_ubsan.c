@@ -4,7 +4,6 @@
 /* The first processed scanline has no previous extents. UBSan must reject a range formed from
  * that null previous line, even when a dark first line would skip the overlap loops. */
 #include "rift-sensor-blobwatch.c"
-#include "rift-sensor-flicker.c"
 #include "test_util.h"
 
 #define W 64

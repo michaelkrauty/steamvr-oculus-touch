@@ -1,12 +1,12 @@
 /*
  * OpenHMD - Free and Open Source API and drivers for immersive technology.
  * Copyright (C) 2020 Jan Schmidt
- * Distributed under the Boost 1.0 licence, see LICENSE for full text.
+ * Distributed under the Boost 1.0 licence, see third_party/openhmd/LICENSE for full text.
  */
 
 /* Unit Tests - Pose Tests */
 
-#include "tests.h"
+#include "test_openhmd_math.h"
 
 /* Test pose 1, at X,Y = 10,10 facing "east" along the X vector
  * by rotation 90deg around the Z axis. The rotation is negative,

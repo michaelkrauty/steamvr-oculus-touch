@@ -1,12 +1,12 @@
 /*
  * OpenHMD - Free and Open Source API and drivers for immersive technology.
  * Copyright (C) 2020 Jan Schmidt
- * Distributed under the Boost 1.0 licence, see LICENSE for full text.
+ * Distributed under the Boost 1.0 licence, see third_party/openhmd/LICENSE for full text.
  */
 
 /* Unit Tests - Mat4x4 Tests */
 
-#include "tests.h"
+#include "test_openhmd_math.h"
 
 bool mat4x4f_eq(const mat4x4f m1, const mat4x4f m2, float t)
 {

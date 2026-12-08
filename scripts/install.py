@@ -22,7 +22,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-LICENSE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "third_party/openhmd/LICENSE", "third_party/openhmd/LICENSE-OpenCV", "third_party/openhmd/src/drv_oculus_rift/rift-sensor-camera.c", "third_party/openhmd/src/drv_oculus_rift/rift-sensor-pose.c", "third_party/licenses/nxjson-MIT.txt", "third_party/licenses/miniz-Unlicense.txt", "third_party/openvr/LICENSE", "third_party/openvr/PROVENANCE.md")
+LICENSE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "third_party/openhmd/LICENSE", "third_party/openhmd/LICENSE-OpenCV", "third_party/openhmd/src/drv_oculus_rift/rift-sensor-camera.c", "third_party/openhmd/src/drv_oculus_rift/rift-sensor-pose.c", "third_party/licenses/nxjson-MIT.txt", "third_party/openvr/LICENSE", "third_party/openvr/PROVENANCE.md")
 
 
 SONAME = "libopenhmd.so.0"

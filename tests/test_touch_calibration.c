@@ -2594,11 +2594,11 @@ static void write_le32(unsigned char *p, uint32_t v)
 	p[2] = (unsigned char)((v >> 16) & 0xffu);
 	p[3] = (unsigned char)((v >> 24) & 0xffu);
 }
-static void make_dk2_sensor_report(unsigned char buf[64], uint8_t num_samples, uint32_t timestamp,
+static void make_cv1_sensor_report(unsigned char buf[64], uint8_t num_samples, uint32_t timestamp,
     uint16_t exposure_count, uint32_t exposure_ts, uint8_t led_phase)
 {
 	memset(buf, 0, 64);
-	buf[0] = RIFT_IRQ_SENSORS_DK2;
+	buf[0] = 0x0b; /* CV1 sensor report ID */
 	buf[3] = num_samples;
 	write_le32(buf + 8, timestamp);
 	buf[57] = led_phase;
@@ -2636,18 +2636,18 @@ static void hmd_exposure_cache_and_adaptive_radio_wait(void)
 
 	/* With tracked_dev == NULL, duplicate exposure_count values skip tracker lock calls. */
 	unsigned char buf[64];
-	make_dk2_sensor_report(buf, 2, 100000, 7, 99500, 3);
+	make_cv1_sensor_report(buf, 2, 100000, 7, 99500, 3);
 	handle_tracker_sensor_msg(&hmd, 1000000000ull, buf, 64);
 	CHECK(exposure_callbacks == 1 && last_exposure_cb_count == 7 && last_exposure_ts == 99500);
 	CHECK(last_exposure_phase == 3 && last_exposure_hmd_ts == 100000);
 
 	for (uint32_t i = 1; i <= 18; i++) {
-		make_dk2_sensor_report(buf, 2, 100000 + i * 2000, 7, 99500, 3);
+		make_cv1_sensor_report(buf, 2, 100000 + i * 2000, 7, 99500, 3);
 		handle_tracker_sensor_msg(&hmd, 1000000000ull + i * 2000000ull, buf, 64);
 	}
 	CHECK(exposure_callbacks == 1);
 
-	make_dk2_sensor_report(buf, 2, 140000, 8, 139000, 4);
+	make_cv1_sensor_report(buf, 2, 140000, 8, 139000, 4);
 	handle_tracker_sensor_msg(&hmd, 1040000000ull, buf, 64);
 	CHECK(exposure_callbacks == 2 && last_exposure_cb_count == 8 && last_exposure_ts == 139000);
 	CHECK(last_exposure_phase == 4 && last_exposure_hmd_ts == 139000);
@@ -2706,7 +2706,7 @@ static void hmd_exposure_cache_and_adaptive_radio_wait(void)
 	fake_hmd_queue_len = 20;
 	fake_hmd_queue_idx = 0;
 	for (int i = 0; i < 20; i++)
-		make_dk2_sensor_report(fake_hmd_queue[i], 2, 200000u + (uint32_t)i * 1000u, 8, 139000, 4);
+		make_cv1_sensor_report(fake_hmd_queue[i], 2, 200000u + (uint32_t)i * 1000u, 8, 139000, 4);
 	hmd.handle = (hid_device *)(uintptr_t)1;
 	hmd.radio_handle = (hid_device *)(uintptr_t)2;
 	hmd.radio.ops = &idle_wait_ops;

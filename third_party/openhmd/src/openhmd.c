@@ -9,7 +9,6 @@
 
 
 #include "openhmdi.h"
-#include "shaders.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,47 +32,6 @@ OHMD_APIENTRYDLL ohmd_context* OHMD_APIENTRY ohmd_ctx_create(void)
 	ctx->drivers[ctx->num_drivers++] = ohmd_create_oculus_rift_drv(ctx);
 #endif
 
-#if DRIVER_OCULUS_RIFT_S
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_oculus_rift_s_drv(ctx);
-#endif
-
-#if DRIVER_DEEPOON
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_deepoon_drv(ctx);
-#endif
-
-#if DRIVER_HTC_VIVE
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_htc_vive_drv(ctx);
-#endif
-
-#if DRIVER_WMR
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_wmr_drv(ctx);
-#endif
-
-#if DRIVER_PSVR
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_psvr_drv(ctx);
-#endif
-
-#if DRIVER_NOLO
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_nolo_drv(ctx);
-#endif
-
-#if DRIVER_XGVR
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_xgvr_drv(ctx);
-#endif
-
-#if DRIVER_VRTEK
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_vrtek_drv(ctx);
-#endif
-
-#if DRIVER_ANDROID
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_android_drv(ctx);
-#endif
-
-#if DRIVER_EXTERNAL
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_external_drv(ctx);
-#endif
-	// add dummy driver last to make it the lowest priority
-	ctx->drivers[ctx->num_drivers++] = ohmd_create_dummy_drv(ctx);
 
 	ctx->update_request_quit = false;
 
@@ -130,48 +88,7 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_ctx_probe(ohmd_context* ctx)
 	return ctx->list.num_devices;
 }
 
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_gets(ohmd_string_description type, const char ** out)
-{
-	switch(type){
-	case OHMD_GLSL_DISTORTION_VERT_SRC:
-		*out = distortion_vert;
-		return OHMD_S_OK;
-	case OHMD_GLSL_DISTORTION_FRAG_SRC:
-		*out = distortion_frag;
-		return OHMD_S_OK;
-	case OHMD_GLSL_330_DISTORTION_VERT_SRC:
-		*out = distortion_vert_330;
-		return OHMD_S_OK;
-	case OHMD_GLSL_330_DISTORTION_FRAG_SRC:
-		*out = distortion_frag_330;
-		return OHMD_S_OK;
-	case OHMD_GLSL_ES_DISTORTION_VERT_SRC:
-		*out = distortion_vert_es;
-		return OHMD_S_OK;
-	case OHMD_GLSL_ES_DISTORTION_FRAG_SRC:
-		*out = distortion_frag_es;
-		return OHMD_S_OK;
-	default:
-		return OHMD_S_UNSUPPORTED;
-	}
-}
 
-OHMD_APIENTRYDLL const char* OHMD_APIENTRY ohmd_list_gets(ohmd_context* ctx, int index, ohmd_string_value type)
-{
-	if(index >= ctx->list.num_devices)
-		return NULL;
-
-	switch(type){
-	case OHMD_VENDOR:
-		return ctx->list.devices[index].vendor;
-	case OHMD_PRODUCT:
-		return ctx->list.devices[index].product;
-	case OHMD_PATH:
-		return ctx->list.devices[index].path;
-	default:
-		return NULL;
-	}
-}
 
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_list_geti(ohmd_context* ctx, int index, ohmd_int_value type, int* out)
 {
@@ -296,233 +213,10 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_close_device(ohmd_device* device)
 	return OHMD_S_OK;
 }
 
-static int ohmd_device_getf_unp(ohmd_device* device, ohmd_float_value type, float* out)
-{
-	switch(type){
-	case OHMD_LEFT_EYE_GL_MODELVIEW_MATRIX: {
-			quatf rot = device->rotation;
-			oquatf_mult_me(&rot, &device->rotation_correction);
-			mat4x4f central_view, eye_shift, result;
-			omat4x4f_init_look_at(&central_view, &rot, &device->position);
-			omat4x4f_init_translate(&eye_shift, +(device->properties.ipd / 2.0f), 0.0f, 0.0f);
-			omat4x4f_mult(&eye_shift, &central_view, &result);
-			omat4x4f_transpose(&result, (mat4x4f*)out);
-			return OHMD_S_OK;
-		}
-	case OHMD_RIGHT_EYE_GL_MODELVIEW_MATRIX: {
-			quatf rot = device->rotation;
-			oquatf_mult_me(&rot, &device->rotation_correction);
-			mat4x4f central_view, eye_shift, result;
-			omat4x4f_init_look_at(&central_view, &rot, &device->position);
-			omat4x4f_init_translate(&eye_shift, -(device->properties.ipd / 2.0f), 0.0f, 0.0f);
-			omat4x4f_mult(&eye_shift, &central_view, &result);
-			omat4x4f_transpose(&result, (mat4x4f*)out);
-			return OHMD_S_OK;
-		}
-	case OHMD_LEFT_EYE_GL_PROJECTION_MATRIX:
-		omat4x4f_transpose(&device->properties.proj_left, (mat4x4f*)out);
-		return OHMD_S_OK;
-	case OHMD_RIGHT_EYE_GL_PROJECTION_MATRIX:
-		omat4x4f_transpose(&device->properties.proj_right, (mat4x4f*)out);
-		return OHMD_S_OK;
-
-	case OHMD_SCREEN_HORIZONTAL_SIZE:
-		*out = device->properties.hsize;
-		return OHMD_S_OK;
-	case OHMD_SCREEN_VERTICAL_SIZE:
-		*out = device->properties.vsize;
-		return OHMD_S_OK;
-
-	case OHMD_LENS_HORIZONTAL_SEPARATION:
-		*out = device->properties.lens_sep;
-		return OHMD_S_OK;
-	case OHMD_LENS_VERTICAL_POSITION:
-		*out = device->properties.lens_vpos;
-		return OHMD_S_OK;
-
-	case OHMD_RIGHT_EYE_FOV:
-	case OHMD_LEFT_EYE_FOV:
-		*out = device->properties.fov;
-		return OHMD_S_OK;
-	case OHMD_RIGHT_EYE_ASPECT_RATIO:
-	case OHMD_LEFT_EYE_ASPECT_RATIO:
-		*out = device->properties.ratio;
-		return OHMD_S_OK;
-
-	case OHMD_EYE_IPD:
-		*out = device->properties.ipd;
-		return OHMD_S_OK;
-
-	case OHMD_PROJECTION_ZFAR:
-		*out = device->properties.zfar;
-		return OHMD_S_OK;
-	case OHMD_PROJECTION_ZNEAR:
-		*out = device->properties.znear;
-		return OHMD_S_OK;
-
-	case OHMD_ROTATION_QUAT:
-	{
-		*(quatf*)out = device->rotation;
-
-		oquatf_mult_me((quatf*)out, &device->rotation_correction);
-		return OHMD_S_OK;
-	}
-	case OHMD_POSITION_VECTOR:
-	{
-		*(vec3f*)out = device->position;
-		for(int i = 0; i < 3; i++)
-			out[i] += device->position_correction.arr[i];
-		
-		return OHMD_S_OK;
-	}
-	case OHMD_UNIVERSAL_DISTORTION_K: {
-		for (int i = 0; i < 4; i++) {
-			out[i] = device->properties.universal_distortion_k[i];
-		}
-		return OHMD_S_OK;
-	}
-	case OHMD_UNIVERSAL_ABERRATION_K: {
-		for (int i = 0; i < 3; i++) {
-			out[i] = device->properties.universal_aberration_k[i];
-		}
-		return OHMD_S_OK;
-	}
-	default:
-		return device->getf(device, type, out);
-	}
-}
-
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_getf(ohmd_device* device, ohmd_float_value type, float* out)
-{
-	ohmd_lock_mutex(device->ctx->update_mutex);
-	int ret = ohmd_device_getf_unp(device, type, out);
-	ohmd_unlock_mutex(device->ctx->update_mutex);
-
-	return ret;
-}
-
-static int ohmd_device_setf_unp(ohmd_device* device, ohmd_float_value type, const float* in)
-{
-	switch(type){
-	case OHMD_EYE_IPD:
-		device->properties.ipd = *in;
-		return OHMD_S_OK;
-	case OHMD_PROJECTION_ZFAR:
-		device->properties.zfar = *in;
-		return OHMD_S_OK;
-	case OHMD_PROJECTION_ZNEAR:
-		device->properties.znear = *in;
-		return OHMD_S_OK;
-	case OHMD_ROTATION_QUAT:
-		{
-			// adjust rotation correction
-			quatf q;
-			int ret = device->getf(device, OHMD_ROTATION_QUAT, (float*)&q);
-
-			if(ret != 0){
-				return ret;
-			}
-
-			oquatf_diff(&q, (quatf*)in, &device->rotation_correction);
-			return OHMD_S_OK;
-		}
-	case OHMD_POSITION_VECTOR:
-		{
-			// adjust position correction
-			vec3f v;
-			int ret = device->getf(device, OHMD_POSITION_VECTOR, (float*)&v);
-
-			if(ret != 0){
-				return ret;
-			}
-
-			for(int i = 0; i < 3; i++)
-				device->position_correction.arr[i] = in[i] - v.arr[i];
-
-			return OHMD_S_OK;
-		}
-	case OHMD_EXTERNAL_SENSOR_FUSION:
-		{
-			if(device->setf == NULL)
-				return OHMD_S_UNSUPPORTED;
-
-			return device->setf(device, type, in);
-		}
-	default:
-		return OHMD_S_INVALID_PARAMETER;
-	}
-}
-
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_setf(ohmd_device* device, ohmd_float_value type, const float* in)
-{
-	ohmd_lock_mutex(device->ctx->update_mutex);
-	int ret = ohmd_device_setf_unp(device, type, in);
-	ohmd_unlock_mutex(device->ctx->update_mutex);
-
-	return ret;
-}
-
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_geti(ohmd_device* device, ohmd_int_value type, int* out)
-{
-	switch(type){
-		case OHMD_SCREEN_HORIZONTAL_RESOLUTION:
-			*out = device->properties.hres;
-			return OHMD_S_OK;
-
-		case OHMD_SCREEN_VERTICAL_RESOLUTION:
-			*out = device->properties.vres;
-			return OHMD_S_OK;
-		
-		case OHMD_CONTROL_COUNT:
-			*out = device->properties.control_count;
-			return OHMD_S_OK;
-
-		case OHMD_CONTROLS_TYPES:
-			memcpy(out, device->properties.controls_types, device->properties.control_count * sizeof(int));
-			return OHMD_S_OK;
-		
-		case OHMD_CONTROLS_HINTS:
-			memcpy(out, device->properties.controls_hints, device->properties.control_count * sizeof(int));
-			return OHMD_S_OK;
-
-		default:
-				return OHMD_S_INVALID_PARAMETER;
-	}
-}
-
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_seti(ohmd_device* device, ohmd_int_value type, const int* in)
-{
-	switch(type){
-	default:
-		return OHMD_S_INVALID_PARAMETER;
-	}
-}
 
 
-static int ohmd_device_set_data_unp(ohmd_device* device, ohmd_data_value type, const void* in)
-{
-    switch(type){
-    case OHMD_DRIVER_DATA:
-			device->set_data(device, OHMD_DRIVER_DATA, in);
-			return OHMD_S_OK;
 
-    case OHMD_DRIVER_PROPERTIES:
-			device->set_data(device, OHMD_DRIVER_PROPERTIES, in);
-			return OHMD_S_OK;
 
-    default:
-      return OHMD_S_INVALID_PARAMETER;
-    }
-}
-
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_set_data(ohmd_device* device, ohmd_data_value type, const void* in)
-{
-	ohmd_lock_mutex(device->ctx->update_mutex);
-	int ret = ohmd_device_set_data_unp(device, type, in);
-	ohmd_unlock_mutex(device->ctx->update_mutex);
-
-	return ret;
-}
 
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_set_haptics_on(ohmd_device* device, float duration, float frequency, float amplitude)
 {
@@ -707,31 +401,6 @@ void ohmd_get_version(int* out_major, int* out_minor, int* out_patch)
 	*out_patch = OHMD_VERSION_PATCH;
 }
 
-ohmd_status ohmd_require_version(int major, int minor, int patch)
-{
-	int curr_major, curr_minor, curr_patch;
-	ohmd_get_version(&curr_major, &curr_minor, &curr_patch);
-
-	if(curr_major != major){
-		// require same major version
-		return OHMD_S_UNSUPPORTED;
-	}
-
-	if(curr_minor == minor){
-		// check patch version if the required minor version matches current
-		if(curr_patch < patch){
-			// fail is patch is too low
-			return OHMD_S_UNSUPPORTED;
-		}
-	}
-	else if(curr_minor < minor)
-	{
-		// fail if minor is too low
-		return OHMD_S_UNSUPPORTED;
-	}
-
-	return OHMD_S_OK;
-}
 
 OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_configure(ohmd_context *ctx, const ohmd_cv1touch_config *config)
 {
@@ -754,10 +423,6 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_configure_sensors(ohmd_context 
     return cv1touch_sensor_config_set(&ctx->cv1touch_sensors, ignored, ignored_count, poses, pose_count);
 }
 
-OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_unbuffer_log(void)
-{
-	setvbuf(stdout, NULL, _IONBF, 0);
-}
 
 OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_set_identity_callback(ohmd_context *ctx,
         ohmd_cv1touch_identity_cb cb, void *user)

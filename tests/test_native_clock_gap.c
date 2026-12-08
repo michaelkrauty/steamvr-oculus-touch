@@ -253,7 +253,7 @@ static void optical(rift_tracked_device_priv *d)
 	rift_kalman_6dof_get_pose_at(&d->ukf_fusion, d->device_time_ns, &imu_pose, NULL, NULL, NULL, NULL, NULL);
 	oposef_apply(&d->model_from_fusion, &imu_pose, &pose); /* Current native pose, not the held position. */
 	rift_pose_metrics score = {.match_flags = RIFT_POSE_MATCH_POSITION | RIFT_POSE_MATCH_ORIENT};
-	CHECK(rift_tracked_device_model_pose_update(&d->base, 0, 0, &e, &score, &pose, "test"));
+	CHECK(rift_tracked_device_model_pose_update(&d->base, &e, &score, &pose, "test"));
 	CHECK(d->last_observed_pose_ts == d->device_time_ns);
 	CHECK(d->last_observed_orient_ts == d->device_time_ns);
 	CHECK(d->ukf_fusion.saw_pose_update);
@@ -451,7 +451,7 @@ static void *late_camera(void *arg)
 	rift_pose_metrics score = {.match_flags = RIFT_POSE_MATCH_POSITION | RIFT_POSE_MATCH_ORIENT};
 	posef pose = c->old.devices[0].capture_pose;
 	pose.pos.x += 10;
-	CHECK(!rift_tracked_device_model_pose_update(&c->d->base, 0, 0, &c->old, &score, &pose, "stale"));
+	CHECK(!rift_tracked_device_model_pose_update(&c->d->base, &c->old, &score, &pose, "stale"));
 	rift_tracked_device_frame_release(&c->d->base, &c->old);
 	ohmd_lock_mutex(c->d->device_lock);
 	CHECK(rift_tracked_device_exposure_claim(c->d, &c->old.devices[0]) == -1);
@@ -488,7 +488,7 @@ static void stale_camera_cannot_touch_reused_slots(void)
 		rift_tracker_exposure_info stale = old[i];
 		rift_pose_metrics score = {.match_flags = RIFT_POSE_MATCH_POSITION | RIFT_POSE_MATCH_ORIENT};
 		posef pose = identity;
-		CHECK(!rift_tracked_device_model_pose_update(&d->base, 0, 0, &stale, &score, &pose, "stale"));
+		CHECK(!rift_tracked_device_model_pose_update(&d->base, &stale, &score, &pose, "stale"));
 		rift_tracked_device_frame_release(&d->base, &stale);
 		ohmd_lock_mutex(d->device_lock);
 		CHECK(rift_tracked_device_exposure_claim(d, &stale.devices[0]) == -1);
@@ -505,7 +505,7 @@ static void stale_camera_cannot_touch_reused_slots(void)
 	for (int i = 0; i < 3; i++) {
 		rift_pose_metrics score = {.match_flags = RIFT_POSE_MATCH_POSITION | RIFT_POSE_MATCH_ORIENT};
 		posef pose = identity;
-		CHECK(!rift_tracked_device_model_pose_update(&d->base, 0, 0, &old[i], &score, &pose, "stale"));
+		CHECK(!rift_tracked_device_model_pose_update(&d->base, &old[i], &score, &pose, "stale"));
 		rift_tracked_device_frame_release(&d->base, &old[i]);
 		ohmd_lock_mutex(d->device_lock);
 		CHECK(rift_tracked_device_exposure_claim(d, &old[i].devices[0]) == -1);
@@ -522,7 +522,7 @@ static void stale_camera_cannot_touch_reused_slots(void)
 	/* A current camera still fuses and owns its reference after all stale releases. */
 	rift_pose_metrics score = {.match_flags = RIFT_POSE_MATCH_POSITION | RIFT_POSE_MATCH_ORIENT};
 	posef pose = fresh[0].devices[0].capture_pose;
-	CHECK(rift_tracked_device_model_pose_update(&d->base, 0, 0, &fresh[0], &score, &pose, "fresh"));
+	CHECK(rift_tracked_device_model_pose_update(&d->base, &fresh[0], &score, &pose, "fresh"));
 	CHECK(d->last_observed_pose_ts == d->device_time_ns);
 	for (int i = 0; i < 3; i++) rift_tracked_device_frame_release(&d->base, &fresh[i]);
 	for (int i = 0; i < 3; i++) CHECK(d->delay_slots[i].use_count == 0);

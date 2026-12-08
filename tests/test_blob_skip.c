@@ -8,7 +8,6 @@
 
 /* Unity build: compile the engine sources under test into this binary. */
 #include "rift-sensor-blobwatch.c"
-#include "rift-sensor-flicker.c"
 #include "test_util.h"
 
 static uint32_t rng_state = 12345;

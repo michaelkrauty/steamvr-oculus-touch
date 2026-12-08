@@ -2,12 +2,12 @@
  * OpenHMD - Free and Open Source API and drivers for immersive technology.
  * Copyright (C) 2013 Fredrik Hultin.
  * Copyright (C) 2013 Jakob Bornecrantz.
- * Distributed under the Boost 1.0 licence, see LICENSE for full text.
+ * Distributed under the Boost 1.0 licence, see third_party/openhmd/LICENSE for full text.
  */
 
 /* Unit Tests - Vector3f Tests */
 
-#include "tests.h"
+#include "test_openhmd_math.h"
 
 bool vec3f_eq(vec3f v1, vec3f v2, float t)
 {
@@ -33,7 +33,7 @@ void test_ovec3f_normalize_me()
 	int sz = sizeof(vec3f) * 2;
 	float t = 0.001;
 
-	for(int i = 0; i < sizeof(v) / sz; i++){
+	for(size_t i = 0; i < sizeof(v) / sz; i++){
 		vec3f norm = v[i][0];
 		ovec3f_normalize_me(&norm);
 		TAssert(vec3f_eq(norm, v[i][1], t));
@@ -59,7 +59,7 @@ void test_ovec3f_get_length()
 	int sz = sizeof(vec_float);
 	float t = 0.001;
 
-	for(int i = 0; i < sizeof(vf) / sz; i++){
+	for(size_t i = 0; i < sizeof(vf) / sz; i++){
 		TAssert(float_eq(ovec3f_get_length(&vf[i].vec), vf[i].f, t));
 	}
 }
@@ -82,7 +82,7 @@ void test_ovec3f_get_angle()
 	int sz = sizeof(vec2_float);
 	float t = 0.001;
 
-	for(int i = 0; i < sizeof(vf) / sz; i++){
+	for(size_t i = 0; i < sizeof(vf) / sz; i++){
 		TAssert(float_eq(ovec3f_get_angle(&vf[i].v1, &vf[i].v2), vf[i].f, t));
 	}
 }
@@ -100,7 +100,7 @@ void test_ovec3f_get_dot()
 	int sz = sizeof(vec2_float);
 	float t = 0.001;
 
-	for(int i = 0; i < sizeof(vf) / sz; i++){
+	for(size_t i = 0; i < sizeof(vf) / sz; i++){
 		TAssert(float_eq(ovec3f_get_dot(&vf[i].v1, &vf[i].v2), vf[i].f, t));
 	}
 }
