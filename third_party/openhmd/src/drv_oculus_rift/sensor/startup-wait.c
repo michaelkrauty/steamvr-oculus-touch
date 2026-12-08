@@ -15,17 +15,28 @@ int rift_sensor_esp770u_radio_ack_ok(const uint8_t *buf, const uint8_t out[127])
 	return sum == 0;
 }
 
+/* The next sleep before retrying, or 0 once the deadline has passed. Elapsed
+ * time includes the transfers themselves, which may block for their own timeout. */
+static unsigned next_step(rift_sensor_now_ms_fn now_ms, void *ctx, uint64_t start,
+		unsigned timeout_ms, unsigned interval_ms)
+{
+	uint64_t elapsed = now_ms(ctx) - start;
+	if (interval_ms == 0 || elapsed >= timeout_ms)
+		return 0;
+	return interval_ms < timeout_ms - elapsed ? interval_ms : (unsigned)(timeout_ms - elapsed);
+}
+
 int rift_sensor_esp770u_radio_retry(rift_sensor_radio_xfer_fn xfer,
-		rift_sensor_sleep_ms_fn sleep_ms, void *ctx,
+		rift_sensor_sleep_ms_fn sleep_ms, rift_sensor_now_ms_fn now_ms, void *ctx,
 		const uint8_t *buf, size_t len,
 		unsigned timeout_ms, unsigned interval_ms)
 {
 	uint8_t out[127];
-	unsigned waited = 0;
 	unsigned attempts = 0;
 
 	if (len < 2 || len > 126)
 		return -EINVAL;
+	uint64_t start = now_ms(ctx);
 
 	for (;;) {
 		int ret = xfer(ctx, buf, len, out);
@@ -37,22 +48,21 @@ int rift_sensor_esp770u_radio_retry(rift_sensor_radio_xfer_fn xfer,
 		if (attempts == 1)
 			ohmd_log_printf("eSP770U: radio %02x %02x: unexpected reply %02x %02x, retrying\n",
 				buf[0], buf[1], out[0], out[1]);
-		if (waited >= timeout_ms || interval_ms == 0) {
-			ohmd_log_printf("eSP770U: radio %02x %02x: no valid reply after %u attempts (%u ms), last %02x %02x\n",
-				buf[0], buf[1], attempts, waited, out[0], out[1]);
+		unsigned step = next_step(now_ms, ctx, start, timeout_ms, interval_ms);
+		if (step == 0) {
+			ohmd_log_printf("eSP770U: radio %02x %02x: no valid reply after %u attempts (%llu ms), last %02x %02x\n",
+				buf[0], buf[1], attempts, (unsigned long long)(now_ms(ctx) - start), out[0], out[1]);
 			return -EIO;
 		}
-		unsigned step = interval_ms > timeout_ms - waited ? timeout_ms - waited : interval_ms;
 		sleep_ms(ctx, step);
-		waited += step;
 	}
 }
 
 int rift_sensor_ar0134_wait_streaming(rift_sensor_reg_read_fn read,
-		rift_sensor_sleep_ms_fn sleep_ms, void *ctx,
+		rift_sensor_sleep_ms_fn sleep_ms, rift_sensor_now_ms_fn now_ms, void *ctx,
 		unsigned timeout_ms, unsigned interval_ms, uint16_t *val)
 {
-	unsigned waited = 0;
+	uint64_t start = now_ms(ctx);
 	int last_error = -ETIMEDOUT;
 	*val = 0;
 
@@ -66,10 +76,9 @@ int rift_sensor_ar0134_wait_streaming(rift_sensor_reg_read_fn read,
 			if (*val & 0x0004) return 0;
 			last_error = -ETIMEDOUT;
 		}
-		if (waited >= timeout_ms || interval_ms == 0)
+		unsigned step = next_step(now_ms, ctx, start, timeout_ms, interval_ms);
+		if (step == 0)
 			return last_error;
-		unsigned step = interval_ms > timeout_ms - waited ? timeout_ms - waited : interval_ms;
 		sleep_ms(ctx, step);
-		waited += step;
 	}
 }

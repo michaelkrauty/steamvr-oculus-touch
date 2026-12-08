@@ -797,6 +797,11 @@ impl Pipeline {
         self.refit.samples.iter().cloned().collect()
     }
 
+    /// Borrows the buffered joint-refit samples, so a caller copies only those it keeps.
+    pub fn refit_samples_iter(&self) -> impl Iterator<Item = &RefitSample> {
+        self.refit.samples.iter()
+    }
+
     /// Flushes and takes all buffered multi-camera joint-refit samples.
     pub fn take_refit_samples(&mut self) -> Vec<RefitSample> {
         self.refit.flush();

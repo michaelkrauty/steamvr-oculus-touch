@@ -27,6 +27,7 @@
 #include "../exponential-filter.h"
 #include "rift-cv1touch-clock.h"
 #include "rift-tracker.h"
+#include "rift-tracker-start.h"
 #include "rift-sensor.h"
 #include "rift-sensor-pose-search.h"
 #include "rift-sensor-usb.h"
@@ -652,6 +653,22 @@ static enum sensor_open try_open_sensor(rift_tracker_ctx *ctx, libusb_device *de
 	return SENSOR_OPENED;
 }
 
+typedef struct {
+	rift_sensor_ctx *sensor;
+	ohmd_cv1touch_sensor_stream first; /* the first attempt's status, once it failed */
+} sensor_start;
+
+/* A failed retry reports the first attempt's error: the retry can fail only because the first
+ * attempt kept the stream's buffers, which says nothing about why the sensor failed to start. */
+static bool start_sensor_job(void *item, bool retry)
+{
+	sensor_start *s = item;
+	bool ok = rift_sensor_start(s->sensor);
+	if (!ok && !retry)
+		rift_sensor_get_stream_info(s->sensor, &s->first);
+	return ok;
+}
+
 rift_tracker_ctx *
 rift_tracker_new (ohmd_context* ohmd_ctx,
 		const uint8_t radio_id[5])
@@ -724,16 +741,38 @@ rift_tracker_new (ohmd_context* ohmd_ctx,
 	devs = NULL;
 	tracker_ctx->next_sensor_id = (uint32_t)tracker_ctx->n_sensors;
 
-	/* Loop over the sensors we found and start the video flowing */
-    for (i = 0; i < (int)tracker_ctx->n_sensors;) {
+	/* Start every sensor's video at once: each start takes about a second of USB setup. */
+	size_t n_found = tracker_ctx->n_sensors;
+	bool *started_ok = n_found ? calloc(n_found, sizeof *started_ok) : NULL;
+	rift_start_job *start_jobs = n_found ? calloc(n_found, sizeof *start_jobs) : NULL;
+	ohmd_thread **start_threads = n_found ? calloc(n_found, sizeof *start_threads) : NULL;
+	sensor_start *starts = n_found ? calloc(n_found, sizeof *starts) : NULL;
+	if (n_found && (!started_ok || !start_jobs || !start_threads || !starts)) {
+		free(started_ok); free(start_jobs); free(start_threads); free(starts);
+		goto fail;
+	}
+	for (size_t k = 0; k < n_found; k++) {
+		starts[k].sensor = tracker_ctx->sensors[k];
+		start_jobs[k].item = starts + k;
+	}
+	rift_start_all(ohmd_ctx, started_ok, n_found, start_sensor_job, start_jobs, start_threads);
+	free(start_jobs);
+	free(start_threads);
+
+    /* Sensors that failed leave the array, so i trails k. */
+    i = 0;
+    for (size_t k = 0; k < n_found; k++) {
         rift_sensor_ctx *sensor = tracker_ctx->sensors[i];
-        bool started = rift_sensor_start(sensor);
+        bool started = started_ok[k];
         ohmd_cv1touch_sensor_stream stream;
         rift_sensor_get_stream_info(sensor, &stream);
+        if (!started && starts[k].first.serial[0])
+            stream = starts[k].first;
         /* Copy before a failed start frees the object. Upsert success too, so
          * reconnects/fallback never preserve an earlier failure for this serial. */
         if (!record_sensor_stream(tracker_ctx, &stream, rift_sensor_take_attachment_pin(sensor))) {
             LOGE("Could not retain sensor stream diagnostics");
+            free(started_ok); free(starts);
             goto fail;
         }
         if (!started) {
@@ -745,6 +784,8 @@ rift_tracker_new (ohmd_context* ohmd_ctx,
         } else i++;
     }
 
+	free(started_ok);
+	free(starts);
 	ohmd_log_printf ("Started %zu Rift Sensor cameras\n", tracker_ctx->n_sensors);
 	return tracker_ctx;
 
@@ -1370,13 +1411,13 @@ rift_tracker_frame_captured (rift_tracker_ctx *ctx, uint64_t local_ts, uint64_t 
 	/* Find and populate the exposure info and return true if found */
 	bool have_exposure_info = false;
 
-	for (i = 0; i < ctx->exposure_history_size; i++) {
-		rift_tracker_exposure_info *info = ctx->exposure_history + i;
-		int64_t time_diff_ns = frame_start_local_ts - info->local_ts;
-		if (time_diff_ns > -10000000 && time_diff_ns < 10000000) {
-			have_exposure_info = true;
-			*out_info = *info;
-		}
+	uint64_t exposure_ts[NUM_EXPOSURE_HISTORY];
+	for (i = 0; i < ctx->exposure_history_size; i++)
+		exposure_ts[i] = ctx->exposure_history[i].local_ts;
+	int nearest = rift_nearest_ts(exposure_ts, ctx->exposure_history_size, frame_start_local_ts, 10000000);
+	if (nearest >= 0) {
+		have_exposure_info = true;
+		*out_info = ctx->exposure_history[nearest];
 	}
 
 	if (!have_exposure_info)

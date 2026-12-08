@@ -1261,6 +1261,8 @@ impl Recorder {
         if self.shared.active.load(Ordering::Acquire) != token {
             return;
         }
+        // The writer only sleeps on an empty ring, so later records need no wakeup.
+        let was_empty = ring.used == 0;
         if ring.accepted_bytes.saturating_add(len as u64) > ring.byte_limit {
             self.limit_reached(&mut ring);
         } else if ring.buf.len() - ring.used < len {
@@ -1292,8 +1294,11 @@ impl Recorder {
                 self.limit_reached(&mut ring);
             }
         }
+        let wake = was_empty || ring.stop;
         drop(ring);
-        self.shared.cond.notify_all();
+        if wake {
+            self.shared.cond.notify_all();
+        }
     }
 
     fn limit_reached(&self, ring: &mut Ring) {

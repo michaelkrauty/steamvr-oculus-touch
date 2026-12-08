@@ -353,7 +353,10 @@ jobs:
         run: meson test -C (Get-Content target\debug\cv1touch-native-dir) --print-errorlogs
       - name: Rust clock publication and pose contract
         if: needs.changes.outputs.code == 'true' || needs.changes.outputs.is_tag == 'true'
-        run: python scripts/check_rust_clock.py (Join-Path (Get-Content target\debug\cv1touch-native-dir) 'driver\test_rust_clock_pose.exe')
+        run: |
+          $native = Get-Content target\debug\cv1touch-native-dir
+          meson compile -C $native test_rust_clock_pose
+          python scripts/check_rust_clock.py (Join-Path $native 'driver\test_rust_clock_pose.exe')
       # What a release ships: the bundle the installer job packs.
       - name: Release build
         if: matrix.rust == 'stable'

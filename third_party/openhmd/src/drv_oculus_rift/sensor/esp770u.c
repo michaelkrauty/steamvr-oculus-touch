@@ -143,6 +143,8 @@ int rift_sensor_esp770u_flash_read(libusb_device_handle *devh, uint32_t addr,
 			  ESP770U_SELECTOR_DATA, data, len);
 	if (ret < 0)
 		return ret;
+	if (ret != len)
+		return -EIO;
 
 	return esp770u_set_counter(devh, count);
 }
@@ -223,13 +225,19 @@ static void radio_sleep_ms(void *ctx, unsigned ms)
 	ohmd_sleep(ms / 1000.0);
 }
 
+static uint64_t radio_now_ms(void *ctx)
+{
+	(void)ctx;
+	return (uint64_t)(ohmd_get_tick() * 1000.0);
+}
+
 /* The nRF51288 reboots after the GPIO0 pulse in init_regs and answers 0xff
  * until it is up again, so retry each command until it is acknowledged. */
 static int radio_write(libusb_device_handle *devhandle, const uint8_t *buf, size_t len)
 {
 	if (len < 2 || len > 126)
 		return -EINVAL;
-	return rift_sensor_esp770u_radio_retry(radio_xfer_once, radio_sleep_ms,
+	return rift_sensor_esp770u_radio_retry(radio_xfer_once, radio_sleep_ms, radio_now_ms,
 			devhandle, buf, len, 1000, 20);
 }
 

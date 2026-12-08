@@ -2,6 +2,7 @@
 // Copyright 2026 michaelkrauty
 
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <thread>
 #ifndef _WIN32
 #include <poll.h>
 #include <sys/socket.h>
@@ -296,6 +298,92 @@ static void sends_to_the_socket()
 	close(srv);
 	unlink(path.c_str());
 }
+
+/* Answers each line on one connection; returns how many it answered before the client paused. */
+static int answer_lines(int conn, int lines)
+{
+	int answered = 0;
+	char buf[128];
+	while (answered < lines && read(conn, buf, sizeof buf) > 0) {
+		assert(write(conn, "ok\n", 3) == 3);
+		answered++;
+	}
+	return answered;
+}
+
+/* Requests share one connection, and one the daemon closed while idle is replaced and the
+ * request delivered once. */
+static void reuses_the_connection_and_reconnects_after_a_close()
+{
+	SocketDir fixture;
+	const std::string path = fixture.path() + "/control.sock";
+	int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+	sockaddr_un addr{};
+	addr.sun_family = AF_UNIX;
+	assert(path.size() < sizeof addr.sun_path);
+	std::strncpy(addr.sun_path, path.c_str(), sizeof addr.sun_path - 1);
+	assert(bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0 && listen(srv, 4) == 0);
+	int closed[2];
+	assert(pipe(closed) == 0);
+	int first = 0, second = 0;
+	std::thread daemon([&] {
+		int conn = accept(srv, nullptr, nullptr);
+		first = answer_lines(conn, 2);
+		close(conn);
+		assert(write(closed[1], "x", 1) == 1);
+		conn = accept(srv, nullptr, nullptr);
+		second = answer_lines(conn, 1);
+		close(conn);
+	});
+	ControlClient client(path, {}, kControlTestTimeoutMs);
+	assert(client.send("haptic left 0.0100 320.0 0.500\n"));
+	assert(client.send("haptic right 0.0100 320.0 0.500\n"));
+	char byte;
+	assert(read(closed[0], &byte, 1) == 1);
+	assert(client.send("haptic left 0.0100 320.0 0.500\n"));
+	daemon.join();
+	assert(first == 2 && second == 1);
+	close(closed[0]);
+	close(closed[1]);
+	close(srv);
+}
+/* A reply split across reads completes the request; a request whose reply is lost is not sent
+ * again, and the next request opens a new connection. */
+static void reads_whole_replies_and_never_resends_an_unanswered_request()
+{
+	SocketDir fixture;
+	const std::string path = fixture.path() + "/control.sock";
+	int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+	sockaddr_un addr{};
+	addr.sun_family = AF_UNIX;
+	assert(path.size() < sizeof addr.sun_path);
+	std::strncpy(addr.sun_path, path.c_str(), sizeof addr.sun_path - 1);
+	assert(bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0 && listen(srv, 4) == 0);
+	std::string later;
+	std::thread daemon([&] {
+		char buf[128];
+		int conn = accept(srv, nullptr, nullptr);
+		assert(read(conn, buf, sizeof buf) > 0);
+		assert(write(conn, "o", 1) == 1);
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		assert(write(conn, "k\n", 2) == 2);
+		assert(read(conn, buf, sizeof buf) > 0); // accepted, then closed unanswered
+		close(conn);
+		conn = accept(srv, nullptr, nullptr);
+		const ssize_t n = read(conn, buf, sizeof buf);
+		later.assign(buf, n > 0 ? static_cast<size_t>(n) : 0);
+		assert(write(conn, "ok\n", 3) == 3);
+		close(conn);
+	});
+	ControlClient client(path, {}, kControlTestTimeoutMs);
+	std::string reply;
+	assert(client.send("haptic left 0.0100 320.0 0.500\n", &reply) && reply == "ok\n");
+	assert(!client.send("haptic right 0.0100 320.0 0.500\n"));
+	assert(client.send("haptic left 0.0200 320.0 0.500\n"));
+	daemon.join();
+	assert(later == "haptic left 0.0200 320.0 0.500\n");
+	close(srv);
+}
 #endif
 
 int main()
@@ -310,6 +398,8 @@ int main()
 	refuses_a_pipe_another_account_owns();
 #else
 	reports_an_overlong_control_socket_path();
+	reuses_the_connection_and_reconnects_after_a_close();
+	reads_whole_replies_and_never_resends_an_unanswered_request();
 #endif
 	sends_to_the_socket();
 	printf("test_haptics ok\n");

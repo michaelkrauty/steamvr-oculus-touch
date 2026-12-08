@@ -53,13 +53,4 @@ void test_oposef_apply();
 void test_highlevel_open_close_device();
 void test_highlevel_open_close_many_devices();
 
-// sensor startup tests
-void test_esp770u_radio_retry_until_ack();
-void test_esp770u_radio_retry_timeout();
-void test_esp770u_radio_retry_usb_error();
-void test_ar0134_wait_streaming();
-void test_ar0134_wait_streaming_timeout();
-void test_ar0134_wait_streaming_read_error();
-void test_ar0134_wait_streaming_transient();
-
 #endif

@@ -37,6 +37,9 @@ extern "C" {
 
 #define IS_WHITESPACE(c) ((unsigned char)(c)<=(unsigned char)' ')
 
+// nesting limit, so hostile input cannot exhaust the stack
+#define NX_JSON_MAX_DEPTH 64
+
 static const nx_json dummy={ NX_JSON_NULL };
 
 static nx_json* create_json(nx_json_type type, const char* key, nx_json* parent, int* error) {
@@ -236,8 +239,41 @@ static char* parse_key(const char** key, char* p, nx_json_unicode_encoder encode
   return 0; // error
 }
 
-static char* parse_value(nx_json* parent, const char* key, char* p, nx_json_unicode_encoder encoder, int report_errors, int* error) {
+// strtod for a JSON number, whose decimal point is always '.', in any numeric locale. The
+// number is copied with '.' replaced by the locale's decimal point; the process locale is
+// never changed. *end is set to the end of the number in p, or to p when it is invalid.
+static double json_strtod(const char* p, char** end) {
+  const char* dp=localeconv()->decimal_point;
+  size_t dp_len=strlen(dp);
+  size_t n=strspn(p, "0123456789+-.eE");
+  char buf[128];
+  *end=(char*)p;
+  if (!dp_len || n+dp_len>=sizeof buf) return 0;
+  const char* dot=memchr(p, '.', n);
+  size_t head=dot ? (size_t)(dot-p) : n;
+  memcpy(buf, p, head);
+  size_t len=head;
+  if (dot) {
+    memcpy(buf+len, dp, dp_len);
+    len+=dp_len;
+    memcpy(buf+len, dot+1, n-head-1);
+    len+=n-head-1;
+  }
+  buf[len]=0;
+  char* stop;
+  double value=strtod(buf, &stop);
+  size_t used=(size_t)(stop-buf);
+  if (dot && used>head) used=used>=head+dp_len ? used-dp_len+1 : head;
+  *end=(char*)p+used;
+  return value;
+}
+
+static char* parse_value(nx_json* parent, const char* key, char* p, nx_json_unicode_encoder encoder, int report_errors, int* error, int depth) {
   nx_json* js;
+  if (depth>NX_JSON_MAX_DEPTH) {
+    if (report_errors) NX_JSON_REPORT_ERROR("nesting too deep", p);
+    return 0;
+  }
   while (1) {
     switch (*p) {
       case '\0':
@@ -253,11 +289,11 @@ static char* parse_value(nx_json* parent, const char* key, char* p, nx_json_unic
         if (!js) return 0;
         p++;
         while (1) {
-          const char* new_key;
+          const char* new_key=0;
           p=parse_key(&new_key, p, encoder, report_errors);
           if (!p) return 0; // error
           if (*p=='}') return p+1; // end of object
-          p=parse_value(js, new_key, p, encoder, report_errors, error);
+          p=parse_value(js, new_key, p, encoder, report_errors, error, depth+1);
           if (!p) return 0; // error
         }
       case '[':
@@ -265,7 +301,7 @@ static char* parse_value(nx_json* parent, const char* key, char* p, nx_json_unic
         if (!js) return 0;
         p++;
         while (1) {
-          p=parse_value(js, 0, p, encoder, report_errors, error);
+          p=parse_value(js, 0, p, encoder, report_errors, error, depth+1);
           if (!p) return 0; // error
           if (*p==']') return p+1; // end of array
         }
@@ -292,7 +328,7 @@ static char* parse_value(nx_json* parent, const char* key, char* p, nx_json_unic
           if (*pe=='.' || *pe=='e' || *pe=='E') { // double value
             js->type=NX_JSON_DOUBLE;
             errno=0;
-            js->dbl_value=strtod(p, &pe);
+            js->dbl_value=json_strtod(p, &pe);
             if (pe==p || errno==ERANGE) {
               if (report_errors) NX_JSON_REPORT_ERROR("invalid number", p);
               return 0; // error
@@ -361,13 +397,11 @@ const nx_json* nx_json_parse_utf8(char* text) {
 static const nx_json* parse_document(char* text, nx_json_unicode_encoder encoder, int report_errors, int* error) {
   nx_json js={0};
   *error=-EINVAL;
-  char* locale = setlocale(LC_ALL, "C");
-  if (!parse_value(&js, 0, text, encoder, report_errors, error) || !js.child) {
+  const char* end = parse_value(&js, 0, text, encoder, report_errors, error, 0);
+  if (!end || !js.child) {
     if (js.child) nx_json_free(js.child);
-    setlocale(LC_ALL, locale);
     return 0;
   }
-  setlocale(LC_ALL, locale);
   *error=0;
   return js.child;
 }

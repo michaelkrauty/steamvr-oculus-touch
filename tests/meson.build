@@ -58,6 +58,10 @@ test('radio_decode', test_radio_decode)
 test_uvc_layout = executable('test_uvc_layout', 'test_uvc_layout.c',
   c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift' / 'sensor')])
 test('uvc_layout', test_uvc_layout)
+test_startup_wait = executable('test_startup_wait', 'test_startup_wait.c',
+  c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift')],
+  dependencies: [dependency('libusb-1.0')])
+test('startup_wait', test_startup_wait)
 test_sensor_config = executable('test_sensor_config', 'test_sensor_config.c',
   c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift'), '-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include')],
   dependencies: [openhmd_dep], link_args: libm)
@@ -312,3 +316,19 @@ test_placement_lifecycle = executable('test_placement_lifecycle', 'test_placemen
   c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift'), '-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include'), '-ffunction-sections', '-fdata-sections', '-Wno-sign-compare'],
   link_args: ['-Wl,--gc-sections', '-lm'])
 test('placement_lifecycle', test_placement_lifecycle)
+# Concurrent sensor start and nearest-exposure association.
+test_sensor_start = executable('test_sensor_start', 'test_sensor_start.c',
+  c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift'), '-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include')],
+  dependencies: [threads_dep])
+test('sensor_start', test_sensor_start)
+
+# Rift HID report decoding (sign-bit samples, radio reports with one bad message) under UBSan.
+test_packet_decode = executable('test_packet_decode', 'test_packet_decode.c',
+  c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift'), '-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include')] + blobwatch_ubsan_args,
+  dependencies: [openhmd_dep], link_args: blobwatch_ubsan_args)
+test('packet_decode', test_packet_decode)
+# Sensor camera intrinsics read from flash are length and range checked.
+test_sensor_intrinsics = executable('test_sensor_intrinsics', 'test_sensor_intrinsics.c',
+  c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift'), '-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include'), '-ffunction-sections', '-fdata-sections'],
+  dependencies: [openhmd_dep, dependency('libusb-1.0')], link_args: ['-Wl,--gc-sections', '-lm'])
+test('sensor_intrinsics', test_sensor_intrinsics)

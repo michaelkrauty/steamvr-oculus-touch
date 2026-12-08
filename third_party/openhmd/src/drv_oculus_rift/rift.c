@@ -1401,6 +1401,10 @@ static int rift_get_led_info(rift_hmd_t *priv)
 		if (first_index < 0) {
 			first_index = pos.index;
 			rift_leds_init (&priv->leds, pos.num);
+			if (pos.num == 0 || priv->leds.points == NULL) {
+				LOGE("Failed to allocate %d LEDs", pos.num);
+				return -1;
+			}
 		}
 
 		if (pos.flags == 1) { //reports 0's
@@ -1410,6 +1414,10 @@ static int rift_get_led_info(rift_hmd_t *priv)
 			LOGV ("IMU index %d pos x/y/x %d/%d/%d\n", pos.index, pos.pos_x, pos.pos_y, pos.pos_z);
 			ovec3f_multiply_scalar(&priv->imu.pos, 1.0/1000000.0, &priv->imu.pos); /* convert to metres */
 		} else if (pos.flags == 2) {
+			if (pos.index >= priv->leds.num_points) {
+				LOGE("Invalid LED position index %d (%d LEDs)", pos.index, priv->leds.num_points);
+				return -1;
+			}
 			rift_led *led = &priv->leds.points[pos.index];
 			led->id = pos.index;
 			led->pos.x = (float)pos.pos_x;
@@ -1689,9 +1697,8 @@ static rift_hmd_t *open_hmd(ohmd_driver* driver, ohmd_device_desc* desc)
 				RIFT_TRACKING_PERIOD_US_DK2);
 	}
 
-	/* We only need the LED info if we have a sensor to observe them with,
-	   so we could skip this */
-	if (rift_get_led_info (priv) < 0) {
+	/* The LED model is only needed to track the headset optically. */
+	if (driver->ctx->cv1touch_config.hmd_tracking && rift_get_led_info (priv) < 0) {
 		ohmd_set_error(driver->ctx, "failed to read LED info from device");
 		goto cleanup;
 	}

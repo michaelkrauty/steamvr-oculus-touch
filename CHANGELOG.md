@@ -16,6 +16,11 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - Headset alignment asks you to press A first and then hold the controllers against the headset during the 10-second countdown, so pressing A cannot move them. To cancel, take a controller off the headset and press B.
 - Redoing Sensor positions keeps Headset alignment when the sensors are where they were, instead of always asking for it again.
 - Setup keeps only the newest recording of each stage and its five newest logs, so old setup recordings no longer fill the disk.
+- Haptic pulses reuse one control connection to the daemon and no longer wait behind other control commands such as previews or settings writes.
+- While both hands are settled in standby, the daemon no longer republishes them every 20 ms, so SteamVR is not woken about 47 times a second when idle. The daemon also rereads `registration.json` only when it changes, and allocates and wakes its recorder less often.
+- Sensors start concurrently when the engine opens instead of one after another, so multi-sensor rigs do not pay the startup wait once per sensor.
+- `cargo build` and installs compile only the engine, the SteamVR driver and the libraries Rust tests load, not every C test, and honor Cargo's job count.
+- Headset LED positions are no longer read when headset tracking is off, avoiding unused startup reads and log noise.
 - The optical overlap bridge publishes velocities as measured between exposures, without smoothing, attenuation or clamping.
 - On Linux, `cv1touchd` locks its memory only when the locked-memory limit is unlimited. Under a finite limit, locking could make later allocations fail.
 
@@ -31,6 +36,11 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - Linux installer: upgrades restart a running cv1touch-gui tray, and `--uninstall` removes the tray autostart entry and empty install directories while keeping user data.
 - Windows release builds refuse to overwrite assets of an already published release.
 - The Windows bundle ships the license texts for the GUI's embedded fonts and drops the license of an unused library.
+- A sensor that silently stops delivering frames is reset even with a single sensor, or when every sensor stalls at once, as long as headset radio reports keep arriving.
+- If a daemon tracking thread makes no progress for 30 s, the daemon exits through its normal failure path so it can be restarted, including while it is starting (allowed 120 s) or stopping the engine, and shutdown gives up after 20 s instead of waiting forever for a stuck thread. A stop requested by `cv1touch stop` or a signal still exits cleanly in that case, so it is not restarted.
+- A sensor that stops answering during startup no longer holds up engine start or hot-plug for minutes; the wait now counts time spent in USB transfers.
+- Camera frames are matched to the nearest exposure within 10 ms instead of the most recent one.
+- Damaged headset reports, JPEG frames, sensor calibration data and JSON files are rejected safely instead of risking undefined behavior or a crash, and a bad first Touch message no longer drops the second. Reading JSON no longer changes the process numeric locale.
 - On Linux, the radio and USB threads regain their priority after rtkit takes it away.
 - Controllers without a tracked pose are shown with OpenHMD's unfiltered orientation, and its unfiltered position, held when the last camera fix expires, so they no longer lag turns by about 5 ms.
 - Controller calibrations with more than 64 LEDs are rejected; they could overflow memory in the pose code.
