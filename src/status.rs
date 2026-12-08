@@ -634,6 +634,27 @@ impl RadioLoss {
     }
 }
 
+/// The status board's line while a transport thread runs below its priority or memory could not
+/// be locked.
+pub fn scheduling_note(value: &serde_json::Value) -> Option<String> {
+    let mut parts: Vec<String> = [("radio", "radio"), ("usb", "USB")]
+        .iter()
+        .filter_map(|(key, name)| {
+            let p = &value["priority"][key];
+            (p["demoted"] == true).then(|| {
+                format!(
+                    "{name} thread at nice {} instead of {}",
+                    p["actual"], p["target"]
+                )
+            })
+        })
+        .collect();
+    if value["memory_lock"] == "failed" {
+        parts.push("memory could not be locked".into());
+    }
+    (!parts.is_empty()).then(|| format!("priority: {}", parts.join(", ")))
+}
+
 /// The status board's radio line for the controllers that are on, from the status reply's
 /// `radio_lost_percent`.
 pub fn radio_loss_note(value: &serde_json::Value, hands: &[ControllerState; 2]) -> Option<String> {
@@ -865,6 +886,23 @@ mod tests {
         // a new tracker counts from zero
         assert_eq!(loss.update(152 * S, [100, 0]), None);
         assert_eq!(loss.update(153 * S, [500, 100]), Some(20.0));
+    }
+
+    #[test]
+    fn scheduling_note_only_when_degraded() {
+        let thread = |target: i32, actual: i32| serde_json::json!({"target": target, "actual": actual, "demoted": actual > target, "reapplied": 0});
+        let mut value = serde_json::json!({
+            "priority": {"radio": thread(-15, -15), "usb": thread(-10, -10)},
+            "memory_lock": "skipped",
+        });
+        assert_eq!(scheduling_note(&value), None);
+        assert_eq!(scheduling_note(&serde_json::json!({})), None);
+        value["priority"]["usb"] = thread(-10, 0);
+        value["memory_lock"] = "failed".into();
+        assert_eq!(
+            scheduling_note(&value).unwrap(),
+            "priority: USB thread at nice 0 instead of -10, memory could not be locked"
+        );
     }
 
     #[test]

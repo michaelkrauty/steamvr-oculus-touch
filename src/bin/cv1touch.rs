@@ -1052,6 +1052,9 @@ fn status_board(shm_name: &str) -> i32 {
         {
             push_line(&mut frame, &note);
         }
+        if let Some(note) = complete.as_ref().and_then(status::scheduling_note) {
+            push_line(&mut frame, &note);
+        }
         if let Some(note) = complete.as_ref().and_then(status::other_headset_note) {
             push_line(&mut frame, &note);
         }

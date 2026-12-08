@@ -77,7 +77,7 @@ cv1touchd --supervise [OPTIONS]
 ```
 
 - The systemd service runs `cv1touchd` directly. `--supervise` runs it as a child that is restarted after a failure, with its output in a log file; the Windows install uses this.
-- `CV1TOUCH_CPUS=2,4-6` restricts the daemon to those CPUs; by default it inherits the process's CPUs. On Linux it asks rtkit for real-time priority on its transport threads and runs normally if refused.
+- `CV1TOUCH_CPUS=2,4-6` restricts the daemon to those CPUs; by default it inherits the process's CPUs. On Linux it raises the priority of its radio and USB threads (nice -15 and -10), directly if its limits allow it or through rtkit, and asks again if the priority is lost. It locks its memory only if `RLIMIT_MEMLOCK` is unlimited. See [Priority limits](setup.md#priority-limits-optional).
 - `settings.json` in the configuration folder holds `tilt_deg` (set by `cv1touch tilt`) and `pin_base_station`.
 - `cv1touch test-inject on` allows synthetic input (`cv1touch inject`) for ten minutes, for automated tests. It reaches whatever application has focus.
-- `cv1touch status --json` gives the full state: hands, every sensor with its frame and drop counters, startup and hot-plug status, and logging status.
+- `cv1touch status --json` gives the full state: hands, every sensor with its frame and drop counters, startup and hot-plug status, logging status, thread priority (`priority`) and whether memory is locked (`memory_lock`).

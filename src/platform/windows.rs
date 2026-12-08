@@ -2449,7 +2449,7 @@ pub fn run_elevated(args: &[&str]) -> io::Result<i32> {
     }
 }
 
-pub fn make_realtime(thread: ThreadId, priority: u32) -> Result<String, String> {
+fn make_realtime(thread: ThreadId, priority: u32) -> Result<String, String> {
     use windows_sys::Win32::System::Threading::{
         SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
         THREAD_SET_LIMITED_INFORMATION,
@@ -2523,17 +2523,15 @@ pub fn set_cpus(thread: ThreadId, cpus: &[usize]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn lock_memory() -> io::Result<()> {
+pub fn nice_level(_thread: ThreadId) -> Option<i32> {
+    None
+}
+
+pub fn lock_memory() -> io::Result<bool> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Windows has no counterpart to mlockall",
     ))
-}
-
-/// Windows does not report them per thread, and has no limit on a real-time thread's run to stay
-/// under.
-pub fn voluntary_switches() -> Option<i64> {
-    None
 }
 
 pub fn random_u64() -> io::Result<u64> {

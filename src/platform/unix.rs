@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub fn dylib_open(path: &Path) -> *mut std::ffi::c_void {
     let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -1090,68 +1091,79 @@ pub fn thread_named(name: &str) -> Option<ThreadId> {
         })
 }
 
-/// rtkit's ceiling on RLIMIT_RTTIME (us): it grants real time only to a process that bounds how
-/// long a real-time thread runs without blocking. Past it the kernel kills the process.
-const RTTIME_LIMIT_US: u64 = 200_000;
-
-pub fn make_realtime(thread: ThreadId, priority: u32) -> Result<String, String> {
-    // SAFETY: plain rlimit structs passed by pointer.
-    unsafe {
-        let mut lim: libc::rlimit = std::mem::zeroed();
-        libc::getrlimit(libc::RLIMIT_RTTIME, &mut lim);
-        if lim.rlim_max > RTTIME_LIMIT_US {
-            let bounded = libc::rlimit {
-                rlim_cur: RTTIME_LIMIT_US,
-                rlim_max: RTTIME_LIMIT_US,
-            };
-            if libc::setrlimit(libc::RLIMIT_RTTIME, &bounded) != 0 {
-                return Err(format!(
-                    "bounding RLIMIT_RTTIME: {}",
-                    io::Error::last_os_error()
-                ));
-            }
-        }
-    }
-    let out = std::process::Command::new("busctl")
-        .args([
-            "call",
-            "org.freedesktop.RealtimeKit1",
-            "/org/freedesktop/RealtimeKit1",
-            "org.freedesktop.RealtimeKit1",
-            "MakeThreadRealtimeWithPID",
-            "ttu",
-        ])
-        .args([
-            std::process::id().to_string(),
-            thread.to_string(),
-            priority.to_string(),
-        ])
-        .output()
-        .map_err(|e| format!("busctl: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "rtkit: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(format!("SCHED_RR {priority}"))
-}
-
 pub fn make_high_priority(thread: ThreadId, nice_level: i32) -> Result<String, String> {
+    if (-20..=19).contains(&nice_level) && set_nice_level(thread, nice_level) {
+        return Ok(format!("SCHED_OTHER nice {nice_level}"));
+    }
     make_high_priority_with("busctl", thread, nice_level)
 }
+
+/// Sets the nice level directly, which RLIMIT_NICE must allow. As with rtkit, threads this one
+/// starts afterwards stay normal.
+fn set_nice_level(thread: ThreadId, level: i32) -> bool {
+    set_nice_level_with(thread, level, reset_on_fork)
+}
+
+fn set_nice_level_with(
+    thread: ThreadId,
+    level: i32,
+    reset_on_fork: impl FnOnce(ThreadId) -> bool,
+) -> bool {
+    if nice_level(thread).is_none() || !reset_on_fork(thread) {
+        return false;
+    }
+    // SAFETY: a plain call on a thread of this process.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, thread as libc::id_t, level) == 0 }
+}
+
+fn reset_on_fork(thread: ThreadId) -> bool {
+    // SAFETY: a plain call; the zeroed parameter is SCHED_OTHER's.
+    unsafe {
+        let param: libc::sched_param = std::mem::zeroed();
+        libc::sched_setscheduler(
+            thread,
+            libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK,
+            &param,
+        ) == 0
+    }
+}
+
+pub fn nice_level(thread: ThreadId) -> Option<i32> {
+    // an ended thread's ID may since name one of another process
+    if !Path::new(&format!("/proc/self/task/{thread}")).exists() {
+        return None;
+    }
+    // SAFETY: plain calls; -1 is also a nice level, so errno tells an error.
+    unsafe {
+        *libc::__errno_location() = 0;
+        let level = libc::getpriority(libc::PRIO_PROCESS, thread as libc::id_t);
+        (*libc::__errno_location() == 0).then_some(level)
+    }
+}
+
+/// How long rtkit may take to answer: an ending transport thread waits for its request.
+const RTKIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn make_high_priority_with(
     busctl: &str,
     thread: ThreadId,
     nice_level: i32,
 ) -> Result<String, String> {
+    make_high_priority_within(busctl, thread, nice_level, RTKIT_TIMEOUT)
+}
+
+fn make_high_priority_within(
+    busctl: &str,
+    thread: ThreadId,
+    nice_level: i32,
+    timeout: Duration,
+) -> Result<String, String> {
     if !(-20..=19).contains(&nice_level) {
         return Err(format!("invalid nice level {nice_level}"));
     }
     // `--` stops option parsing before the verb so negative nice levels (e.g. `-15`) are not
     // interpreted as flags by busctl.
-    let out = std::process::Command::new(busctl)
+    let mut child = std::process::Command::new(busctl)
         .args([
             "--",
             "call",
@@ -1166,7 +1178,31 @@ fn make_high_priority_with(
             thread.to_string(),
             nice_level.to_string(),
         ])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("busctl: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            waited => {
+                // rtkit refuses a request whose sender has left the bus
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match waited {
+                    Err(e) => format!("busctl: {e}"),
+                    _ => "rtkit: no answer".into(),
+                });
+            }
+        }
+    }
+    let out = child
+        .wait_with_output()
         .map_err(|e| format!("busctl: {e}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -1211,18 +1247,20 @@ pub fn set_cpus(thread: ThreadId, cpus: &[usize]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn lock_memory() -> io::Result<()> {
+pub fn lock_memory() -> io::Result<bool> {
+    // SAFETY: a zeroed rlimit filled by the call.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if limit.rlim_cur != libc::RLIM_INFINITY {
+        return Ok(false);
+    }
     // SAFETY: no pointers; only marks this process's mappings.
     if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
-}
-
-pub fn voluntary_switches() -> Option<i64> {
-    // SAFETY: a zeroed rusage filled for the calling thread.
-    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
-    (unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) } == 0).then_some(u.ru_nvcsw)
+    Ok(true)
 }
 
 pub fn random_u64() -> io::Result<u64> {
@@ -2311,6 +2349,52 @@ mod container_control_tests {
         assert_eq!(feature_ioctl(0x06, 31), 0xc01f_4806 as libc::Ioctl);
         assert_eq!(feature_ioctl(0x07, 6), 0xc006_4807 as libc::Ioctl);
         assert_eq!(feature_ioctl(0x06, 4), 0xc004_4806 as libc::Ioctl);
+    }
+
+    #[test]
+    fn nice_level_follows_setpriority_and_ignores_other_processes() {
+        std::thread::spawn(|| {
+            let me = current_thread();
+            assert!(set_nice_level(me, 19));
+            assert_eq!(nice_level(me), Some(19));
+            // SAFETY: a plain query of this thread.
+            let policy = unsafe { libc::sched_getscheduler(me) };
+            assert_eq!(policy, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(nice_level(1), None);
+        assert!(!set_nice_level(1, 19));
+    }
+
+    #[test]
+    fn a_thread_that_cannot_reset_on_fork_keeps_its_nice_level() {
+        std::thread::spawn(|| {
+            let me = current_thread();
+            let before = nice_level(me);
+            assert_ne!(before, Some(19));
+            assert!(!set_nice_level_with(me, 19, |_| false));
+            assert_eq!(nice_level(me), before);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn an_rtkit_request_without_an_answer_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("busctl-slow.sh");
+        std::fs::write(&slow, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let started = std::time::Instant::now();
+        let result = make_high_priority_within(
+            slow.to_str().unwrap(),
+            current_thread(),
+            -10,
+            Duration::from_millis(50),
+        );
+        assert_eq!(result.unwrap_err(), "rtkit: no answer");
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

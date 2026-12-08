@@ -4,6 +4,23 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+### Added
+
+- `cv1touch status --json` reports the radio and USB threads' priority (`priority`) and whether memory is locked (`memory_lock`). `cv1touch status` shows them only when a thread has lost its priority or locking failed.
+- Optional systemd limits for Linux let `cv1touchd` set its own priority and lock its memory without rtkit. See Priority limits in `docs/setup.md`.
+
+### Changed
+
+- The optical overlap bridge publishes velocities as measured between exposures, without smoothing, attenuation or clamping.
+- On Linux, `cv1touchd` locks its memory only when the locked-memory limit is unlimited. Under a finite limit, locking could make later allocations fail.
+
+### Fixed
+
+- On Linux, the radio and USB threads regain their priority after rtkit takes it away.
+- Controllers without a tracked pose are shown with OpenHMD's unfiltered orientation, and its unfiltered position, held when the last camera fix expires, so they no longer lag turns by about 5 ms.
+- Controller calibrations with more than 64 LEDs are rejected; they could overflow memory in the pose code.
+- The SteamVR driver reads the clock separately for each hand, so the second hand's pose age is exact.
+
 ## [0.8.4](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.4) - 2026-12-07
 
 ### Changed

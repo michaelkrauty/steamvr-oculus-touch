@@ -382,6 +382,8 @@ struct Daemon {
     preview: PreviewHub,
     /// Background coalescing writer for `biases.json` so disk `fsync` never stalls `cv1t-engine`.
     bias_saver: BiasSaver,
+    /// `RADIO_THREAD` and `USB_THREAD`.
+    priorities: Arc<Mutex<[ThreadPriority; 2]>>,
 }
 
 impl Daemon {
@@ -2063,13 +2065,11 @@ fn apply_tracked(state: &mut ControllerState, s: &Stamped) {
 const BRIDGE_FRESH_GYRO_MAX_AGE_NS: u64 = 25_000_000;
 /// Maximum optical exposure age for using instantaneous fresh radio gyro as angular velocity (45 ms).
 const BRIDGE_FRESH_GYRO_MAX_EXP_AGE_NS: u64 = 45_000_000;
-/// Safety clamp on body-frame angular velocity from raw radio gyro during bridge overlay (rad/s).
-const BRIDGE_FRESH_GYRO_MAX_RAD_S: f64 = 25.0;
 
 /// Overlays an optical-only overlap bridge pose onto a published controller state without
-/// faking `received_host_ns` or `device_time_ns`. Publishes filtered optical linear and body-frame
-/// angular velocity when grounded across observations (zeroed after a cold corroborated jump),
-/// attenuated with exposure age, and prefers a fresh radio gyro rate for angular velocity.
+/// faking `received_host_ns` or `device_time_ns`. Publishes finite-difference optical linear and
+/// body-frame angular velocity when grounded across observations (zeroed after a cold corroborated jump),
+/// and prefers a fresh radio gyro rate for angular velocity.
 fn apply_optical_bridge(
     state: &mut ControllerState,
     b: &cv1touch::track::overlap_bridge::BridgePose,
@@ -2085,7 +2085,7 @@ fn apply_optical_bridge(
     state.orient = [q.i as f32, q.j as f32, q.k as f32, q.w as f32];
     state.pos = [t.x as f32, t.y as f32, t.z as f32];
     if b.has_velocity {
-        let (v, w_world) = b.published_velocities(now_ns);
+        let (v, w_world) = (b.lin_vel, b.ang_vel);
         state.lin_vel = [v.x as f32, v.y as f32, v.z as f32];
         // Driver sends `ang_vel - gyro_bias` as body-frame angular rate (driver/src/pose.cpp).
         let w_body = q.inverse() * w_world;
@@ -2102,21 +2102,8 @@ fn apply_optical_bridge(
         // While tracker is re-acquiring after a radio gap, fresh 500 Hz IMU packets often arrive
         // before a 2-camera position lock completes; prefer the physical gyro rate over lagged
         // optical finite-differencing (or zero after a corroborated jump).
-        let wx = (saved_imu_gyro[0] - state.gyro_bias[0]) as f64;
-        let wy = (saved_imu_gyro[1] - state.gyro_bias[1]) as f64;
-        let wz = (saved_imu_gyro[2] - state.gyro_bias[2]) as f64;
-        let n = (wx * wx + wy * wy + wz * wz).sqrt();
-        if n.is_finite() {
-            let scale = if n > BRIDGE_FRESH_GYRO_MAX_RAD_S {
-                BRIDGE_FRESH_GYRO_MAX_RAD_S / n
-            } else {
-                1.0
-            };
-            state.ang_vel = [
-                (wx * scale) as f32 + state.gyro_bias[0],
-                (wy * scale) as f32 + state.gyro_bias[1],
-                (wz * scale) as f32 + state.gyro_bias[2],
-            ];
+        if saved_imu_gyro.iter().all(|w| w.is_finite()) {
+            state.ang_vel = saved_imu_gyro;
         }
     }
     state.pos_stddev = b.pos_stddev.cast::<f32>().into();
@@ -3303,7 +3290,8 @@ fn engine_session(
     );
     begin_engine_session(d);
     log!("engine running with {} sensor(s)", e.sensors().len());
-    make_usb_thread_high_priority();
+    let _usb_priority = UsbPriority(d);
+    make_usb_thread_high_priority(d);
     let open: Vec<String> = e.sensors().iter().map(engine::sensor_serial).collect();
     let admitted: Vec<(String, u64)> = {
         let watch = d.sensor_watch.lock().unwrap();
@@ -5920,6 +5908,7 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, sessio
             next_sensors = 0;
         }
         if now >= next_sensors {
+            check_thread_priorities(d, now);
             let native = e.sensors();
             let streams = e.sensor_streams();
             let video = e.sensor_video();
@@ -6527,7 +6516,7 @@ fn observe_overlap_bridge_frame(
         ) else {
             continue;
         };
-        let (outcome, active_bp) = {
+        let (outcome, active) = {
             let mut bridge = d.overlap_bridges[h].lock().unwrap();
             let outcome = bridge.observe_candidate_with_other(
                 true,
@@ -6537,35 +6526,25 @@ fn observe_overlap_bridge_frame(
                 other_pose,
                 now_ns,
             );
-            let bp = if matches!(
+            let active = if matches!(
                 outcome,
                 cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
                     | cv1touch::track::overlap_bridge::ObserveOutcome::CorroboratedJumpAccepted
             ) {
-                bridge.active_pose()
+                bridge.active_pose().zip(bridge.tracker_hint(&body.imu_pos))
             } else {
                 None
             };
-            (outcome, bp)
+            (outcome, active)
         };
         if matches!(
             outcome,
             cv1touch::track::overlap_bridge::ObserveOutcome::Accepted
                 | cv1touch::track::overlap_bridge::ObserveOutcome::CorroboratedJumpAccepted
         ) {
-            updated[h] = active_bp.map_or(1, |bp| bp.camera_count.max(1));
+            updated[h] = active.map_or(1, |(bp, _)| bp.camera_count.max(1));
             if !tracker_tracking {
-                if let Some(bp) = active_bp {
-                    let imu_vel = bp.has_velocity.then(|| {
-                        bp.damped_lin_vel
-                            + bp.damped_ang_vel
-                                .cross(&(bp.world_from_model.rotation * body.imu_pos))
-                    });
-                    *slot = Some(pipeline::OverlapHint {
-                        world_from_model: bp.world_from_model,
-                        imu_vel,
-                    });
-                }
+                *slot = active.map(|(_, hint)| hint);
             }
         }
     }
@@ -6706,7 +6685,7 @@ fn radio_main(
     if let Err(err) = set_rt_affinity(me) {
         log!("radio thread keeps the process's CPUs ({err})");
     }
-    match system::make_high_priority(me, RADIO_NICE_LEVEL) {
+    match first_priority_request(d, RADIO_THREAD, me, system::make_high_priority) {
         Ok(how) => log!("radio thread high-priority ({how})"),
         Err(err) => log!("radio thread stays normal priority ({err})"),
     }
@@ -6723,7 +6702,6 @@ fn radio_main(
     let mut clocks = Vec::new();
     let mut next_drain_hand = HAND_LEFT;
     let mut radio_failed = false;
-    let mut rest = Rest::new();
     let started = shm::now_ns();
     while !link.stop.load(Ordering::Acquire) && !radio_failed {
         // Queued frames need immediate service; clock samples wake us in batches.
@@ -6919,7 +6897,6 @@ fn radio_main(
                 dec.set_images_wanted(|serial, lifetime| demand.wants_lifetime(serial, lifetime))
             },
         );
-        rest.if_due(now);
         if now >= next_stats {
             d.pending_frames_dropped
                 .store(pipe.frames_dropped, Ordering::Relaxed);
@@ -7308,41 +7285,8 @@ impl Drop for RadioExit<'_> {
         if !self.link.stop.load(Ordering::Acquire) {
             self.d.reopen.store(true, Ordering::Release);
         }
-    }
-}
-
-/// How long the radio thread may run without sleeping before it sleeps a moment of its own:
-/// RLIMIT_RTTIME (200 ms) kills the daemon if a real-time thread runs that long unblocked, and a
-/// poll that finds a report or a frame waiting returns without sleeping. Windows has no such limit
-/// (nor reports a thread's sleeps), so there it never rests.
-const RADIO_MAX_RUN_NS: u64 = 50_000_000;
-const RADIO_REST: Duration = Duration::from_micros(200);
-
-/// Tells the radio thread when it last slept (its voluntary context switches) and makes it rest
-/// if that was `RADIO_MAX_RUN_NS` ago.
-struct Rest {
-    switches: Option<i64>,
-    since: u64,
-}
-
-impl Rest {
-    fn new() -> Rest {
-        Rest {
-            switches: system::voluntary_switches(),
-            since: shm::now_ns(),
-        }
-    }
-
-    fn if_due(&mut self, now: u64) {
-        let Some(s) = system::voluntary_switches() else {
-            return;
-        };
-        if Some(s) != self.switches {
-            (self.switches, self.since) = (Some(s), now);
-        } else if now.saturating_sub(self.since) >= RADIO_MAX_RUN_NS {
-            thread::sleep(RADIO_REST);
-            (self.switches, self.since) = (system::voluntary_switches(), shm::now_ns());
-        }
+        // last: it may wait for rtkit
+        forget_thread_priority(self.d, RADIO_THREAD);
     }
 }
 
@@ -8642,7 +8586,7 @@ fn status_json(d: &Daemon) -> String {
     queue["pending_frames_dropped"] =
         serde_json::json!(d.pending_frames_dropped.load(Ordering::Relaxed));
     format!(
-        "ok {{\"generation\":{},\"shm\":{},\"tracker\":\"{:?}\",\"mode\":\"{}\",\"tilt_deg\":{},\"pin_base_station\":{},\"engine_ready\":{},\"input_calibration\":{},\"alignment\":{{\"registration\":{},\"render\":[{},{}],\"universe\":{},\"unmeasured_base\":{},\"headset\":{},\"base_pin\":{}}},\"recording_scoped_stop\":true,\"recording_durable_stop\":true,\"recording_status\":{},\"recording\":{},\"recorded\":{},\"dropped\":{},\"write_errors\":{},\"hands\":[{}],\"sensors\":{},\"sensors_unsure\":{},\"sensor_hotplug\":{},\"sensor_frames_received\":true,\"sensor_video_quality\":true,\"sensor_total\":{},\"sensor_shm_count\":{},\"sensor_shm_truncated\":{},\"camera_queue\":{},\"ignored_sensors\":{},\"calibrated_sensors\":{},\"sensor_streams\":{}}}",
+        "ok {{\"generation\":{},\"shm\":{},\"tracker\":\"{:?}\",\"mode\":\"{}\",\"tilt_deg\":{},\"pin_base_station\":{},\"engine_ready\":{},\"input_calibration\":{},\"alignment\":{{\"registration\":{},\"render\":[{},{}],\"universe\":{},\"unmeasured_base\":{},\"headset\":{},\"base_pin\":{}}},\"recording_scoped_stop\":true,\"recording_durable_stop\":true,\"recording_status\":{},\"recording\":{},\"recorded\":{},\"dropped\":{},\"write_errors\":{},\"hands\":[{}],\"sensors\":{},\"sensors_unsure\":{},\"sensor_hotplug\":{},\"sensor_frames_received\":true,\"sensor_video_quality\":true,\"sensor_total\":{},\"sensor_shm_count\":{},\"sensor_shm_truncated\":{},\"camera_queue\":{},\"ignored_sensors\":{},\"calibrated_sensors\":{},\"sensor_streams\":{},\"priority\":{},\"memory_lock\":{}}}",
         d.shm.generation(),
         serde_json::to_string(d.shm.name()).unwrap(),
         d.tracker,
@@ -8674,6 +8618,8 @@ fn status_json(d: &Daemon) -> String {
         serde_json::to_string(&ignored_sensors).unwrap(),
         serde_json::to_string(&calibrated_sensors).unwrap(),
         serde_json::to_string(&sensor_streams).unwrap(),
+        priority_json(d),
+        serde_json::json!(MEMORY_LOCK.get()),
     )
 }
 
@@ -9041,7 +8987,7 @@ const USB_NICE_LEVEL: i32 = -10;
 /// Raises OpenHMD's USB event thread (`cv1t-usb`) priority via rtkit (`SCHED_OTHER` nice -10 on
 /// Linux) on the configured CPUs, keeping video transfers responsive without `SCHED_RR`
 /// preemption or priority inversion on shared locks.
-fn make_usb_thread_high_priority() {
+fn make_usb_thread_high_priority(d: &Daemon) {
     // the thread names itself once it runs, which may be just after the engine opens
     let found = (0..10).find_map(|i| {
         if i > 0 {
@@ -9056,10 +9002,149 @@ fn make_usb_thread_high_priority() {
     if let Err(err) = set_rt_affinity(tid) {
         log!("cv1t-usb keeps the process's CPUs ({err})");
     }
-    match system::make_high_priority(tid, USB_NICE_LEVEL) {
+    match first_priority_request(d, USB_THREAD, tid, system::make_high_priority) {
         Ok(how) => log!("cv1t-usb high-priority ({how})"),
         Err(err) => log!("cv1t-usb stays normal priority ({err})"),
     }
+}
+
+static MEMORY_LOCK: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+
+const RADIO_THREAD: usize = 0;
+const USB_THREAD: usize = 1;
+const THREAD_NICE_LEVELS: [i32; 2] = [RADIO_NICE_LEVEL, USB_NICE_LEVEL];
+const PRIORITY_RETRY_NS: u64 = 1_000_000_000;
+const PRIORITY_RETRY_MAX_NS: u64 = 300_000_000_000;
+
+/// A transport thread's priority, which rtkit takes back when the system is overloaded.
+#[derive(Default)]
+struct ThreadPriority {
+    thread: Option<system::ThreadId>,
+    actual: Option<i32>,
+    demoted: bool,
+    reapplied: u32,
+    requesting: bool,
+    /// The last retry, joined before the thread ends: its ID may then name another thread.
+    retry: Option<thread::JoinHandle<()>>,
+    next_try_ns: u64,
+    backoff_ns: u64,
+}
+
+impl ThreadPriority {
+    /// Takes the thread's nice level now; whether to request `target` again.
+    fn due(&mut self, now: u64, target: i32, actual: Option<i32>) -> bool {
+        self.actual = actual;
+        self.demoted = actual.is_some_and(|n| n > target);
+        if self.requesting || now < self.next_try_ns {
+            return false;
+        }
+        if !self.demoted {
+            self.backoff_ns = 0;
+            return false;
+        }
+        self.backoff_ns = (self.backoff_ns * 2).clamp(PRIORITY_RETRY_NS, PRIORITY_RETRY_MAX_NS);
+        self.next_try_ns = now + self.backoff_ns;
+        self.requesting = true;
+        true
+    }
+}
+
+/// Makes `thread`'s first request, in flight to `check_thread_priorities`, which watches it.
+fn first_priority_request<T>(
+    d: &Daemon,
+    which: usize,
+    thread: system::ThreadId,
+    request: impl FnOnce(system::ThreadId, i32) -> T,
+) -> T {
+    d.priorities.lock().unwrap()[which] = ThreadPriority {
+        thread: Some(thread),
+        requesting: true,
+        next_try_ns: shm::now_ns() + PRIORITY_RETRY_NS,
+        ..Default::default()
+    };
+    let result = request(thread, THREAD_NICE_LEVELS[which]);
+    d.priorities.lock().unwrap()[which].requesting = false;
+    result
+}
+
+/// The thread is about to end: no request targets it once this returns, and nothing is watched
+/// or reported until the next one's first request.
+fn forget_thread_priority(d: &Daemon, which: usize) {
+    let ended = mem::take(&mut d.priorities.lock().unwrap_or_else(PoisonError::into_inner)[which]);
+    if let Some(retry) = ended.retry {
+        let _ = retry.join();
+    }
+}
+
+/// Ends the USB thread's requests, normally or not, before the engine that owns it closes.
+struct UsbPriority<'a>(&'a Daemon);
+
+impl Drop for UsbPriority<'_> {
+    fn drop(&mut self) {
+        forget_thread_priority(self.0, USB_THREAD);
+    }
+}
+
+/// Requests a demoted transport thread's priority again.
+fn check_thread_priorities(d: &Daemon, now: u64) {
+    for (which, target) in THREAD_NICE_LEVELS.into_iter().enumerate() {
+        let p = &mut d.priorities.lock().unwrap()[which];
+        let Some(thread) = p.thread else { continue };
+        if p.due(now, target, system::nice_level(thread)) {
+            retry_priority(&d.priorities, p, which, thread, system::make_high_priority);
+        }
+    }
+}
+
+/// Makes the request on a thread of its own: rtkit's answer can take seconds. `p` is the locked
+/// entry of `shared`, so the thread cannot be forgotten before its retry is stored.
+fn retry_priority(
+    shared: &Arc<Mutex<[ThreadPriority; 2]>>,
+    p: &mut ThreadPriority,
+    which: usize,
+    thread: system::ThreadId,
+    request: impl FnOnce(system::ThreadId, i32) -> Result<String, String> + Send + 'static,
+) {
+    let target = THREAD_NICE_LEVELS[which];
+    let shared = Arc::clone(shared);
+    let spawned = thread::Builder::new()
+        .name("cv1t-priority".into())
+        .spawn(move || {
+            // Forgotten already? Otherwise the thread waits for this one before it ends.
+            if shared.lock().unwrap()[which].thread != Some(thread) {
+                return;
+            }
+            let result = request(thread, target);
+            let p = &mut shared.lock().unwrap()[which];
+            if p.thread != Some(thread) {
+                return;
+            }
+            p.requesting = false;
+            if result.is_ok() {
+                p.reapplied += 1;
+                log!(
+                    "{} thread had lost its priority: nice {target} again",
+                    ["radio", "USB"][which]
+                );
+            }
+        });
+    match spawned {
+        Ok(retry) => p.retry = Some(retry),
+        Err(_) => p.requesting = false,
+    }
+}
+
+fn priority_json(d: &Daemon) -> serde_json::Value {
+    let p = d.priorities.lock().unwrap();
+    let entry = |which: usize| {
+        serde_json::json!({
+            "target": THREAD_NICE_LEVELS[which],
+            "actual": p[which].actual,
+            "demoted": p[which].demoted,
+            "reapplied": p[which].reapplied,
+        })
+    };
+    serde_json::json!({"radio": entry(RADIO_THREAD), "usb": entry(USB_THREAD)})
 }
 
 /// The control endpoint's server; requests stop being handled at `stop`.
@@ -9660,8 +9745,16 @@ fn main() {
     if let Err(e) = system::opt_out_of_throttling() {
         log!("power throttling stays as Windows sets it ({e})");
     }
-    match system::lock_memory() {
-        Ok(()) => log!("memory locked: pages stay in RAM once touched"),
+    let locked = system::lock_memory();
+    let _ = MEMORY_LOCK.set(match &locked {
+        Ok(true) => "locked",
+        Ok(false) => "skipped",
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => "unsupported",
+        Err(_) => "failed",
+    });
+    match locked {
+        Ok(true) => log!("memory locked: pages stay in RAM once touched"),
+        Ok(false) => log!("memory not locked: RLIMIT_MEMLOCK is not unlimited"),
         Err(e) => log!("memory not locked ({e}): pages can be swapped out under pressure"),
     }
     let mut opts = EngineOptions {
@@ -9908,6 +10001,7 @@ fn main() {
         engine_stopped_ns: std::sync::atomic::AtomicU64::new(0),
         preview: Default::default(),
         bias_saver: BiasSaver::start(),
+        priorities: Default::default(),
     });
     let endpoints = ControlEndpoints {
         runtime: sock_path.clone(),
@@ -12053,6 +12147,7 @@ mod tests {
             engine_stopped_ns: std::sync::atomic::AtomicU64::new(0),
             preview: Default::default(),
             bias_saver: BiasSaver::disabled(),
+            priorities: Default::default(),
         }
     }
 
@@ -17065,6 +17160,7 @@ mod tests {
             received_host_ns: now,
             view_pos: [3.0, 0.5, 4.0],
             view_orient: [0.0, 0.6, 0.0, 0.8],
+            raw_orient: [0.0, 0.6, 0.0, 0.8],
             view_lin_vel: [1.0, 0.0, 0.0],
             view_ang_vel: [0.0, 2.0, 0.0],
             imu_gyro: [0.5, 3.0, 0.0],
@@ -20311,6 +20407,7 @@ mod tests {
             last_pose_fix_device_ns: 1_000_000,
             view_pos: [0.3, 1.1, -0.5],
             view_orient: [0.0, 0.6, 0.0, 0.8],
+            raw_orient: [0.0, 0.6, 0.0, 0.8],
             trigger: 0.8,
             grip: 1.0,
             stick: [0.2, -0.4],
@@ -21752,7 +21849,7 @@ mod tests {
             trigger: 0.0,
             grip: 0.0,
             buttons: 0,
-            view_pos: [0.6, 1.2, -0.4],
+            raw_pos: [0.6, 1.2, -0.4],
             ..c
         };
         // Even a restarted device clock with the same counter value is a fresh sample.
@@ -21762,7 +21859,7 @@ mod tests {
             live.flags & (ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP),
             ffi::CV1T_FLAG_CONNECTED
         );
-        assert_eq!(live.pos, back.view_pos);
+        assert_eq!(live.pos, back.raw_pos);
         assert_eq!((live.buttons, live.grip), (0, 0.0));
         assert_ne!(live.touches, 0, "capacitive hysteresis survives the reopen");
         publish_unavailable(&d, now + 6_030_000_000);
@@ -21881,6 +21978,7 @@ mod tests {
             last_pose_fix_device_ns: 1_000_000,
             view_pos: [3.0, 0.5, 4.0],
             view_orient: [0.0, 0.6, 0.0, 0.8],
+            raw_orient: [0.0, 0.6, 0.0, 0.8],
             view_lin_vel: [1.0, 0.0, 0.0],
             view_ang_vel: [0.0, 2.0, 0.0],
             gyro_bias: [0.01, 0.0, 0.0],
@@ -21899,7 +21997,7 @@ mod tests {
             ffi::CV1T_FLAG_POSITION
         );
         // the samples stop, and the engine's copy moves on regardless
-        c.view_pos = [9.0; 3];
+        (c.view_pos, c.raw_pos) = ([9.0; 3], [9.0; 3]);
         c.trigger = 0.0;
         c.buttons = 0;
         let held = publish(&c, now + 500_000_000);
@@ -21919,6 +22017,7 @@ mod tests {
         assert_eq!(held.ang_vel, held.gyro_bias);
         // back
         c.device_time_ns += 600_000_000;
+        c.last_pose_fix_device_ns = c.device_time_ns;
         c.received_host_ns = now + 600_000_000;
         let back = publish(&c, now + 600_000_000);
         assert_eq!(back.flags & ffi::CV1T_FLAG_RADIO_GAP, 0);
@@ -22266,8 +22365,8 @@ mod tests {
             camera_id: 2,
             matched_leds: 9,
             camera_count: 2,
-            damped_lin_vel: nalgebra::Vector3::new(0.5, 0.0, 0.0),
-            damped_ang_vel: nalgebra::Vector3::new(0.0, 1.5, 0.0),
+            lin_vel: nalgebra::Vector3::new(0.5, 0.0, 0.0),
+            ang_vel: nalgebra::Vector3::new(0.0, 1.5, 0.0),
             has_velocity: true,
             pos_stddev: nalgebra::Vector3::repeat(0.005),
             rot_stddev: nalgebra::Vector3::repeat(0.02),
@@ -22286,14 +22385,11 @@ mod tests {
         assert!((state.pos[1] + 0.5).abs() < 1e-6);
         assert!((state.pos[2] - 1.25).abs() < 1e-6);
 
-        // Aged exposures smoothly attenuate optical finite-difference velocity.
+        // An aged exposure's velocity is published as estimated.
         let mut aged = state;
         aged.flags = ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP;
         apply_optical_bridge(&mut aged, &bridge_pose, 1_270_000_000);
-        assert!(aged.lin_vel[0] > 0.40 && aged.lin_vel[0] < 0.50);
-        assert!(
-            aged.ang_vel[1] - aged.gyro_bias[1] > 1.0 && aged.ang_vel[1] - aged.gyro_bias[1] < 1.5
-        );
+        assert_eq!((aged.lin_vel, aged.ang_vel), (state.lin_vel, state.ang_vel));
 
         // Non-identity orientation rotates world angular velocity into the controller body frame
         // before adding `gyro_bias` (matching `driver/src/pose.cpp`'s subtraction).
@@ -22305,7 +22401,7 @@ mod tests {
                     std::f64::consts::FRAC_PI_2,
                 ),
             ),
-            damped_ang_vel: nalgebra::Vector3::new(1.5, 0.0, 0.0),
+            ang_vel: nalgebra::Vector3::new(1.5, 0.0, 0.0),
             ..bridge_pose
         };
         state.flags = ffi::CV1T_FLAG_CONNECTED | ffi::CV1T_FLAG_RADIO_GAP;
@@ -22324,8 +22420,7 @@ mod tests {
         assert_eq!(state.lin_vel, [0.0; 3]);
         assert_eq!(state.ang_vel, state.gyro_bias);
 
-        // Fresh physical radio gyro overrides optical angular velocity while re-acquiring,
-        // clamping extreme readings to BRIDGE_FRESH_GYRO_MAX_RAD_S.
+        // Fresh physical radio gyro overrides optical angular velocity while re-acquiring, however fast.
         let mut fresh_radio = ControllerState {
             received_host_ns: 1_210_000_000,
             gyro_bias: [0.01, -0.02, 0.03],
@@ -22345,7 +22440,7 @@ mod tests {
             ..Default::default()
         };
         apply_optical_bridge(&mut extreme_gyro, &bridge_pose, 1_220_000_000);
-        assert!((extreme_gyro.ang_vel[0] - BRIDGE_FRESH_GYRO_MAX_RAD_S as f32).abs() < 1e-5);
+        assert_eq!(extreme_gyro.ang_vel, extreme_gyro.imu_gyro);
     }
 
     #[test]
@@ -24872,42 +24967,115 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs rtkit headroom: rtkit grants a user at most 25 threads, and a running SteamVR holds 14"]
-    fn realtime_request_makes_only_the_calling_thread_round_robin() {
-        thread::spawn(|| {
-            const TEST_RT_PRIORITY: u32 = 10;
-            system::make_realtime(system::current_thread(), TEST_RT_PRIORITY).unwrap();
-            // SAFETY: plain queries of the calling thread (pid 0).
-            let (policy, prio) = unsafe {
-                let mut p: libc::sched_param = mem::zeroed();
-                libc::sched_getparam(0, &mut p);
-                (libc::sched_getscheduler(0), p.sched_priority)
-            };
-            assert_eq!(policy & !libc::SCHED_RESET_ON_FORK, libc::SCHED_RR);
-            assert_eq!(prio as u32, TEST_RT_PRIORITY);
-            // threads it starts afterwards (OpenHMD's) stay normal
-            let child = thread::spawn(|| unsafe { libc::sched_getscheduler(0) })
-                .join()
-                .unwrap();
-            assert_eq!(child, libc::SCHED_OTHER);
-        })
-        .join()
-        .unwrap();
-        // SAFETY: as above.
-        assert_eq!(
-            unsafe { libc::sched_getscheduler(0) },
-            libc::SCHED_OTHER,
-            "the test's own thread stays normal"
-        );
+    fn a_thread_s_first_priority_request_is_in_flight_until_it_returns() {
+        let d = status_daemon();
+        for which in [RADIO_THREAD, USB_THREAD] {
+            let me = system::current_thread();
+            first_priority_request(&d, which, me, |thread, target| {
+                assert_eq!((thread, target), (me, THREAD_NICE_LEVELS[which]));
+                check_thread_priorities(&d, shm::now_ns() + 10 * PRIORITY_RETRY_NS);
+                let p = &d.priorities.lock().unwrap()[which];
+                assert!(p.requesting);
+                assert_eq!((p.backoff_ns, p.reapplied), (0, 0), "no second request");
+            });
+            let p = &d.priorities.lock().unwrap()[which];
+            assert!(!p.requesting);
+            assert_eq!(p.reapplied, 0);
+        }
+    }
+
+    #[test]
+    fn an_ended_thread_s_priority_is_not_reported() {
+        let d = status_daemon();
+        for p in d.priorities.lock().unwrap().iter_mut() {
+            p.thread = Some(system::current_thread());
+            assert!(p.due(PRIORITY_RETRY_NS, -20, Some(0)));
+        }
+        let link = RadioLink::default();
+        drop(RadioExit { d: &d, link: &link });
+        let json = priority_json(&d);
+        assert!(json["radio"]["actual"].is_null());
+        assert_eq!(json["radio"]["demoted"], false);
+        assert_eq!(json["usb"]["demoted"], true, "the engine is still open");
+        forget_thread_priority(&d, USB_THREAD);
+        check_thread_priorities(&d, 9 * PRIORITY_RETRY_NS);
+        let json = priority_json(&d);
+        assert!(json["usb"]["actual"].is_null());
+        assert_eq!(json["usb"]["demoted"], false);
+    }
+
+    #[test]
+    fn a_thread_ends_only_after_its_priority_retry() {
+        let d = status_daemon();
+        for which in [RADIO_THREAD, USB_THREAD] {
+            let tid = system::current_thread();
+            let (started_tx, started) = std::sync::mpsc::channel();
+            let (answer, answered) = std::sync::mpsc::channel();
+            {
+                let p = &mut d.priorities.lock().unwrap()[which];
+                p.thread = Some(tid);
+                p.requesting = true;
+                retry_priority(&d.priorities, p, which, tid, move |_, _| {
+                    started_tx.send(()).unwrap();
+                    answered.recv().unwrap();
+                    Ok(String::new())
+                });
+            }
+            started.recv().unwrap();
+            thread::scope(|scope| {
+                let ending = scope.spawn(|| {
+                    if which == RADIO_THREAD {
+                        let link = RadioLink::default();
+                        drop(RadioExit { d: &d, link: &link });
+                    } else {
+                        drop(UsbPriority(&d));
+                    }
+                });
+                while d.priorities.lock().unwrap()[which].thread.is_some() {
+                    thread::yield_now();
+                }
+                thread::sleep(Duration::from_millis(50));
+                let waited = !ending.is_finished();
+                answer.send(()).unwrap();
+                ending.join().unwrap();
+                assert!(waited, "the thread ended during its request");
+            });
+            // a retry that starts after the thread was forgotten requests nothing
+            let mut stale = ThreadPriority::default();
+            retry_priority(&d.priorities, &mut stale, which, tid, |_, _| {
+                panic!("requested for a thread that ended")
+            });
+            stale.retry.unwrap().join().unwrap();
+            let p = &d.priorities.lock().unwrap()[which];
+            assert!(!p.requesting && p.reapplied == 0);
+        }
+    }
+
+    #[test]
+    fn a_demoted_thread_is_requested_again_with_backoff() {
+        let s = PRIORITY_RETRY_NS;
+        let mut p = ThreadPriority::default();
+        assert!(!p.due(s, -15, None), "an unknown level is left alone");
+        assert!(!p.due(s, -15, Some(-15)) && !p.demoted);
+        assert!(p.due(2 * s, -15, Some(0)) && p.demoted);
+        assert!(!p.due(9 * s, -15, Some(0)), "one request at a time");
+        p.requesting = false;
+        assert!(p.due(9 * s, -15, Some(0)));
+        p.requesting = false;
+        assert!(!p.due(10 * s, -15, Some(0)), "waits 2 s the second time");
+        assert!(p.due(11 * s, -15, Some(0)));
+        p.requesting = false;
+        assert!(!p.due(20 * s, -15, Some(-15)));
+        assert!(p.due(21 * s, -15, Some(0)), "at once after holding");
+        assert_eq!(p.backoff_ns, s);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires sufficient RLIMIT_MEMLOCK or CAP_IPC_LOCK for mlockall"]
     fn locked_memory_stays_resident_once_touched() {
-        system::lock_memory().unwrap();
+        assert!(system::lock_memory().unwrap());
         let v = vec![1u8; 4 << 20];
         let status = std::fs::read_to_string("/proc/self/status").unwrap();
         let locked_kb: u64 = status

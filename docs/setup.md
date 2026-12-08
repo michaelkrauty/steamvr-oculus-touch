@@ -39,6 +39,17 @@ Then reconnect the headset and sensors. The rule gives the user at the local sea
 
 Spread the sensors across USB controllers. If a sensor's video keeps stopping, `cv1touch doctor` says when it ran out of USB bandwidth.
 
+## Priority limits (optional)
+
+On Linux, `cv1touchd` asks rtkit to raise the priority of its radio and USB threads. rtkit can take that priority away while the computer is overloaded; the daemon then asks again. With these limits installed, the daemon sets the priority itself and keeps its memory from being swapped out:
+
+```sh
+sudo install -D -m 0644 systemd/cv1touch-user-limits.conf "/etc/systemd/system/user@$(id -u).service.d/cv1touch-limits.conf"
+sudo install -D -m 0644 systemd/cv1touchd-limits.conf /etc/systemd/user/cv1touchd.service.d/cv1touch-limits.conf
+```
+
+Then restart the computer. Both files are needed: a user service cannot exceed the limits of its user manager.
+
 ## Install
 
 Start SteamVR once so it writes where it is installed, quit it, then run `python3 scripts/install.py` from a clone of the `v0.8.4` tag or an extracted [v0.8.4 source archive](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.4). It installs:

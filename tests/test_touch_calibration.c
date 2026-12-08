@@ -573,6 +573,22 @@ static void late_failures_leave_the_previous_calibration_unchanged(void)
 	rift_touch_clear_calibration(&calibration);
 	CHECK(live_leds == 0);
 }
+/* The pose code's stack arrays hold MAX_OBJECT_LEDS points. */
+static void test_led_count_limit(void)
+{
+	for (int count = 64; count <= 65; count++) {
+		char json[8192];
+		int n = snprintf(json, sizeof json, "{\"TrackedObject\":{\"JsonVersion\":2,\"ImuPosition\":[1,2,3],%s\"ModelPoints\":{", INPUT_CALIBRATION);
+		for (int i = 0; i < count; i++)
+			n += snprintf(json + n, sizeof json - n, "%s\"Point%d\":[0,0,0,0,1,0]", i ? "," : "", i);
+		snprintf(json + n, sizeof json - n, "}}}");
+		rift_touch_calibration calibration = {0};
+		CHECK((rift_touch_parse_calibration(json, &calibration, NULL) == 0) == (count == 64));
+		CHECK(calibration.leds.num_points == (count == 64 ? 64 : 0));
+		rift_touch_clear_calibration(&calibration);
+		CHECK(live_leds == 0);
+	}
+}
 static void retry_fixture(rift_hmd_t *hmd, ohmd_context *ctx)
 {
 	memset(hmd, 0, sizeof *hmd);
@@ -2671,8 +2687,10 @@ int main(int argc, char **argv)
 	}
 	if (argc == 1 || strcmp(argv[1], "radio") == 0)
 		radio_storage_is_borrowed_even_on_failure();
-	if (argc == 1 || strcmp(argv[1], "leds") == 0)
+	if (argc == 1 || strcmp(argv[1], "leds") == 0) {
 		late_failures_leave_the_previous_calibration_unchanged();
+		test_led_count_limit();
+	}
 	if (argc == 1 || strcmp(argv[1], "fallback") == 0)
 		corrupt_cache_falls_back_to_the_radio();
 	if (argc == 1 || strcmp(argv[1], "retry") == 0) {
