@@ -185,8 +185,10 @@ impl Tracker {
         }
         let oldest = self.history.front().map_or(cutoff, |h| h.0.min(cutoff));
         // keep the two samples at or before the oldest snapshot: the interval propagating from
-        // it ends at the next sample, and a hole there needs both (see `advance`)
-        while self.imu.len() > 2 && self.imu[2].t <= oldest {
+        // it ends at the next sample, and a hole there needs both (see `advance`). An acquisition
+        // there looks back for fast motion (see `moving_fast`).
+        let kept = oldest.saturating_sub(self.params.fast_window_ns);
+        while self.imu.len() > 2 && self.imu[2].t <= kept {
             self.imu.pop_front();
             self.still.pop_front();
         }

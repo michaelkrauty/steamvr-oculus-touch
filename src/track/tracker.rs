@@ -221,6 +221,17 @@ pub struct Params {
     /// Standard deviations at acquisition (rad, m, m/s, rad/s, m/s^2); biases carried over from
     /// an earlier track keep their own.
     pub acquire_sd: [f64; 5],
+    /// The velocity's standard deviation (m/s) instead at an acquisition in fast motion: one with
+    /// an IMU sample in the `fast_window_ns` before it above `fast_gyro` rad/s, or whose
+    /// accelerometer reads further than `fast_accel` m/s^2 from g. A slow controller keeps the
+    /// tighter one, with which a bad fit runs less far off.
+    pub acquire_fast_vel_sd: f64,
+    pub fast_window_ns: u64,
+    pub fast_gyro: f64,
+    pub fast_accel: f64,
+    /// An acquisition in fast motion this soon after a confirmed track's last update starts from
+    /// the velocity dead reckoned since, with `acquire_sd` added to its covariance.
+    pub velocity_memory_ns: u64,
     /// For this long after the last fix the propagated orientation is trusted to vet the engine's
     /// pose at re-acquisition, which may turn from it by at most `acquire_max_turn_rad`.
     pub orientation_memory_ns: u64,
@@ -301,6 +312,12 @@ impl Default for Params {
             lost_after_ns: 500_000_000,
             acquire_min_leds: 5,
             acquire_sd: [0.05, 0.03, 0.5, 0.02, 0.5],
+            // hands move at up to about 6 m/s, which the frame after an acquisition must still match
+            acquire_fast_vel_sd: 1.4,
+            fast_window_ns: 100_000_000,
+            fast_gyro: 5.0,
+            fast_accel: 5.0,
+            velocity_memory_ns: 1_000_000_000,
             orientation_memory_ns: 30_000_000_000,
             acquire_max_turn_rad: 10f64.to_radians(),
             max_imu_gap_ns: 100_000_000,
@@ -621,6 +638,8 @@ struct Applied {
     cam: Camera,
     blobs: Vec<Blob>,
     pairs: Vec<(usize, usize)>,
+    /// The state an acquisition started from here, whatever the history before it.
+    acquired: Option<Filter>,
 }
 
 #[derive(Debug, Clone)]
@@ -654,6 +673,12 @@ pub struct Tracker {
     track_confirmed: bool,
     /// Controller time of the newest update of a confirmed track.
     last_confirmed: u64,
+    /// The newest track was confirmed, so its velocity can start the next one. Kept when the fix
+    /// is given up.
+    velocity_confirmed: bool,
+    /// Controller time the current track started at: its acquisition, re-lock or turn to another
+    /// ring hypothesis (0: none). A frame exposed before it is no evidence of the track.
+    track_start: u64,
     /// When the current run of refused acquisitions began (0: none).
     refusing_since: u64,
     /// In that run, each sensor's newest refused pose, as its turn (world frame) from the kept
@@ -898,6 +923,8 @@ impl Tracker {
             track_camera: None,
             track_confirmed: false,
             last_confirmed: 0,
+            velocity_confirmed: false,
+            track_start: 0,
             refusing_since: 0,
             refused_by: Vec::new(),
             provisional: None,
@@ -1141,8 +1168,10 @@ impl Tracker {
         }
         let oldest = self.history.front().map_or(cutoff, |h| h.0.min(cutoff));
         // keep the two samples at or before the oldest snapshot: the interval propagating from
-        // it ends at the next sample, and a hole there needs both (see `advance`)
-        while self.imu.len() > 2 && self.imu[2].t <= oldest {
+        // it ends at the next sample, and a hole there needs both (see `advance`). An acquisition
+        // there looks back for fast motion (see `moving_fast`).
+        let kept = oldest.saturating_sub(self.params.fast_window_ns);
+        while self.imu.len() > 2 && self.imu[2].t <= kept {
             self.imu.pop_front();
             self.still.pop_front();
         }
@@ -1221,6 +1250,8 @@ impl Tracker {
         self.last_confirmed = 0;
         self.track_camera = None;
         self.track_confirmed = false;
+        self.velocity_confirmed = false;
+        self.track_start = 0;
         self.refusing_since = 0;
         self.ambiguous_since = 0;
         self.provisional = None;
@@ -1273,6 +1304,17 @@ impl Tracker {
                 (x.gyro - gm).norm() < p.still_gyro_spread
                     && (x.accel - am).norm() < p.still_accel_spread
             })
+    }
+
+    /// Whether the IMU shows fast motion just before `t` (see `Params::acquire_fast_vel_sd`).
+    fn moving_fast(&self, t: u64) -> bool {
+        let p = &self.params;
+        let from = t.saturating_sub(p.fast_window_ns);
+        self.imu.iter().any(|s| {
+            (from..=t).contains(&s.t)
+                && (s.gyro.norm() > p.fast_gyro
+                    || (s.accel.norm() - p.gravity).abs() > p.fast_accel)
+        })
     }
 
     /// The zero-velocity update for the step from `t0` to `t1` (see `Params::zupt_sigma`).
@@ -1640,6 +1682,7 @@ impl Tracker {
         self.last_fix = 0;
         self.track_camera = None;
         self.track_confirmed = false;
+        self.track_start = 0;
     }
 
     /// Drops the track, and the orientation memory with it; the biases go back to what the track
@@ -1655,6 +1698,8 @@ impl Tracker {
         self.last_confirmed = 0;
         self.track_camera = None;
         self.track_confirmed = false;
+        self.velocity_confirmed = false;
+        self.track_start = 0;
         self.refusing_since = 0;
         self.ambiguous_since = 0;
         self.provisional = None;
@@ -1729,6 +1774,7 @@ impl Tracker {
 
     /// Rebuilds the history after snapshot `k` with `first` (already fitted, at its time) and the
     /// logged measurements after it, re-fitted with their matches, merged with the IMU samples.
+    /// An acquisition among them starts over from its own state.
     fn rebuild(&mut self, k: usize, first: Applied, posterior: Filter) {
         let later: Vec<Applied> = self
             .applied
@@ -1763,22 +1809,27 @@ impl Tracker {
                     advance(&mut f, before.as_ref(), prev.as_ref(), s, t, tm, &g, &n);
                     t = tm;
                     let a = &later[m];
-                    match vision::fit_pairs(
-                        &a.cam,
-                        &self.body,
-                        &f,
-                        &a.blobs,
-                        a.pairs.clone(),
-                        &self.params.fit,
-                    ) {
-                        Ok(fit) => {
-                            f = fit.updated.filter;
-                            self.applied.push_back(Applied {
-                                pairs: fit.pairs,
-                                ..a.clone()
-                            });
+                    if let Some(reset) = a.acquired {
+                        f = reset;
+                        self.applied.push_back(a.clone());
+                    } else {
+                        match vision::fit_pairs(
+                            &a.cam,
+                            &self.body,
+                            &f,
+                            &a.blobs,
+                            a.pairs.clone(),
+                            &self.params.fit,
+                        ) {
+                            Ok(fit) => {
+                                f = fit.updated.filter;
+                                self.applied.push_back(Applied {
+                                    pairs: fit.pairs,
+                                    ..a.clone()
+                                });
+                            }
+                            Err(_) => self.stats.dropped_on_rebuild += 1,
                         }
-                        Err(_) => self.stats.dropped_on_rebuild += 1,
                     }
                     self.history.push_back((t, f));
                     m += 1;
@@ -1961,7 +2012,8 @@ impl Tracker {
         // kept orientation the track was found with refuses its turn: then it is a flip
         let settling =
             engine.filter(|e| e.strong && labelled.len() >= self.params.acquire_min_leds);
-        if let (Some(prov), Some(e)) = (self.provisional, settling) {
+        let since_start = t_e >= self.track_start;
+        if let (Some(prov), Some(e), true) = (self.provisional, settling, since_start) {
             if let Some((_, prior)) = self.state_at(t_e) {
                 let track = self.body.world_from_model(&prior.x);
                 let turned = track.rotation.angle_to(&e.world_from_model.rotation)
@@ -1980,6 +2032,12 @@ impl Tracker {
                 }
             }
         }
+        // a frame from before a lost track's start or last fix cannot start it again
+        if !self.has_track() && t_e < self.track_start.max(self.last_fix) {
+            self.stats.too_old += 1;
+            return Outcome::TooOld;
+        }
+        let mut refuted = false;
         let relock = !self.has_track()
             && self.last_fix != 0
             && t_e.saturating_sub(self.last_fix) <= self.params.relock_ns;
@@ -2051,6 +2109,7 @@ impl Tracker {
                     let single_sensor_ok =
                         self.collect_obs_unconfirmed && self.active_camera_count() == 1;
                     let will_confirm = !relock
+                        && since_start
                         && (self.track_confirmed
                             || self.track_camera.is_some_and(|first| first != camera)
                             || single_sensor_ok);
@@ -2072,6 +2131,7 @@ impl Tracker {
                             cam: *cam,
                             blobs: blobs.to_vec(),
                             pairs: fit.pairs,
+                            acquired: None,
                         },
                         fit.updated.filter,
                     );
@@ -2081,17 +2141,22 @@ impl Tracker {
                         self.stats.relocks += 1;
                         self.track_camera = Some(camera);
                         self.track_confirmed = false;
-                    } else {
+                        self.velocity_confirmed = false;
+                        self.track_start = t_e;
+                    } else if since_start {
                         self.track_confirmed |=
                             self.track_camera.is_some_and(|first| first != camera);
                         self.track_camera.get_or_insert(camera);
                     }
-                    if self.track_confirmed {
-                        self.last_confirmed = self.last_confirmed.max(t_e);
-                        self.provisional = None;
+                    if since_start {
+                        if self.track_confirmed {
+                            self.last_confirmed = self.last_confirmed.max(t_e);
+                            self.velocity_confirmed = true;
+                            self.provisional = None;
+                        }
+                        self.refusing_since = 0;
+                        self.decide(t_e, cam, blobs);
                     }
-                    self.refusing_since = 0;
-                    self.decide(t_e, cam, blobs);
                     self.bias_pending = Some(self.bias_pending.map_or(t_e, |t| t.max(t_e)));
                     if let Some((obs, f)) = captured {
                         if self.tracking() && (self.track_confirmed || single_sensor_ok) {
@@ -2133,7 +2198,8 @@ impl Tracker {
                 // only a frame exposed after the newest fix can refute it: an older one, arriving
                 // late, has a prior that the newer fixes have corrected since
                 Err(_)
-                    if t_e > self.last_fix
+                    if since_start
+                        && t_e > self.last_fix
                         && self.refutes(cam, blobs, &prior, engine, &labelled) =>
                 {
                     // one engine pose can be wrong: it takes a second frame refuting the same fix
@@ -2145,6 +2211,7 @@ impl Tracker {
                         return Outcome::Missed;
                     }
                     self.stats.refuted += 1;
+                    refuted = true;
                 }
                 Err(_)
                     if vision::visible_leds(cam, &self.body, &prior.x, &self.params.fit.assoc)
@@ -2191,7 +2258,12 @@ impl Tracker {
         let (k, carried) = match self.state_at(t_e) {
             Some((k, f)) => (k, Some(f)),
             // after an IMU reset only the samples since it can carry a state to the present
-            None if self.history.is_empty() && self.imu.front().is_some_and(|s| s.t <= t_e) => {
+            None if self.history.is_empty()
+                && self.history_imu_start().is_some_and(|t0| t0 <= t_e)
+                && self
+                    .newest_imu()
+                    .is_some_and(|n| n.saturating_sub(t_e) <= self.params.history_ns) =>
+            {
                 (0, self.saved_bias)
             }
             None => {
@@ -2431,11 +2503,12 @@ impl Tracker {
         self.engine_labels_off = turned || refused;
         let (prior, fit) = chosen;
         let n = fit.pairs.len();
-        let applied = Applied {
+        let mut applied = Applied {
             t: t_e,
             cam: *cam,
             blobs: blobs.to_vec(),
             pairs: fit.pairs,
+            acquired: None,
         };
         let fresh = self.history.is_empty();
         if fresh {
@@ -2443,9 +2516,42 @@ impl Tracker {
         }
         // what a drop of this track (a wrong lock, or no second sensor confirming it) goes back to
         self.acquired_bias = carried;
-        // later measurements were made under the lost state: start clean from here
-        self.applied.retain(|a| a.t <= t_e);
-        self.rebuild(k, applied, fit.updated.filter);
+        // measurements from here on were made under the lost state: start clean
+        self.applied.retain(|a| a.t < t_e);
+        let mut posterior = fit.updated.filter;
+        // a track no second sensor confirmed may have run off too
+        let recent = std::mem::take(&mut self.velocity_confirmed)
+            && self.last_confirmed != 0
+            && t_e
+                .checked_sub(self.last_confirmed)
+                .is_some_and(|age| age <= self.params.velocity_memory_ns);
+        // a refuted track's velocity is part of what ran off, and the engine can refute the next
+        // one too: it starts over tight. A dead-reckoned pose the fit contradicts drifted, and its
+        // velocity with it. The fit leaves the velocity uncorrelated with the pose. A refused engine
+        // pose gave the fit no velocity.
+        let hinted = !refused && engine.is_some_and(|e| e.initial_vel.is_some());
+        if !refuted && !hinted && self.moving_fast(t_e) {
+            let (v, cov, sd) = match carried.filter(|f| recent && !self.contradicts(&posterior, f))
+            {
+                Some(f) => (
+                    f.x.v,
+                    f.cov.fixed_view::<3, 3>(VEL, VEL).into_owned(),
+                    self.params.acquire_sd[2],
+                ),
+                None => (
+                    Vector3::zeros(),
+                    Matrix3::zeros(),
+                    self.params.acquire_fast_vel_sd,
+                ),
+            };
+            posterior.x.v = v;
+            posterior
+                .cov
+                .fixed_view_mut::<3, 3>(VEL, VEL)
+                .copy_from(&(cov + Matrix3::identity() * sd.powi(2)));
+        }
+        applied.acquired = Some(posterior);
+        self.rebuild(k, applied, posterior);
         if fresh {
             self.history.pop_front();
         }
@@ -2453,6 +2559,7 @@ impl Tracker {
         self.last_track = self.last_track.max(t_e);
         self.track_camera = Some(camera);
         self.track_confirmed = false;
+        self.track_start = t_e;
         self.undecided = None;
         if memory.is_none() && !self.aliases.is_empty() {
             // the engine's pose and its ring turns, as turns of the track
@@ -2525,9 +2632,21 @@ impl Tracker {
             self.acquired_bias.as_ref(),
         );
         x.x.v = f.x.v;
+        // its velocity is no better known than the track's, nor than at an acquisition
+        let mut vel = f.cov.fixed_view::<3, 3>(VEL, VEL).symmetric_eigen();
+        let least = self.params.acquire_sd[2].powi(2);
+        vel.eigenvalues.apply(|e| *e = e.max(least));
+        x.cov
+            .fixed_view_mut::<3, 3>(VEL, VEL)
+            .copy_from(&vel.recompose());
         self.history.clear();
         self.history.push_back((t, x));
         self.applied.clear();
+        // the sensors that confirmed the track saw the other hypothesis
+        self.track_camera = None;
+        self.track_confirmed = false;
+        self.velocity_confirmed = false;
+        self.track_start = t;
         self.stats.alias_turns += 1;
         if !expired {
             self.undecided = Some(Undecided {
@@ -2645,7 +2764,12 @@ impl Tracker {
         ) else {
             return false;
         };
-        let f = &fit.updated.filter;
+        self.contradicts(&fit.updated.filter, prior)
+    }
+
+    /// Whether `f`'s pose is farther from `prior`'s than both their covariances allow
+    /// (`FitParams::max_correction`).
+    fn contradicts(&self, f: &Filter, prior: &Filter) -> bool {
         let d = f.x.minus(&prior.x).fixed_rows::<6>(0).into_owned();
         let s = prior.cov.fixed_view::<6, 6>(0, 0) + f.cov.fixed_view::<6, 6>(0, 0);
         s.cholesky()
@@ -2824,15 +2948,21 @@ impl Tracker {
     }
 
     /// Whether another sensor updated the track within `CROSS_CHECK_NS` before `t_e`: the prior
-    /// at `t_e` is then the other sensors' word, which this one can agree with or not.
+    /// at `t_e` is then the other sensors' word, which this one can agree with or not. Updates from
+    /// before the current track started say nothing of it.
     fn others_set_prior(&self, camera: usize, t_e: u64) -> bool {
+        let since = if t_e >= self.track_start {
+            self.track_start
+        } else {
+            0
+        };
         self.camera_updates.iter().enumerate().any(|(c, updates)| {
             c != camera
                 && updates
                     .iter()
                     .rev()
                     .find(|&&t| t <= t_e)
-                    .is_some_and(|&t| t_e - t <= CROSS_CHECK_NS)
+                    .is_some_and(|&t| t >= since && t_e - t <= CROSS_CHECK_NS)
         })
     }
 
@@ -2857,13 +2987,24 @@ impl Tracker {
     }
 
     /// Gravity's direction in the controller at controller time `t`, less the bias `ba`, alongside
+    /// the first IMU sample the history needs, before the extra lookback kept for `moving_fast`
+    fn history_imu_start(&self) -> Option<u64> {
+        let cutoff = self.newest_imu()?.saturating_sub(self.params.history_ns);
+        let oldest = self.history.front().map_or(cutoff, |h| h.0.min(cutoff));
+        let keep = self
+            .imu
+            .partition_point(|s| s.t <= oldest)
+            .saturating_sub(2);
+        self.imu.get(keep).map(|s| s.t)
+    }
+
     /// the raw steady acceleration direction, when the accelerometer held steady before `t` (see
     /// `Params::still_max_tilt_rad`).
     fn steady_up_with_raw(&self, t: u64, ba: Vector3<f64>) -> Option<(Vector3<f64>, Vector3<f64>)> {
         let k = self.imu.partition_point(|s| s.t <= t);
         let from = t.saturating_sub(self.params.steady_window_ns);
         // the window must be covered: a sample at or before its start
-        if k == 0 || self.imu.front().is_none_or(|s| s.t > from) {
+        if k == 0 || self.history_imu_start().is_none_or(|t0| t0 > from) {
             return None;
         }
         let start = self.imu.partition_point(|s| s.t < from);
@@ -3159,6 +3300,8 @@ mod tests {
         measure_after: Option<f64>,
         /// The track is dropped as a wrong lock at this time.
         drop_at: Option<f64>,
+        /// The track's fix is given up at this time.
+        give_up_at: Option<f64>,
         /// At this time the kept state is turned by this rotation vector (rad), as a gyro gone
         /// wrong would leave it.
         turn_memory_at: Option<(f64, Vector3<f64>)>,
@@ -3330,6 +3473,9 @@ mod tests {
                 dropped = true;
                 tr.drop_wrong_lock();
             }
+            if opts.give_up_at.is_some_and(|g| t >= g && t < g + dt_imu) {
+                tr.give_up_fix();
+            }
             assert_shows_nothing_unconfirmed(&tr);
             if let Some((_, turn)) = opts.turn_memory_at.filter(|(at, _)| t >= *at && !turned) {
                 turned = true;
@@ -3455,6 +3601,614 @@ mod tests {
         let mut s = v.to_vec();
         s.sort_by(|a, b| a.total_cmp(b));
         s[((s.len() - 1) as f64 * p) as usize]
+    }
+
+    /// A controller first seen while swung at up to 6 m/s and turned at 26 rad/s, and given up and
+    /// acquired again 0.3 s later, misses no frame and is shown where it is. The second acquisition
+    /// starts from the velocity the track had.
+    #[test]
+    fn a_fast_controller_is_acquired_and_acquired_again_in_motion() {
+        for speed in [3.0, 4.5, 6.0] {
+            for k in 0..5 {
+                let mut w = touch_world(3);
+                w.motion = Motion::fast(speed, 26.0);
+                let seen = 0.95 + 0.025 * k as f64;
+                let (tr, errors) = run_with(
+                    &w,
+                    seen + 0.6,
+                    0.3,
+                    &Run {
+                        blackout: Some((0.0, seen)),
+                        give_up_at: Some(seen + 0.3),
+                        measure_after: Some(seen + 0.1),
+                        ..Run::default()
+                    },
+                );
+                let st = tr.stats;
+                assert_eq!(st.acquisitions, 2, "{speed} m/s, {seen} s: {st:?}");
+                assert_eq!(
+                    st.too_few + st.rejected + st.refuted + st.wrong_locks + st.alias_turns,
+                    0,
+                    "{speed} m/s, {seen} s: {st:?}"
+                );
+                let worst = pct(&errors, 1.0);
+                assert!(
+                    errors.len() > 200 && worst < 0.015,
+                    "{speed} m/s: {worst} m"
+                );
+            }
+        }
+    }
+
+    /// A confirmed track of a fast controller, its fix just given up after `seconds`: the world, the tracker, the
+    /// time, the true pose, and the sensor with the most blobs and its frame.
+    fn given_up_in_fast_motion(
+        seconds: f64,
+    ) -> (World, Tracker, u64, Isometry3<f64>, usize, Vec<Blob>) {
+        let mut w = touch_world(3);
+        w.motion = Motion::fast(6.0, 26.0);
+        let (mut tr, _) = run_with(&w, seconds, 0.3, &Run::default());
+        tr.give_up_fix();
+        let t = tr.newest_imu().unwrap();
+        let at = (t - 1_000_000_000) as f64 * 1e-9;
+        let (c, blobs) = best_sight(&w, at);
+        let truth = w.motion.pose(at);
+        (w, tr, t, truth, c, blobs)
+    }
+
+    fn best_sight(w: &World, at: f64) -> (usize, Vec<Blob>) {
+        (0..w.cams.len())
+            .map(|c| (c, sight(w, &w.cams[c], at, &mut Rng::new(1), 0.3)))
+            .max_by_key(|(_, blobs)| blobs.len())
+            .unwrap()
+    }
+
+    fn vel_sd(f: &Filter) -> f64 {
+        f.cov[(VEL, VEL)].sqrt()
+    }
+
+    /// A strong pose that replaces an unconfirmed track takes no velocity from it, however
+    /// recently the track before was confirmed.
+    #[test]
+    fn a_rejected_provisional_tracks_velocity_is_not_kept() {
+        let (w, mut tr, t, truth, c, blobs) = given_up_in_fast_motion(1.0);
+        let good = Some(EnginePose::good(truth));
+        let out = tr.frame(t, c, &w.cams[c], &blobs, good, &[]);
+        assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+        assert!(tr.provisional.is_some());
+        for (_, f) in &mut tr.history {
+            f.x.p.x += 0.3;
+            f.x.v = Vector3::new(9.0, 0.0, 0.0);
+        }
+        for k in 1..=5 {
+            tr.imu(imu(
+                &w,
+                (t - 1_000_000_000) as f64 * 1e-9 + f64::from(k) * 0.002,
+            ));
+        }
+        let t = tr.newest_imu().unwrap();
+        let at = (t - 1_000_000_000) as f64 * 1e-9;
+        let (c, blobs) = best_sight(&w, at);
+        let strong = Some(EnginePose::strong(w.motion.pose(at)));
+        let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+        assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+        let f = tr.state_at(t).unwrap().1;
+        assert_eq!(f.x.v, Vector3::zeros());
+        assert!((vel_sd(&f) - 1.4).abs() < 1e-6, "{}", vel_sd(&f));
+    }
+
+    /// Runs the tracker on for `ms` without frames: the controller time then, and the world's.
+    fn coast(w: &World, tr: &mut Tracker, ms: u64) -> (u64, f64) {
+        for _ in 0..ms / 2 {
+            let t = tr.newest_imu().unwrap() + 2_000_000;
+            tr.imu(imu(w, (t - 1_000_000_000) as f64 * 1e-9));
+        }
+        let t = tr.newest_imu().unwrap();
+        (t, (t - 1_000_000_000) as f64 * 1e-9)
+    }
+
+    /// The sensor other than `c` with the most blobs at `at`, and its frame.
+    fn peer_sight(w: &World, c: usize, at: f64) -> (usize, Vec<Blob>) {
+        (0..w.cams.len())
+            .filter(|&k| k != c)
+            .map(|k| (k, sight(w, &w.cams[k], at, &mut Rng::new(1), 0.3)))
+            .max_by_key(|(_, blobs)| blobs.len())
+            .unwrap()
+    }
+
+    /// A frame exposed before a fast acquisition, the first or one that replaces an unconfirmed
+    /// track, and arriving after it, or after a peer's frame of the same exposure, leaves the new
+    /// track as it was.
+    #[test]
+    fn a_frame_from_before_a_fast_acquisition_leaves_it_alone() {
+        for (replaced, strong, peer) in [
+            (false, true, false),
+            (false, true, true),
+            (false, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let case = format!("replaced {replaced}, strong {strong}, peer {peer}");
+            let (w, mut tr, t0, truth, c0, blobs) = given_up_in_fast_motion(1.0);
+            tr.params.velocity_memory_ns = 0;
+            tr.aliases.clear();
+            if replaced {
+                let good = Some(EnginePose::good(truth));
+                let out = tr.frame(t0, c0, &w.cams[c0], &blobs, good, &[]);
+                assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+                assert!(tr.provisional.is_some());
+            }
+            // the lost state runs off between the late frame's exposure and the acquisition
+            let (late, late_at) = coast(&w, &mut tr, 4);
+            for k in 1..=15 {
+                let mut s = imu(&w, late_at + f64::from(k) * 0.002);
+                s.accel.x += 2000.0;
+                tr.imu(s);
+            }
+            let (t, at) = coast(&w, &mut tr, 2);
+            let (c, blobs) = best_sight(&w, at);
+            let pose = w.motion.pose(at);
+            let engine = if strong {
+                EnginePose::strong(pose)
+            } else {
+                EnginePose::good(pose)
+            };
+            let out = tr.frame(t, c, &w.cams[c], &blobs, Some(engine), &[]);
+            assert!(matches!(out, Outcome::Acquired(_)), "{case}: {out:?}");
+            assert_eq!(tr.provisional.is_some(), !strong, "{case}");
+            let acquired = tr.state_at(t).unwrap().1;
+            assert_eq!(acquired.x.v, Vector3::zeros());
+            assert!((vel_sd(&acquired) - 1.4).abs() < 1e-6, "{case}");
+            let off =
+                tr.body.world_from_model(&acquired.x).translation.vector - pose.translation.vector;
+            assert!(off.norm() < 0.015, "{case}: {off}");
+            if peer {
+                let (p, blobs) = peer_sight(&w, c, at);
+                let out = tr.frame(t, p, &w.cams[p], &blobs, None, &[]);
+                assert!(matches!(out, Outcome::Updated(_)), "{case}: {out:?}");
+            }
+            let before = tr.state_at(t).unwrap().1;
+            let confirmed_at = tr.last_confirmed;
+            let dropped = tr.stats.dropped_on_rebuild;
+            assert_eq!(confirmed_at == t, peer, "{case}");
+            tr.collect_obs = true;
+            tr.refusing_since = t;
+            if !peer {
+                tr.undecided = Some(Undecided {
+                    since: t,
+                    lead: vec![-1e9],
+                    turns: vec![Isometry3::identity()],
+                });
+            }
+            for engine in [None, Some(EnginePose::strong(w.motion.pose(late_at)))] {
+                let mut tr = tr.clone();
+                let (p, blobs) = peer_sight(&w, c, late_at);
+                let out = tr.frame(late, p, &w.cams[p], &blobs, engine, &[]);
+                assert!(matches!(out, Outcome::Updated(_)), "{case}: {out:?}");
+                assert_eq!(tr.stats.dropped_on_rebuild, dropped, "{case}");
+                // the acquisition's own snapshot, then the peer's fit
+                assert!(tr.history.iter().any(|h| *h == (t, acquired)), "{case}");
+                let after = tr.state_at(t).unwrap().1;
+                if peer {
+                    assert!((after.x.p - before.x.p).norm() < 1e-6, "{case}");
+                    assert!((after.x.v - before.x.v).norm() < 1e-6, "{case}");
+                } else {
+                    assert_eq!((after.x.p, after.x.v), (before.x.p, before.x.v), "{case}");
+                    assert!((vel_sd(&after) - 1.4).abs() < 1e-6, "{case}");
+                }
+                assert_eq!(tr.provisional.is_some(), !strong, "{case}");
+                assert_eq!(
+                    (tr.track_confirmed, tr.velocity_confirmed, tr.last_confirmed),
+                    (peer, peer, confirmed_at),
+                    "{case}"
+                );
+                assert_eq!(tr.refusing_since, t, "{case}");
+                assert!(tr.last_obs.is_none(), "{case}");
+                assert_eq!(tr.undecided.is_some(), !peer, "{case}");
+            }
+        }
+    }
+
+    /// After the track is lost, a late frame exposed before its start or its last fix neither
+    /// re-locks it nor acquires another, whether or not the lost state fits the frame.
+    #[test]
+    fn a_late_frame_does_not_restart_a_lost_track() {
+        let (w, mut tr, start, truth, c, blobs) = given_up_in_fast_motion(1.0);
+        let strong = Some(EnginePose::strong(truth));
+        let out = tr.frame(start, c, &w.cams[c], &blobs, strong, &[]);
+        assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+        let (fix, at) = coast(&w, &mut tr, 10);
+        let blobs = sight(&w, &w.cams[c], at, &mut Rng::new(1), 0.3);
+        let out = tr.frame(fix, c, &w.cams[c], &blobs, None, &[]);
+        assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+        assert_eq!((tr.track_start, tr.last_fix), (start, fix));
+        tr.set_overlap(true);
+        coast(&w, &mut tr, 250);
+        assert!(!tr.has_track());
+        for late in [start - 4_000_000, fix - 4_000_000] {
+            for off in [0.0, 0.3] {
+                let mut tr = tr.clone();
+                assert!(tr.state_at(late).is_some());
+                for (_, f) in &mut tr.history {
+                    f.x.p.x += off;
+                }
+                let at = (late - 1_000_000_000) as f64 * 1e-9;
+                let (c, blobs) = best_sight(&w, at);
+                let strong = Some(EnginePose::strong(w.motion.pose(at)));
+                let out = tr.frame(late, c, &w.cams[c], &blobs, strong, &[]);
+                assert!(matches!(out, Outcome::TooOld), "{off} m: {out:?}");
+                assert!(!tr.has_track());
+                assert_eq!((tr.track_start, tr.last_fix), (start, fix));
+            }
+        }
+    }
+
+    /// An acquisition from a frame exposed before the last confirmed update takes no velocity.
+    #[test]
+    fn a_late_acquisition_does_not_keep_a_velocity() {
+        let (w, mut tr, ..) = given_up_in_fast_motion(1.0);
+        assert!(tr.velocity_confirmed);
+        let t = tr.last_confirmed - 4_000_000;
+        let at = (t - 1_000_000_000) as f64 * 1e-9;
+        let (c, blobs) = best_sight(&w, at);
+        let strong = Some(EnginePose::strong(w.motion.pose(at)));
+        let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+        assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+        let f = tr.state_at(t).unwrap().1;
+        assert_eq!(f.x.v, Vector3::zeros());
+        assert!((vel_sd(&f) - 1.4).abs() < 1e-6, "{}", vel_sd(&f));
+    }
+
+    /// A peer's frame from before an acquisition, arriving after it or before it, is no check of
+    /// the acquiring sensor's next frame. One from after it is.
+    #[test]
+    fn a_frame_from_before_an_acquisition_is_no_peer_check() {
+        for in_order in [false, true] {
+            let mut w = touch_world(3);
+            w.motion = Motion::fast(6.0, 26.0);
+            let (mut tr, _) = run_with(&w, 1.0, 0.3, &Run::default());
+            tr.aliases.clear();
+            let (before, before_at) = coast(&w, &mut tr, 10);
+            let (c, _) = best_sight(&w, before_at + 0.016);
+            let (p, peer_blobs) = peer_sight(&w, c, before_at);
+            if in_order {
+                let out = tr.frame(before, p, &w.cams[p], &peer_blobs, None, &[]);
+                assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+            } else {
+                tr.give_up_fix();
+            }
+            let (t, at) = coast(&w, &mut tr, 16);
+            let (c, blobs) = best_sight(&w, at);
+            assert_ne!(c, p);
+            if in_order {
+                // the track ran off, and this is the second frame to refute it
+                for (_, f) in &mut tr.history {
+                    f.x.p.x += 0.5;
+                }
+                tr.refuted = Some((c, t - 1, tr.last_fix));
+            }
+            let strong = Some(EnginePose::strong(w.motion.pose(at)));
+            let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+            assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+            if !in_order {
+                let out = tr.frame(before, p, &w.cams[p], &peer_blobs, None, &[]);
+                assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+            }
+            assert_eq!(tr.camera_updates[p].back(), Some(&before));
+            let (next, _) = coast(&w, &mut tr, 6);
+            assert!(next - before <= CROSS_CHECK_NS);
+            assert!(!tr.others_set_prior(c, next), "in order: {in_order}");
+            tr.note_camera_update(p, next);
+            assert!(tr.others_set_prior(c, next));
+        }
+    }
+
+    /// When another ring hypothesis takes a confirmed track's place, two sensors have to see it
+    /// before its velocity can start the next acquisition. It stays published.
+    #[test]
+    fn a_ring_hypothesis_is_confirmed_afresh() {
+        let mut w = touch_world(3);
+        w.motion = Motion::fast(6.0, 26.0);
+        let (mut tr, _) = run_with(&w, 1.0, 0.3, &Run::default());
+        assert!(tr.track_confirmed && tr.velocity_confirmed && tr.tracking());
+        let (t, at) = coast(&w, &mut tr, 2);
+        let (c, blobs) = best_sight(&w, at);
+        // the turn is none: the replacement is right, and the next frames fit it
+        tr.undecided = Some(Undecided {
+            since: t - tr.params.max_refusing_ns - 1,
+            lead: vec![-1e9],
+            turns: vec![Isometry3::identity()],
+        });
+        let turns = tr.stats.alias_turns;
+        let out = tr.frame(t, c, &w.cams[c], &blobs, None, &[]);
+        assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+        assert_eq!(tr.stats.alias_turns, turns + 1);
+        assert!(!tr.track_confirmed && !tr.velocity_confirmed && tr.tracking());
+        for _ in 0..2 {
+            let (t, at) = coast(&w, &mut tr, 10);
+            let blobs = sight(&w, &w.cams[c], at, &mut Rng::new(1), 0.3);
+            let out = tr.frame(t, c, &w.cams[c], &blobs, None, &[]);
+            assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+            assert!(!tr.track_confirmed && !tr.velocity_confirmed && tr.tracking());
+        }
+        for confirmed in [false, true] {
+            let mut tr = tr.clone();
+            if confirmed {
+                let (t, at) = coast(&w, &mut tr, 10);
+                let (peer, blobs) = peer_sight(&w, c, at);
+                let out = tr.frame(t, peer, &w.cams[peer], &blobs, None, &[]);
+                assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+            }
+            assert_eq!(
+                (tr.track_confirmed, tr.velocity_confirmed),
+                (confirmed, confirmed)
+            );
+            tr.give_up_fix();
+            let (t, at) = coast(&w, &mut tr, 10);
+            let before = tr.state_at(t).unwrap().1.x.v;
+            let (c, blobs) = best_sight(&w, at);
+            let strong = Some(EnginePose::strong(w.motion.pose(at)));
+            let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+            assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+            let v = tr.state_at(t).unwrap().1.x.v;
+            assert_eq!(v, if confirmed { before } else { Vector3::zeros() });
+        }
+    }
+
+    /// A re-locked track lost before a second sensor confirms it gives the next acquisition no
+    /// velocity, though the track before it was confirmed within the velocity memory, and a peer's
+    /// frame from before the re-lock arrived after it. One of the re-lock's exposure does confirm it.
+    #[test]
+    fn an_unconfirmed_relocks_velocity_is_not_kept() {
+        let mut w = touch_world(3);
+        w.motion = Motion::fast(6.0, 26.0);
+        let (mut tr, _) = run_with(&w, 1.0, 0.3, &Run::default());
+        assert!(tr.track_confirmed && tr.velocity_confirmed);
+        tr.set_overlap(true);
+        let (t, at) = coast(&w, &mut tr, 250);
+        assert!(!tr.has_track());
+        let (c, blobs) = best_sight(&w, at);
+        let out = tr.frame(t, c, &w.cams[c], &blobs, None, &[]);
+        assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+        assert_eq!(tr.stats.relocks, 1);
+        assert!(!tr.track_confirmed && !tr.velocity_confirmed);
+        let confirmed_at = tr.last_confirmed;
+        for (peer, cam) in w.cams.iter().enumerate().filter(|&(k, _)| k != c) {
+            let blobs = sight(&w, cam, at, &mut Rng::new(1), 0.3);
+            let mut tr = tr.clone();
+            let out = tr.frame(t, peer, cam, &blobs, None, &[]);
+            assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+            assert!(tr.track_confirmed && tr.velocity_confirmed);
+            assert_eq!(tr.last_confirmed, t);
+        }
+        for (peer, cam) in w.cams.iter().enumerate().filter(|&(k, _)| k != c) {
+            let blobs = sight(&w, cam, at - 0.019, &mut Rng::new(1), 0.3);
+            let out = tr.frame(t - 19_000_000, peer, cam, &blobs, None, &[]);
+            assert!(matches!(out, Outcome::Updated(_)), "{out:?}");
+            assert!(!tr.track_confirmed && !tr.velocity_confirmed);
+            assert_eq!(tr.last_confirmed, confirmed_at);
+        }
+        // the re-locked track runs off and is lost
+        let f = &mut tr.history.back_mut().unwrap().1;
+        f.x.p.x += 1.0;
+        f.x.v = Vector3::new(9.0, 0.0, 0.0);
+        let (t, at) = coast(&w, &mut tr, 250);
+        assert!(!tr.has_track());
+        assert!(t - tr.last_confirmed < tr.params.velocity_memory_ns);
+        let (c, blobs) = best_sight(&w, at);
+        let strong = Some(EnginePose::strong(w.motion.pose(at)));
+        let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+        assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+        let f = tr.state_at(t).unwrap().1;
+        assert_eq!(f.x.v, Vector3::zeros());
+        assert!((vel_sd(&f) - 1.4).abs() < 1e-6, "{}", vel_sd(&f));
+    }
+
+    /// After a blackout too long to keep the track in which the accelerometer was off, the new fix
+    /// contradicts the dead-reckoned pose, and takes no velocity from it.
+    #[test]
+    fn a_drifted_velocity_is_not_kept_after_a_blackout() {
+        for off in [8.0, 20.0] {
+            for start in [2.0, 2.5] {
+                let end = start + 0.52;
+                let w = touch_world(3);
+                let (mut tr, _) = run_with(
+                    &w,
+                    end,
+                    0.3,
+                    &Run {
+                        blackout: Some((start, end)),
+                        accel_off: Some((start, end, Vector3::x() * off)),
+                        ..Run::default()
+                    },
+                );
+                assert!(tr.velocity_confirmed && !tr.has_track());
+                let t = tr.newest_imu().unwrap();
+                let at = (t - 1_000_000_000) as f64 * 1e-9;
+                let (c, blobs) = best_sight(&w, at);
+                let truth = w.motion.pose(at);
+                let strong = Some(EnginePose::strong(truth));
+                let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+                assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+                let f = tr.state_at(t).unwrap().1;
+                assert_eq!(f.x.v, Vector3::zeros());
+                assert!((vel_sd(&f) - 1.4).abs() < 1e-6, "{}", vel_sd(&f));
+                let error =
+                    tr.body.world_from_model(&f.x).translation.vector - truth.translation.vector;
+                assert!(error.norm() < 0.015, "{error}");
+                let (tr, errors) = run_with(
+                    &w,
+                    end + 0.5,
+                    0.3,
+                    &Run {
+                        blackout: Some((start, end)),
+                        accel_off: Some((start, end, Vector3::x() * off)),
+                        measure_after: Some(end),
+                        ..Run::default()
+                    },
+                );
+                assert_eq!((tr.stats.acquisitions, tr.stats.relocks), (2, 0));
+                // a frame's delay at the hand's own speed
+                let worst = pct(&errors, 1.0);
+                assert!(
+                    errors.len() > 200 && worst < 0.04,
+                    "{off} m/s^2, {start} s: {worst} m"
+                );
+            }
+        }
+    }
+
+    /// A track that starts over from another ring hypothesis keeps a fast acquisition's velocity
+    /// uncertainty, and one that knew its velocity better knows it as at an acquisition.
+    #[test]
+    fn a_ring_hypothesis_keeps_the_fast_velocity_uncertainty() {
+        for (learned, sd) in [(None, 1.4), (Some(0.1f64), 0.5)] {
+            let (w, mut tr, t, truth, c, blobs) = given_up_in_fast_motion(1.0);
+            tr.params.velocity_memory_ns = 0;
+            let strong = Some(EnginePose::strong(truth));
+            let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+            assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+            if let Some(sd) = learned {
+                let f = &mut tr.history.back_mut().unwrap().1;
+                f.cov
+                    .fixed_view_mut::<3, 3>(VEL, VEL)
+                    .copy_from(&(Matrix3::identity() * sd * sd));
+            }
+            let turns: Vec<_> = tr.aliases.iter().map(|a| a.turn).collect();
+            tr.undecided = Some(Undecided {
+                since: t,
+                lead: vec![-1e9; turns.len()],
+                turns,
+            });
+            let before = tr.stats.alias_turns;
+            tr.decide(t, &w.cams[c], &blobs);
+            assert_eq!(tr.stats.alias_turns, before + 1);
+            let got = vel_sd(&tr.history.back().unwrap().1);
+            assert!((got - sd).abs() < 1e-6, "{got}");
+        }
+    }
+
+    /// The fast motion before an exposure counts when its frame arrives 350 ms late; a frame past
+    /// the history is still too old.
+    #[test]
+    fn a_late_frames_fast_motion_is_remembered() {
+        for (delay, acquired) in [(0.35, true), (0.45, false)] {
+            let w = touch_world(3);
+            let at = 1.0;
+            let truth = w.motion.pose(at);
+            let mut tr = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+            // the engine's pose is right: no ring turn is tried
+            tr.aliases.clear();
+            // a burst 60 to 95 ms before the exposure, at rest otherwise
+            for k in 0..=((at + delay) * 500.0f64).round() as u32 {
+                let s = f64::from(k) * 0.002;
+                let burst = (0.06..0.095).contains(&(at - s));
+                tr.imu(ImuSample {
+                    gyro: Vector3::x() * if burst { 8.0 } else { 0.0 },
+                    accel: truth.rotation.inverse() * Vector3::y() * G,
+                    ..imu(&w, s)
+                });
+            }
+            let t = 1_000_000_000 + (at * 1e9) as u64;
+            assert!(!acquired || tr.moving_fast(t));
+            let (c, blobs) = best_sight(&w, at);
+            let strong = Some(EnginePose::strong(truth));
+            let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+            if acquired {
+                assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+                // the acquisition's own snapshot
+                let f = tr.history.iter().find(|h| h.0 == t).unwrap().1;
+                assert!((vel_sd(&f) - 1.4).abs() < 1e-6, "{}", vel_sd(&f));
+            } else {
+                assert!(matches!(out, Outcome::TooOld), "{out:?}");
+            }
+        }
+    }
+
+    /// A frame 350 ms late is past the window the tilt check covers, so steady sideways
+    /// acceleration against a verified bias does not refuse its correct pose.
+    #[test]
+    fn a_late_frame_skips_the_tilt_check() {
+        let w = touch_world(3);
+        let (at, delay) = (1.0, 0.35);
+        let truth = w.motion.pose(at);
+        let mut tr = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        tr.aliases.clear();
+        tr.seed_verified_accel(Vector3::zeros(), 0.01);
+        // about 11.5 degrees from gravity
+        let accel = truth.rotation.inverse() * (Vector3::y() * G + Vector3::x() * 2.0);
+        for k in 0..=((at + delay) * 500.0f64).round() as u32 {
+            tr.imu(ImuSample {
+                accel,
+                ..imu(&w, f64::from(k) * 0.002)
+            });
+        }
+        let t = 1_000_000_000 + (at * 1e9) as u64;
+        let (c, blobs) = best_sight(&w, at);
+        let strong = Some(EnginePose::strong(truth));
+        let out = tr.frame(t, c, &w.cams[c], &blobs, strong, &[]);
+        assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+    }
+
+    /// A refused bridge pose's velocity does not stand in for the kept one when the kept
+    /// orientation finds the controller instead.
+    #[test]
+    fn a_refused_bridge_velocity_leaves_the_kept_one() {
+        for (memory, kept, sds) in [(1_000_000_000, 1.0, 0.5..0.6), (0, 0.0, 1.35..1.45)] {
+            let (w, mut tr, t, truth, c, blobs) = given_up_in_fast_motion(1.2);
+            tr.params.velocity_memory_ns = memory;
+            tr.set_overlap(true);
+            let before = tr.state_at(t).unwrap().1.x.v;
+            let off = truth * UnitQuaternion::from_euler_angles(0.0, 1.5, 0.0);
+            let bridge = EnginePose::bridge_with_vel(off, Some(Vector3::x()));
+            let out = tr.frame(t, c, &w.cams[c], &blobs, Some(bridge), &[]);
+            assert!(matches!(out, Outcome::Acquired(_)), "{out:?}");
+            assert_eq!(tr.stats.searched_acquisitions, 1);
+            let f = tr.state_at(t).unwrap().1;
+            assert_eq!(f.x.v, before * kept);
+            assert!(sds.contains(&vel_sd(&f)), "{}", vel_sd(&f));
+        }
+    }
+
+    /// An acquisition in fast motion starts from the velocity dead reckoned since a confirmed
+    /// track's last update, or from a wide one when that is too long ago or its pose ran off. A slow
+    /// one starts near rest.
+    #[test]
+    fn an_acquisition_keeps_a_recent_velocity() {
+        let (w, tr, t, truth, c, blobs) = given_up_in_fast_motion(1.0);
+        let before = tr.state_at(t).unwrap().1.x.v;
+        assert!(before.norm() > 4.0, "{before}");
+        for (memory, fast, off, kept, sds) in [
+            (0, true, 0.0, 0.0, 1.35..1.45),
+            (1_000_000_000, true, 0.0, 1.0, 0.5..0.6),
+            (1_000_000_000, true, 0.3, 0.0, 1.35..1.45),
+            (1_000_000_000, false, 0.0, 0.0, 0.45..0.55),
+        ] {
+            let mut tr = tr.clone();
+            for (_, f) in &mut tr.history {
+                f.x.p.x += off;
+            }
+            if !fast {
+                for s in &mut tr.imu {
+                    s.gyro = Vector3::zeros();
+                    s.accel = truth.rotation.inverse() * Vector3::y() * tr.params.gravity;
+                }
+            }
+            tr.params.velocity_memory_ns = memory;
+            let outcome = tr.frame(
+                t,
+                c,
+                &w.cams[c],
+                &blobs,
+                Some(EnginePose::strong(truth)),
+                &[],
+            );
+            assert!(matches!(outcome, Outcome::Acquired(_)), "{outcome:?}");
+            let f = tr.state_at(t).unwrap().1;
+            assert_eq!(f.x.v, before * kept);
+            let sd = vel_sd(&f);
+            assert!(sds.contains(&sd), "{sd}");
+        }
     }
 
     #[test]
