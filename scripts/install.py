@@ -11,9 +11,13 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import select
 import shlex
 import shutil
+import signal
 import subprocess
+import time
 import sys
 import tempfile
 
@@ -21,6 +25,11 @@ ROOT = Path(__file__).resolve().parents[1]
 LICENSE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "third_party/openhmd/LICENSE", "third_party/openhmd/LICENSE-OpenCV", "third_party/openhmd/src/drv_oculus_rift/rift-sensor-camera.c", "third_party/openhmd/src/drv_oculus_rift/rift-sensor-pose.c", "third_party/licenses/nxjson-MIT.txt", "third_party/licenses/miniz-Unlicense.txt", "third_party/openvr/LICENSE", "third_party/openvr/PROVENANCE.md")
 
 
+SONAME = "libopenhmd.so.0"
+LIBRARY_ALIAS = re.compile(r"^libopenhmd\.so(?:\.\d+)*$")
+BUILD_TOOLS = ("cargo", "cc", "meson", "ninja", "pkg-config")
+# meson.build selects hidapi's hidraw backend on Linux.
+BUILD_LIBRARIES = (("libusb-1.0",), ("libjpeg",), ("hidapi-hidraw",))
 OCULUS_USB_VENDOR = "2833"
 GUI_MIN_RUST = (1, 95)
 # Must match gui/src/desktop.rs (`files()`).
@@ -79,6 +88,99 @@ def refresh_desktop_caches():
             subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             pass
+
+
+def build_problems(no_service):
+    """List what building from source and starting the service would lack, before compiling."""
+    # bindgen reports a missing clang itself, honouring CLANG_PATH.
+    problems = [f"{tool} is not installed" for tool in BUILD_TOOLS if shutil.which(tool) is None]
+    if shutil.which("pkg-config"):
+        for names in BUILD_LIBRARIES:
+            if all(subprocess.run(["pkg-config", "--exists", name]).returncode for name in names):
+                problems.append(f"the {names[0]} development files are not installed")
+    if not no_service:
+        try:
+            session = subprocess.run(["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL).returncode == 0
+        except OSError:
+            session = False
+        if not session:
+            problems.append("no systemd user session is reachable; log in to a desktop session or pass --no-service")
+    return problems
+
+
+def tray_pids(binary, proc=Path("/proc")):
+    """Tray processes of this user running the installed cv1touch-gui, matched by executable path.
+
+    Windows started with other arguments, such as pairing or setup, are left running."""
+    pids = []
+    for entry in proc.iterdir():
+        try:
+            if entry.name.isdigit() and entry.stat().st_uid == os.geteuid():
+                arguments = (entry / "cmdline").read_bytes().split(b"\0")[1:-1]
+                if os.readlink(entry / "exe").removesuffix(" (deleted)") == str(binary) and arguments in ([], [b"--open"]):
+                    pids.append(int(entry.name))
+        except OSError:
+            continue
+    return pids
+
+
+SESSION_VARIABLES = (b"DBUS_SESSION_BUS_ADDRESS", b"DISPLAY", b"WAYLAND_DISPLAY")
+
+
+def same_session(pid, proc=Path("/proc")):
+    """Whether the process runs in the installer's desktop session; an unreadable environment does not."""
+    try:
+        environ = dict(item.partition(b"=")[::2] for item in (proc / str(pid) / "environ").read_bytes().split(b"\0") if item)
+    except OSError:
+        return False
+    return all(environ.get(name) == os.environb.get(name) for name in SESSION_VARIABLES)
+
+
+def restart_tray(binary, pids, wait=5.0, settle=1.0):
+    """Stop the tray running the previous binary and start the new one in a graphical session.
+
+    Returns False, leaving the restart to the user, when the new tray cannot be confirmed running."""
+    # Without a session to start the new tray in, leave the old one running.
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return False
+    # A tray in another session cannot be relaunched from here.
+    if not all(same_session(pid) for pid in pids):
+        return False
+    # SIGTERM ends only the tray process; setup and pairing windows run as their own processes.
+    # A pidfd taken before rechecking the match keeps a reused PID from being signalled.
+    handles = []
+    try:
+        for pid in pids:
+            try:
+                handles.append(os.pidfd_open(pid))
+            except ProcessLookupError:
+                continue
+            if pid not in tray_pids(binary):
+                os.close(handles.pop())
+        for handle in handles:
+            try:
+                signal.pidfd_send_signal(handle, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + wait
+        for handle in handles:
+            # A pidfd becomes readable when its process exits.
+            if not select.select([handle], [], [], max(0.0, deadline - time.monotonic()))[0]:
+                return False
+        # The singleton is free now; a replacement that exits at once handed off to another tray.
+        tray = subprocess.Popen([str(binary)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            tray.wait(timeout=settle)
+        except subprocess.TimeoutExpired:
+            return True
+        return False
+    except (OSError, AttributeError):
+        return False
+    finally:
+        for handle in handles:
+            os.close(handle)
 
 
 def steamvr_runtime():
@@ -187,11 +289,11 @@ def artifacts(args, staging, status=None):
     native = native_build(profile.parent, "release")
     for name in ("cv1touch", "cv1touchd"):
         shutil.copy2(profile / name, staging / name)
+    # Stage one copy of the SONAME file and relative links for the other library names.
+    shutil.copy2(native / "third_party/openhmd" / SONAME, staging / SONAME)
     for library in (native / "third_party/openhmd").glob("libopenhmd.so*"):
-        if not library.is_file():
-            continue
-        # Dereference the SONAME links so every installed name is independently usable.
-        shutil.copy2(library, staging / library.name)
+        if library.name != SONAME and library.is_file() and LIBRARY_ALIAS.match(library.name):
+            os.symlink(SONAME, staging / library.name)
     shutil.copy2(native / "driver/driver_cv1touch.so", staging / "driver_cv1touch.so")
     shutil.copy2(ROOT / "driver/cv1touch/driver.vrdrivermanifest", staging / "driver.vrdrivermanifest")
     for name in LICENSE_FILES:
@@ -287,6 +389,17 @@ def recover_transaction(prefix):
     entries = json.loads(journal.read_text())
     for entry in reversed(entries):
         destination = Path(entry["destination"])
+        if "link" in entry:
+            if (os.readlink(destination) != entry["old_link"] if destination.is_symlink() else
+                    destination.exists() and digest(destination) not in (entry["old_sha256"], entry.get("new_sha256"))):
+                raise RuntimeError(f"modified during upgrade, recovery retained at {transaction}: {destination}")
+            if entry["old_link"] is not None:
+                publish_link(lambda staged: os.symlink(entry["old_link"], staged), destination)
+            elif entry["backup"] is not None:
+                atomic_copy(transaction / entry["backup"], destination)
+            else:
+                destination.unlink(missing_ok=True)
+            continue
         if destination.is_symlink():
             raise RuntimeError(f"transaction destination changed, recovery retained at {transaction}")
         current = digest(destination) if destination.exists() else None
@@ -300,19 +413,27 @@ def recover_transaction(prefix):
     sync_directory(prefix)
 
 
-def replace_transaction(prefix, sources):
+def replace_transaction(prefix, sources, links=None):
+    """Replace files with sources and make links (destination to target) as one recoverable change."""
+    links = links or {}
     transaction = prefix / ".cv1touch-transaction"
     transaction.mkdir(mode=0o700)
     entries = []
-    for index, (destination, source) in enumerate(sources.items()):
+    for index, (destination, source) in enumerate([*sources.items(), *links.items()]):
         backup = None
         old = None
-        if destination.exists():
+        link = destination in links
+        old_link = os.readlink(destination) if link and destination.is_symlink() else None
+        if old_link is None and destination.exists():
             backup = f"backup-{index}"
             shutil.copy2(destination, transaction / backup)
             with (transaction / backup).open("rb") as saved:
                 os.fsync(saved.fileno())
             old = digest(destination)
+        if link:
+            entries.append({"destination": str(destination), "link": source, "old_link": old_link, "backup": backup,
+                            "old_sha256": old, "new_sha256": digest(sources[destination.parent / source])})
+            continue
         entries.append({"destination": str(destination), "backup": backup, "old_sha256": old, "new_sha256": digest(source)})
     # Recovery must never see a partially written journal as a recovery marker.
     staged_journal = transaction / "journal.json.tmp"
@@ -326,11 +447,24 @@ def replace_transaction(prefix, sources):
     try:
         for destination, source in sources.items():
             atomic_copy(source, destination)
+        for destination, target in links.items():
+            publish_link(lambda staged: os.link(destination.parent / target, staged), destination)
     except Exception:
         recover_transaction(prefix)
         raise
     shutil.rmtree(transaction)
     sync_directory(prefix)
+
+
+def publish_link(make, destination):
+    """Create a link at a fresh name beside destination with make, then move it into place."""
+    staged = destination.with_name(f".cv1touch-link-{secrets.token_hex(8)}")
+    make(staged)
+    try:
+        os.replace(staged, destination)
+    finally:
+        staged.unlink(missing_ok=True)
+    sync_directory(destination.parent)
 
 
 def owned_destination(prefix, relative):
@@ -348,7 +482,7 @@ def install(args):
     prefix = args.prefix.resolve()
     recover_transaction(prefix)
     previous = read_manifest(prefix)
-    unit_path = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "systemd/user/cv1touchd.service"
+    unit_path = xdg("XDG_CONFIG_HOME", ".config") / "systemd/user/cv1touchd.service"
     unit = service_text(prefix / "bin/cv1touchd")
     if not args.no_service and (unit_path.exists() or unit_path.is_symlink()):
         expected = previous.get("service_sha256")
@@ -365,7 +499,11 @@ def install(args):
             raise RuntimeError(f"SteamVR was not found at {runtime}: install it from Steam; if it is installed, start it once "
                                "so it records where it is installed, or set CV1TOUCH_STEAMVR to its folder; then quit "
                                "SteamVR and run python3 scripts/install.py again")
-    with tempfile.TemporaryDirectory(prefix="cv1touch-install-") as temporary:
+    if not args.artifacts and not args.no_build and (problems := build_problems(args.no_service)):
+        raise RuntimeError("cannot build cv1touch: " + "; ".join(problems) + "; docs/setup.md lists the packages")
+    # Stage inside the prefix: /tmp may be mounted noexec, and staged binaries run before publication.
+    prefix.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".cv1touch-staging-", dir=prefix) as temporary:
         gui_status = {}
         bundle = artifacts(args, Path(temporary), status=gui_status)
         no_gui = getattr(args, "no_gui", False)
@@ -373,14 +511,14 @@ def install(args):
         previous_desktop = previous.get("desktop_files", {})
         with stage(f"Installing in {prefix}"):
             names = ["cv1touch", "cv1touchd", "driver_cv1touch.so", "driver.vrdrivermanifest"]
-            libraries = sorted(p for p in bundle.glob("libopenhmd.so*") if p.is_file())
-            if not (bundle / "libopenhmd.so.0").is_file():
-                raise RuntimeError("bundle is missing the required libopenhmd.so.0 SONAME")
+            if not (bundle / SONAME).is_file():
+                raise RuntimeError(f"bundle is missing the required {SONAME} SONAME")
+            links = sorted(f"lib/cv1touch/{p.name}" for p in bundle.glob("libopenhmd.so*") if p.name != SONAME and p.is_file() and LIBRARY_ALIAS.match(p.name))
             sources = {f"bin/{name}": bundle / name for name in names[:2]}
             if has_gui:
                 sources["bin/cv1touch-gui"] = bundle / "cv1touch-gui"
             sources.update({f"lib/cv1touch/{name}": bundle / name for name in names[2:]})
-            sources.update({f"lib/cv1touch/{p.name}": p for p in libraries})
+            sources[f"lib/cv1touch/{SONAME}"] = bundle / SONAME
             sources["lib/cv1touch/install.py"] = Path(__file__).resolve()
             for name in LICENSE_FILES:
                 source = bundle / name if (bundle / name).is_file() else ROOT / name
@@ -396,6 +534,17 @@ def install(args):
                     if not expected or destination.is_symlink() or digest(destination) != expected:
                         raise RuntimeError(f"refusing to replace an unmanaged or modified file: {destination}; "
                                                "move it aside or delete it, then run the installer again")
+            for relative in links:
+                destination = owned_destination(prefix, relative)
+                if destination.is_symlink():
+                    owned = relative in previous.get("links", {}) and os.readlink(destination) == SONAME
+                elif destination.exists():
+                    owned = previous["files"].get(relative) == digest(destination)
+                else:
+                    owned = True
+                if not owned:
+                    raise RuntimeError(f"refusing to replace an unmanaged or modified file: {destination}; "
+                                       "move it aside or delete it, then run the installer again")
             if has_gui:
                 for path in desktop_paths():
                     if path.exists() or path.is_symlink():
@@ -427,6 +576,9 @@ def install(args):
             # Preserve their original digests rather than adopting local changes.
             managed = dict(previous["files"])
             managed.update({relative: digest(source) for relative, source in sources.items()})
+            # Alias names are hard links to the SONAME copy: regular files that earlier releases'
+            # installers also accept as their own, so rolling back keeps working.
+            managed.update({relative: digest(bundle / SONAME) for relative in links})
             replacements = {owned_destination(prefix, relative): source for relative, source in sources.items()}
             if not args.no_service:
                 source = Path(temporary) / "cv1touchd.service"
@@ -437,6 +589,10 @@ def install(args):
                 "steamvr": previous.get("steamvr", False),
                 "desktop": previous.get("desktop", False),
                 "desktop_files": dict(previous_desktop),
+                # Symbolic links an earlier install made stay owned until replaced.
+                "links": {relative: target for relative, target in previous.get("links", {}).items()
+                          if relative not in links and owned_destination(prefix, relative).is_symlink()
+                          and os.readlink(owned_destination(prefix, relative)) == target},
             }
             # A failed/partial CLI attempt cannot establish ownership. Keep cleanup tools
             # until a retry succeeds, including when publication after CLI success fails.
@@ -450,7 +606,8 @@ def install(args):
             manifest.write_text(json.dumps(record, indent=2) + "\n")
             replacements[manifest_path(prefix)] = manifest
             prefix.mkdir(parents=True, exist_ok=True)
-            replace_transaction(prefix, replacements)
+            tray = tray_pids(prefix / "bin/cv1touch-gui") if has_gui and previous.get("files") else []
+            replace_transaction(prefix, replacements, {owned_destination(prefix, relative): SONAME for relative in links})
         if not args.no_steamvr:
             with stage("Registering the driver with SteamVR"):
                 registered = run([prefix / "bin/cv1touch", "steamvr", "install", *legacy_args])
@@ -494,6 +651,7 @@ def install(args):
                             path.unlink(missing_ok=True)
                     refresh_desktop_caches()
                     raise
+    restarted = restart_tray(prefix / "bin/cv1touch-gui", tray) if tray else None
     if not args.no_service:
         with stage("Restarting the cv1touchd service" if previous.get("service") else "Starting the cv1touchd service"):
             run(["systemctl", "--user", "daemon-reload"])
@@ -506,7 +664,7 @@ def install(args):
         args.no_service,
         upgrade=bool(previous.get("files")),
         unit=unit_state,
-        gui=has_gui,
+        gui=has_gui and restarted is not True,
         gui_skipped_rust=gui_status.get("gui_skipped_rust"),
     )))
 
@@ -622,6 +780,8 @@ def uninstall(args):
     if record.get("steamvr_pending"):
         raise RuntimeError("SteamVR registration ownership is unresolved; installation unchanged; "
                            "retry this installer without --no-steamvr before uninstalling")
+    managed_dirs = {owned_destination(prefix, relative).parent for relative in [*record["files"], *record.get("links", {})]}
+    owns_gui = "bin/cv1touch-gui" in record["files"]
     skipped = []
     if record.get("service") and args.no_service:
         skipped.append("--no-service")
@@ -663,6 +823,10 @@ def uninstall(args):
         record.pop("service", None)
         record.pop("service_sha256", None)
         write_manifest(prefix, record)
+    for relative, target in record.get("links", {}).items():
+        path = owned_destination(prefix, relative)
+        if path.is_symlink() and os.readlink(path) == target:
+            path.unlink()
     kept = {}
     for relative, expected in record["files"].items():
         path = owned_destination(prefix, relative)
@@ -671,14 +835,45 @@ def uninstall(args):
             print(f"Keeping modified file: {path}", file=sys.stderr)
         else:
             path.unlink(missing_ok=True)
+    # The desktop app writes this entry when its start-at-login setting is on; remove it only if it starts the
+    # desktop app this uninstall just removed, before a retained file can end the uninstall.
+    autostart = xdg("XDG_CONFIG_HOME", ".config") / "autostart/cv1touch-gui.desktop"
+    if owns_gui and "bin/cv1touch-gui" not in kept and autostart.is_file() and not autostart.is_symlink():
+        try:
+            entry = autostart.read_text().splitlines()
+        except (OSError, UnicodeDecodeError) as error:
+            print(f"warning: left {autostart} in place: {error}", file=sys.stderr)
+            entry = []
+        if f"Exec={exec_arg(prefix / 'bin/cv1touch-gui')}" in entry:
+            autostart.unlink()
     if kept:
         record["files"] = kept
         write_manifest(prefix, record)
         raise RuntimeError("modified files remain; installation manifest retained")
     manifest.unlink()
+    remove_empty(managed_dirs, prefix)
     print(f"cv1touch is removed. Your calibration and settings are kept in {xdg('XDG_CONFIG_HOME', '.config') / 'cv1touch'} "
           f"and your recordings in {xdg('XDG_STATE_HOME', '.local/state') / 'cv1touch'} (delete those folders to remove "
           "them too). If you installed the udev rule, it stays in /etc/udev/rules.d.")
+
+
+def exec_arg(path):
+    """path as one argument of a desktop entry's Exec key, escaped the way the desktop app writes it."""
+    text = str(path)
+    if not all(c.isascii() and (c.isalnum() or c in "/._-+") for c in text):
+        text = '"' + "".join("\\" + c if c in '"`$\\' else c for c in text) + '"'
+    return text.replace("\\", "\\\\").replace("%", "%%")
+
+
+def remove_empty(directories, stop):
+    """Remove each of directories and then its parents below stop, while they are empty."""
+    for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+        while directory != stop and directory.is_relative_to(stop) and not directory.is_symlink():
+            try:
+                directory.rmdir()
+            except OSError:
+                break
+            directory = directory.parent
 
 
 def main():

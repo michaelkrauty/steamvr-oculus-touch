@@ -6,7 +6,11 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -35,16 +39,48 @@ impl From<&str> for StatusError {
 
 pub type StatusResult = Result<Value, StatusError>;
 
-pub enum Update {
-    Status(StatusResult, Instant),
-    Doctor(Result<Value, String>),
-    Config(crate::config_stats::ConfigStats),
+/// Holds only the newest value, so a window that stops reading never queues samples.
+pub struct Latest<T>(Mutex<Option<T>>);
+
+impl<T> Default for Latest<T> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
 }
 
+impl<T> Latest<T> {
+    pub fn put(&self, value: T) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+    }
+
+    pub fn take(&self) -> Option<T> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+pub type Doctor = (crate::config_stats::ConfigStats, Result<Value, String>);
+
 pub struct Client {
-    pub updates: Receiver<Update>,
+    pub status: Arc<Latest<(StatusResult, Instant)>>,
+    pub doctor: Arc<Latest<Doctor>>,
+    shown: Arc<AtomicBool>,
     refresh: Sender<()>,
     poll: Sender<()>,
+}
+
+/// Waits for the next sample: `interval` while shown, else until woken.
+/// Returns false once the client is gone.
+fn wait(wake: &Receiver<()>, shown: &AtomicBool, interval: Duration) -> bool {
+    let woken = if shown.load(Ordering::Relaxed) {
+        match wake.recv_timeout(interval) {
+            Err(mpsc::RecvTimeoutError::Timeout) => return true,
+            other => other.is_ok(),
+        }
+    } else {
+        wake.recv().is_ok()
+    };
+    while wake.try_recv().is_ok() {}
+    woken
 }
 
 /// The second status sample follows the first quickly so that rates appear at once.
@@ -57,46 +93,46 @@ pub const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 
 impl Client {
     pub fn start(ctx: eframe::egui::Context) -> Self {
-        let (updates_tx, updates) = mpsc::channel();
         let (refresh, requests) = mpsc::channel();
         let (poll, polls) = mpsc::channel();
+        let shown = Arc::new(AtomicBool::new(true));
+        let client = Self {
+            status: Arc::default(),
+            doctor: Arc::default(),
+            shown: shown.clone(),
+            refresh,
+            poll,
+        };
         // Separate workers keep a slow doctor from delaying the live status board.
-        let tx = updates_tx.clone();
-        let repaint = ctx.clone();
+        let (slot, awake, repaint) = (client.status.clone(), shown.clone(), ctx.clone());
         thread::spawn(move || {
             let mut interval = FIRST_INTERVAL;
             loop {
-                if tx.send(Update::Status(status(), Instant::now())).is_err() {
-                    break;
-                }
+                slot.put((status(), Instant::now()));
                 repaint.request_repaint();
-                match polls.recv_timeout(interval) {
-                    Ok(()) => while polls.try_recv().is_ok() {},
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                if !wait(&polls, &awake, interval) {
+                    break;
                 }
                 interval = STATUS_INTERVAL;
             }
         });
+        let slot = client.doctor.clone();
         thread::spawn(move || loop {
             let config = crate::config_stats::ConfigStats::load();
-            let result = invoke("doctor");
-            if updates_tx.send(Update::Config(config)).is_err()
-                || updates_tx.send(Update::Doctor(result)).is_err()
-            {
+            slot.put((config, invoke("doctor")));
+            ctx.request_repaint();
+            if !wait(&requests, &shown, Duration::from_secs(30)) {
                 break;
             }
-            ctx.request_repaint();
-            match requests.recv_timeout(Duration::from_secs(30)) {
-                Ok(()) => while requests.try_recv().is_ok() {},
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
         });
-        Self {
-            updates,
-            refresh,
-            poll,
+        client
+    }
+
+    /// Pauses polling while the window is hidden and samples at once when it is shown again.
+    pub fn set_shown(&self, shown: bool) {
+        if self.shown.swap(shown, Ordering::Relaxed) != shown && shown {
+            self.poll();
+            self.refresh();
         }
     }
 
@@ -426,5 +462,40 @@ mod tests {
         let error = socket_status(&path).unwrap_err();
         assert!(error.down, "{error:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn latest_keeps_only_the_newest_value() {
+        let slot = Latest::default();
+        assert_eq!(slot.take(), None);
+        for i in 0..1000 {
+            slot.put(i);
+        }
+        assert_eq!(slot.take(), Some(999));
+        assert_eq!(slot.take(), None);
+    }
+
+    #[test]
+    fn hidden_polling_waits_until_woken() {
+        let (wake, rx) = mpsc::channel();
+        let shown = Arc::new(AtomicBool::new(false));
+        let (done_tx, done) = mpsc::channel();
+        let flag = shown.clone();
+        thread::spawn(move || {
+            let _ = done_tx.send(wait(&rx, &flag, Duration::from_millis(1)));
+        });
+        assert!(done.recv_timeout(Duration::from_millis(200)).is_err());
+        wake.send(()).unwrap();
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(true));
+
+        let (_wake, rx) = mpsc::channel::<()>();
+        shown.store(true, Ordering::Relaxed);
+        assert!(wait(&rx, &shown, Duration::from_millis(1)));
+        drop(wake);
     }
 }

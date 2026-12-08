@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -416,6 +417,9 @@ class InstallTests(unittest.TestCase):
         cargo = fakebin / "cargo"
         cargo.write_text(f"#!{sys.executable}\n" + FAKE_CARGO)
         cargo.chmod(0o755)
+        for tool in INSTALLER.BUILD_TOOLS[1:]:
+            (fakebin / tool).write_text("#!/bin/sh\n")
+            (fakebin / tool).chmod(0o755)
         target = self.root / "target"
         self.env.update(PATH=str(fakebin), FAKE_TARGET=str(target))
         command = [sys.executable, str(SCRIPT), "--prefix", str(self.prefix), "--no-steamvr", "--no-service"]
@@ -574,30 +578,361 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(service.read_text(), "existing user service")
         self.assertFalse((self.prefix / "bin/cv1touch").exists())
 
+    def legacy_library(self, relative, contents):
+        """Add a library copy owned the way installers before SONAME links recorded it."""
+        manifest = self.prefix / "lib/cv1touch/install-manifest.json"
+        record = json.loads(manifest.read_text())
+        (self.prefix / relative).write_bytes(contents)
+        record["files"][relative] = hashlib.sha256(contents).hexdigest()
+        manifest.write_text(json.dumps(record))
+        return record["files"][relative]
+
+    def test_library_names_are_links_to_one_soname_copy(self):
+        (self.bundle / "libopenhmd.so.0.1").write_bytes(b"duplicate")
+        self.assertEqual(self.invoke().returncode, 0)
+        lib = self.prefix / "lib/cv1touch"
+        self.assertTrue((lib / "libopenhmd.so.0").is_file())
+        self.assertFalse((lib / "libopenhmd.so.0").is_symlink())
+        record = json.loads((lib / "install-manifest.json").read_text())
+        for name in ("libopenhmd.so", "libopenhmd.so.0.1"):
+            self.assertFalse((lib / name).is_symlink())
+            self.assertTrue((lib / name).samefile(lib / "libopenhmd.so.0"))
+            self.assertEqual(record["files"][f"lib/cv1touch/{name}"], record["files"]["lib/cv1touch/libopenhmd.so.0"])
+        self.assertEqual(record["links"], {})
+        # A link replaced by the user is kept on upgrade and uninstall.
+        (lib / "libopenhmd.so").unlink()
+        (lib / "libopenhmd.so").symlink_to(self.root / "elsewhere")
+        refused = self.invoke()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("unmanaged or modified file", refused.stderr)
+        kept = self.invoke("--uninstall")
+        self.assertIn("Keeping modified file", kept.stderr)
+        self.assertEqual(os.readlink(lib / "libopenhmd.so"), str(self.root / "elsewhere"))
+        self.assertFalse((lib / "libopenhmd.so.0.1").exists())
+
+    def test_artifacts_stage_one_library_copy_and_relative_links(self):
+        target = self.root / "target"
+        (target / "release").mkdir(parents=True)
+        native = self.root / "native"
+        openhmd = native / "third_party/openhmd"
+        openhmd.mkdir(parents=True)
+        (native / "driver").mkdir()
+        (target / "release/cv1touch-native-dir").write_text(str(native))
+        for name in ("cv1touch", "cv1touchd"):
+            (target / "release" / name).write_bytes(b"binary")
+        (openhmd / "libopenhmd.so.0").write_bytes(b"library")
+        (openhmd / "libopenhmd.so").symlink_to("libopenhmd.so.0")
+        (openhmd / "libopenhmd.so.0.1.0").write_bytes(b"library")
+        # Meson places its object directory and symbol files beside the shared library.
+        (openhmd / "libopenhmd.so.0.1.0.p").mkdir()
+        (openhmd / "libopenhmd.so.0.1.0.symbols").write_bytes(b"symbols")
+        (native / "driver/driver_cv1touch.so").write_bytes(b"driver")
+        staging = self.root / "staging"
+        staging.mkdir()
+        args = mock.Mock(artifacts=None, no_build=True, target_dir=target, no_gui=True)
+        with mock.patch.object(INSTALLER.subprocess, "check_output", return_value=json.dumps({"target_directory": str(target)})):
+            INSTALLER.artifacts(args, staging)
+        self.assertEqual((staging / "libopenhmd.so.0").read_bytes(), b"library")
+        self.assertEqual(os.readlink(staging / "libopenhmd.so"), "libopenhmd.so.0")
+        self.assertEqual(os.readlink(staging / "libopenhmd.so.0.1.0"), "libopenhmd.so.0")
+        self.assertFalse((staging / "libopenhmd.so.0.1.0.p").exists())
+        self.assertFalse((staging / "libopenhmd.so.0.1.0.symbols").exists())
+
+    def test_build_prerequisites_are_checked_before_compiling(self):
+        fakebin = self.root / "fakebin"
+        fakebin.mkdir()
+        for tool in ("cargo", "pkg-config"):
+            (fakebin / tool).write_text("#!/bin/sh\n[ \"$2\" = hidapi-libusb ] && exit 0\n[ \"$1\" = --exists ] && exit 1\nexit 0\n")
+            (fakebin / tool).chmod(0o755)
+        self.env.update(PATH=str(fakebin))
+        result = subprocess.run([sys.executable, str(SCRIPT), "--prefix", str(self.prefix), "--no-steamvr"],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        for problem in ("cc is not installed", "meson is not installed", "libusb-1.0 development files",
+                        "libjpeg development files", "no systemd user session"):
+            self.assertIn(problem, result.stderr)
+        # The Linux build selects hidapi's hidraw backend; the libusb one does not satisfy it.
+        self.assertIn("hidapi-hidraw development files", result.stderr)
+        self.assertFalse((self.prefix / "bin").exists())
+        with mock.patch.object(INSTALLER.shutil, "which", return_value="/usr/bin/tool"), \
+                mock.patch.object(INSTALLER.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertEqual(INSTALLER.build_problems(no_service=True), [])
+        self.assertNotIn("systemctl", str(run.call_args_list))
+        # bindgen diagnoses a missing clang itself.
+        which = lambda tool: None if tool == "clang" else f"/usr/bin/{tool}"
+        with mock.patch.object(INSTALLER.shutil, "which", side_effect=which), \
+                mock.patch.object(INSTALLER.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            self.assertEqual(INSTALLER.build_problems(no_service=True), [])
+        # Prepared bundles and --no-service installs skip the build and session checks.
+        self.assertEqual(self.invoke().returncode, 0)
+
+    def test_staged_binaries_run_from_the_install_prefix(self):
+        self.fake_integrations()
+        log = self.root / "check-location"
+        (self.bundle / "cv1touch").write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                                              f"with Path({str(log)!r}).open('a') as f: print(sys.argv[0], file=f)\n")
+        (self.bundle / "cv1touch").chmod(0o755)
+        args = mock.Mock(prefix=self.prefix, artifacts=None, no_build=True, no_service=True, no_steamvr=False, no_gui=True)
+
+        def stage(args, staging, status=None):
+            for name in self.bundle.iterdir():
+                shutil.copy2(name, staging / name.name)
+            return staging
+
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(INSTALLER, "artifacts", side_effect=stage), \
+                redirect_stderr(io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+            INSTALLER.install(args)
+        check = Path(log.read_text().splitlines()[0])
+        self.assertEqual(check.parent.parent, self.prefix.resolve())
+        self.assertTrue(check.parent.name.startswith(".cv1touch-staging-"))
+        self.assertEqual([p.name for p in self.prefix.iterdir() if p.name.startswith(".cv1touch-staging")], [])
+
+    def test_xdg_config_home_must_be_absolute(self):
+        self.fake_integrations()
+        for value in ("", "relative/config"):
+            with self.subTest(value=value):
+                self.env["XDG_CONFIG_HOME"] = value
+                self.assertEqual(self.invoke(service=True).returncode, 0)
+                self.assertTrue((self.root / ".config/systemd/user/cv1touchd.service").is_file())
+                self.assertFalse(Path("relative").exists())
+                self.assertEqual(self.invoke("--uninstall", service=True).returncode, 0)
+
+    def test_upgrade_restarts_a_running_tray(self):
+        (self.bundle / "cv1touch-gui").write_text(f"#!{sys.executable}\n")
+        (self.bundle / "cv1touch-gui").chmod(0o755)
+        self.env["XDG_DATA_HOME"] = str(self.root / "data")
+        args = mock.Mock(prefix=self.prefix, artifacts=self.bundle, no_build=True, no_service=True, no_steamvr=True, no_gui=False)
+        gui = self.prefix.resolve() / "bin/cv1touch-gui"
+        with mock.patch.dict(os.environ, self.env), mock.patch("sys.stdout", io.StringIO()) as out, \
+                mock.patch.object(INSTALLER, "tray_pids", return_value=[4242]) as pids, \
+                mock.patch.object(INSTALLER, "restart_tray", return_value=True) as restart:
+            INSTALLER.install(args)
+            restart.assert_not_called()
+            INSTALLER.install(args)
+        pids.assert_called_once_with(gui)
+        restart.assert_called_once_with(gui, [4242])
+        self.assertNotIn("quit and reopen", out.getvalue())
+
+    def test_restart_tray_signals_only_the_matched_tray(self):
+        binary = Path("/prefix/bin/cv1touch-gui")
+        clean = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+
+        def restart(env, popen=None, exited=True, matched=(7,), settle=None, session=True):
+            launched = mock.Mock()
+            launched.wait.side_effect = settle or subprocess.TimeoutExpired("gui", 1)
+            with mock.patch.dict(os.environ, {**clean, **env}, clear=True), \
+                    mock.patch.object(INSTALLER.os, "pidfd_open", side_effect=lambda pid: 100 + pid) as pidfd, \
+                    mock.patch.object(INSTALLER.os, "close") as close, \
+                    mock.patch.object(INSTALLER.os, "kill") as kill, \
+                    mock.patch.object(INSTALLER, "tray_pids", return_value=list(matched)), \
+                    mock.patch.object(INSTALLER, "same_session", return_value=session), \
+                    mock.patch.object(INSTALLER.signal, "pidfd_send_signal") as send, \
+                    mock.patch.object(INSTALLER.select, "select", side_effect=lambda r, w, x, t: (r if exited else [], [], [])), \
+                    mock.patch.object(INSTALLER.subprocess, "run") as run, \
+                    mock.patch.object(INSTALLER.subprocess, "Popen", side_effect=popen, return_value=launched) as start:
+                result = INSTALLER.restart_tray(binary, [7, 8], wait=0)
+            # No broadcast quit, no signal by bare PID, and every pidfd is closed.
+            run.assert_not_called()
+            kill.assert_not_called()
+            self.assertEqual(sorted(c.args[0] for c in close.call_args_list), [100 + c.args[0] for c in pidfd.call_args_list])
+            return result, send, start
+
+        # PID 8 was reused by another process after discovery: it is not signalled.
+        for env in ({"DISPLAY": ":0"}, {"WAYLAND_DISPLAY": "wayland-0"}):
+            result, send, start = restart(env)
+            self.assertTrue(result)
+            send.assert_called_once_with(107, INSTALLER.signal.SIGTERM)
+            self.assertEqual(start.call_args.args[0], [str(binary)])
+        # Without a session to relaunch it in, the old tray keeps running.
+        result, send, start = restart({})
+        self.assertFalse(result)
+        send.assert_not_called()
+        # A tray in another desktop session keeps running.
+        result, send, start = restart({"DISPLAY": ":0"}, session=False)
+        self.assertFalse(result)
+        send.assert_not_called()
+        start.assert_not_called()
+        # An old tray still running, a replacement that handed off and exited, or a failed launch
+        # each leave the restart to the user instead of failing the install.
+        result, _, start = restart({"DISPLAY": ":0"}, exited=False)
+        self.assertFalse(result)
+        start.assert_not_called()
+        self.assertFalse(restart({"DISPLAY": ":0"}, settle=[0])[0])
+        self.assertFalse(restart({"DISPLAY": ":0"}, popen=OSError)[0])
+
+    def test_tray_pids_match_the_installed_executable(self):
+        proc = self.root / "proc"
+        binary = self.prefix / "bin/cv1touch-gui"
+        for pid, exe in (("10", f"{binary} (deleted)"), ("11", str(binary)), ("12", "/usr/bin/cv1touch-gui"), ("self", str(binary))):
+            (proc / pid).mkdir(parents=True)
+            (proc / pid / "exe").symlink_to(exe)
+            (proc / pid / "cmdline").write_bytes(f"{exe}\0".encode())
+        (proc / "13").mkdir()
+        # Pairing and setup windows are not the tray.
+        for pid, arguments in (("14", "--pair\0"), ("15", "--setup\0pair\0"), ("16", "--open\0")):
+            (proc / pid).mkdir()
+            (proc / pid / "exe").symlink_to(binary)
+            (proc / pid / "cmdline").write_bytes(f"{binary}\0{arguments}".encode())
+        self.assertEqual(sorted(INSTALLER.tray_pids(binary, proc)), [10, 11, 16])
+
+    def test_same_session_compares_the_desktop_environment(self):
+        proc = self.root / "proc"
+        env = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1/bus", "DISPLAY": ":0"}
+        for pid, text in (("20", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1/bus\0DISPLAY=:0\0HOME=/x\0"),
+                          ("21", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/2/bus\0DISPLAY=:0\0"),
+                          ("22", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1/bus\0DISPLAY=:1\0")):
+            (proc / pid).mkdir(parents=True)
+            (proc / pid / "environ").write_bytes(text.encode())
+        clean = {k: v for k, v in os.environ.items() if k not in ("DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY")}
+        with mock.patch.dict(os.environ, {**clean, **env}, clear=True):
+            self.assertEqual([INSTALLER.same_session(pid, proc) for pid in (20, 21, 22, 23)], [True, False, False, False])
+
+    def test_uninstall_removes_own_autostart_and_empty_directories(self):
+        (self.bundle / "cv1touch-gui").write_text(f"#!{sys.executable}\n")
+        (self.bundle / "cv1touch-gui").chmod(0o755)
+        self.env["XDG_DATA_HOME"] = str(self.root / "data")
+        self.assertEqual(self.invoke().returncode, 0)
+        autostart = self.root / "config/autostart/cv1touch-gui.desktop"
+        autostart.parent.mkdir(parents=True)
+        gui = self.prefix.resolve() / "bin/cv1touch-gui"
+        autostart.write_text(f'[Desktop Entry]\nExec="{gui}"\n')
+        (self.prefix / "bin/empty-before").mkdir()
+        settings = self.root / "config/cv1touch/settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text("{}")
+        (self.prefix / "bin/other-tool").write_text("keep")
+        self.assertEqual(self.invoke("--uninstall").returncode, 0)
+        self.assertFalse(autostart.exists())
+        self.assertTrue(settings.exists())
+        self.assertFalse((self.prefix / "lib").exists())
+        self.assertFalse((self.prefix / "share").exists())
+        self.assertTrue((self.prefix / "bin/other-tool").exists())
+        self.assertTrue((self.prefix / "bin/empty-before").is_dir())
+        # Another installation's entry is left alone.
+        self.assertEqual(self.invoke().returncode, 0)
+        autostart.write_text("[Desktop Entry]\nExec=/usr/bin/cv1touch-gui\n")
+        self.assertEqual(self.invoke("--uninstall").returncode, 0)
+        self.assertTrue(autostart.exists())
+        # An entry that cannot be decoded is left in place with a warning.
+        self.assertEqual(self.invoke().returncode, 0)
+        autostart.write_bytes(b"\xff\xfe")
+        result = self.invoke("--uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning: left", result.stderr)
+        self.assertTrue(autostart.exists())
+
+    def test_autostart_is_kept_for_a_gui_this_installer_does_not_own(self):
+        self.assertEqual(self.invoke("--no-gui").returncode, 0)
+        gui = self.prefix.resolve() / "bin/cv1touch-gui"
+        gui.write_text("separately installed")
+        autostart = self.root / "config/autostart/cv1touch-gui.desktop"
+        autostart.parent.mkdir(parents=True)
+        autostart.write_text(f"[Desktop Entry]\nExec={INSTALLER.exec_arg(gui)}\n")
+        self.assertEqual(self.invoke("--uninstall", "--no-gui").returncode, 0)
+        self.assertTrue(autostart.exists())
+        self.assertTrue(gui.exists())
+
+    def test_exec_arg_matches_the_desktop_app_escaping(self):
+        self.assertEqual(INSTALLER.exec_arg(Path("/opt/cv1touch/cv1touch-gui")), "/opt/cv1touch/cv1touch-gui")
+        self.assertEqual(INSTALLER.exec_arg(Path('/a b/100%/"x"\\$')), '"/a b/100%%/\\\\"x\\\\"\\\\\\\\\\\\$"')
+        # A path differing only in quoting characters does not match.
+        self.assertNotEqual(INSTALLER.exec_arg(Path('/a"b')), INSTALLER.exec_arg(Path("/ab")))
+
+    def test_alias_omitted_by_a_later_bundle_stays_owned(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        (self.bundle / "libopenhmd.so").unlink()
+        self.assertEqual(self.invoke().returncode, 0)
+        manifest = json.loads((self.prefix / "lib/cv1touch/install-manifest.json").read_text())
+        self.assertIn("lib/cv1touch/libopenhmd.so", manifest["files"])
+        self.assertEqual(self.invoke("--uninstall").returncode, 0)
+        self.assertFalse((self.prefix / "lib/cv1touch/libopenhmd.so").exists())
+
+    def test_previous_release_installer_accepts_this_installation(self):
+        # The previous release runs from its own checkout.
+        checkout = self.root / "previous"
+        checkout.mkdir()
+        repo = shlex.quote(str(SCRIPT.parents[1]))
+        if subprocess.run(f"git -C {repo} rev-parse --verify --quiet v0.8.4^{{commit}}", shell=True, capture_output=True).returncode:
+            self.skipTest("the v0.8.4 tag is not available")
+        archive = subprocess.run(f"git -C {repo} archive v0.8.4 | tar -x -C {shlex.quote(str(checkout))}",
+                                 shell=True, capture_output=True)
+        if archive.returncode:
+            self.skipTest("the v0.8.4 tag could not be archived")
+        (self.bundle / "libopenhmd.so.0.1").write_bytes(b"fake-libopenhmd.so.0")
+        self.assertEqual(self.invoke().returncode, 0)
+        for name in ("libopenhmd.so", "libopenhmd.so.0.1"):
+            (self.bundle / name).write_bytes(b"fake-libopenhmd.so.0")
+        command = [sys.executable, str(checkout / "scripts/install.py"), "--prefix", str(self.prefix),
+                   "--artifacts", str(self.bundle), "--no-steamvr", "--no-service"]
+        rolled_back = subprocess.run(command, env=self.env, capture_output=True, text=True)
+        self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
+        uninstalled = subprocess.run(command + ["--uninstall"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(uninstalled.returncode, 0, uninstalled.stderr)
+        self.assertEqual([p for p in (self.prefix / "lib/cv1touch").iterdir()], [])
+
+    def test_link_staging_leaves_other_files_alone(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        lib = self.prefix / "lib/cv1touch"
+        # Names earlier versions staged links at belong to whoever made them.
+        bystander = lib / ".cv1touch-link-libopenhmd.so"
+        bystander.write_text("not the installer's")
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(bystander.read_text(), "not the installer's")
+        self.assertEqual([p.name for p in lib.iterdir() if p.name.startswith(".cv1touch-link-") and p != bystander], [])
+
+    def test_partial_uninstall_still_removes_the_autostart_entry(self):
+        (self.bundle / "cv1touch-gui").write_text(f"#!{sys.executable}\n")
+        (self.bundle / "cv1touch-gui").chmod(0o755)
+        self.env["XDG_DATA_HOME"] = str(self.root / "data")
+        self.assertEqual(self.invoke().returncode, 0)
+        autostart = self.root / "config/autostart/cv1touch-gui.desktop"
+        autostart.parent.mkdir(parents=True)
+        autostart.write_text(f"[Desktop Entry]\nExec={INSTALLER.exec_arg(self.prefix.resolve() / 'bin/cv1touch-gui')}\n")
+        changed = self.prefix / "bin/cv1touchd"
+        changed.write_text("changed")
+        self.assertNotEqual(self.invoke("--uninstall").returncode, 0)
+        self.assertFalse((self.prefix / "bin/cv1touch-gui").exists())
+        self.assertFalse(autostart.exists())
+
+    def test_library_backup_is_flushed_before_the_journal(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        self.legacy_library("lib/cv1touch/libopenhmd.so.0.1", b"old library")
+        (self.bundle / "libopenhmd.so.0.1").write_bytes(b"new")
+        args = mock.Mock(prefix=self.prefix, artifacts=self.bundle, no_build=True, no_service=True, no_steamvr=True, no_gui=True)
+        synced = []
+        original = INSTALLER.os.fsync
+
+        def fsync(descriptor):
+            synced.append(os.readlink(f"/proc/self/fd/{descriptor}"))
+            return original(descriptor)
+
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(INSTALLER.os, "fsync", side_effect=fsync), \
+                mock.patch("sys.stdout", io.StringIO()):
+            INSTALLER.install(args)
+        journal = next(i for i, path in enumerate(synced) if path.endswith("journal.json.tmp"))
+        backups = [i for i, path in enumerate(synced) if "/.cv1touch-transaction/backup-" in path]
+        self.assertTrue(backups)
+        self.assertLess(max(backups), journal)
+
     def test_membership_changing_upgrade_retains_ownership(self):
         relative = "lib/cv1touch/libopenhmd.so.0.1"
-        source = self.bundle / "libopenhmd.so.0.1"
-        source.write_bytes(b"old library")
         self.assertEqual(self.invoke().returncode, 0)
         manifest = self.prefix / "lib/cv1touch/install-manifest.json"
-        expected = json.loads(manifest.read_text())["files"][relative]
-        source.unlink()
-        newer = self.bundle / "libopenhmd.so.0.2"
-        newer.write_bytes(b"new library")
+        expected = self.legacy_library(relative, b"old library")
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(manifest.read_text())["files"].get(relative), expected)
         self.assertEqual((self.prefix / relative).read_bytes(), b"old library")
-        # Rollback must recognize the retained library as managed.
-        newer.unlink()
-        source.write_bytes(b"old library")
+        # A retained managed copy becomes a link when the bundle names it again.
+        (self.bundle / "libopenhmd.so.0.1").write_bytes(b"old library")
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("lib/cv1touch/libopenhmd.so.0.2", json.loads(manifest.read_text())["files"])
+        self.assertTrue((self.prefix / relative).samefile(self.prefix / "lib/cv1touch/libopenhmd.so.0"))
+        self.assertEqual(json.loads(manifest.read_text())["files"][relative], hashlib.sha256(b"fake-libopenhmd.so.0").hexdigest())
         result = self.invoke("--uninstall")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.prefix / relative).exists())
-        self.assertFalse((self.prefix / "lib/cv1touch/libopenhmd.so.0.2").exists())
         self.assertFalse(manifest.exists())
 
     def test_interrupted_membership_change_recovers_previous_ownership(self):
@@ -631,13 +966,11 @@ class InstallTests(unittest.TestCase):
             with self.subTest(state=state):
                 self.prefix = self.root / state
                 source = self.bundle / "libopenhmd.so.0.1"
-                source.write_bytes(b"original library")
                 self.assertEqual(self.invoke().returncode, 0)
                 relative = "lib/cv1touch/libopenhmd.so.0.1"
                 installed = self.prefix / relative
                 manifest = self.prefix / "lib/cv1touch/install-manifest.json"
-                expected = json.loads(manifest.read_text())["files"][relative]
-                source.unlink()
+                expected = self.legacy_library(relative, b"original library")
                 installed.unlink()
                 target = self.root / "external-library"
                 target.write_bytes(b"user library")
@@ -665,6 +998,7 @@ class InstallTests(unittest.TestCase):
                     self.assertEqual(self.invoke("--uninstall").returncode, 0)
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
+                source.unlink()
                 self.assertEqual(target.read_bytes(), b"user library")
                 self.assertFalse(manifest.exists())
 

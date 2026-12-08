@@ -446,4 +446,9 @@ jobs:
       - name: Attach to the release
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes "See CHANGELOG.md."
+          # Replacing assets of a published release would invalidate its SHA256SUMS.
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+            echo "::error::$TAG is already published; refusing to overwrite its assets"
+            exit 1
+          fi
           gh release upload "$TAG" setup/cv1touch-setup-*.exe --clobber
