@@ -1025,13 +1025,6 @@ impl Engine {
         }
     }
 
-    /// Whether any open, non-retired sensor has an external debug video viewer connected.
-    /// Engine thread only.
-    pub fn has_video_viewers(&self) -> bool {
-        // SAFETY: this engine owns the device.
-        unsafe { ffi::ohmd_cv1touch_has_video_viewers(self.hands[HAND_RIGHT]) == 1 }
-    }
-
     /// Gives the open sensor `serial` the camera -> world pose it tracks with from its next frame
     /// on (its calibrated pose at start, until then). Err when no such sensor is open.
     pub fn set_sensor_pose(

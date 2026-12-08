@@ -13,7 +13,6 @@
 #ifndef __RIFT_SENSOR_USB_H__
 #define __RIFT_SENSOR_USB_H__
 
-#define DK2_PID 0x0201
 #define CV1_PID 0x0211
 
 /* Consumes usb_devh on success and failure. On failure *error_code (when given) is the libusb or

@@ -18,9 +18,7 @@
 #include "rift-sensor-usb.h"
 
 #include "sensor/ar0134.h"
-#include "sensor/mt9v034.h"
 #include "sensor/esp770u.h"
-#include "sensor/esp570.h"
 #include "sensor/uvc.h"
 
 #define ASSERT_MSG(_v, label, ...) if(!(_v)){ ohmd_log_fprintf(stderr, __VA_ARGS__); goto label; }
@@ -74,13 +72,6 @@ static double flash_float(const uint8_t *p)
 	return v;
 }
 
-static double flash_double(const uint8_t *p)
-{
-	double v;
-	memcpy(&v, p, sizeof v);
-	return v;
-}
-
 /* Rejects intrinsics that are not finite or put the principal point outside the image. */
 static bool sensor_intrinsics_valid(double fx, double fy, double cx, double cy,
 		const double *k, int n_k, int width, int height)
@@ -103,7 +94,6 @@ rift_sensor_read_calibration(rift_sensor_usb_device *dev)
 	double * const k = calib->dist_coeffs;
 	double fx, fy, cx, cy;
 	double k1, k2, k3, k4;
-	double p1, p2;
 	int ret;
 
 	/* Copy the frame width and height from the UVC setup */
@@ -142,43 +132,6 @@ rift_sensor_read_calibration(rift_sensor_usb_device *dev)
 			calib->dist_fisheye = true;
 			calib->is_cv1 = true;
 			break;
-		case DK2_PID: {
-			int i;
-
-			/* Read 4 32-byte blocks at EEPROM address 0x2000 */
-			for (i = 0; i < 128; i += 32) {
-				ret = esp570_eeprom_read(dev->usb_devh, 0x2000 + i, buf + i, 32);
-				if (ret < 0)
-					return ret;
-			}
-
-			/* FIXME: Need to endian swap for BE systems: */
-			fx = flash_double(buf + 18);
-			fy = flash_double(buf + 30);
-			cx = flash_double(buf + 42);
-			cy = flash_double(buf + 54);
-			k1 = flash_double(buf + 66);
-			k2 = flash_double(buf + 78);
-			p1 = flash_double(buf + 90);
-			p2 = flash_double(buf + 102);
-			k3 = flash_double(buf + 114);
-
-			LOGI("f = [ %7.3f %7.3f ], c = [ %7.3f %7.3f ]", fx, fy, cx, cy);
-			LOGI("p = [ %9.6f %9.6f ]", p1, p2);
-			LOGI("k = [ %9.6f %9.6f %9.6f ]", k1, k2, k3);
-
-			/*
-			 * k = [ k₁ k₂, p1, p2, k₃, k4 ] for DK2 distortion
-			 */
-			k[0] = k1; k[1] = k2;
-			k[2] = p1; k[3] = p2;
-			k[4] = k3;
-			if (!sensor_intrinsics_valid(fx, fy, cx, cy, k, 5, calib->width, calib->height))
-				return -1;
-			calib->dist_fisheye = false;
-			calib->is_cv1 = false;
-			break;
-		}
 		default:
 			return -1;
 	}
@@ -321,20 +274,7 @@ static bool rift_sensor_usb_start(rift_sensor_device *base_dev, uint8_t min_fram
 
 				break;
 			}
-			case DK2_PID:
-			{
 
-				LOGV("Sensor %d - setting up\n", dev->id);
-					ret = mt9v034_setup(dev->usb_devh);
-				if (ret < 0)
-					goto fail;
-
-				LOGV("Sensor %d - enabling exposure sync\n", dev->id);
-				ret = mt9v034_set_sync(dev->usb_devh, true);
-				if (ret < 0)
-					goto fail;
-				break;
-			}
 	}
 
 
@@ -376,7 +316,7 @@ static void rift_sensor_usb_retry(rift_sensor_device *device, uint64_t now_ns)
 static bool rift_sensor_usb_standby(rift_sensor_device *device, bool standby)
 {
 	rift_sensor_usb_device *dev = (rift_sensor_usb_device *)device;
-	if (!dev->stream_started || dev->usb_pid != CV1_PID)
+	if (!dev->stream_started)
 		return false;
 	if (standby) {
 		if (rift_sensor_ar0134_set_standby(dev->usb_devh, true) < 0)
@@ -405,8 +345,7 @@ rift_sensor_usb_stop (rift_sensor_device *dev)
 			/* Pause any transfers before letting the sensor free-run so no frame is queued
 			 * while the bridge drains its pipeline for alt 0. */
 			rift_sensor_uvc_stream_pause(&udev->uvc_stream);
-			if (udev->usb_pid == CV1_PID &&
-			    !__atomic_load_n(&udev->base.usb_gone, __ATOMIC_RELAXED))
+			if (!__atomic_load_n(&udev->base.usb_gone, __ATOMIC_RELAXED))
 				(void)rift_sensor_ar0134_free_run(udev->usb_devh);
 		}
 		rift_sensor_uvc_stream_stop(&udev->uvc_stream);

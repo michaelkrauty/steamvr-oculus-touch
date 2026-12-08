@@ -14,7 +14,6 @@
 #include <stdlib.h>
 #include "../ohmd-assert.h"
 #include <inttypes.h>
-#include <stdarg.h>
 #include <time.h>
 #ifndef _WIN32
 #include <fcntl.h>
@@ -36,15 +35,10 @@
 #include "rift-sensor-camera.h"
 #include "rift-sensor-pose-helper.h"
 
-#include "rift-debug-draw.h"
 
-#include "ohmd-pipewire.h"
 
 #define ASSERT_MSG(_v, label, ...) if(!(_v)){ ohmd_log_fprintf(stderr, __VA_ARGS__); goto label; }
 
-
-/* Number of IMU observations we accumulate before output */
-#define RIFT_MAX_PENDING_IMU_OBSERVATIONS 1000
 
 /* Number of state slots to use for quat/position updates */
 #define NUM_POSE_DELAY_SLOTS 3
@@ -77,18 +71,6 @@
 
 typedef struct rift_tracked_device_priv rift_tracked_device_priv;
 typedef struct rift_tracker_pose_delay_slot rift_tracker_pose_delay_slot;
-
-typedef struct rift_tracked_device_imu_observation rift_tracked_device_imu_observation;
-
-struct rift_tracked_device_imu_observation {
-	uint64_t local_ts;
-	uint64_t device_ts;
-	float dt;
-
-	vec3f ang_vel;
-	vec3f accel;
-	vec3f mag;
-};
 
 struct rift_tracker_pose_delay_slot {
 	int slot_id;		/* Index of the slot */
@@ -150,10 +132,7 @@ struct rift_tracked_device_priv {
 
 	exp_filter_pose pose_output_filter;
 
-	int num_pending_imu_observations;
-	rift_tracked_device_imu_observation pending_imu_observations[RIFT_MAX_PENDING_IMU_OBSERVATIONS];
 
-	ohmd_pw_debug_stream *debug_metadata;
 	FILE *debug_file;
 };
 
@@ -256,8 +235,6 @@ struct rift_tracker_ctx_s
 	bool video_transitioning;
 };
 
-static void rift_tracked_device_send_imu_debug(rift_tracked_device_priv *dev);
-static void rift_tracked_device_send_debug_printf(rift_tracked_device_priv *dev, uint64_t local_ts, const char *fmt, ...);
 
 static void rift_tracked_device_on_new_exposure (rift_tracked_device_priv *dev, rift_tracked_device_exposure_info *dev_info);
 static void rift_tracked_device_on_new_exposure_idle (rift_tracked_device_priv *dev, rift_tracked_device_exposure_info *dev_info);
@@ -316,8 +293,8 @@ rift_tracker_add_device (rift_tracker_ctx *ctx, int device_id, posef *imu_pose, 
       rift_tracked_device_imu_calibration *imu_calib)
 {
 	int i, s;
+	(void)imu_calib;
 	rift_tracked_device_priv *next_dev;
-	char device_name[64];
 	/* Rotate our initial pose 180 deg to point along the -Z axis */
 	posef init_pose = { .pos = {{ 0.0, 0.0, 0.0 }}, .orient = {{ 0.0, 1.0, 0.0, 0.0 }}};
 	bool existing = false;
@@ -335,8 +312,6 @@ rift_tracker_add_device (rift_tracker_ctx *ctx, int device_id, posef *imu_pose, 
 		return NULL;
 	}
 
-	snprintf(device_name,64,"openhmd-rift-device-%d", device_id);
-	device_name[63] = 0;
 
 	ohmd_lock_mutex (ctx->tracker_lock);
 	next_dev = NULL;
@@ -373,7 +348,6 @@ rift_tracker_add_device (rift_tracker_ctx *ctx, int device_id, posef *imu_pose, 
 	next_dev->last_exposure_device_time_ns = 0;
 	next_dev->stale_exposure_count = 0;
 	next_dev->reported_lin_vel = next_dev->reported_lin_accel = next_dev->reported_ang_vel = (vec3f){{0}};
-	next_dev->num_pending_imu_observations = 0;
 	if (existing) {
 		for (i = 0; i < ctx->exposure_history_size; i++) {
 			if (next_dev->index < ctx->exposure_history[i].n_devices) {
@@ -407,25 +381,6 @@ rift_tracker_add_device (rift_tracker_ctx *ctx, int device_id, posef *imu_pose, 
 	/* And the inverse fusion->model conversion */
 	next_dev->model_from_fusion = next_dev->fusion_from_model;
 	oposef_inverse(&next_dev->model_from_fusion);
-
-	if (!existing)
-		next_dev->debug_metadata = ohmd_pw_debug_stream_new (device_name, "Rift Device");
-
-	uint64_t now = ohmd_monotonic_get(ctx->ohmd_ctx);
-	rift_tracked_device_send_debug_printf (next_dev, now, "{ \"type\": \"device\", "
-		 "\"device-id\": %d,"
-		"\"imu-calibration\": { \"accel-offset\": [ %f, %f, %f ], "
-		"\"accel-matrix\": [ %f, %f, %f, %f, %f, %f, %f, %f, %f ], "
-		"\"gyro_offset\": [ %f, %f, %f ], "
-		"\"gyro-matrix\": [ %f, %f, %f, %f, %f, %f, %f, %f, %f ] } },", device_id,
-		imu_calib->accel_offset.x, imu_calib->accel_offset.y, imu_calib->accel_offset.z,
-		imu_calib->accel_matrix[0], imu_calib->accel_matrix[1], imu_calib->accel_matrix[2],
-		imu_calib->accel_matrix[3], imu_calib->accel_matrix[4], imu_calib->accel_matrix[5],
-		imu_calib->accel_matrix[6], imu_calib->accel_matrix[7], imu_calib->accel_matrix[8],
-		imu_calib->gyro_offset.x, imu_calib->gyro_offset.y, imu_calib->gyro_offset.z,
-		imu_calib->gyro_matrix[0], imu_calib->gyro_matrix[1], imu_calib->gyro_matrix[2],
-		imu_calib->gyro_matrix[3], imu_calib->gyro_matrix[4], imu_calib->gyro_matrix[5],
-		imu_calib->gyro_matrix[6], imu_calib->gyro_matrix[7], imu_calib->gyro_matrix[8]);
 
 	old_owned_leds = next_dev->owned_leds;
 	old_led_search = next_dev->base.led_search;
@@ -541,11 +496,11 @@ static int pin_sensor_attachment(libusb_device *device,
 }
 #endif
 
-/* cv1touch: a Rift Sensor (CV1 or DK2 camera), and its descriptor */
+/* cv1touch: a CV1 Rift Sensor, and its descriptor */
 static bool is_rift_sensor(libusb_device *dev, struct libusb_device_descriptor *desc)
 {
 	return libusb_get_device_descriptor(dev, desc) >= 0 && desc->idVendor == 0x2833 &&
-		(desc->idProduct == CV1_PID || desc->idProduct == DK2_PID);
+		desc->idProduct == CV1_PID;
 }
 
 /* Room for one more roster entry. Pointer-array growth never moves sensor objects. Once the
@@ -1504,14 +1459,6 @@ int rift_tracker_get_video_state(rift_tracker_ctx *ctx)
 	return ctx->video_state;
 }
 
-bool rift_tracker_has_video_viewers(rift_tracker_ctx *ctx)
-{
-	for (size_t i = 0; i < ctx->n_sensors; i++)
-		if (!rift_sensor_retired(ctx->sensors[i]) && rift_sensor_has_video_viewers(ctx->sensors[i]))
-			return true;
-	return false;
-}
-
 /* Engine thread, at close: the worker can be in a sensor's start or free. */
 static void stop_hotplug_worker(rift_tracker_ctx *ctx)
 {
@@ -1621,15 +1568,6 @@ void rift_tracker_on_new_exposure (rift_tracker_ctx *ctx, uint32_t hmd_ts, uint1
 		else
 			rift_tracked_device_on_new_exposure(dev, dev_info);
 
-		rift_tracked_device_send_imu_debug(dev);
-
-		rift_tracked_device_send_debug_printf(dev, now,
-				",\n{ \"type\": \"exposure\", \"local-ts\": %llu, "
-				"\"hmd-ts\": %u, \"exposure-ts\": %u, \"count\": %u, \"device-ts\": %llu, "
-				"\"delay-slot\": %d	}",
-				(unsigned long long) now,
-				hmd_ts, exposure_hmd_ts, exposure_count,
-				(unsigned long long) dev_info->device_time_ns, dev_info->fusion_slot);
 		ohmd_unlock_mutex (dev->device_lock);
 	}
 	/* Clear the info for non-existent devices */
@@ -1682,8 +1620,6 @@ rift_tracker_frame_captured (rift_tracker_ctx *ctx, uint64_t local_ts, uint64_t 
 			dev_info->fusion_slot = rift_tracked_device_exposure_claim(dev, dev_info);
 		}
 
-		rift_tracked_device_send_imu_debug(dev);
-
 		if (dev->debug_file != NULL) {
 			fprintf(dev->debug_file, ",\n{ \"type\": \"frame-captured\", \"local-ts\": %llu, "
 				"\"frame-start-local-ts\": %llu, \"source\": \"%s\" }",
@@ -1714,8 +1650,6 @@ rift_tracker_frame_release (rift_tracker_ctx *ctx, uint64_t local_ts, uint64_t f
 			rift_tracked_device_exposure_info *dev_info = info->devices + i;
 			rift_tracked_device_exposure_release_locked(dev, dev_info);
 		}
-
-		rift_tracked_device_send_imu_debug(dev);
 
 		if (dev->debug_file != NULL) {
 			fprintf(dev->debug_file, ",\n{ \"type\": \"frame-release\", \"local-ts\": %llu, "
@@ -1787,8 +1721,6 @@ rift_tracker_free (rift_tracker_ctx *tracker_ctx)
 			led_search_model_free (dev->base.led_search);
 		if (dev->owned_leds)
 			rift_leds_free_owned (dev->owned_leds);
-		if (dev->debug_metadata != NULL)
-			ohmd_pw_debug_stream_free (dev->debug_metadata);
 
 		rift_kalman_6dof_clear(&dev->ukf_fusion);
 		if (dev->device_lock) ohmd_destroy_mutex (dev->device_lock);
@@ -1839,7 +1771,8 @@ static void rift_tracked_device_reset_continuity(rift_tracked_device_priv *dev)
 void rift_tracked_device_imu_update(rift_tracked_device *dev_base, uint64_t local_ts, uint32_t device_ts, float dt, const vec3f* ang_vel, const vec3f* accel, const vec3f* mag_field)
 {
 	rift_tracked_device_priv *dev = (rift_tracked_device_priv *) (dev_base);
-	rift_tracked_device_imu_observation *obs;
+	(void)local_ts;
+	(void)dt;
 
 	ohmd_lock_mutex (dev->device_lock);
 
@@ -1852,21 +1785,6 @@ void rift_tracked_device_imu_update(rift_tracked_device *dev_base, uint64_t loca
 	dev->last_device_ts = device_ts;
 
 	rift_kalman_6dof_imu_update (&dev->ukf_fusion, dev->device_time_ns, ang_vel, accel, mag_field);
-
-	obs = dev->pending_imu_observations + dev->num_pending_imu_observations;
-	obs->local_ts = local_ts;
-	obs->device_ts = dev->device_time_ns;
-	obs->dt = dt;
-	obs->ang_vel = *ang_vel;
-	obs->accel = *accel;
-	obs->mag = *mag_field;
-
-	dev->num_pending_imu_observations++;
-
-	if (dev->num_pending_imu_observations == RIFT_MAX_PENDING_IMU_OBSERVATIONS) {
-		/* No camera observations for a while - send our observations from here instead */
-		rift_tracked_device_send_imu_debug(dev);
-	}
 
 	ohmd_unlock_mutex (dev->device_lock);
 }
@@ -1979,13 +1897,13 @@ bool rift_tracked_device_get_latest_exposure_info_pose (rift_tracked_device *dev
 	return res;
 }
 
-bool rift_tracked_device_model_pose_update(rift_tracked_device *dev_base, uint64_t local_ts, uint64_t frame_start_local_ts, rift_tracker_exposure_info *exposure_info,
+bool rift_tracked_device_model_pose_update(rift_tracked_device *dev_base, rift_tracker_exposure_info *exposure_info,
     rift_pose_metrics *score, posef *model_pose, const char *source)
 {
+	(void)source;
 	rift_tracked_device_priv *dev = (rift_tracked_device_priv *) (dev_base);
 	uint64_t frame_device_time_ns = 0;
 	rift_tracker_pose_delay_slot *slot = NULL;
-	int frame_fusion_slot = -1;
 	bool update_position = false;
 	bool update_orientation = false;
 	posef imu_pose;
@@ -1995,8 +1913,6 @@ bool rift_tracked_device_model_pose_update(rift_tracked_device *dev_base, uint64
 	/* Apply the fusion->model pose on top of the passed model->global pose,
 	 * to get the global IMU pose */
 	oposef_apply(&dev->fusion_from_model, model_pose, &imu_pose);
-
-	rift_tracked_device_send_imu_debug(dev);
 
 	if (dev->index >= exposure_info->n_devices) {
 		ohmd_unlock_mutex (dev->device_lock);
@@ -2074,39 +1990,10 @@ bool rift_tracked_device_model_pose_update(rift_tracked_device *dev_base, uint64
 			dev->last_observed_pose = imu_pose;
 		}
 
-		frame_fusion_slot = slot->slot_id;
-
 		slot->had_used_report |= update_position;
 	}
 
-	rift_tracked_device_send_debug_printf(dev, local_ts, "{ \"type\": \"pose\", \"local-ts\": %llu, "
-		"\"device-ts\": %u, \"frame-start-local-ts\": %llu, "
-		"\"frame-local-ts\": %llu, \"frame-hmd-ts\": %u, "
-		"\"frame-exposure-count\": %u, \"frame-device-ts\": %llu, \"frame-fusion-slot\": %d, "
-		"\"source\": \"%s\", "
-		"\"score-flags\": %d, \"update-position\": %d, \"update-orient\": %d, "
-		"\"pos\" : [ %f, %f, %f ], "
-		"\"orient\" : [ %f, %f, %f, %f ], "
-		"\"capture-pos\" : [ %f, %f, %f ], "
-		"\"capture-orient\" : [ %f, %f, %f, %f ], "
-		"\"rot-std-dev\" : [ %f, %f, %f ], "
-		"\"pos-std-dev\" : [ %f, %f, %f ] "
-		"}",
-		(unsigned long long) local_ts, dev->device_time_ns,
-		(unsigned long long) frame_start_local_ts,
-		(unsigned long long) exposure_info->local_ts, exposure_info->hmd_ts,
-		exposure_info->count,
-		(unsigned long long) frame_device_time_ns, frame_fusion_slot,
-		source, score->match_flags, update_position, update_orientation,
-		model_pose->pos.x, model_pose->pos.y, model_pose->pos.z,
-		model_pose->orient.x, model_pose->orient.y, model_pose->orient.z, model_pose->orient.w,
-		dev_info->capture_pose.pos.x, dev_info->capture_pose.pos.y,
-		dev_info->capture_pose.pos.z, dev_info->capture_pose.orient.x,
-		dev_info->capture_pose.orient.y, dev_info->capture_pose.orient.z,
-		dev_info->capture_pose.orient.w,
-		dev_info->rot_error.x, dev_info->rot_error.y, dev_info->rot_error.z,
-		dev_info->pos_error.x, dev_info->pos_error.y, dev_info->pos_error.z
-	);
+
 	ohmd_unlock_mutex (dev->device_lock);
 
 	return update_position || update_orientation;
@@ -2155,62 +2042,6 @@ void rift_tracked_device_get_model_pose_locked(rift_tracked_device_priv *dev, ui
 		dev->base.id,
 		pose->orient.x, pose->orient.y, pose->orient.z, pose->orient.w,
 		pose->pos.x, pose->pos.y, pose->pos.z);
-}
-
-/* Called with the device lock held */
-static void
-rift_tracked_device_send_imu_debug(rift_tracked_device_priv *dev)
-{
-	int i;
-
-	if (dev->num_pending_imu_observations == 0)
-		return;
-
-	if (dev->debug_metadata && ohmd_pw_debug_stream_connected(dev->debug_metadata)) {
-		char debug_str[1024];
-
-		for (i = 0; i < dev->num_pending_imu_observations; i++) {
-			rift_tracked_device_imu_observation *obs = dev->pending_imu_observations + i;
-
-			snprintf (debug_str, 1024, ",\n{ \"type\": \"imu\", \"local-ts\": %llu, "
-				 "\"device-ts\": %llu, \"dt\": %f, "
-				 "\"ang_vel\": [ %f, %f, %f ], \"accel\": [ %f, %f, %f ], "
-				 "\"mag\": [ %f, %f, %f ] }",
-				(unsigned long long) obs->local_ts,
-				(unsigned long long) obs->device_ts,
-				obs->dt,
-				obs->ang_vel.x, obs->ang_vel.y, obs->ang_vel.z,
-				obs->accel.x, obs->accel.y, obs->accel.z,
-				obs->mag.x, obs->mag.y, obs->mag.z);
-
-			debug_str[1023] = '\0';
-
-			ohmd_pw_debug_stream_push (dev->debug_metadata, obs->local_ts, debug_str);
-		}
-	}
-
-	dev->num_pending_imu_observations = 0;
-}
-
-static void
-rift_tracked_device_send_debug_printf(rift_tracked_device_priv *dev, uint64_t local_ts, const char *fmt, ...)
-{
-	if (dev->debug_metadata && ohmd_pw_debug_stream_connected(dev->debug_metadata)) {
-		char debug_str[1024];
-		va_list args;
-
-		/* Send any pending IMU debug first */
-		rift_tracked_device_send_imu_debug(dev);
-
-		/* Print output string and send */
-		va_start(args, fmt);
-		vsnprintf(debug_str, 1024, fmt, args);
-		va_end(args);
-
-		debug_str[1023] = '\0';
-
-		ohmd_pw_debug_stream_push (dev->debug_metadata, local_ts, debug_str);
-	}
 }
 
 static rift_tracker_pose_delay_slot *

@@ -4,10 +4,10 @@
 /* Inclusive endpoints through the actual full-frame detector, not fabricated extents. */
 #include <string.h>
 #include "rift-sensor-blobwatch.c"
-#include "rift-sensor-flicker.c"
 #include "test_util.h"
 #define W 1280
 #define H 960
+#define ALTERNATE_BLOB_THRESHOLD 127
 static uint8_t frame[W * H];
 
 static void rect(int x, int y, int w, int h, int value)
@@ -36,11 +36,8 @@ static void box(const struct blob *b, int x, int y, int w, int h, int area)
 	CHECK_NEAR(b->y, y + h / 2.0, 1e-4);
 }
 
-static void gaussians(int threshold)
+static void gaussians(int threshold, double sigma, int peak, int expected_area)
 {
-	const double sigma = threshold == BLOB_THRESHOLD_CV1 ? 0.8 : 1.2;
-	const int peak = threshold == BLOB_THRESHOLD_CV1 ? 200 : 255;
-	const int expected_area = threshold == BLOB_THRESHOLD_CV1 ? 23 : 19;
 	for (int rotate = 0; rotate < 2; rotate++) {
 		for (int bottom = 0; bottom < 2; bottom++) {
 			int cy = bottom ? H - (rotate ? 2 : 5) : 100;
@@ -136,12 +133,12 @@ int main(void)
 {
 	for (int simd = 0; simd < 2; simd++) {
 		skip_simd = simd;
-		gaussians(BLOB_THRESHOLD_CV1);
-		gaussians(BLOB_THRESHOLD_DK2);
+		gaussians(BLOB_THRESHOLD_CV1, 0.8, 200, 23);
+		gaussians(ALTERNATE_BLOB_THRESHOLD, 1.2, 255, 19);
 		endpoints(BLOB_THRESHOLD_CV1);
-		endpoints(BLOB_THRESHOLD_DK2);
+		endpoints(ALTERNATE_BLOB_THRESHOLD);
 		policy(BLOB_THRESHOLD_CV1);
-		policy(BLOB_THRESHOLD_DK2);
+		policy(ALTERNATE_BLOB_THRESHOLD);
 	}
 	return 0;
 }

@@ -12,7 +12,6 @@
 #include "rift-sensor.c"
 #include "test_util.h"
 
-int esp570_setup_unknown_3(libusb_device_handle *devh) { (void)devh; return 0; }
 int rift_sensor_esp770u_init_regs(libusb_device_handle *devh) { (void)devh; return 0; }
 int rift_sensor_esp770u_init_jpeg(libusb_device_handle *devh) { (void)devh; return 0; }
 
@@ -75,8 +74,6 @@ int rift_sensor_esp770u_flash_read(libusb_device_handle *handle, uint32_t addres
     memcpy(data + 0x38, &center, sizeof center);
     return size;
 }
-int esp570_eeprom_read(libusb_device_handle *handle, uint16_t address, uint8_t *data, uint8_t size)
-{ (void)handle; (void)address; (void)data; (void)size; CHECK(false); return -1; }
 int rift_sensor_ar0134_init(libusb_device_handle *handle, bool usb2)
 { CHECK(handle == (void *)2 && usb2 == expected_usb2); return 0; }
 int rift_sensor_esp770u_setup_radio(libusb_device_handle *handle, const uint8_t radio[5])
@@ -85,9 +82,6 @@ int rift_sensor_ar0134_set_standby(libusb_device_handle *handle, bool standby)
 { (void)handle; (void)standby; CHECK(false); return -1; }
 int rift_sensor_ar0134_free_run(libusb_device_handle *handle)
 { (void)handle; CHECK(false); return -1; }
-int mt9v034_setup(libusb_device_handle *handle) { (void)handle; CHECK(false); return -1; }
-int mt9v034_set_sync(libusb_device_handle *handle, bool enabled)
-{ (void)handle; (void)enabled; CHECK(false); return -1; }
 
 static void captured(rift_sensor_device *device, ohmd_video_frame *frame, void *data)
 { (void)device; (void)frame; (void)data; callbacks++; CHECK(false); }

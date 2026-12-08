@@ -18,11 +18,8 @@
 #define LED_OBJECT_ID(l) (((l) < 0) ? (l) : (l) >> 8)
 #define LED_MAKE_ID(o,n) ((o) << 8 | (n))
 
-/* 0x24 works much better for Rift CV1, but the threshold needs
- * to be higher for DK2 which has more background bleed and bigger
- * tracking LEDs */
+/* Threshold for Rift CV1 sensor images. */
 #define BLOB_THRESHOLD_CV1  0x24
-#define BLOB_THRESHOLD_DK2  0x7f
 
 struct blob {
 	/* Each new blob is assigned a unique ID and used
@@ -49,11 +46,8 @@ struct blob {
 	uint32_t area;
 	uint32_t age;
 	int16_t track_index;
-	uint16_t pattern;
 
 	uint32_t pattern_age;
-	uint16_t pattern_bits[10];
-	int8_t pattern_prev_phase;
 	int led_id;
 	int prev_led_id;
 };
@@ -82,6 +76,5 @@ void blobwatch_clear_labels(blobwatch *bw, int device_id);
 void blobwatch_update_labels(blobwatch *bw, blobservation *ob, int device_id);
 void blobwatch_release_observation(blobwatch *bw, blobservation *ob);
 struct blob *blobwatch_find_blob_at(blobwatch *bw, int x, int y);
-void blobwatch_set_flicker(blobwatch *bw, bool enable);
 
 #endif /* __BLOBWATCH_H__*/

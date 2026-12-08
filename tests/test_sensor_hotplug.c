@@ -40,7 +40,6 @@ static char sysfs_root[PATH_MAX];
 #define rift_sensor_standby fake_sensor_standby
 #define rift_sensor_wake fake_sensor_wake
 #define rift_sensor_video_state fake_sensor_video_state
-#define rift_sensor_has_video_viewers fake_sensor_has_video_viewers
 #define rift_sensor_request_stop fake_sensor_request_stop
 #define rift_sensor_retry fake_sensor_retry
 #define rift_sensor_get_stream_info fake_sensor_stream_info
@@ -303,7 +302,6 @@ struct fake_sensor {
   ohmd_cv1touch_sensor_pose pose;
   uint32_t parked_mask; /* inspected with an expired deadline before its frames were let in */
   int video_state; /* the state its last transition reached */
-  bool viewer_connected;
   int video_starts, video_stops, video_standbys, video_wakes;
 };
 static struct fake_sensor *made[256];
@@ -429,10 +427,6 @@ int fake_sensor_video_state(rift_sensor_ctx *sensor) {
   int state = s->video_state;
   pthread_mutex_unlock(&fake);
   return state;
-}
-bool fake_sensor_has_video_viewers(rift_sensor_ctx *sensor) {
-  struct fake_sensor *s = (void *)sensor;
-  return s->viewer_connected;
 }
 void fake_sensor_stream_info(rift_sensor_ctx *sensor, ohmd_cv1touch_sensor_stream *out) {
   struct fake_sensor *s = (void *)sensor;
@@ -1118,11 +1112,6 @@ static void suspend_and_resume_cycles_cleanly(int fds) {
   open_tracker();
   CHECK(tracker->n_sensors == 2 && tracker->n_sensor_streams == 2);
   CHECK(rift_tracker_get_video_state(tracker) == V_ACTIVE);
-  CHECK(!rift_tracker_has_video_viewers(tracker));
-  in_roster("TEST000001")->viewer_connected = true;
-  CHECK(rift_tracker_has_video_viewers(tracker));
-  in_roster("TEST000001")->viewer_connected = false;
-  CHECK(!rift_tracker_has_video_viewers(tracker));
   CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 0); /* already running */
   CHECK(rift_tracker_poll_video_state(tracker, NULL) == 0);
   int open_fds = fd_count();

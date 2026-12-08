@@ -20,7 +20,6 @@ typedef enum {
 	RIFT_CMD_SENSOR_CONFIG = 2,
 	RIFT_CMD_IMU_CALIBRATION = 3,
 	RIFT_CMD_RANGE = 4,
-	RIFT_CMD_DK1_KEEP_ALIVE = 8,
 	RIFT_CMD_DISPLAY_INFO = 9,
 	RIFT_CMD_TRACKING_CONFIG = 0xc,
 	RIFT_CMD_POSITION_INFO = 0xf,
@@ -42,7 +41,6 @@ typedef enum {
 } rift_coordinate_frame;
 
 typedef enum {
-	RIFT_IRQ_SENSORS_DK1 = 1,
 	RIFT_IRQ_SENSORS_DK2 = 11
 } rift_irq_cmd;
 
@@ -76,9 +74,7 @@ typedef enum {
 	RIFT_TRACKING_CUSTOM_PATTERN	= 0x20
 } rift_tracking_config_flags;
 
-#define RIFT_TRACKING_EXPOSURE_US_DK2           350
 #define RIFT_TRACKING_EXPOSURE_US_CV1           399
-#define RIFT_TRACKING_PERIOD_US_DK2             16666
 #define RIFT_TRACKING_PERIOD_US_CV1             19200
 #define RIFT_TRACKING_VSYNC_OFFSET              0
 #define RIFT_TRACKING_DUTY_CYCLE                0x7f
@@ -466,7 +462,6 @@ bool decode_sensor_range(pkt_sensor_range* range, const unsigned char* buffer, i
 bool decode_imu_calibration (pkt_imu_calibration* imu_calib, const unsigned char* buffer, int size);
 bool decode_sensor_display_info(pkt_sensor_display_info* info, const unsigned char* buffer, int size);
 bool decode_sensor_config(pkt_sensor_config* config, const unsigned char* buffer, int size);
-bool decode_tracker_sensor_msg_dk1(pkt_tracker_sensor* msg, const unsigned char* buffer, int size);
 bool decode_tracker_sensor_msg_dk2(pkt_tracker_sensor* msg, const unsigned char* buffer, int size);
 bool decode_position_info(pkt_position_info* p, const unsigned char* buffer, int size);
 bool decode_led_pattern_info(pkt_led_pattern_report * p, const unsigned char* buffer, int size);
@@ -478,7 +473,6 @@ void vec3f_from_rift_vec(const int32_t* smp, vec3f* out_vec);
 
 int encode_tracking_config(unsigned char* buffer, const pkt_tracking_config* tracking);
 int encode_sensor_config(unsigned char* buffer, const pkt_sensor_config* config);
-int encode_dk1_keep_alive(unsigned char* buffer, const pkt_keep_alive* keep_alive);
 int encode_dk2_keep_alive(unsigned char* buffer, const pkt_keep_alive* keep_alive);
 int encode_enable_components(unsigned char* buffer, bool display, bool audio, bool leds);
 int encode_radio_control_cmd(unsigned char* buffer, uint8_t a, uint8_t b, uint8_t c);

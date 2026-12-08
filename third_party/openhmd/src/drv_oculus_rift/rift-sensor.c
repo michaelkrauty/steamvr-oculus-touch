@@ -22,16 +22,12 @@
 #include "rift-sensor-blobwatch.h"
 
 #include "sensor/ar0134.h"
-#include "sensor/mt9v034.h"
 #include "sensor/esp770u.h"
-#include "sensor/esp570.h"
 #include "sensor/uvc.h"
 
-#include "rift-debug-draw.h"
 
 #include "ohmd-jpeg.h"
 
-#include "ohmd-pipewire.h"
 
 #define ASSERT_MSG(_v, label, ...) if(!(_v)){ ohmd_log_fprintf(stderr, __VA_ARGS__); goto label; }
 
@@ -156,10 +152,6 @@ struct rift_sensor_ctx_s
 	ohmd_thread* fast_analysis_thread;
 	ohmd_thread* long_analysis_thread;
 
-	/* Pipewire output streams */
-	ohmd_pw_video_stream *debug_vid_raw;
-	ohmd_pw_video_stream *debug_vid;
-	uint8_t *debug_frame;
 };
 
 #define INIT_QUEUE(q) \
@@ -537,14 +529,6 @@ static void analyse_frame_fast(rift_sensor_ctx *sensor, rift_sensor_analysis_fra
 
 	frame->image_analysis_finish_ts = ohmd_monotonic_get(sensor->ohmd_ctx);
 
-	if (ohmd_pw_video_stream_connected(sensor->debug_vid_raw))
-		ohmd_pw_video_stream_push (sensor->debug_vid_raw, vframe->start_ts, vframe->data);
-
-	if (ohmd_pw_video_stream_connected(sensor->debug_vid)) {
-		rift_debug_draw_frame (sensor->debug_frame, frame->bwobs, sensor->pf.cs, frame,
-			frame->n_devices, sensor->devices, &sensor->dev->calib, &sensor->pf.camera_pose);
-		ohmd_pw_video_stream_push (sensor->debug_vid, vframe->start_ts, sensor->debug_frame);
-	}
 }
 
 /* Called with sensor_lock held, before long search can outlive the consumer's pose history. */
@@ -754,11 +738,6 @@ static bool sensor_images_wanted(void *data)
 	rift_sensor_ctx *sensor = data;
 	if (!__atomic_load_n(&sensor->images_unwanted, __ATOMIC_RELAXED))
 		return true;
-	/* A connected sensor viewer shows every image. */
-	if (ohmd_pw_video_stream_connected(sensor->debug_vid_raw) ||
-		ohmd_pw_video_stream_connected(sensor->debug_vid))
-		return true;
-
 	/* Lock-free fast path: writers update image_demand_active under sensor_lock
 	 * across every multi-field handoff so concurrent transitions never expose a
 	 * transient all-zero gap, while individual atomic loads also observe fields
@@ -801,7 +780,6 @@ rift_sensor_new(ohmd_context* ohmd_ctx, int id, const char *serial_no,
 	rift_sensor_device *dev, rift_tracker_ctx *tracker, const ohmd_cv1touch_sensor_pose *pose)
 {
 	rift_sensor_ctx *sensor_ctx = NULL;
-	char stream_id[64];
 	int i;
 
 	sensor_ctx = ohmd_alloc(ohmd_ctx, sizeof (rift_sensor_ctx));
@@ -852,12 +830,9 @@ rift_sensor_new(ohmd_context* ohmd_ctx, int id, const char *serial_no,
 	}
 	sensor_ctx->dropped_frames = 0;
 
-	snprintf(stream_id,64,"openhmd-rift-sensor-%s", sensor_ctx->serial_no);
-	stream_id[63] = 0;
-
 	rift_sensor_camera_params *calib = &sensor_ctx->dev->calib;
 
-	sensor_ctx->bw = blobwatch_new(calib->is_cv1 ? BLOB_THRESHOLD_CV1 : BLOB_THRESHOLD_DK2);
+	sensor_ctx->bw = blobwatch_new(BLOB_THRESHOLD_CV1);
 	if (!sensor_ctx->bw) goto fail;
 
 	rift_pose_finder_init(&sensor_ctx->pf, calib, (rift_pose_finder_cb) handle_found_pose, sensor_ctx);
@@ -877,20 +852,6 @@ rift_sensor_new(ohmd_context* ohmd_ctx, int id, const char *serial_no,
 			rift_pose_finder_set_camera_pose(&sensor_ctx->pf, &fixed);
 			LOGI("Sensor %d (%s) uses its calibrated pose", sensor_ctx->id, sensor_ctx->serial_no);
 		}
-	}
-
-	/* Raw debug video stream */
-	sensor_ctx->debug_vid_raw = ohmd_pw_video_stream_new (stream_id, "Rift Sensor", OHMD_PW_VIDEO_FORMAT_GRAY8,
-			calib->width, calib->height, 625, 12);
-
-	/* Annotated debug video stream */
-	sensor_ctx->debug_vid = ohmd_pw_video_stream_new (stream_id, "Rift Tracking", OHMD_PW_VIDEO_FORMAT_RGB,
-			calib->width * 2, calib->height, 625, 12);
-
-	if (sensor_ctx->debug_vid) {
-		/* Allocate an RGB debug frame, twice the width of the input */
-		sensor_ctx->debug_frame = ohmd_alloc(ohmd_ctx, 2 * 3 * calib->width * calib->height);
-		if (!sensor_ctx->debug_frame) goto fail;
 	}
 
 	/* Start analysis threads */
@@ -970,13 +931,6 @@ int rift_sensor_video_state(rift_sensor_ctx *sensor)
 	return __atomic_load_n(&sensor->video_state, __ATOMIC_ACQUIRE);
 }
 
-bool rift_sensor_has_video_viewers(rift_sensor_ctx *sensor)
-{
-	(void)sensor;
-	return ohmd_pw_video_stream_connected(sensor->debug_vid_raw) ||
-		ohmd_pw_video_stream_connected(sensor->debug_vid);
-}
-
 void rift_sensor_retry(rift_sensor_ctx *sensor, uint64_t now_ns)
 {
 	rift_sensor_device_retry(sensor->dev, now_ns);
@@ -1045,12 +999,6 @@ rift_sensor_free (rift_sensor_ctx *sensor_ctx)
 
 	if (sensor_ctx->bw)
 		blobwatch_free (sensor_ctx->bw);
-	if (sensor_ctx->debug_vid_raw != NULL)
-		ohmd_pw_video_stream_free (sensor_ctx->debug_vid_raw);
-	if (sensor_ctx->debug_vid != NULL)
-		ohmd_pw_video_stream_free (sensor_ctx->debug_vid);
-	if (sensor_ctx->debug_frame != NULL)
-		free (sensor_ctx->debug_frame);
 
 	if (sensor_ctx->dev)
 		rift_sensor_device_free(sensor_ctx->dev);
@@ -1413,9 +1361,8 @@ static bool handle_found_pose (rift_sensor_ctx *sensor_ctx,
 	rift_tracked_device *dev, rift_sensor_analysis_frame *frame,
 	posef *obj_world_pose, rift_pose_metrics *score)
 {
-	uint64_t now = ohmd_monotonic_get(sensor_ctx->ohmd_ctx);
 	LOGD("Sensor %d TS %llu Updating fusion for device %d pose quat %f %f %f %f  pos %f %f %f",
-		sensor_ctx->id, (unsigned long long)(now),
+		sensor_ctx->id, (unsigned long long)ohmd_monotonic_get(sensor_ctx->ohmd_ctx),
 		dev->id, obj_world_pose->orient.x, obj_world_pose->orient.y, obj_world_pose->orient.z, obj_world_pose->orient.w,
 		obj_world_pose->pos.x, obj_world_pose->pos.y, obj_world_pose->pos.z);
 
@@ -1425,7 +1372,7 @@ static bool handle_found_pose (rift_sensor_ctx *sensor_ctx,
 	ohmd_lock_mutex(sensor_ctx->sensor_lock);
 	bool ret = !inspected && !sensor_ctx->retired && frame_accepted(sensor_ctx, frame) &&
 		!__atomic_load_n(&sensor_ctx->dev->usb_gone, __ATOMIC_RELAXED) &&
-		rift_tracked_device_model_pose_update(dev, now, frame->vframe->start_ts, &frame->exposure_info,
+		rift_tracked_device_model_pose_update(dev, &frame->exposure_info,
 			score, obj_world_pose, sensor_ctx->serial_no);
 	int slot = -1, other_slot = -1;
 	for (int d = 0; d < frame->n_devices; d++) {

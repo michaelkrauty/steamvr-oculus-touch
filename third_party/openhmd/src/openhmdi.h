@@ -174,21 +174,9 @@ int ohmd_set_config(ohmd_context *ctx, const char *key, char *buf, unsigned long
 int ohmd_get_config(ohmd_context *ctx, const char *key, char **out_buf, unsigned long *out_len);
 
 // drivers
-ohmd_driver* ohmd_create_dummy_drv(ohmd_context* ctx);
 ohmd_driver* ohmd_create_oculus_rift_drv(ohmd_context* ctx);
-ohmd_driver* ohmd_create_oculus_rift_s_drv(ohmd_context* ctx);
-ohmd_driver* ohmd_create_deepoon_drv(ohmd_context* ctx);
-ohmd_driver* ohmd_create_htc_vive_drv(ohmd_context* ctx);
-ohmd_driver* ohmd_create_wmr_drv(ohmd_context* ctx);
-ohmd_driver* ohmd_create_psvr_drv(ohmd_context* ctx);
-ohmd_driver* ohmd_create_nolo_drv(ohmd_context* ctx);
-ohmd_driver* ohmd_create_xgvr_drv(ohmd_context* ctx);
-ohmd_driver* ohmd_create_vrtek_drv(ohmd_context* ctx);
-ohmd_driver* ohmd_create_external_drv(ohmd_context* ctx);
-ohmd_driver* ohmd_create_android_drv(ohmd_context* ctx);
 
 #include "log.h"
 #include "omath.h"
-#include "fusion.h"
 
 #endif

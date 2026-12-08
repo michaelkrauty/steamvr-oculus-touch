@@ -50,14 +50,14 @@ typedef enum {
 	OHMD_S_USER_RESERVED = -16384,
 } ohmd_status;
 
-/** A collection of string value information types, used for getting information with ohmd_list_gets(). */
+/** String value information types. */
 typedef enum {
 	OHMD_VENDOR    = 0,
 	OHMD_PRODUCT   = 1,
 	OHMD_PATH      = 2,
 } ohmd_string_value;
 
-/** A collection of string descriptions, used for getting strings with ohmd_gets(). */
+/** String descriptions. */
 typedef enum {
 	OHMD_GLSL_DISTORTION_VERT_SRC = 0,
 	OHMD_GLSL_DISTORTION_FRAG_SRC = 1,
@@ -105,8 +105,7 @@ typedef enum {
  */
 #define OHMD_HAVE_VEL_ACCEL_API_v1
 
-/** A collection of float value information types, used for getting and setting information with
-    ohmd_device_getf() and ohmd_device_setf(). */
+/** Float value information types. */
 typedef enum {
 	/** float[4] (get): Absolute rotation of the device, in space, as a quaternion (x, y, z, w). */
 	OHMD_ROTATION_QUAT                    =  1,
@@ -187,7 +186,7 @@ typedef enum {
 	OHMD_ANGULAR_ACCELERATION_VECTOR      =  26,
 } ohmd_float_value;
 
-/** A collection of int value information types used for getting information with ohmd_device_geti(). */
+/** Integer value information types. */
 typedef enum {
 	/** int[1] (get, ohmd_geti()): Physical horizontal resolution of the device screen. */
 	OHMD_SCREEN_HORIZONTAL_RESOLUTION     =  0,
@@ -313,43 +312,13 @@ OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_ctx_update(ohmd_context* ctx);
  **/
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_ctx_probe(ohmd_context* ctx);
 
-/**
- * Get string from openhmd.
- *
- * Gets a string from OpenHMD. This is where non-device specific strings reside.
- * This is where the distortion shader sources can be retrieved.
- *
- * @param type The name of the string to fetch. One of OHMD_GLSL_DISTORTION_FRAG_SRC, and OHMD_GLSL_DISTORTION_FRAG_SRC.
- * @param out The location to return a const char*
- * @return 0 on success, <0 on failure.
- **/
-OHMD_APIENTRYDLL int ohmd_gets(ohmd_string_description type, const char** out);
-
-/**
- * Get device description from enumeration list index.
- *
- * Gets a human readable device description string from a zero indexed enumeration index
- * between 0 and (max - 1), where max is the number ohmd_ctx_probe returned
- * (i.e. if ohmd_ctx_probe returns 3, valid indices are 0, 1 and 2).
- * The function can return three types of data. The vendor name, the product name and
- * a driver specific path where the device is attached.
- *
- * ohmd_ctx_probe must be called before calling ohmd_list_gets.
- *
- * @param ctx A (probed) context.
- * @param index An index, between 0 and the value returned from ohmd_ctx_probe.
- * @param type The type of data to fetch. One of OHMD_VENDOR, OHMD_PRODUCT and OHMD_PATH.
- * @return a string with a human readable device name.
- **/
-OHMD_APIENTRYDLL const char* OHMD_APIENTRY ohmd_list_gets(ohmd_context* ctx, int index, ohmd_string_value type);
-
 
 /**
  * Get integer value from enumeration list index.
  *
  * 
  *
- * ohmd_ctx_probe must be called before calling ohmd_list_gets.
+ * ohmd_ctx_probe must be called before calling ohmd_list_geti.
  *
  * @param ctx A (probed) context.
  * @param index An index, between 0 and the value returned from ohmd_ctx_probe.
@@ -424,56 +393,6 @@ OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_device_settings_destroy(ohmd_device_set
  **/
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_close_device(ohmd_device* device);
 
-/**
- * Get a floating point value from a device.
- *
- *
- * @param device An open device to retrieve the value from.
- * @param type What type of value to retrieve, see ohmd_float_value section for more information.
- * @param[out] out A pointer to a float, or float array where the retrieved value should be written.
- * @return 0 on success, <0 on failure.
- **/
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_getf(ohmd_device* device, ohmd_float_value type, float* out);
-
-/**
- * Set a floating point value for a device.
- *
- * @param device An open device to set the value in.
- * @param type What type of value to set, see ohmd_float_value section for more information.
- * @param in A pointer to a float, or float array where the new value is stored.
- * @return 0 on success, <0 on failure.
- **/
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_setf(ohmd_device* device, ohmd_float_value type, const float* in);
-
-/**
- * Get an integer value from a device.
- *
- * @param device An open device to retrieve the value from.
- * @param type What type of value to retrieve, ohmd_int_value section for more information.
- * @param[out] out A pointer to an integer, or integer array where the retrieved value should be written.
- * @return 0 on success, <0 on failure.
- **/
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_geti(ohmd_device* device, ohmd_int_value type, int* out);
-
-/**
- * Set an integer value for a device.
- *
- * @param device An open device to set the value in.
- * @param type What type of value to set, see ohmd_float_value section for more information.
- * @param in A pointer to a int, or int array where the new value is stored.
- * @return 0 on success, <0 on failure.
- **/
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_seti(ohmd_device* device, ohmd_int_value type, const int* in);
-
-/**
- * Set an void* data value for a device.
- *
- * @param device An open device to set the value in.
- * @param type What type of value to set, see ohmd_float_value section for more information.
- * @param in A pointer to the void* casted object.
- * @return 0 on success, <0 on failure.
- **/
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_set_data(ohmd_device* device, ohmd_data_value type, const void* in);
 
 /**
  * Define that indicates haptics API is available in this OpenHMD
@@ -504,15 +423,6 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_device_set_haptics_off(ohmd_device* devi
  **/
 OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_get_version(int* out_major, int* out_minor, int* out_patch);
 
-/**
- * Check that the library is compatible with the required version.
- *
- * @param major Required major version.
- * @param minor Required minor version.
- * @param patch Required patch version.
- * @return OMHD_S_OK if the version is compatible or OHMD_S_UNSUPPORTED if it's not.
- **/
-OHMD_APIENTRYDLL ohmd_status OHMD_APIENTRY ohmd_require_version(int major, int minor, int patch);
 
 /**
  * Sleep for the given amount of seconds.
