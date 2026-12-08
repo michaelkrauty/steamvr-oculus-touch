@@ -218,7 +218,8 @@ class SetupTests(unittest.TestCase):
         output = self.terminal_guide("\nq\n", expected_code=1)
         self.assertIn("start it with systemctl --user start cv1touchd", output)
         self.assertEqual(output.count("start it with systemctl --user start cv1touchd"), 1, output)
-        self.assertIn("Still not fixed: daemon, SteamVR.", output)
+        # the headset's USB check needs no daemon; whether it passes depends on the host
+        self.assertRegex(output, r"Still not fixed: (headset, )?daemon, SteamVR\.")
         self.assertIn("setup stopped; no stage was done yet", output)
         self.assertIn("cv1touchd isn't running", output)
         self.assertIn("press Enter to check again", output)

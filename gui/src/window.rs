@@ -379,6 +379,11 @@ impl App {
             self.status_at = Some(at);
             self.local.confirm(result.as_ref().ok());
             self.snapshot.status(result, at);
+            if self.snapshot.doctor_outdated() {
+                self.snapshot.doctor = None;
+                self.doctor_at = None;
+                self.client.refresh();
+            }
             if let Some(Pending {
                 action,
                 done: Some(done),
@@ -579,9 +584,7 @@ impl eframe::App for App {
 impl App {
     /// Sizes the window to its overview, and taller for Stats, until the user sizes it.
     fn fit(&mut self, ctx: &egui::Context, content: (f32, f32)) {
-        let Some(size) = ctx.input(|i| i.viewport().inner_rect).map(|r| r.size()) else {
-            return;
-        };
+        let size = window_size(ctx);
         let now = Instant::now();
         if self.fit.by_user || now.saturating_duration_since(self.fit.at) < SETTLE {
             return;
@@ -604,6 +607,12 @@ impl App {
             };
         }
     }
+}
+
+/// The window's size: its content rect, which unlike the viewport's inner rect is also known on
+/// Wayland.
+fn window_size(ctx: &egui::Context) -> egui::Vec2 {
+    ctx.content_rect().size()
 }
 
 pub(crate) fn icon_data(tint: Tint) -> egui::IconData {
@@ -635,6 +644,8 @@ fn headline(snap: &Snapshot, problems: &[(Level, String)]) -> (&'static str, Lev
         }
     } else if snap.status.is_none() {
         ("Checking…", Level::Quiet)
+    } else if let Some(headset) = model::headset_problem(snap) {
+        (headset, Level::Bad)
     } else if snap.doctor.as_ref().is_some_and(|v| {
         v["checks"].as_array().is_some_and(|checks| {
             checks.iter().any(|c| {
@@ -682,7 +693,7 @@ fn live_level(snap: &Snapshot) -> Level {
     let mut unknown = false;
     for hand in hands {
         match hand["flags"].as_u64() {
-            Some(flags) if model::controller(flags).2 == Level::Good => {}
+            Some(flags) if matches!(model::controller(flags).2, Level::Good | Level::Quiet) => {}
             Some(_) => return Level::Warning,
             None => unknown = true,
         }
@@ -1500,6 +1511,64 @@ mod tests {
         assert!(live_level(&snap) == Level::Quiet);
         snap.video_rates.insert("A".into(), 60.0);
         assert!(live_level(&snap) == Level::Good);
+    }
+
+    /// Sleeping controllers (including not yet heard from after a boot or daemon restart) are no
+    /// fault, matching the tray; awake faults still need attention.
+    #[test]
+    fn asleep_controllers_leave_the_headline_ready() {
+        let mut snap = Snapshot::default();
+        snap.status = Some(
+            json!({"engine_ready":true,"hands":[{"flags":7},{"flags":17}],"sensors":[{"serial":"a","placed":1}]}),
+        );
+        snap.doctor = Some(json!({"checks":[]}));
+        snap.rates.insert("A".into(), 60.0);
+        snap.video_rates.insert("A".into(), 60.0);
+        assert_eq!(headline(&snap, &[]), ("Ready to play", Level::Good));
+        snap.status.as_mut().unwrap()["hands"][1]["flags"] = json!(0);
+        assert_eq!(headline(&snap, &[]), ("Ready to play", Level::Good));
+        snap.status.as_mut().unwrap()["hands"][0]["flags"] = json!(0);
+        assert_eq!(headline(&snap, &[]), ("Ready to play", Level::Good));
+        // Awake but out of range or rotation-only still warns.
+        snap.status.as_mut().unwrap()["hands"][1]["flags"] = json!(1);
+        assert_eq!(headline(&snap, &[]), ("Needs attention", Level::Warning));
+        snap.status.as_mut().unwrap()["hands"][1]["flags"] = json!(3);
+        assert_eq!(headline(&snap, &[]), ("Needs attention", Level::Warning));
+    }
+
+    #[test]
+    fn an_unplugged_headset_is_the_headline() {
+        let mut snap = Snapshot::default();
+        snap.status = Some(
+            json!({"engine_ready": false, "rift": {"open": false, "error": "no Rift CV1 found"}}),
+        );
+        snap.doctor = Some(
+            json!({"checks":[{"name":"headset_usb","ok":false,"detail":"The Rift CV1 headset is not connected. Plug in its USB cable."}]}),
+        );
+        let problems = model::problems(snap.doctor.as_ref().unwrap());
+        assert_eq!(
+            headline(&snap, &problems),
+            ("Headset unplugged", Level::Bad)
+        );
+    }
+
+    /// The size comes from the content rect, so it is known without a viewport inner rect, as on
+    /// Wayland.
+    #[test]
+    fn window_size_needs_no_viewport_inner_rect() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut size = None;
+        ctx.run_ui(input, |ui| size = Some(window_size(ui.ctx())))
+            .textures_delta
+            .clear();
+        assert_eq!(size, Some(egui::vec2(480.0, 600.0)));
     }
 
     #[test]

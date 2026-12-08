@@ -7,6 +7,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 ### Added
 
 - `cv1touch status --json` reports the radio and USB threads' priority (`priority`) and whether memory is locked (`memory_lock`). `cv1touch status` shows them only when a thread has lost its priority or locking failed.
+- `cv1touch status --json` reports whether `cv1touchd` has the Rift CV1 headset open and why its last attempt failed (`rift`), and why the saved sensor calibration could not be loaded (`calibration_error`).
+- `cv1touch doctor` and `cv1touch setup` first check that the Rift CV1 headset is connected over USB, and say so plainly when it is not. The desktop app shows an unplugged or unavailable headset as its headline.
 - Optional systemd limits for Linux let `cv1touchd` set its own priority and lock its memory without rtkit. See Priority limits in `docs/setup.md`.
 - `cv1touch doctor` and the daemon's status warn when a base station appears to have moved, judged from its light shifting in two or more sensors, by up to about 40 pixels; a single moved sensor, or a base station turned off or hidden, does not trigger it.
 - With two sensors, a refit now notices when their relative position changes. The sensor whose landmarks moved is corrected and saved; only landmark readings taken after the change count. When that cannot be told, status and `cv1touch doctor` say the pair is unsure instead of quietly spreading the error over both, until later readings tell, which then resolves it without another refit.
@@ -41,6 +43,13 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - A sensor that stops answering during startup no longer holds up engine start or hot-plug for minutes; the wait now counts time spent in USB transfers.
 - Camera frames are matched to the nearest exposure within 10 ms instead of the most recent one.
 - Damaged headset reports, JPEG frames, sensor calibration data and JSON files are rejected safely instead of risking undefined behavior or a crash, and a bad first Touch message no longer drops the second. Reading JSON no longer changes the process numeric locale.
+- A damaged or truncated `calibration.json` no longer makes `cv1touchd` exit and restart over and over. It starts with provisional placement instead, without applying the saved headset alignment until a calibration loads, and `cv1touch doctor` reports the error and names the newest backup beside the file that still loads. An invalid file given with `--calibration` is still an error.
+- Sensors waiting for a headset that could not be opened no longer count as a normal startup in `cv1touch doctor`.
+- Controllers that were never heard from now come with advice to pair them if pressing a button does nothing, in setup and the desktop app.
+- The desktop app lists calibrated sensors that are unplugged as "Unplugged" instead of leaving them out, keeps its overview green while controllers are asleep or not yet heard from after startup, and drops the advice that the daemon isn't running as soon as it starts.
+- The desktop app sizes its status window correctly on Wayland.
+- Setup checks received and decoded video counters (matching `cv1touch doctor`) so sleeping controllers no longer trigger a false "sensor's video didn't advance" warning.
+- In the setup window, Enter activates the focused button (such as Cancel reached with Tab) instead of always going on, stage-summary checks are hidden from "Before you start" (matching the terminal guide), failing prerequisites recheck every 2 seconds until they pass, and cancelling a redo when all stages are already done reports that your saved setup is unchanged.
 - On Linux, the radio and USB threads regain their priority after rtkit takes it away.
 - Controllers without a tracked pose are shown with OpenHMD's unfiltered orientation, and its unfiltered position, held when the last camera fix expires, so they no longer lag turns by about 5 ms.
 - Controller calibrations with more than 64 LEDs are rejected; they could overflow memory in the pose code.

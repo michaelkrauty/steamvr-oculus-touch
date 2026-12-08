@@ -72,6 +72,23 @@ impl Snapshot {
         }
     }
 
+    /// Whether the checks say the daemon isn't running while it answers status: they predate
+    /// its start and must be rerun.
+    pub fn doctor_outdated(&self) -> bool {
+        let Some(status) = &self.status else {
+            return false;
+        };
+        let rift_open = status["rift"]["open"] == true;
+        self.doctor.as_ref().is_some_and(|d| {
+            d["checks"].as_array().into_iter().flatten().any(|c| {
+                c["ok"] == false
+                    && (c["name"] == "daemon"
+                        || (matches!(c["name"].as_str(), Some("headset_usb" | "headset"))
+                            && rift_open))
+            })
+        })
+    }
+
     pub fn doctor(&mut self, result: Result<Value, String>) {
         match result {
             Ok(value) => {
@@ -124,7 +141,11 @@ fn counters(value: &Value) -> HashMap<String, (String, u64)> {
 /// A controller's state from its status flags: a short label, what it means, and its level.
 pub fn controller(flags: u64) -> (&'static str, &'static str, Level) {
     if flags & 1 == 0 {
-        ("Not heard from", "Press a button to wake it.", Level::Quiet)
+        (
+            "Not heard from",
+            "Press a button to wake it. If that does nothing, pair it: choose Pair controllers… in the tray menu.",
+            Level::Quiet,
+        )
     } else if flags & 16 != 0 {
         ("Asleep", "Press a button to wake it.", Level::Quiet)
     } else if flags & 2 == 0 {
@@ -151,6 +172,36 @@ pub fn controller(flags: u64) -> (&'static str, &'static str, Level) {
             "No sensor sees it: only its rotation is tracked.",
             Level::Warning,
         )
+    }
+}
+
+/// The headset's state when it can't be used: unplugged (doctor's USB check failed), or the
+/// daemon's last open of it failed (`rift` in its status).
+pub fn headset_problem(snap: &Snapshot) -> Option<&'static str> {
+    if snap
+        .status
+        .as_ref()
+        .is_some_and(|s| s["rift"]["open"] == true)
+    {
+        return None;
+    }
+    let unplugged = snap.doctor.as_ref().is_some_and(|d| {
+        d["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["name"] == "headset_usb" && c["ok"] == false)
+    });
+    if unplugged {
+        Some("Headset unplugged")
+    } else if snap
+        .status
+        .as_ref()
+        .is_some_and(|s| s["rift"]["open"] == false && s["rift"]["error"].is_string())
+    {
+        Some("Headset unavailable")
+    } else {
+        None
     }
 }
 
@@ -292,6 +343,38 @@ pub fn inactive_sensors(status: &Value) -> Vec<PendingSensorRow<'_>> {
             detail,
             level: Level::Bad,
             failure: Some(failure),
+        });
+    }
+    // while the engine is not ready its sensors may be connected but not listed yet
+    if status["engine_ready"] != true {
+        return rows;
+    }
+    let ignored: Vec<&str> = status["ignored_sensors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    for serial in status["calibrated_sensors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if seen
+            .iter()
+            .chain(&ignored)
+            .any(|s| s.eq_ignore_ascii_case(serial))
+        {
+            continue;
+        }
+        seen.push(serial);
+        rows.push(PendingSensorRow {
+            serial,
+            label: "Unplugged",
+            detail: "Calibrated but not connected: plug it in.".into(),
+            level: Level::Warning,
+            failure: None,
         });
     }
     rows
@@ -439,6 +522,69 @@ mod tests {
                 (label, level, "Live detail")
             );
         }
+    }
+
+    /// A calibrated sensor that is not active, pending or failing shows as unplugged;
+    /// an ignored one does not.
+    #[test]
+    fn unplugged_calibrated_sensors_are_listed() {
+        let mut status = json!({"engine_ready": false, "sensors":[{"serial":"TEST0001"}], "calibrated_sensors":["test0001","TEST0002","TEST0003"], "ignored_sensors":["test0003"]});
+        assert!(
+            inactive_sensors(&status).is_empty(),
+            "not judged while the engine opens"
+        );
+        status["engine_ready"] = json!(true);
+        let rows = inactive_sensors(&status);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].serial, rows[0].label, rows[0].level),
+            ("TEST0002", "Unplugged", Level::Warning)
+        );
+    }
+
+    /// Never heard from also suggests pairing; asleep is no fault.
+    #[test]
+    fn controllers_never_heard_suggest_pairing_and_asleep_is_no_fault() {
+        assert!(controller(0).1.contains("pair it"));
+        assert!(!controller(17).1.contains("pair"));
+    }
+
+    #[test]
+    fn headset_problem_from_doctor_or_status() {
+        let mut snap = Snapshot::default();
+        assert_eq!(headset_problem(&snap), None);
+        snap.status = Some(json!({"rift": {"open": false, "error": "no Rift CV1 found"}}));
+        assert_eq!(headset_problem(&snap), Some("Headset unavailable"));
+        snap.doctor = Some(json!({"checks": [{"name": "headset_usb", "ok": false}]}));
+        assert_eq!(headset_problem(&snap), Some("Headset unplugged"));
+        snap.status = Some(json!({"rift": {"open": true, "error": null}}));
+        assert_eq!(
+            headset_problem(&snap),
+            None,
+            "open now outranks older checks"
+        );
+    }
+
+    #[test]
+    fn checks_from_before_the_daemon_started_are_outdated() {
+        let mut snap = Snapshot::default();
+        snap.doctor(Ok(json!({"checks": [{"name": "daemon", "ok": false}]})));
+        assert!(!snap.doctor_outdated());
+        snap.status(Ok(json!({"generation": 1})), Instant::now());
+        assert!(snap.doctor_outdated());
+        snap.doctor(Ok(json!({"checks": [{"name": "daemon", "ok": true}]})));
+        assert!(!snap.doctor_outdated());
+        snap.doctor(Ok(
+            json!({"checks": [{"name": "headset_usb", "ok": false}]}),
+        ));
+        assert!(!snap.doctor_outdated());
+        snap.status(
+            Ok(json!({"generation": 1, "rift": {"open": true}})),
+            Instant::now(),
+        );
+        assert!(snap.doctor_outdated(), "the headset is back");
+        snap.doctor(Ok(json!({"checks": [{"name": "headset", "ok": false}]})));
+        assert!(snap.doctor_outdated(), "the headset opened");
     }
 
     #[test]

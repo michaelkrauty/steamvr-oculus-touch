@@ -206,28 +206,9 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
         _ => daemon_start_advice().to_string(),
     };
     let second = second.ok().flatten();
-    let streaming = first.as_ref().zip(second.as_ref()).is_some_and(|(a, b)| {
-        if a["generation"].as_u64().is_none()
-            || a["generation"] != b["generation"]
-            || a["mode"] != b["mode"]
-        {
-            return false;
-        }
-        let (Ok(old), Ok(new)) = (
-            status::sensors_from_status(a),
-            status::sensors_from_status(b),
-        ) else {
-            return false;
-        };
-        !new.is_empty()
-            && old.len() == new.len()
-            && new.iter().all(|sensor| {
-                old.iter().any(|previous| {
-                    status::same_sensor(&shm::serial_str(previous), &shm::serial_str(sensor))
-                        && sensor.frames > previous.frames
-                })
-            })
-    });
+    let rift = rift_unusable(second.as_ref());
+    let wake = wake_advice(second.as_ref());
+    let streaming = sensors_streaming(first.as_ref(), second.as_ref());
     let sensors = second
         .as_ref()
         .and_then(|v| status::sensors_from_status(v).ok())
@@ -251,7 +232,9 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
     });
     let starting = second.as_ref().is_some_and(|v| v["engine_ready"] == false);
     let restart = sensor_streams::RESTART.trim_start_matches("then ");
-    let idle_detail = if starting {
+    let idle_detail = if let Some(rift) = rift.as_ref().filter(|_| starting) {
+        rift.clone()
+    } else if starting {
         "tracking is starting up: wait a few seconds".to_string()
     } else if recording {
         if events::on() {
@@ -274,9 +257,10 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
         .iter()
         .all(|a| matches!(a, Artifact::Valid(_)));
     let mut checks = vec![
+        Check { name: "headset", ok: rift.is_none(), detail: rift.clone().unwrap_or_default() },
         Check { name: "daemon", ok: second.is_some(), detail: daemon_detail },
         Check { name: "sensor_streams", ok: streaming, detail: stream_detail },
-        Check { name: "controllers_awake", ok: fresh, detail: "a controller is asleep or out of range: press a button on each controller".into() },
+        Check { name: "controllers_awake", ok: fresh, detail: format!("a controller is asleep or out of range: {wake}") },
         Check { name: "idle", ok: !recording && normal_mode && !starting, detail: idle_detail },
         Check { name: "steamvr_assets", ok: steamvr_assets.is_none(), detail: steamvr_assets.unwrap_or_default() },
         Check { name: "sensor_coverage", ok: unplaced.is_empty() && !sensors.is_empty(), detail: if sensors.is_empty() { "no sensor is connected: plug in the sensors" } else { "a connected sensor has no saved position: redo Sensor positions" }.into() },
@@ -287,7 +271,7 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
     if second.is_none() {
         for check in checks
             .iter_mut()
-            .filter(|c| !matches!(c.name, "daemon" | "steamvr_assets"))
+            .filter(|c| !matches!(c.name, "headset" | "daemon" | "steamvr_assets"))
         {
             check.detail = format!("not checked: {DAEMON_NOT_RUNNING}");
         }
@@ -300,14 +284,16 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
         Stage::Registration,
         Stage::Inputs,
     ] {
-        let reason = if second.is_none() {
+        let reason = if let Some(rift) = &rift {
+            Some(rift.as_str())
+        } else if second.is_none() {
             Some(DAEMON_NOT_RUNNING)
         } else if second.as_ref().is_some_and(|v| v["engine_ready"] == false) {
             Some("tracking is starting up; wait a few seconds")
         } else if recording || !normal_mode {
             Some("cv1touchd is busy with a tracking log or another calibration")
         } else if !fresh {
-            Some("press a button on each controller")
+            Some(wake)
         } else if stage != Stage::Inputs && !streaming {
             Some("a sensor isn't sending video")
         } else if matches!(stage, Stage::Gravity | Stage::Registration)
@@ -351,6 +337,60 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
             .collect(),
         engine_ready: second.as_ref().and_then(|v| v["engine_ready"].as_bool()),
         moved: second.as_ref().map(moved_sensors).unwrap_or_default(),
+    }
+}
+
+/// Whether every sensor reported by the daemon delivered usable video between two status reads.
+/// Uses raw/decoded video counters (matching `doctor`) so sensors stay green while controllers
+/// sleep and tracker frame consumption is gated; falls back to legacy counters on older daemons.
+fn sensors_streaming(first: Option<&Value>, second: Option<&Value>) -> bool {
+    let Some((a, b)) = first.zip(second) else {
+        return false;
+    };
+    if a["generation"].as_u64().is_none()
+        || a["generation"] != b["generation"]
+        || a["mode"] != b["mode"]
+        || a["engine_ready"] == false
+        || b["engine_ready"] == false
+    {
+        return false;
+    }
+    let (Ok(old), Ok(new)) = (
+        status::sensors_from_status(a),
+        status::sensors_from_status(b),
+    ) else {
+        return false;
+    };
+    if new.is_empty() || old.len() != new.len() {
+        return false;
+    }
+    let old_video = status::board_frame_counters(a);
+    let new_video = status::board_frame_counters(b);
+    new.iter().all(|sensor| {
+        let serial = status::sensor_identity(&shm::serial_str(sensor));
+        old_video
+            .get(&serial)
+            .zip(new_video.get(&serial))
+            .is_some_and(|(&prev, &curr)| curr.advanced_from(prev))
+    })
+}
+
+/// How to wake the controllers: press a button on each, and while one has never been heard from
+/// (`hands[].flags` without the calibrated flag), pair it when pressing does nothing.
+fn wake_advice(status: Option<&Value>) -> &'static str {
+    let never_heard = status
+        .and_then(|v| v["hands"].as_array())
+        .is_some_and(|hands| {
+            hands.iter().any(|h| {
+                h["flags"]
+                    .as_u64()
+                    .is_some_and(|f| f & u64::from(cv1touch::hand::FLAG_CALIBRATED) == 0)
+            })
+        });
+    if never_heard {
+        "press a button on each controller; if pressing a button does nothing, pair the controllers: open Pair controllers… (or run cv1touch pair)"
+    } else {
+        "press a button on each controller"
     }
 }
 
@@ -2630,6 +2670,55 @@ pub(super) fn run(check_only: bool, json: bool, redo: Option<Stage>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensors_streaming_uses_video_counters_when_controllers_sleep() {
+        let snap = |frames: u64, rx: u64, dec: u64| {
+            serde_json::json!({
+                "generation": 1,
+                "mode": "calibrated",
+                "engine_ready": true,
+                "sensor_video_quality": true,
+                "sensors": [
+                    {"serial": "A", "placed": 1, "frames": frames, "fixes": [0, 0], "frames_received": rx, "video_format": "raw"},
+                    {"serial": "B", "placed": 1, "frames": frames, "fixes": [0, 0], "frames_received": rx, "frames_decoded": dec, "video_format": "jpeg"},
+                ]
+            })
+        };
+        // Tracker-consumed `frames` stays flat while controllers sleep, but raw rx and jpeg dec advance.
+        assert!(sensors_streaming(
+            Some(&snap(2, 100, 100)),
+            Some(&snap(2, 115, 115)),
+        ));
+        // JPEG receiving packets without decoding usable frames must still fail.
+        assert!(!sensors_streaming(
+            Some(&snap(2, 100, 100)),
+            Some(&snap(2, 115, 100)),
+        ));
+        // Legacy daemon status with only `frames` still works.
+        let legacy = |frames: u64| {
+            serde_json::json!({
+                "generation": 1,
+                "mode": "calibrated",
+                "sensors": [{"serial": "A", "placed": 1, "frames": frames, "fixes": [0, 0]}]
+            })
+        };
+        assert!(sensors_streaming(Some(&legacy(10)), Some(&legacy(25))));
+        assert!(!sensors_streaming(Some(&legacy(10)), Some(&legacy(10))));
+    }
+
+    /// Controllers never heard from are also told to pair; ones heard before only to wake.
+    #[test]
+    fn wake_advice_suggests_pairing_only_for_controllers_never_heard() {
+        let flags = |a: u32, b: u32| serde_json::json!({"hands": [{"flags": a}, {"flags": b}]});
+        let heard = cv1touch::hand::FLAG_CALIBRATED;
+        assert_eq!(
+            wake_advice(Some(&flags(heard, heard))),
+            "press a button on each controller"
+        );
+        assert!(wake_advice(Some(&flags(heard, 0))).contains("pair the controllers"));
+        assert_eq!(wake_advice(None), "press a button on each controller");
+    }
 
     #[test]
     fn quitting_says_whether_any_stage_was_kept() {

@@ -17,7 +17,7 @@ use eframe::egui::{self, RichText, Ui};
 use serde_json::Value;
 use std::{
     sync::{mpsc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const SIZE: [f32; 2] = [680.0, 540.0];
@@ -186,16 +186,64 @@ pub fn draw(
                 }
             });
     });
-    // Enter is the terminal's way to go on, as the prompts' text says.
-    if guide
-        .prompt
-        .as_ref()
-        .is_some_and(|p| prompt_buttons(p).iter().any(|(_, c)| *c == "go"))
-        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-    {
+    // Enter is the terminal's way to go on, as the prompts' text says, unless a focused
+    // button (Cancel, reached with Tab) takes it.
+    if enter_goes_on(
+        guide,
+        ui.memory(|m| m.focused().is_some()),
+        ui.input(|i| i.key_pressed(egui::Key::Enter)),
+    ) {
         action = Some(SetupAction::Send("go".into()));
     }
     action
+}
+
+/// Whether Enter sends `go`: the prompt offers it and no widget has the keyboard focus.
+fn enter_goes_on(guide: &Guide, focused: bool, enter: bool) -> bool {
+    enter
+        && !focused
+        && guide
+            .prompt
+            .as_ref()
+            .is_some_and(|p| prompt_buttons(p).iter().any(|(_, c)| *c == "go"))
+}
+
+/// The "Before you start" checks that fail; with the daemon down, only those that need no daemon.
+/// Checks that only restate the stage list (`tracking_configuration`, `sensor_coverage`) are
+/// hidden here, matching the terminal guide.
+fn failing_checks(state: &crate::setup_client::State) -> Vec<&crate::setup_client::Check> {
+    let daemon_down = state.checks.iter().any(|c| c.name == "daemon" && !c.ok);
+    state
+        .checks
+        .iter()
+        .filter(|c| {
+            !c.ok
+                && !matches!(
+                    c.name.as_str(),
+                    "tracking_configuration" | "sensor_coverage"
+                )
+                // With the daemon down, the other checks only say they were not made.
+                && (!daemon_down
+                    || matches!(c.name.as_str(), "daemon" | "headset" | "steamvr_assets"))
+        })
+        .collect()
+}
+
+/// How often the stage list looks again while a "Before you start" check fails.
+const RECHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// Whether to recheck now: the stage list is shown, a check before it fails, and the last
+/// recheck was at least `RECHECK_EVERY` ago and has been answered (the guide sent events since),
+/// so that slow checks never queue up.
+fn auto_recheck(guide: &Guide, last: Option<(Instant, usize)>, now: Instant) -> bool {
+    guide.prompt.as_ref().is_some_and(|p| p.id == "menu")
+        && guide
+            .state
+            .as_ref()
+            .is_some_and(|s| !failing_checks(s).is_empty())
+        && last.is_none_or(|(at, events)| {
+            guide.events > events && now.saturating_duration_since(at) >= RECHECK_EVERY
+        })
 }
 
 fn footer(ui: &mut Ui, guide: &Guide, action: &mut Option<SetupAction>) {
@@ -301,12 +349,7 @@ fn menu(ui: &mut Ui, guide: &Guide, starting_daemon: bool, action: &mut Option<S
         });
     }
     let daemon_down = state.checks.iter().any(|c| c.name == "daemon" && !c.ok);
-    let failing: Vec<_> = state
-        .checks
-        .iter()
-        // With the daemon down, the other checks only say they were not made.
-        .filter(|c| !c.ok && (!daemon_down || c.name == "daemon"))
-        .collect();
+    let failing = failing_checks(state);
     if !failing.is_empty() {
         let tint = color(ui, Level::Warning);
         egui::Frame::new()
@@ -698,13 +741,28 @@ fn hand_card(ui: &mut Ui, name: &str, hand: &Hand) {
     });
 }
 
-fn completion(ui: &mut Ui, guide: &Guide) {
-    let (level, headline) = match (&guide.done, &guide.ended) {
+fn completion_banner(guide: &Guide) -> (Level, String) {
+    let all_ready = guide.state.as_ref().is_some_and(|s| {
+        !s.stages.is_empty() && s.stages.iter().all(|stage| stage.state == "ready")
+    });
+    match (&guide.done, &guide.ended) {
         (Some((true, None)), _) => (Level::Good, "Setup complete. Ready to play!".to_owned()),
         (Some((_, Some(error))), _) => (Level::Bad, unwrap(error)),
         (None, Some(ended)) => (Level::Bad, ended.clone()),
+        _ if all_ready && guide.finished.is_empty() => (
+            Level::Quiet,
+            "Cancelled. Your saved setup is unchanged.".to_owned(),
+        ),
+        _ if all_ready => (
+            Level::Quiet,
+            "Cancelled. Your saved setup is still ready.".to_owned(),
+        ),
         _ => (Level::Warning, "Setup is not finished yet.".to_owned()),
-    };
+    }
+}
+
+fn completion(ui: &mut Ui, guide: &Guide) {
+    let (level, headline) = completion_banner(guide);
     card(ui, |ui| {
         ui.horizontal(|ui| {
             dot(ui, level);
@@ -737,6 +795,9 @@ struct App {
     start_error: Option<String>,
     tap: Option<InputsTap>,
     starting: Option<mpsc::Receiver<std::io::Result<()>>>,
+    /// When failing checks were last looked at again by themselves, and the guide's event count
+    /// then.
+    rechecked: Option<(Instant, usize)>,
 }
 
 impl eframe::App for App {
@@ -768,6 +829,13 @@ impl eframe::App for App {
             // The checks show the outcome either way.
             if let Some(client) = &mut self.client {
                 client.send("recheck");
+            }
+        }
+        let now = Instant::now();
+        if auto_recheck(&guide, self.rechecked, now) {
+            if let Some(client) = &mut self.client {
+                client.send("recheck");
+                self.rechecked = Some((now, guide.events));
             }
         }
         let live = self.tap.as_ref().and_then(InputsTap::latest);
@@ -831,6 +899,7 @@ pub fn run() {
                 start_error,
                 tap: None,
                 starting: None,
+                rechecked: None,
             }))
         }),
     ) {
@@ -887,5 +956,136 @@ mod tests {
         assert!(!prompt_buttons(&retry).iter().any(|b| b.1 == "unwatched"));
         // The stage list has its own buttons.
         assert!(prompt_buttons(&prompt(MENU)).is_empty());
+    }
+
+    /// Enter goes on only while no widget, such as a Cancel button reached with Tab, has focus.
+    #[test]
+    fn enter_goes_on_only_without_a_focused_widget() {
+        use crate::setup_client::tests::*;
+        let guide = Guide {
+            prompt: Some(prompt(START)),
+            ..Default::default()
+        };
+        assert!(enter_goes_on(&guide, false, true));
+        assert!(!enter_goes_on(&guide, true, true));
+        assert!(!enter_goes_on(&guide, false, false));
+    }
+
+    /// Failing checks before the stage list are looked at again every 2 s, and only then.
+    #[test]
+    fn failing_checks_are_rechecked_every_two_seconds() {
+        use crate::setup_client::{tests::*, Check, State};
+        let check = |ok| Check {
+            name: "headset".into(),
+            ok,
+            detail: String::new(),
+        };
+        let mut guide = Guide {
+            prompt: Some(prompt(MENU)),
+            state: Some(State {
+                checks: vec![check(false)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let t = Instant::now();
+        assert!(auto_recheck(&guide, None, t));
+        let sent = Some((t, guide.events));
+        assert!(
+            !auto_recheck(&guide, sent, t + RECHECK_EVERY),
+            "still unanswered"
+        );
+        guide.events += 1;
+        assert!(!auto_recheck(&guide, sent, t + Duration::from_millis(1500)));
+        assert!(auto_recheck(&guide, sent, t + RECHECK_EVERY));
+        let daemon = Check {
+            name: "daemon".into(),
+            ok: false,
+            detail: String::new(),
+        };
+        let state = State {
+            checks: vec![check(false), daemon],
+            ..Default::default()
+        };
+        assert_eq!(
+            failing_checks(&state).len(),
+            2,
+            "the USB check needs no daemon"
+        );
+        guide.state.as_mut().unwrap().checks = vec![check(true)];
+        assert!(!auto_recheck(&guide, None, t));
+        guide.state.as_mut().unwrap().checks = vec![check(false)];
+        guide.prompt = Some(prompt(START));
+        assert!(!auto_recheck(&guide, None, t));
+    }
+
+    #[test]
+    fn stage_summary_checks_are_hidden_from_before_you_start() {
+        use crate::setup_client::tests::MENU;
+        use crate::setup_client::{Check, State};
+        let guide = Guide {
+            prompt: Some(prompt(MENU)),
+            state: Some(State {
+                checks: vec![
+                    Check {
+                        name: "tracking_configuration".into(),
+                        ok: false,
+                        detail: "setup isn't finished: run cv1touch setup".into(),
+                    },
+                    Check {
+                        name: "sensor_coverage".into(),
+                        ok: false,
+                        detail: "a connected sensor has no saved position".into(),
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(failing_checks(guide.state.as_ref().unwrap()).is_empty());
+        assert!(!auto_recheck(&guide, None, Instant::now()));
+    }
+
+    #[test]
+    fn cancelling_a_redo_when_all_stages_are_ready_says_cancelled() {
+        use crate::setup_client::{StageInfo, State};
+        let ready_stage = |id: &str| StageInfo {
+            id: id.into(),
+            title: id.into(),
+            state: "ready".into(),
+            summary: String::new(),
+            minutes: String::new(),
+            can_run: true,
+            can_keep: false,
+            quick_available: false,
+        };
+        let mut guide = Guide {
+            done: Some((false, None)),
+            state: Some(State {
+                stages: vec![ready_stage("sensors"), ready_stage("headset")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            completion_banner(&guide),
+            (
+                Level::Quiet,
+                "Cancelled. Your saved setup is unchanged.".to_owned()
+            )
+        );
+        guide.finished.push(("floor".into(), "done".into()));
+        assert_eq!(
+            completion_banner(&guide),
+            (
+                Level::Quiet,
+                "Cancelled. Your saved setup is still ready.".to_owned()
+            )
+        );
+        guide.state.as_mut().unwrap().stages[1].state = "stale".into();
+        assert_eq!(
+            completion_banner(&guide),
+            (Level::Warning, "Setup is not finished yet.".to_owned())
+        );
     }
 }

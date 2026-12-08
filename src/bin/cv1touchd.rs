@@ -344,6 +344,11 @@ struct Daemon {
     /// How SteamVR's headset compares with the registration
     /// (`align::Registration::headset_match`): 0 = same/none, 1 = other, 2 = universe_changed.
     headset_match: std::sync::atomic::AtomicU8,
+    /// Whether the engine has the Rift CV1 headset open, and why its last open failed.
+    rift: Mutex<RiftState>,
+    /// Why the default calibration file could not be loaded at startup, which left the daemon
+    /// in provisional mode.
+    calibration_error: Mutex<Option<String>>,
     /// Live non-zero SteamVR headset universe ID while SteamVR reports one, or 0 to use the
     /// registration's saved universe ID.
     live_universe: std::sync::atomic::AtomicU64,
@@ -2197,6 +2202,7 @@ fn process_pending_render_fits(d: &Daemon) {
 /// reload or the universe watch cannot put back a tilt a `tilt` request has just changed.
 fn publish_alignment(d: &Daemon, mut alignment: shm::Alignment) {
     let _one = d.alignment_publish.lock().unwrap();
+    alignment.valid &= registration_allowed(d.calibration_error.lock().unwrap().as_deref());
     let live_u = d.live_universe.load(Ordering::Acquire);
     if live_u != 0 {
         alignment.universe_id = live_u;
@@ -3460,6 +3466,24 @@ fn engine_main(d: Arc<Daemon>) {
     }
 }
 
+/// The alignment bits that may be published: none of the saved registration while the
+/// calibration it was measured with could not be loaded, since the provisional placement used
+/// instead is another frame.
+fn registration_allowed(calibration_error: Option<&str>) -> u32 {
+    if calibration_error.is_some() {
+        !ffi::CV1T_ALIGN_LIGHTHOUSE
+    } else {
+        u32::MAX
+    }
+}
+
+/// The headset as the engine last found it: open, or the error its last open gave.
+#[derive(Clone, Default, serde::Serialize)]
+struct RiftState {
+    open: bool,
+    error: Option<String>,
+}
+
 /// One attempt to open the engine, with the sensors ready now. While it cannot open (the
 /// headset is missing), those sensors wait for the headset rather than for the engine.
 fn open_engine<E>(
@@ -3473,6 +3497,8 @@ fn open_engine<E>(
 
 /// The open begins: until the engine's roster is known, nothing the watcher sees settles.
 fn begin_engine_open(d: &Daemon) {
+    // the previous engine, if any, has released the headset
+    d.rift.lock().unwrap().open = false;
     d.sensor_watch.lock().unwrap().before_open();
 }
 
@@ -3485,10 +3511,18 @@ fn finish_engine_open<E>(
     match opened {
         Ok(e) => {
             last_err.clear();
+            *d.rift.lock().unwrap() = RiftState {
+                open: true,
+                error: None,
+            };
             d.sensor_watch.lock().unwrap().open_succeeded();
             Some(e)
         }
         Err(err) => {
+            *d.rift.lock().unwrap() = RiftState {
+                open: false,
+                error: Some(err.clone()),
+            };
             d.sensor_watch.lock().unwrap().open_failed();
             if err != *last_err {
                 log!("waiting for headset: {err}");
@@ -3891,6 +3925,8 @@ fn finish_engine_run(
 ) {
     reopening_since.get_or_insert_with(std::time::Instant::now);
     engine_unavailable(d, shm::now_ns());
+    // the headset is not in use from here, even while the radio thread is joined
+    d.rift.lock().unwrap().open = false;
     // the radio may block in teardown (dropping its HID handle can wait on a pending read), and
     // so may the scoped workers' joins and native close: `engine_main` disarms after the drop
     arm_teardown(&d.worker_busy, ENGINE_WORKER);
@@ -9847,7 +9883,7 @@ fn status_json(d: &Daemon) -> String {
     queue["pending_frames_dropped"] =
         serde_json::json!(d.pending_frames_dropped.load(Ordering::Relaxed));
     format!(
-        "ok {{\"generation\":{},\"shm\":{},\"tracker\":\"{:?}\",\"mode\":\"{}\",\"tilt_deg\":{},\"pin_base_station\":{},\"engine_ready\":{},\"input_calibration\":{},\"alignment\":{{\"registration\":{},\"render\":[{},{}],\"universe\":{},\"unmeasured_base\":{},\"headset\":{},\"base_pin\":{}}},\"recording_scoped_stop\":true,\"recording_durable_stop\":true,\"recording_status\":{},\"recording\":{},\"recorded\":{},\"dropped\":{},\"write_errors\":{},\"hands\":[{}],\"sensors\":{},\"sensors_unsure\":{},\"sensor_pair_unsure\":{},\"moved_base_stations\":{},\"sensor_hotplug\":{},\"sensor_frames_received\":true,\"sensor_video_quality\":true,\"sensor_total\":{},\"sensor_shm_count\":{},\"sensor_shm_truncated\":{},\"camera_queue\":{},\"ignored_sensors\":{},\"calibrated_sensors\":{},\"sensor_streams\":{},\"priority\":{},\"memory_lock\":{}}}",
+        "ok {{\"generation\":{},\"shm\":{},\"tracker\":\"{:?}\",\"mode\":\"{}\",\"tilt_deg\":{},\"pin_base_station\":{},\"engine_ready\":{},\"rift\":{},\"calibration_error\":{},\"input_calibration\":{},\"alignment\":{{\"registration\":{},\"render\":[{},{}],\"universe\":{},\"unmeasured_base\":{},\"headset\":{},\"base_pin\":{}}},\"recording_scoped_stop\":true,\"recording_durable_stop\":true,\"recording_status\":{},\"recording\":{},\"recorded\":{},\"dropped\":{},\"write_errors\":{},\"hands\":[{}],\"sensors\":{},\"sensors_unsure\":{},\"sensor_pair_unsure\":{},\"moved_base_stations\":{},\"sensor_hotplug\":{},\"sensor_frames_received\":true,\"sensor_video_quality\":true,\"sensor_total\":{},\"sensor_shm_count\":{},\"sensor_shm_truncated\":{},\"camera_queue\":{},\"ignored_sensors\":{},\"calibrated_sensors\":{},\"sensor_streams\":{},\"priority\":{},\"memory_lock\":{}}}",
         d.shm.generation(),
         serde_json::to_string(d.shm.name()).unwrap(),
         d.tracker,
@@ -9855,6 +9891,8 @@ fn status_json(d: &Daemon) -> String {
         tilt_deg(d),
         pin_base_station,
         engine_ready,
+        serde_json::to_string(&*d.rift.lock().unwrap()).unwrap(),
+        serde_json::to_string(&*d.calibration_error.lock().unwrap()).unwrap(),
         shared.input_calibration,
         al.valid & ffi::CV1T_ALIGN_LIGHTHOUSE != 0,
         al.valid & ffi::CV1T_ALIGN_RENDER_LEFT != 0,
@@ -10004,6 +10042,9 @@ fn handle(d: &Daemon, line: &str) -> String {
             match modes::calibrated(&current_opts(d), &path) {
                 Ok((opts, n)) => {
                     switch_mode_with_calibration(d, Some(path.clone()), opts, "calibrated");
+                    // The saved registration is not published again here: this calibration may be a
+                    // new solve it was not measured with.
+                    *d.calibration_error.lock().unwrap() = None;
                     format!("ok calibrated: {n} sensor poses from {}", path.display())
                 }
                 Err(e) => format!("err {e}"),
@@ -10723,6 +10764,42 @@ fn serve_client(d: &Daemon, conn: ipc::Connection, one_at_a_time: &Mutex<()>) {
     control::serve_client(conn, |line| handle_control(d, line, one_at_a_time));
 }
 
+/// The calibration to start with: the given file's sensor poses, or provisional placement when
+/// there is none. A default file that cannot be loaded also starts provisional, with the error
+/// kept for `status`, so that a damaged file does not stop the daemon; an explicit one is an error.
+fn startup_calibration(
+    base: &EngineOptions,
+    path: PathBuf,
+    explicit: bool,
+) -> Result<(EngineOptions, String, Option<PathBuf>, Option<String>), String> {
+    // only a file known to be absent is no calibration; one that can't be looked for is an error
+    if !explicit && matches!(path.try_exists(), Ok(false)) {
+        log!(
+            "no calibration at {}: provisional placement (run `cv1touch setup`)",
+            path.display()
+        );
+        return Ok((modes::provisional(base), "provisional".into(), None, None));
+    }
+    match modes::calibrated(base, &path) {
+        Ok((o, n)) => {
+            log!("calibrated: {n} sensor poses from {}", path.display());
+            Ok((o, "calibrated".into(), Some(path), None))
+        }
+        Err(e) if !explicit => {
+            log!(
+                "{e}: provisional placement until it is fixed or replaced (run `cv1touch doctor`)"
+            );
+            Ok((
+                modes::provisional(base),
+                "provisional".into(),
+                None,
+                Some(e),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 const USAGE: &str = "usage: cv1touchd [--tracker cv1touch|openhmd] [--radio-wait-ms N] [--hmd-leds on|off] [--ignore-sensor SERIAL]... [--calibration PATH | --provisional] [--record PATH] [--shm-name NAME] [--runtime-dir DIR]\n       cv1touchd --supervise [OPTIONS]   run it as a child process, restarted after a failure, its output in a log file\n       cv1touchd --help | --version\nAffinity: inherit by default; CV1TOUCH_CPUS=2,4-6 explicitly selects allowed CPUs.";
 
 fn usage() -> ! {
@@ -11142,30 +11219,20 @@ fn main() {
         e.log();
         daemon_log::exit(1);
     });
-    let (opts, mode, calibration_path) = if provisional {
-        (modes::provisional(&opts), "provisional".to_string(), None)
+    let (opts, mode, calibration_path, calibration_error) = if provisional {
+        (
+            modes::provisional(&opts),
+            "provisional".to_string(),
+            None,
+            None,
+        )
     } else {
-        let path = calibration
-            .clone()
-            .unwrap_or_else(calib::file::default_path);
-        if calibration.is_some() || path.exists() {
-            match modes::calibrated(&opts, &path) {
-                Ok((o, n)) => {
-                    log!("calibrated: {n} sensor poses from {}", path.display());
-                    (o, "calibrated".to_string(), Some(path))
-                }
-                Err(e) => {
-                    log!("{e} (fix or remove it, or start with --provisional)");
-                    daemon_log::exit(1);
-                }
-            }
-        } else {
-            log!(
-                "no calibration at {}: provisional placement (run `cv1touch setup`)",
-                path.display()
-            );
-            (modes::provisional(&opts), "provisional".to_string(), None)
-        }
+        let explicit = calibration.is_some();
+        let path = calibration.unwrap_or_else(calib::file::default_path);
+        startup_calibration(&opts, path, explicit).unwrap_or_else(|e| {
+            log!("{e} (fix or remove it, or start with --provisional)");
+            daemon_log::exit(1);
+        })
     };
 
     if let Err(e) = cv1touch::platform::fs::create_private_dir_all(&runtime_dir) {
@@ -11203,6 +11270,8 @@ fn main() {
         orient: alignment.render_orient,
         pos: alignment.render_pos,
     };
+    let mut alignment = alignment;
+    alignment.valid &= registration_allowed(calibration_error.as_deref());
     shm.publish_alignment(&with_tilt(alignment, &fitted_render, start_tilt_deg));
     let rec = Recorder::with_diagnostics(RECORDER_RING_BYTES, |message| log(message));
     // a stale socket goes (the lock guarantees no live owner); private to this user
@@ -11288,6 +11357,8 @@ fn main() {
         universe_unmeasured: Mutex::new(None),
         driver_headset: Mutex::new(None),
         headset_match: std::sync::atomic::AtomicU8::new(0),
+        rift: Mutex::new(RiftState::default()),
+        calibration_error: Mutex::new(calibration_error),
         live_universe: std::sync::atomic::AtomicU64::new(0),
         base_pin: Mutex::new(BasePin {
             watch: base_pin::Watch::new(settings.pin_base_station),
@@ -13398,6 +13469,74 @@ mod tests {
         );
     }
 
+    /// `status` carries whether the headset is open and why its last open failed.
+    #[test]
+    fn status_reports_the_headset_open_state_and_error() {
+        let d = status_daemon();
+        let rift = |d: &Daemon| {
+            let v: serde_json::Value =
+                serde_json::from_str(status_json(d).strip_prefix("ok ").unwrap()).unwrap();
+            v["rift"].clone()
+        };
+        assert_eq!(rift(&d), serde_json::json!({"open": false, "error": null}));
+        finish_engine_open::<()>(&d, &mut String::new(), Err("no Rift CV1 found".into()));
+        assert_eq!(
+            rift(&d),
+            serde_json::json!({"open": false, "error": "no Rift CV1 found"})
+        );
+        finish_engine_open(&d, &mut String::new(), Ok(()));
+        assert_eq!(rift(&d), serde_json::json!({"open": true, "error": null}));
+        begin_engine_open(&d);
+        assert_eq!(rift(&d), serde_json::json!({"open": false, "error": null}));
+        finish_engine_open(&d, &mut String::new(), Ok(()));
+        finish_engine_run(&d, &mut None, || {
+            assert_eq!(
+                rift(&d)["open"],
+                false,
+                "released before the radio is joined"
+            );
+        });
+    }
+
+    /// A damaged default calibration starts the daemon provisional with the error kept for
+    /// `status`; an explicit one stays an error, and a missing default is plain provisional.
+    #[test]
+    fn a_damaged_default_calibration_starts_provisional() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("calibration.json");
+        std::fs::write(&path, "{\"sens").unwrap();
+        let base = EngineOptions::default();
+        let (_, mode, loaded, error) = startup_calibration(&base, path.clone(), false).unwrap();
+        assert_eq!((mode.as_str(), loaded), ("provisional", None));
+        assert!(error.is_some());
+        assert!(startup_calibration(&base, path, true).is_err());
+        let missing = tmp.path().join("none.json");
+        let (_, mode, _, error) = startup_calibration(&base, missing.clone(), false).unwrap();
+        assert_eq!((mode.as_str(), error), ("provisional", None));
+        assert!(startup_calibration(&base, missing, true).is_err());
+
+        let d = status_daemon();
+        *d.calibration_error.lock().unwrap() = Some("calibration.json: truncated".into());
+        let error = |d: &Daemon| {
+            let v: serde_json::Value =
+                serde_json::from_str(status_json(d).strip_prefix("ok ").unwrap()).unwrap();
+            v["calibration_error"].clone()
+        };
+        assert_eq!(error(&d), "calibration.json: truncated");
+        // a calibration loaded later replaces the provisional placement
+        let good = tmp.path().join("good.json");
+        std::fs::write(&good, r#"{"format":"cv1touch-calibration","version":1,"created_unix_s":1,"world":"t","source":"s","sensors":[{"serial":"camera1","orient_xyzw":[0,0,0,1],"pos":[0,0,0],"rms_px":0,"observations":100}],"stats":{"reference":"camera1","gravity_mps2":9.81,"gravity_spread_deg":0,"motion_segments":10,"samples":1000,"rejected_views":0}}"#).unwrap();
+        let reply = handle(&d, &control::calibration_load_line(&good).unwrap());
+        assert!(reply.starts_with("ok calibrated"), "{reply}");
+        assert_eq!(error(&d), serde_json::Value::Null);
+        assert_eq!(registration_allowed(None), u32::MAX);
+        assert_eq!(
+            registration_allowed(Some("damaged")) & ffi::CV1T_ALIGN_LIGHTHOUSE,
+            0,
+            "a registration is not applied to provisional placement"
+        );
+    }
+
     #[test]
     fn status_reports_each_hands_radio_loss_or_null() {
         let d = status_daemon();
@@ -13648,6 +13787,8 @@ mod tests {
             universe_unmeasured: Mutex::new(None),
             driver_headset: Mutex::new(None),
             headset_match: std::sync::atomic::AtomicU8::new(0),
+            rift: Mutex::new(RiftState::default()),
+            calibration_error: Mutex::new(None),
             live_universe: std::sync::atomic::AtomicU64::new(0),
             base_pin: Mutex::new(BasePin::default()),
             alignment_publish: Mutex::new(()),
@@ -17229,8 +17370,9 @@ mod tests {
         (value, check)
     }
 
-    /// Without the headset no engine opens: its sensors wait for it, which is no failure of the
-    /// sensors' own, and neither is the engine opening them once it is back.
+    /// Without the headset no engine opens: its sensors wait for it, and since the headset's open
+    /// has failed, doctor does not pass that off as a startup in progress. The engine opening them
+    /// once the headset is back is no failure.
     #[test]
     fn hotplug_a_failed_engine_open_leaves_the_sensors_waiting_for_the_headset() {
         let d = status_daemon();
@@ -17247,7 +17389,7 @@ mod tests {
                 value["sensor_hotplug"]["pending"][0]["state"],
                 "waiting_headset"
             );
-            assert_eq!(check.map(|(ok, _)| ok), Some(true));
+            assert_eq!(check.map(|(ok, _)| ok), Some(false));
         }
         assert!(open_engine(&d, &mut last_err, || Ok(())).is_some());
         let (value, check) = hotplug_doctor(&d);

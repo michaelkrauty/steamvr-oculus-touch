@@ -1,5 +1,6 @@
 /build/
 /target/
+/gui/target/
 *.rec
 *.bak-*
 # Personal controller calibration exports.
