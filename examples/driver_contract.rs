@@ -86,6 +86,19 @@ fn shutdown(
     }
 }
 
+/// Removes the lock file `ShmWriter::create` keeps for `name`, unique to this process, while it
+/// is still held, so that none is left behind however the process ends.
+fn remove_lock_file(name: &str) {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let _ = std::fs::remove_file(format!("/dev/shm/cv1touch-locks-{uid}{name}"));
+    }
+    #[cfg(not(unix))]
+    let _ = name;
+}
+
 fn main() -> ExitCode {
     let Some(driver_test) = std::env::args_os().nth(1) else {
         eprintln!("usage: driver_contract DRIVER_TEST");
@@ -97,6 +110,7 @@ fn main() -> ExitCode {
     let control = fixture.path().join("control.sock");
 
     let shm = ShmWriter::create(&name, 0xC0FFEE).expect("shared memory");
+    remove_lock_file(&name);
     shm.publish_hand(HAND_RIGHT, &published_hand(0));
     shm.publish_alignment(&Alignment {
         valid: ffi::CV1T_ALIGN_LIGHTHOUSE,
@@ -165,6 +179,7 @@ mod tests {
         let mut listener = ipc::Listener::bind(&endpoint).unwrap();
         let name = format!("/cv1t-contract-stop-{}", std::process::id());
         let shm = ShmWriter::create(&name, 1).unwrap();
+        remove_lock_file(&name);
         let (stop, stopped) = mpsc::channel();
         let (done, finished) = mpsc::channel();
         let server = std::thread::spawn(move || {

@@ -77,9 +77,22 @@ pub mod fs {
         os::sync_dir(dir)
     }
 
-    /// Renames `from` over `to`, replacing it.
+    /// Renames `from` over `to`, replacing it; on Windows, tried again for a while should
+    /// another process hold `to` open.
     pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+        os::rename_replacing(from, to).map(drop)
+    }
+
+    /// `rename_replacing`, telling whether the rename is as durable as the platform makes one:
+    /// false on Windows where it could not be written through. On Linux the directory still
+    /// needs flushing (`sync_dir`).
+    pub fn rename_replacing_durably(from: &Path, to: &Path) -> io::Result<bool> {
         os::rename_replacing(from, to)
+    }
+
+    /// `rename_replacing_durably`, tried once.
+    pub fn rename_replacing_once(from: &Path, to: &Path) -> io::Result<bool> {
+        os::rename_replacing_once(from, to)
     }
 
     /// Puts directory `stage` in place of `dir`. With `exists`, the two swap, so `stage` then holds
@@ -1540,6 +1553,27 @@ pub mod process {
     }
 }
 
+/// A shared-memory name unique to a test; the lock file kept for it is removed when dropped, so
+/// declare it before the segment it names.
+#[cfg(test)]
+pub(crate) struct TestShmName(pub String);
+
+#[cfg(test)]
+impl std::ops::Deref for TestShmName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestShmName {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        os::remove_test_lock(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::fs;
@@ -1948,8 +1982,8 @@ mod tests {
     use super::shm::{OpenError, OpenedSegment, OwnedSegment};
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    fn segment_name(tag: &str) -> String {
-        format!("/cv1t-platform-{tag}-{}", std::process::id())
+    fn segment_name(tag: &str) -> crate::platform::TestShmName {
+        crate::platform::TestShmName(format!("/cv1t-platform-{tag}-{}", std::process::id()))
     }
 
     /// Input fed through a channel: a read blocks until something is sent, and ends when the

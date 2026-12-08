@@ -1300,6 +1300,33 @@ fn capture_line_stops(line: Line) -> bool {
     }
 }
 
+/// Runs `f`, a command that writes the configuration when `write`, holding the lock setup and the
+/// daemon's own calibration writes take, so that none of them reads a file another is replacing.
+fn with_config_lock(write: bool, f: impl FnOnce() -> i32) -> i32 {
+    if !write {
+        return f();
+    }
+    match config_lock(&state_dir()) {
+        Ok(_lock) => f(),
+        Err(e) => {
+            eprintln!("cv1touch: {e}");
+            1
+        }
+    }
+}
+
+fn config_lock(state: &Path) -> Result<cv1touch::platform::ipc::Lock, String> {
+    std::fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
+    control::lock_single_instance(&state.join("setup.lock")).map_err(|e| {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            "cv1touch setup or another configuration write is running; try again when it finishes"
+                .to_string()
+        } else {
+            format!("{}: {e}", state.join("setup.lock").display())
+        }
+    })
+}
+
 fn commit_fit(interrupted: bool, save: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     if interrupted {
         return Err("interrupted; fitted configuration was not installed".into());
@@ -1588,6 +1615,13 @@ fn calibrate(out: &Path) -> i32 {
         eprintln!("cv1touch: {error}");
         return 1;
     }
+    let _lock = match config_lock(&state_dir()) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("cv1touch: {e}");
+            return 1;
+        }
+    };
     catch_interrupts();
     println!("{CALIBRATION_BRIEFING}\n");
     if send("calibration capture") != 0 {
@@ -3022,15 +3056,17 @@ fn write_input_calibration_with(
         file.validate()?;
     }
     let previous = previous_input_bytes(path)?;
+    let mut backup = None;
     if let Some(bytes) = &previous {
         let mut name = path
             .file_name()
             .ok_or("input calibration path needs a filename")?
             .to_os_string();
         name.push(format!(".bak-{}-{}", unix_now(), shm::now_ns()));
-        let backup = path.with_file_name(name);
-        private_input_bytes(&backup, bytes)?;
-        println!("Backup: {}", backup.display());
+        let b = path.with_file_name(name);
+        private_input_bytes(&b, bytes)?;
+        println!("Backup: {}", b.display());
+        backup = Some(b);
     }
     let saved = if let Some(file) = candidate {
         save(path, file)
@@ -3050,6 +3086,10 @@ fn write_input_calibration_with(
         restored.map_err(|rollback| {
             format!("input calibration update failed: {error}; file rollback failed: {rollback}")
         })?;
+        // the file is as it was, so this attempt's backup would only displace older ones
+        if let Some(b) = &backup {
+            let _ = std::fs::remove_file(b);
+        }
         let recovery = reload
             .as_mut()
             .and_then(|reload| reload().err())
@@ -3059,6 +3099,7 @@ fn write_input_calibration_with(
             "input calibration update failed: {error}; previous input file restored{recovery}"
         ));
     }
+    cv1touch::config_file::thin_backups(path, backup.as_deref());
     Ok(())
 }
 
@@ -6770,6 +6811,24 @@ fn save_gravity_files(
     cal_bytes: &[u8],
     reg: Option<(&Path, &[u8])>,
 ) -> Result<(), String> {
+    save_gravity_files_with(
+        cal,
+        cal_bytes,
+        reg,
+        platform::fs::rename_replacing_durably,
+        cv1touch::config_file::write,
+    )
+}
+
+/// `save_gravity_files`, putting each staged file in place with `commit` and restoring a file
+/// from its backup with `restore` should a later one fail.
+fn save_gravity_files_with(
+    cal: &Path,
+    cal_bytes: &[u8],
+    reg: Option<(&Path, &[u8])>,
+    mut commit: impl FnMut(&Path, &Path) -> io::Result<bool>,
+    mut restore: impl FnMut(&Path, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -6789,18 +6848,23 @@ fn save_gravity_files(
                 "{}.stage-{nonce}",
                 path.file_name().unwrap_or_default().to_string_lossy()
             ));
-            let backup = if path.exists() {
-                Some(path.with_file_name(format!(
-                    "{}.bak-{nonce}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                )))
-            } else {
-                None
-            };
-            staged.push((path.to_path_buf(), tmp.clone(), backup.clone()));
-            std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            if let Some(b) = backup {
-                std::fs::copy(path, &b).map_err(|e| format!("{}: {e}", path.display()))?;
+            staged.push((path.to_path_buf(), tmp.clone(), None));
+            platform::fs::create_private(&tmp)
+                .and_then(|mut f| {
+                    f.write_all(bytes)?;
+                    // the live file's permissions carry over to its replacement
+                    if let Ok(m) = std::fs::metadata(path) {
+                        f.set_permissions(m.permissions())?;
+                    }
+                    f.sync_all()
+                })
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            if path.exists() {
+                let b = cv1touch::config_file::copy_backup(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                if let Some(last) = staged.last_mut() {
+                    last.2 = Some(b);
+                }
             }
         }
         Ok(())
@@ -6814,34 +6878,68 @@ fn save_gravity_files(
         }
         return Err(e);
     }
+    let mut durable = true;
     for (i, (path, tmp, _)) in staged.iter().enumerate() {
-        if let Err(e) = std::fs::rename(tmp, path) {
+        let committed = commit(tmp, path);
+        durable &= committed.as_ref().is_ok_and(|&d| d);
+        if let Err(e) = committed {
             let mut rollback = Vec::new();
-            for (old, restore, backup) in staged[..i].iter().rev() {
+            for (old, _, backup) in staged[..i].iter().rev() {
                 let restored = if let Some(b) = backup {
-                    std::fs::copy(b, restore).and_then(|_| std::fs::rename(restore, old))
+                    // flushed, with the live file's permissions, before its backup goes
+                    std::fs::read(b)
+                        .map_err(|e| e.to_string())
+                        .and_then(|bytes| restore(old, &bytes))
                 } else {
-                    std::fs::remove_file(old)
+                    std::fs::remove_file(old).map_err(|e| e.to_string())
                 };
                 if let Err(err) = restored {
                     rollback.push(format!("{}: {err}", old.display()));
                 }
             }
-            for (_, remaining, _) in &staged {
+            let mut kept = Vec::new();
+            for (old, remaining, backup) in &staged {
                 let _ = std::fs::remove_file(remaining);
-            }
-            return Err(format!(
-                "{}: {e}; rollback {}",
-                path.display(),
-                if rollback.is_empty() {
-                    "completed".into()
-                } else {
-                    rollback.join(", ")
+                if let Some(b) = backup {
+                    // with the file durably as it was, its backup would only displace older ones
+                    if rollback.is_empty() {
+                        cv1touch::config_file::remove_backup_if_unchanged(old, b);
+                    }
+                    if b.exists() {
+                        kept.push(b.display().to_string());
+                    }
                 }
-            ));
+            }
+            let mut outcome = if rollback.is_empty() {
+                "completed".to_string()
+            } else {
+                rollback.join(", ")
+            };
+            if !kept.is_empty() {
+                outcome += &format!("; previous versions kept in {}", kept.join(", "));
+            }
+            return Err(format!("{}: {e}; rollback {outcome}", path.display()));
         }
     }
+    if !durable {
+        return Err(format!(
+            "{} written, but not yet durable: a rename could not be written through; previous versions kept",
+            cal.display()
+        ));
+    }
+    for (path, _, _) in &staged {
+        let dir = platform::fs::parent_dir(path);
+        // in place, but not yet durable: every backup stays
+        cv1touch::config_file::sync_dir(dir).map_err(|e| {
+            format!(
+                "{} is written but not yet durable ({}: {e}); previous versions kept",
+                path.display(),
+                dir.display()
+            )
+        })?;
+    }
     for (path, _, backup) in staged {
+        cv1touch::config_file::thin_backups(&path, backup.as_deref());
         println!("wrote {}{}", path.display(), backup_note(&backup));
     }
     Ok(())
@@ -7655,11 +7753,11 @@ fn main() {
                     _ => usage(),
                 }
             }
-            calibrate_solve(Path::new(rec), &out, force)
+            with_config_lock(true, || calibrate_solve(Path::new(rec), &out, force))
         }
         ["calibrate", "rig", base] => calibrate_rig(Path::new(base), false, None),
-        ["calibrate", "rig", base, "--write"] => calibrate_rig(Path::new(base), true, None),
-        ["calibrate", "rig", base, "--out-dir", dir] => calibrate_rig(Path::new(base), true, Some(Path::new(dir))),
+        ["calibrate", "rig", base, "--write"] => with_config_lock(true, || calibrate_rig(Path::new(base), true, None)),
+        ["calibrate", "rig", base, "--out-dir", dir] => with_config_lock(true, || calibrate_rig(Path::new(base), true, Some(Path::new(dir)))),
         ["calibrate", "place", serial, rec, rest @ ..] => {
             let (mut cal, mut write) = (file::default_path(), false);
             let mut it = rest.iter();
@@ -7670,7 +7768,7 @@ fn main() {
                     _ => usage(),
                 }
             }
-            calibrate_place(serial, &Path::new(rec).with_extension("rec"), &cal, write)
+            with_config_lock(write, || calibrate_place(serial, &Path::new(rec).with_extension("rec"), &cal, write))
         }
         ["calibrate", "gravity", rec, rest @ ..] => {
             let (mut cal, mut write) = (file::default_path(), false);
@@ -7682,7 +7780,7 @@ fn main() {
                     _ => usage(),
                 }
             }
-            calibrate_gravity(&Path::new(rec).with_extension("rec"), &cal, write)
+            with_config_lock(write, || calibrate_gravity(&Path::new(rec).with_extension("rec"), &cal, write))
         }
         ["calibrate", "refine", rec, rest @ ..] => {
             let (mut cal, mut write) = (file::default_path(), false);
@@ -7694,27 +7792,27 @@ fn main() {
                     _ => usage(),
                 }
             }
-            calibrate_refine(Path::new(rec), &cal, write)
+            with_config_lock(write, || calibrate_refine(Path::new(rec), &cal, write))
         }
         ["register", "--headset"] => register_headset(),
         ["register"] => register_cmd(false, false),
         ["register", "--force"] => register_cmd(false, true),
         ["register", "--check"] => register_cmd(true, false),
         ["landmarks", "learn", rec] => landmarks_learn(Path::new(rec), false),
-        ["landmarks", "learn", rec, "--write"] => landmarks_learn(Path::new(rec), true),
+        ["landmarks", "learn", rec, "--write"] => with_config_lock(true, || landmarks_learn(Path::new(rec), true)),
         ["landmarks", "check", rec] => landmarks_check(Path::new(rec)),
         ["register", "--jig"] => register_jig(),
         ["register", "--holds", base] => register_holds(Path::new(base), false, None),
-        ["register", "--holds", base, "--write"] => register_holds(Path::new(base), true, None),
+        ["register", "--holds", base, "--write"] => with_config_lock(true, || register_holds(Path::new(base), true, None)),
         ["register", "--holds", base, "--reference", r] => register_holds(Path::new(base), false, Some(r)),
-        ["register", "--holds", base, "--reference", r, "--write"] => register_holds(Path::new(base), true, Some(r)),
+        ["register", "--holds", base, "--reference", r, "--write"] => with_config_lock(true, || register_holds(Path::new(base), true, Some(r))),
         ["register", "--follow", base, "--reference", r] => register_follow(Path::new(base), false, Some(r), None),
-        ["register", "--follow", base, "--reference", r, "--write"] => register_follow(Path::new(base), true, Some(r), None),
+        ["register", "--follow", base, "--reference", r, "--write"] => with_config_lock(true, || register_follow(Path::new(base), true, Some(r), None)),
         ["register", "--follow", base, "--reference", r, "--tracking-base", t] => register_follow(Path::new(base), false, Some(r), Some(t)),
-        ["register", "--follow", base, "--reference", r, "--tracking-base", t, "--write"] => register_follow(Path::new(base), true, Some(r), Some(t)),
+        ["register", "--follow", base, "--reference", r, "--tracking-base", t, "--write"] => with_config_lock(true, || register_follow(Path::new(base), true, Some(r), Some(t))),
         ["register", "--stations", rec] => register_stations(Path::new(rec), false, None),
-        ["register", "--stations", rec, "--write"] => register_stations(Path::new(rec), true, None),
-        ["register", "--stations", rec, "--out", out] => register_stations(Path::new(rec), true, Some(Path::new(out))),
+        ["register", "--stations", rec, "--write"] => with_config_lock(true, || register_stations(Path::new(rec), true, None)),
+        ["register", "--stations", rec, "--out", out] => with_config_lock(true, || register_stations(Path::new(rec), true, Some(Path::new(out)))),
         ["register", "--solve", file] => register_solve_file(Path::new(file), false),
         ["register", "--solve", file, "--force"] => register_solve_file(Path::new(file), true),
         ["steamvr", "install"] => steamvr_install(None),
@@ -9324,6 +9422,17 @@ mod tests {
 
     /// A lock file is `locked` while a process holds it, and a missing one is not.
     #[test]
+    fn a_configuration_write_waits_for_setup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let held = config_lock(&state).unwrap();
+        let error = config_lock(&state).unwrap_err();
+        assert!(error.contains("setup"), "{error}");
+        drop(held);
+        assert!(config_lock(&state).is_ok());
+    }
+
+    #[test]
     fn a_lock_held_by_the_daemon_is_seen() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -9632,6 +9741,64 @@ mod tests {
             backups.contains(&b"old calibration".to_vec())
                 && backups.contains(&b"old registration".to_vec())
         );
+    }
+
+    #[test]
+    fn gravity_rollback_keeps_the_backup_until_the_restore_is_durable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let cal = dir.join("calibration.json");
+        let reg = dir.join("registration.json");
+        std::fs::write(&cal, b"old calibration").unwrap();
+        std::fs::write(&reg, b"old registration").unwrap();
+        let mut commits = 0;
+        let err = save_gravity_files_with(
+            &cal,
+            b"new calibration",
+            Some((&reg, b"new registration")),
+            |a, b| {
+                commits += 1;
+                if commits == 2 {
+                    return Err(io::Error::other("registration cannot be replaced"));
+                }
+                std::fs::rename(a, b).map(|()| true)
+            },
+            // the file is back in place, but its directory could not be flushed
+            |path, bytes| {
+                std::fs::write(path, bytes).unwrap();
+                Err("not yet durable".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(std::fs::read(&cal).unwrap(), b"old calibration");
+        assert_eq!(std::fs::read(&reg).unwrap(), b"old registration");
+        assert!(err.contains("previous versions kept in"), "{err}");
+        let backups: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-"))
+            .map(|e| std::fs::read(e.path()).unwrap())
+            .collect();
+        assert!(backups.contains(&b"old calibration".to_vec()), "{err}");
+        // a durable restore leaves no backups behind
+        let mut commits = 0;
+        assert!(save_gravity_files_with(
+            &cal,
+            b"new calibration",
+            Some((&reg, b"new registration")),
+            |a, b| {
+                commits += 1;
+                if commits == 2 {
+                    return Err(io::Error::other("registration cannot be replaced"));
+                }
+                std::fs::rename(a, b).map(|()| true)
+            },
+            cv1touch::config_file::write,
+        )
+        .unwrap_err()
+        .contains("rollback completed"));
+        assert_eq!(std::fs::read(&cal).unwrap(), b"old calibration");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2 + backups.len());
     }
 
     #[test]
@@ -9964,6 +10131,12 @@ mod tests {
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"camera configuration");
         assert!(write_input_calibration(&path, None, Some(&mut reject_reload)).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        // the restored file is its own record: failed attempts leave no backups to displace older ones
+        assert!(!std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".bak-")));
+        write_input_calibration(&path, Some(&candidate), None).unwrap();
         assert!(std::fs::read_dir(dir)
             .unwrap()
             .filter_map(Result::ok)
@@ -9971,7 +10144,6 @@ mod tests {
                 entry.file_name().to_string_lossy().contains(".bak-")
                     && std::fs::read(entry.path()).unwrap() == original
             }));
-        write_input_calibration(&path, Some(&candidate), None).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

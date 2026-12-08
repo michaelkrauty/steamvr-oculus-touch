@@ -78,8 +78,12 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
-    std::fs::rename(from, to)
+pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<bool> {
+    rename_replacing_once(from, to)
+}
+
+pub fn rename_replacing_once(from: &Path, to: &Path) -> io::Result<bool> {
+    std::fs::rename(from, to).map(|()| true)
 }
 
 pub struct FileLock(File);
@@ -200,6 +204,16 @@ impl Drop for Lock {
         // this open file description, including one a child still holds.
         let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
+}
+
+/// Removes the lock file `lock_shm_name` keeps for `name`. For tests only, with names unique
+/// to them: removing a lock file another process may hold would let two owners lock different
+/// files.
+#[cfg(test)]
+pub(crate) fn remove_test_lock(name: &str) {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let _ = std::fs::remove_file(format!("/dev/shm/cv1touch-locks-{uid}{name}"));
 }
 
 fn lock_shm_name(name: &str) -> io::Result<Lock> {

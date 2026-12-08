@@ -749,22 +749,11 @@ pub fn load_layouts(path: &Path) -> Layouts {
     read_layouts(path).unwrap_or_default()
 }
 
-/// Writes atomically (a temp file of this process's own, renamed over it), with no backup: the
+/// Writes crash-safely (see `config_file::write`), with no backup: the
 /// file only ever grows from what SteamVR reports.
 pub fn save_layouts(path: &Path, layouts: &Layouts) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
     let text = serde_json::to_string(layouts).map_err(|e| e.to_string())? + "\n";
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = path.with_extension(format!("json.tmp-{}-{nanos}", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        std::fs::remove_file(&tmp).ok();
-        format!("{}: {e}", path.display())
-    })
+    crate::config_file::write(path, text.as_bytes())
 }
 
 /// Adds `stations` to the layouts on file at `path` (as `Layouts::record`), reading the file
@@ -1001,21 +990,10 @@ pub fn auto_render_path() -> PathBuf {
         .join("auto-render-offsets.json")
 }
 
-/// Writes `value` atomically to `path` with a unique temp file and no backup files.
+/// Writes `value` crash-safely to `path` (see `config_file::write`), with no backup.
 pub fn save_auto_render(path: &Path, value: &RenderOffsets) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())? + "\n";
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = path.with_extension(format!("json.tmp-{}-{nanos}", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        std::fs::remove_file(&tmp).ok();
-        format!("{}: {e}", path.display())
-    })
+    crate::config_file::write(path, text.as_bytes())
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
@@ -1084,38 +1062,11 @@ pub fn load_render(path: &Path) -> Result<RenderOffsets, String> {
     Ok(r)
 }
 
-/// Writes atomically (temp file + rename); an existing file is first renamed to
-/// `<name>.bak-<unix nanoseconds>`, which is returned.
+/// Writes crash-safely (see `config_file::replace_with_backup`): an existing file is first
+/// copied to `<name>.bak-<unix nanoseconds>`, which is returned.
 pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<Option<PathBuf>, String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())? + "\n";
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = path.with_extension(format!("json.tmp-{}-{nanos}", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let backup = if path.exists() {
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        name.push(format!(".bak-{now}"));
-        let b = path.with_file_name(name);
-        std::fs::rename(path, &b).map_err(|e| {
-            std::fs::remove_file(&tmp).ok();
-            format!("{}: {e}", b.display())
-        })?;
-        Some(b)
-    } else {
-        None
-    };
-    std::fs::rename(&tmp, path).map_err(|e| {
-        std::fs::remove_file(&tmp).ok();
-        format!("{}: {e}", path.display())
-    })?;
-    Ok(backup)
+    crate::config_file::replace_with_backup(path, text.as_bytes())
 }
 
 pub fn alignment(reg: Option<&Registration>, render: Option<&RenderOffsets>) -> Alignment {

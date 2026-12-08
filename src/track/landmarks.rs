@@ -41,13 +41,10 @@ pub fn default_path() -> PathBuf {
     crate::align::registration_path().with_file_name("landmarks.json")
 }
 
-/// Writes `f` to `path`, replacing it whole: written beside it first, then renamed over it.
+/// Writes `f` to `path` crash-safely (see `config_file::write`).
 pub fn save(path: &Path, f: &LandmarkFile) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(f).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text + "\n").map_err(|e| format!("{}: {e}", tmp.display()))?;
-    crate::platform::fs::rename_replacing(&tmp, path)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let text = serde_json::to_string_pretty(f).map_err(|e| e.to_string())? + "\n";
+    crate::config_file::write(path, text.as_bytes())
 }
 
 /// Drops the landmarks of the sensor `serial` from the file at `path`, which was learned where

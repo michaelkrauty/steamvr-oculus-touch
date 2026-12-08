@@ -436,8 +436,8 @@ mod tests {
         assert_eq!(w.seg.update_counter(), before.wrapping_add(1));
     }
 
-    fn test_name(tag: &str) -> String {
-        format!("/cv1touch-test-{}-{tag}", std::process::id())
+    fn test_name(tag: &str) -> crate::platform::TestShmName {
+        crate::platform::TestShmName(format!("/cv1touch-test-{}-{tag}", std::process::id()))
     }
 
     fn filled(k: u32) -> ControllerState {
@@ -664,7 +664,7 @@ mod tests {
     #[cfg(unix)]
     fn open_of_unsized_segment_is_not_running() {
         let name = test_name("unsized");
-        let cname = std::ffi::CString::new(name.clone()).unwrap();
+        let cname = std::ffi::CString::new(name.0.clone()).unwrap();
         // SAFETY: plain POSIX calls on a test-only segment.
         unsafe {
             libc::shm_unlink(cname.as_ptr());

@@ -33,6 +33,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - A sensor placed again is saved in the calibration's own world frame, even after session refits adjusted the other sensors in memory, so the saved file and the SteamVR registration stay consistent.
 - The daemon's automatic render offset fit now fits both hands together, as setup does, once both controllers' LED models are known, and refits offsets an earlier version fitted one hand at a time.
 - A sensor unplugged and plugged in again during a session comes back at the position the session's refits gave it, in the same frame as the other sensors, instead of its saved one.
+- Calibration, alignment, landmark, input calibration and SteamVR settings files are now replaced crash-safely: each save goes to a temporary file of its own that is flushed to disk before it is renamed over the old one, and the backup is a copy made first, so the file is never missing or half written after a crash or power cut.
+- Backups of these files (`<name>.bak-*`) are now kept to the newest 10 per file, whichever tool made them, instead of growing without bound.
+- `cv1touch calibrate`, `cv1touch register` and `cv1touch landmarks learn` run with `--write` now take the setup lock, so they refuse to run while setup or the daemon is writing the configuration instead of overwriting each other.
+- The daemon writes a sensor's new pose to the calibration off the tracking thread, and waits for another configuration write holding the setup lock instead of dropping the pose; a calibration replaced in the meantime is left as it is.
 
 ## [0.8.4](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.4) - 2026-12-07
 

@@ -126,8 +126,108 @@ fn retrying<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
-    retrying(|| std::fs::rename(from, to))
+pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<bool> {
+    // Prefer a write-through rename, retrying briefly past transient readers before falling back
+    // to std::fs::rename (which uses NTFS POSIX semantics when a reader holds `to` open with
+    // delete sharing).
+    let mut wait = Duration::from_millis(1);
+    for attempt in 0..4 {
+        match move_file_write_through(from, to) {
+            Ok(()) => return Ok(true),
+            Err(e)
+                if attempt < 3
+                    && matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ) =>
+            {
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            Err(_) => break,
+        }
+    }
+    retrying(|| rename_replacing_once(from, to))
+}
+
+/// Renames `from` over `to`, preferring a write-through `MoveFileExW` rename. When a concurrent
+/// reader holds `to` open with delete sharing, Windows does not support write-through replacement
+/// over the open handle, so this falls back to `std::fs::rename` (which replaces atomically via
+/// NTFS POSIX semantics after the staged file has already been flushed).
+pub fn rename_replacing_once(from: &Path, to: &Path) -> io::Result<bool> {
+    if move_file_write_through(from, to).is_ok() {
+        return Ok(true);
+    }
+    let read_only = std::fs::symlink_metadata(to)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.permissions().readonly());
+    if read_only {
+        set_read_only(to, false)?;
+    }
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            if read_only {
+                let _ = set_read_only(to, true);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn move_file_write_through(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    // verbatim, as the standard library passes paths, so that long ones work too
+    let wide = |p: &Path| -> io::Result<Vec<u16>> {
+        let full = std::path::absolute(p)?;
+        let text = full.as_os_str().to_string_lossy();
+        let prefix = if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
+            ""
+        } else if text.starts_with(r"\\") {
+            r"\\?\UNC"
+        } else {
+            r"\\?\"
+        };
+        let skip = if prefix == r"\\?\UNC" { 1 } else { 0 };
+        Ok(prefix
+            .encode_utf16()
+            .chain(full.as_os_str().encode_wide().skip(skip))
+            .chain([0])
+            .collect())
+    };
+    // a read-only regular file is replaced too, as by moving it aside: its attribute is cleared,
+    // and set again should the rename fail
+    let read_only = std::fs::symlink_metadata(to)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.permissions().readonly());
+    if read_only {
+        set_read_only(to, false)?;
+    }
+    let (from_wide, to_wide) = (wide(from)?, wide(to)?);
+    // SAFETY: two NUL-terminated wide strings.
+    let moved = unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved != 0 {
+        Ok(())
+    } else {
+        let err = io::Error::last_os_error();
+        if read_only {
+            let _ = set_read_only(to, true);
+        }
+        Err(err)
+    }
+}
+
+fn set_read_only(path: &Path, read_only: bool) -> io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(path, permissions)
 }
 
 pub struct FileLock(File);
