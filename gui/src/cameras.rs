@@ -559,7 +559,23 @@ struct App {
     mode: Mode,
 }
 
+impl App {
+    fn set_mode(&mut self, mode: Mode) {
+        if let Some(preview) = self.preview.as_ref().filter(|_| mode != self.mode) {
+            preview.set_mode(mode.clone());
+            self.mode = mode;
+        }
+    }
+}
+
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Where the platform reports it (not Wayland), a hidden window takes no images.
+        if window::hidden(ctx) {
+            self.set_mode(Mode::Paused);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let Some(preview) = &self.preview else {
             return;
@@ -570,15 +586,12 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.textures
             .update(&ctx, &self.feed, self.settings.enhance);
-        let mut mode = draw(ui, &self.feed, &self.textures, &mut self.settings);
-        // Where the platform reports it (not Wayland), a minimized window takes no images.
-        if ui.input(|i| i.viewport().minimized) == Some(true) {
-            mode = Mode::Paused;
-        }
-        if mode != self.mode {
-            preview.set_mode(mode.clone());
-            self.mode = mode;
-        }
+        let mode = draw(ui, &self.feed, &self.textures, &mut self.settings);
+        self.set_mode(if window::hidden(&ctx) {
+            Mode::Paused
+        } else {
+            mode
+        });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

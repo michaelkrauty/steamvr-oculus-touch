@@ -24,6 +24,13 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - Headset alignment checks that SteamVR is running and tracking the headset before you put it on, and says which of the two is wrong, instead of failing after the countdown.
 - A headset alignment that runs out of time is a failure: it ends with three quick pulses and says what was missing, instead of the one long pulse that means success.
 - Setup says "finish Sensor positions first" where it said "load the saved sensor calibration before this stage". When its progress file cannot be read, it names the file and says to delete it and run setup again; your calibration is unchanged.
+- Linux: `cv1touch-gui --open` opens its window on desktops without a tray host, such as stock GNOME, and the tray starts when `XDG_RUNTIME_DIR` is unset by falling back to `/run/user/<uid>`.
+- Linux: a running tray can still open windows after an upgrade replaces its binary, and it no longer wakes 20 times a second. A setup step requested while setup is open brings setup forward and says so instead of being ignored.
+- The main window keeps only the newest status sample and stops polling the daemon while minimized or covered. The sensor window stops requesting previews while hidden, so the daemon stops encoding them.
+- Linux installer: installs one `libopenhmd.so.0` with links for the other library names, checks build tools, libraries and the user session before compiling, stages inside the install prefix so a noexec `/tmp` works, and ignores an empty or relative `XDG_CONFIG_HOME`.
+- Linux installer: upgrades restart a running cv1touch-gui tray, and `--uninstall` removes the tray autostart entry and empty install directories while keeping user data.
+- Windows release builds refuse to overwrite assets of an already published release.
+- The Windows bundle ships the license texts for the GUI's embedded fonts and drops the license of an unused library.
 - On Linux, the radio and USB threads regain their priority after rtkit takes it away.
 - Controllers without a tracked pose are shown with OpenHMD's unfiltered orientation, and its unfiltered position, held when the last camera fix expires, so they no longer lag turns by about 5 ms.
 - Controller calibrations with more than 64 LEDs are rejected; they could overflow memory in the pose code.

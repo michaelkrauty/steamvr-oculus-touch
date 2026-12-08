@@ -70,7 +70,7 @@ Take (Join-Path $root 'driver\cv1touch\driver.vrdrivermanifest') (Join-Path $Out
 foreach ($file in 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md') {
     Take (Join-Path $root $file) (Join-Path $Out $file)
 }
-foreach ($file in 'openhmd\LICENSE', 'openhmd\LICENSE-OpenCV', 'openhmd\src\drv_oculus_rift\rift-sensor-camera.c', 'openhmd\src\drv_oculus_rift\rift-sensor-pose.c', 'licenses\nxjson-MIT.txt', 'licenses\miniz-Unlicense.txt', 'openvr\LICENSE', 'openvr\PROVENANCE.md') {
+foreach ($file in 'openhmd\LICENSE', 'openhmd\LICENSE-OpenCV', 'openhmd\src\drv_oculus_rift\rift-sensor-camera.c', 'openhmd\src\drv_oculus_rift\rift-sensor-pose.c', 'licenses\nxjson-MIT.txt', 'openvr\LICENSE', 'openvr\PROVENANCE.md') {
     Take (Join-Path $root "third_party\$file") (Join-Path $Out "third_party\$file")
 }
 
@@ -110,7 +110,13 @@ try {
 $crates = @('The Rust crates the Windows build uses (pinned in Cargo.lock and gui\Cargo.lock): linked into the executables, or building them. Each line names the licence the crate declares; its licence files, where the crate ships them, are in rust\<crate>-<version>\ beside this file.', '')
 foreach ($crate in ($packages | Sort-Object name, version -Unique)) {
     $terms = if ($crate.license) { $crate.license } else { "see $($crate.repository)" }
-    $files = Get-ChildItem (Split-Path $crate.manifest_path) -File | Where-Object { $_.Name -match '^(LICEN[CS]E|COPYING|NOTICE)' }
+    $files = @(Get-ChildItem (Split-Path $crate.manifest_path) -File | Where-Object { $_.Name -match '^(LICEN[CS]E|COPYING|NOTICE)' })
+    # The GUI embeds this crate's fonts, whose licences (OFL, Ubuntu Font Licence, MIT) sit beside them.
+    if ($crate.name -eq 'epaint_default_fonts') {
+        $fonts = @(Get-ChildItem (Join-Path (Split-Path $crate.manifest_path) 'fonts') -File -Filter '*.txt')
+        if ($fonts.Count -lt 4) { throw "missing font licences in $($crate.manifest_path)" }
+        $files += $fonts
+    }
     $where = if ($files) { " (rust\$($crate.name)-$($crate.version)\)" } else { ' (no licence file in the crate)' }
     $crates += "$($crate.name) $($crate.version): $terms$where"
     foreach ($file in $files) {

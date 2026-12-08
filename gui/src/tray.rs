@@ -69,7 +69,7 @@ impl Kind {
     }
 
     fn spawn_with(self, args: &[&str]) -> std::io::Result<Child> {
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = Command::new(executable()?);
         command.args(args).stdin(Stdio::null());
         #[cfg(target_os = "linux")]
         if let Some(token) = ksni::current_xdg_activation_token() {
@@ -79,15 +79,35 @@ impl Kind {
     }
 }
 
+/// This program's path for starting windows. After an upgrade replaces the running
+/// binary, Linux reports its path with a " (deleted)" suffix; the new binary is at the
+/// path without it.
+fn executable() -> std::io::Result<std::path::PathBuf> {
+    std::env::current_exe().map(installed_path)
+}
+
+fn installed_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    match path.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        Some(installed) => installed.into(),
+        None => path,
+    }
+}
+
 /// Raise a window, or start it; for a window opening another.
 pub fn show(kind: Kind) -> std::io::Result<()> {
     show_with(kind, &[kind.flag()])
 }
 
 /// Raise the setup window, or start it for `request`. A setup window already open keeps
-/// what it is doing.
+/// what it is doing, so a request for a particular step then fails after raising it.
 pub fn show_setup(request: crate::setup_client::Request) -> std::io::Result<()> {
-    show_with(Kind::Setup, &request.gui_args())
+    let args = request.gui_args();
+    if args.len() > 1 && platform::signal_window(Kind::Setup, Message::Open) {
+        return Err(std::io::Error::other(
+            "Setup is already open; finish or close it first",
+        ));
+    }
+    show_with(Kind::Setup, &args)
 }
 
 fn show_with(kind: Kind, args: &[&str]) -> std::io::Result<()> {
@@ -472,6 +492,7 @@ mod linux {
 
     unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
+        fn getuid() -> u32;
     }
 
     struct Tray {
@@ -605,11 +626,12 @@ mod linux {
     }
 
     fn runtime() -> std::io::Result<std::path::PathBuf> {
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .map(Into::into)
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set")
-            })
+        Ok(runtime_from(std::env::var_os("XDG_RUNTIME_DIR")))
+    }
+
+    fn runtime_from(xdg: Option<std::ffi::OsString>) -> std::path::PathBuf {
+        xdg.map(Into::into)
+            .unwrap_or_else(|| format!("/run/user/{}", unsafe { getuid() }).into())
     }
 
     fn send(path: &std::path::Path, message: &[u8]) -> std::io::Result<()> {
@@ -796,6 +818,16 @@ mod linux {
 
     #[cfg(test)]
     #[test]
+    fn runtime_falls_back_to_the_user_run_directory() {
+        assert_eq!(runtime_from(Some("/x".into())), std::path::Path::new("/x"));
+        assert_eq!(
+            runtime_from(None),
+            std::path::PathBuf::from(format!("/run/user/{}", unsafe { getuid() }))
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
     fn close_reaches_the_window_socket() {
         let path = std::env::temp_dir().join(format!("tray-close-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -852,12 +884,39 @@ mod linux {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// What wakes the tray's loop.
+    enum Event {
+        Socket(Vec<u8>),
+        Report(Report),
+        Action(Option<String>),
+    }
+
     fn serve(socket: UnixDatagram, open_window: bool) -> Result<(), Box<dyn Error>> {
-        socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         let quit = Arc::new(AtomicBool::new(false));
         let window = Arc::new(Mutex::new(Window::new(Kind::Status)));
         let sensors = Arc::new(Mutex::new(Window::new(Kind::Sensors)));
+        // The window does not depend on the tray, which may have no host to show it.
+        if open_window {
+            window.lock().unwrap().open();
+        }
+        let (events, wakes) = mpsc::channel();
         let (action_updates, action_results) = mpsc::channel();
+        forward(action_results, &events, Event::Action);
+        let (updates, _stop) = poll_health();
+        forward(updates, &events, Event::Report);
+        let socket_events = events.clone();
+        thread::spawn(move || {
+            let mut message = [0; 16];
+            while let Ok(n) = socket.recv(&mut message) {
+                if socket_events
+                    .send(Event::Socket(message[..n].to_vec()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        drop(events);
         let handle = Tray {
             report: Report::default(),
             action_message: None,
@@ -866,26 +925,37 @@ mod linux {
             sensors: sensors.clone(),
             quit: quit.clone(),
         }
-        .spawn()?;
-        if open_window {
-            window.lock().unwrap().open();
-        }
-        let (updates, _stop) = poll_health();
+        .assume_sni_available(true)
+        .spawn();
+        let handle = match handle {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!("cv1touch-gui: The tray icon is unavailable: {error}");
+                None
+            }
+        };
+        let update = |f: &mut dyn FnMut(&mut Tray)| {
+            if let Some(handle) = &handle {
+                handle.update(f);
+            }
+        };
         let mut previous = Report::default();
         let mut shown = (false, false, false);
-        while !quit.load(Ordering::Relaxed) && !handle.is_closed() {
-            if let Some(message) = action_results.try_iter().last() {
-                handle.update(|t| t.action_message = message);
-            }
-            if let Some(report) = updates.try_iter().last().filter(|r| *r != previous) {
-                previous = report.clone();
-                handle.update(|t| t.report = report);
-            }
-            let mut message = [0; 16];
-            match socket.recv(&mut message).map(|n| &message[..n]) {
-                Ok(b"open") => window.lock().unwrap().open(),
-                Ok(b"quit") => quit.store(true, Ordering::Relaxed),
-                _ => {}
+        while !quit.load(Ordering::Relaxed) && !handle.as_ref().is_some_and(|h| h.is_closed()) {
+            // Window processes are not watched, so check them now and then without an event.
+            match wakes.recv_timeout(Duration::from_secs(1)) {
+                Ok(Event::Socket(message)) => match &message[..] {
+                    b"open" => window.lock().unwrap().open(),
+                    b"quit" => quit.store(true, Ordering::Relaxed),
+                    _ => {}
+                },
+                Ok(Event::Report(report)) if report != previous => {
+                    previous = report.clone();
+                    update(&mut |t| t.report = report.clone());
+                }
+                Ok(Event::Action(message)) => update(&mut |t| t.action_message = message.clone()),
+                Ok(Event::Report(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
             // Refresh the menu when a window opens or closes or an action starts or ends.
             let now = (
@@ -895,14 +965,27 @@ mod linux {
             );
             if now != shown {
                 shown = now;
-                handle.update(|_| {});
+                update(&mut |_| {});
             }
         }
         if quit.load(Ordering::Relaxed) {
             close_windows();
         }
-        handle.shutdown().wait();
+        if let Some(handle) = handle {
+            handle.shutdown().wait();
+        }
         Ok(())
+    }
+
+    fn forward<T: Send + 'static>(from: Receiver<T>, to: &Sender<Event>, wrap: fn(T) -> Event) {
+        let to = to.clone();
+        thread::spawn(move || {
+            for item in from {
+                if to.send(wrap(item)).is_err() {
+                    break;
+                }
+            }
+        });
     }
 }
 
@@ -1085,6 +1168,17 @@ mod tests {
             assert!(window.child.is_none());
         }
     }
+}
+
+#[test]
+fn spawn_path_ignores_a_replaced_binary() {
+    use std::path::PathBuf;
+    let installed = PathBuf::from("/usr/bin/cv1touch-gui");
+    assert_eq!(
+        installed_path(PathBuf::from("/usr/bin/cv1touch-gui (deleted)")),
+        installed
+    );
+    assert_eq!(installed_path(installed.clone()), installed);
 }
 
 #[test]

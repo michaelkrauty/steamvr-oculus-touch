@@ -3,7 +3,7 @@
 
 use crate::{
     actions::{self, Finish, Saved, ServiceAction},
-    client::{Client, Update},
+    client::Client,
     config_stats::ConfigStats,
     icon::{self, Tint},
     model::{self, Daemon, Level, Snapshot},
@@ -375,28 +375,24 @@ impl App {
                 (Ok(()), None) => {}
             }
         }
-        while let Ok(update) = self.client.updates.try_recv() {
-            match update {
-                Update::Status(result, at) => {
-                    self.status_at = Some(at);
-                    self.local.confirm(result.as_ref().ok());
-                    self.snapshot.status(result, at);
-                    if let Some(Pending {
-                        action,
-                        done: Some(done),
-                    }) = self.pending
-                    {
-                        if at > done && confirmed(action, &self.snapshot) {
-                            self.pending = None;
-                        }
-                    }
+        if let Some((result, at)) = self.client.status.take() {
+            self.status_at = Some(at);
+            self.local.confirm(result.as_ref().ok());
+            self.snapshot.status(result, at);
+            if let Some(Pending {
+                action,
+                done: Some(done),
+            }) = self.pending
+            {
+                if at > done && confirmed(action, &self.snapshot) {
+                    self.pending = None;
                 }
-                Update::Doctor(result) => {
-                    self.doctor_at = Some(Instant::now());
-                    self.snapshot.doctor(result);
-                }
-                Update::Config(config) => self.config = config,
             }
+        }
+        if let Some((config, result)) = self.client.doctor.take() {
+            self.config = config;
+            self.doctor_at = Some(Instant::now());
+            self.snapshot.doctor(result);
         }
         let now = Instant::now();
         if let Some(Pending {
@@ -521,6 +517,20 @@ impl App {
     }
 }
 
+/// Whether status polling should run: while the window is visible, or while a
+/// service action still awaits confirmation so it can finish before its timeout.
+fn polls(hidden: bool, pending: Option<&Pending>) -> bool {
+    !hidden || pending.is_some()
+}
+
+/// Whether the platform reports the window minimized or fully covered.
+pub fn hidden(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let viewport = i.viewport();
+        viewport.minimized == Some(true) || viewport.occluded == Some(true)
+    })
+}
+
 /// Whether the status shows a finished service action's effect.
 fn confirmed(action: ServiceAction, snap: &Snapshot) -> bool {
     match action {
@@ -530,8 +540,13 @@ fn confirmed(action: ServiceAction, snap: &Snapshot) -> bool {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.client
+            .set_shown(polls(hidden(ctx), self.pending.as_ref()));
         self.receive();
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         let view = View {
             snap: &self.snapshot,
@@ -1381,6 +1396,17 @@ mod tests {
     use super::*;
     use crate::client::StatusError;
     use serde_json::json;
+
+    #[test]
+    fn hidden_window_polls_until_pending_action_settles() {
+        let pending = Pending {
+            action: ServiceAction::Restart,
+            done: None,
+        };
+        assert!(polls(false, None));
+        assert!(!polls(true, None));
+        assert!(polls(true, Some(&pending)));
+    }
 
     #[test]
     fn sensors_card_shows_inactive_and_active_rows() {
