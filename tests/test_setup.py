@@ -289,7 +289,8 @@ class SetupTests(unittest.TestCase):
         before = journal.read_bytes()
         result = self.cli("--check", "--json")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("setup journal", result.stderr)
+        self.assertIn(f"progress file {journal}", result.stderr)
+        self.assertIn("delete that file and run setup again", result.stderr)
         self.assertEqual(journal.read_bytes(), before)
         self.assertEqual(self.commands, [])
 
@@ -464,7 +465,7 @@ class SetupTests(unittest.TestCase):
         checkpoint = journal.read_bytes()
         for answers in ["\n", "q\n", "x\n\n"]:
             output = self.terminal_guide(answers)
-            self.assertIn("Sensor positions    done   1: redo (~2 min, then Headset alignment ~3 min)", output)
+            self.assertIn("Sensor positions    done   1: redo (~2 min, then Headset alignment ~3 min if a sensor moved)", output)
             self.assertIn("Headset alignment   done   5: redo (~3 min)", output)
             self.assertIn("Saved setup is complete", output)
             # a wrong key repeats what can be typed
@@ -569,7 +570,7 @@ class SetupTests(unittest.TestCase):
                 journal.write_text(payload)
                 result = self.cli("--check", "--json")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("setup journal", result.stderr)
+                self.assertIn(f"progress file {journal}", result.stderr)
                 self.assertEqual(journal.read_text(), payload)
                 self.assertEqual(self.commands, [])
 

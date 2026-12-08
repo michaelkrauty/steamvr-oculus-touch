@@ -3,7 +3,7 @@
 
 //! Interactive orchestration; the library planner has no hardware side effects.
 use super::*;
-use cv1touch::headset_watch::{Cue, HeadsetCapture};
+use cv1touch::headset_watch::{Cue, HeadsetCapture, Progress, MIN_CAPTURE_NS};
 use cv1touch::input_calibration;
 use cv1touch::setup::{self, Artifact, Checkpoint, Snapshot, Stage, State};
 use cv1touch::steamvr_log;
@@ -313,7 +313,7 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
         } else if matches!(stage, Stage::Gravity | Stage::Registration)
             && second.as_ref().is_none_or(|v| v["mode"] != "calibrated")
         {
-            Some("load the saved sensor calibration before this stage")
+            Some("finish Sensor positions first")
         } else if matches!(stage, Stage::Render | Stage::Registration) && !runtime_ok {
             Some("SteamVR or cv1touch's SteamVR driver is missing")
         } else {
@@ -426,7 +426,7 @@ fn report_json(
 /// `setup --check --json`'s report, or why there is none.
 pub(super) fn check_json() -> Result<serde_json::Value, String> {
     let checkpoint = setup::load(&journal_path())
-        .map_err(|e| format!("setup journal: {e}"))?
+        .map_err(|e| journal_error(&journal_path(), &e))?
         .unwrap_or_default();
     Ok(report_json(&inspect(&checkpoint), &checkpoint).2)
 }
@@ -714,9 +714,9 @@ fn headset_start_prompt(quick: bool, events_mode: bool) -> &'static str {
         return instructions(Stage::Registration, quick);
     }
     if quick {
-        "Put on the headset, hold both controllers firmly against it, and press A on the right controller to start the 10-second countdown."
+        "Put on the headset and press A on the right controller to start the 10-second countdown. During it, hold both controllers firmly against the headset."
     } else {
-        "Put on the headset, press both controllers firmly against its sides, and press A on the right controller to start the 10-second countdown."
+        "Put on the headset and press A on the right controller to start the 10-second countdown. During it, press both controllers firmly against the headset's sides."
     }
 }
 
@@ -1137,14 +1137,13 @@ controllers appear exactly where your hands are. You'll wear the headset and hol
 controllers against it while you turn around and move your head, for about a minute.
 Read all of this now: you won't see this screen with the headset on.
   1. Put on the headset (SteamVR running).
-  2. Press the real controllers firmly against the outside of the headset: the left controller
-     against the left side, the right controller against the right side. Keep your hands off
-     the controllers' rings and the headset's tracking sensors. From now until the end, the
-     controllers must not slide or twist on the headset: if one does, the calibration fails and
-     you start this step again.
-  3. Press A on the right controller with your thumb. You'll feel a 10-second countdown via
-     controller haptic pulses, one a second. Nothing is logged yet: use the 10 seconds to
-     press both controllers firmly back into place, in case pressing A moved them.
+  2. Press A on the right controller with your thumb. You'll feel a 10-second countdown via
+     controller haptic pulses, one a second. Nothing is logged yet.
+  3. During the countdown, press the real controllers firmly against the outside of the
+     headset: the left controller against the left side, the right controller against the
+     right side. Keep your hands off the controllers' rings and the headset's tracking sensors.
+     From the end of the countdown until the end, the controllers must not slide or twist on
+     the headset: if one does, the calibration fails and you start this step again.
   4. Two quick pulses: logging starts. Slowly turn your whole body around on the spot:
      two full circles to your left, then two to your right, 5 to 10 seconds per circle.
      Keep turning until you feel a single pulse.
@@ -1152,8 +1151,8 @@ Read all of this now: you won't see this screen with the headset on.
      a few times each, until you feel one long pulse: done. Take off the headset.
 If you feel three quick pulses instead, logging stopped early (a controller slid on the
 headset, you pressed B, or something else went wrong): take off the headset and read this
-screen. B on the right controller cancels at any time. What you see in the headset during this
-step doesn't matter.";
+screen. To cancel at any time, take a controller off the headset and press B on the right
+controller. What you see in the headset during this step doesn't matter.";
 
 const QUICK_PREPARATION: &str =
     "Quick headset alignment: this lines up the controllers' tracking with the headset's again, so
@@ -1161,13 +1160,13 @@ in VR the controllers appear exactly where your hands are. You'll wear the heads
 controllers against it while you move your head, for about 15 seconds.
 Read all of this now: you won't see this screen with the headset on.
   1. Put on the headset (SteamVR running).
-  2. Press the real controllers firmly against the outside of the headset, anywhere on it: one
-     on each side is easiest. Keep your hands off the controllers' rings and the headset's
-     sensors. From now until the end, the controllers must not slide or twist on the headset:
-     if one does, the calibration fails and you start this step again.
-  3. Press A on the right controller with your thumb. You'll feel a 10-second countdown via
-     controller haptic pulses, one a second. Nothing is logged yet: use the 10 seconds to
-     press both controllers firmly back into place, in case pressing A moved them.
+  2. Press A on the right controller with your thumb. You'll feel a 10-second countdown via
+     controller haptic pulses, one a second. Nothing is logged yet.
+  3. During the countdown, press the real controllers firmly against the outside of the
+     headset, anywhere on it: one on each side is easiest. Keep your hands off the controllers'
+     rings and the headset's sensors. From the end of the countdown until the end, the
+     controllers must not slide or twist on the headset: if one does, the calibration fails
+     and you start this step again.
   4. Two quick pulses: logging starts. Look down and up, tilt your head toward each shoulder,
      then look over your left shoulder and over your right shoulder (turn your body too if
      that is easier), as far as is comfortable, until you feel one long pulse: done. Take off
@@ -1176,8 +1175,8 @@ Read all of this now: you won't see this screen with the headset on.
 If you feel three quick pulses instead, logging stopped early (a controller slid on the
 headset, you pressed B, or something else went wrong): take off the headset and read this
 screen. If the result is refused, the next try is the full alignment, about a minute long.
-B on the right controller cancels at any time. What you see in the headset during this
-step doesn't matter.";
+To cancel at any time, take a controller off the headset and press B on the right controller.
+What you see in the headset during this step doesn't matter.";
 
 /// The controllers' raw inputs, with the daemon, its camera world and sensor placement checked
 /// unchanged since `before`; the samples themselves are not judged here.
@@ -1502,6 +1501,14 @@ impl CaptureFeedback for RegistrationFeedback<'_> {
         let result = self.check();
         self.noted(result)
     }
+    fn timed_out(&mut self) -> Result<(), String> {
+        // a quick alignment that ran out of time needs the full one's longer movements
+        let result = Err(refused(
+            Stage::Registration,
+            timeout_reason(&self.capture.progress()),
+        ));
+        self.noted(result)
+    }
     fn metrics(&self) -> Value {
         serde_json::to_value(self.capture.progress()).unwrap_or_default()
     }
@@ -1547,6 +1554,85 @@ fn registration_capture_after_preparation<T>(
     capture(checkpoint)
 }
 
+/// Why a headset capture ran out of time, from how far it got.
+fn timeout_reason(progress: &Progress) -> String {
+    let need = progress.nod_needed_deg;
+    let both_ways =
+        |range: Option<(f64, f64)>| range.is_some_and(|(lo, hi)| lo <= -need && hi >= need);
+    let why = if progress.pairs == 0 {
+        "SteamVR never tracked the headset".to_string()
+    } else if progress.turn_left_deg < progress.needed_deg
+        || progress.turn_right_deg < progress.needed_deg
+    {
+        format!(
+            "you turned {:.0}° to the left and {:.0}° to the right, but each needs {:.0}°",
+            progress.turn_left_deg, progress.turn_right_deg, progress.needed_deg
+        )
+    } else if !both_ways(progress.pitch_deg) || !both_ways(progress.roll_deg) {
+        format!("you didn't look up and down and tilt your head toward each shoulder far enough: each needs {need:.0}° from level")
+    } else if progress.seconds < MIN_CAPTURE_NS as f64 * 1e-9 {
+        format!(
+            "the headset was tracked for only {:.0} of the {:.0} seconds needed",
+            progress.seconds,
+            MIN_CAPTURE_NS as f64 * 1e-9
+        )
+    } else {
+        "the head movements weren't varied enough, or a controller kept shifting on the headset"
+            .to_string()
+    };
+    format!("headset alignment ran out of time: {why}; your previous calibration is unchanged")
+}
+
+/// Whether SteamVR runs and tracks a headset now; `Ok(true)` when the headset is tracked by
+/// base stations. Polled for up to a second, since a pose can drop out for a moment.
+fn headset_ready() -> Result<bool, String> {
+    let client = vr::Client::connect();
+    let mut verdict = Err(String::new());
+    for _ in 0..10 {
+        let client = match client.as_ref() {
+            Ok(client) => client,
+            Err(error) => return headset_tracking(Err(error), |_| false),
+        };
+        let poses = client.raw_poses();
+        let devices = client.devices();
+        verdict = headset_tracking(Ok(&devices), |i| {
+            poses.get(i as usize).is_some_and(Option::is_some)
+        });
+        if verdict.is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    verdict
+}
+
+/// `devices`: SteamVR's devices, or why it could not be reached (`vr::Client::connect`);
+/// `tracked`: whether the device with this index has a valid pose.
+fn headset_tracking(
+    devices: Result<&[vr::Device], &String>,
+    tracked: impl Fn(u32) -> bool,
+) -> Result<bool, String> {
+    let devices = match devices {
+        Ok(devices) => devices,
+        Err(error) if error.starts_with("SteamVR is not running") => {
+            return Err("SteamVR isn't running: start SteamVR, check it shows the headset, then start headset alignment again; nothing was logged".into());
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot connect to SteamVR ({error}); nothing was logged"
+            ));
+        }
+    };
+    let Some(hmd) = devices.iter().find(|d| d.class == vr::CLASS_HMD) else {
+        return Err("SteamVR doesn't show a headset: connect the headset and check SteamVR shows it, then start headset alignment again; nothing was logged".into());
+    };
+    if !tracked(hmd.index) {
+        return Err("SteamVR isn't tracking the headset: wake it (move it, or cover the sensor between its lenses) where its tracking can see it, check SteamVR shows it as tracked, then start headset alignment again; nothing was logged".into());
+    }
+    // a headset SteamVR tracks without base stations (Rift S, Quest) has none to measure
+    Ok(hmd.tracking_system == "lighthouse")
+}
+
 /// The error for a fit that was refused; after a quick headset alignment, the next try is the
 /// full one, which moves the head further and longer.
 fn refused(stage: Stage, failure: String) -> String {
@@ -1567,6 +1653,15 @@ fn run_stage(
             "this cv1touchd is older than cv1touch; install both from the same build (nothing was logged)".into(),
         );
     }
+    // refuse now, before the headset goes on and before its saved result is set aside, rather
+    // than after the countdown
+    let lighthouse = if stage == Stage::Registration {
+        headset_ready()?
+    } else {
+        true
+    };
+    // earlier attempts' files, before this one adds its own
+    prune_now();
     let old = checkpoint.clone();
     let preserve = stage == Stage::Camera
         && !inspection.unplaced.is_empty()
@@ -1575,6 +1670,8 @@ fn run_stage(
     persist(checkpoint)?;
     let mut recordings = Vec::new();
     let mut accepted_camera_sha256 = None;
+    // the hash of the headset alignment carried into a new sensor calibration
+    let mut registration_carried = None;
     let log = StageLog::new(stage);
     let code = match stage {
         Stage::Camera if preserve => {
@@ -1596,6 +1693,12 @@ fn run_stage(
                 return Err("cv1touchd did not switch to sensor calibration; try again".into());
             }
             wait_reload(inspection, "capture")?;
+            // a headset alignment done against the calibration about to be replaced
+            let then = setup::plan(&inspection.snapshot, &old)
+                .iter()
+                .any(|r| r.stage == Stage::Registration && r.state == State::Ready)
+                .then(|| file::load(&file::default_path()).ok())
+                .flatten();
             let rec = timed_capture(stage, checkpoint)?;
             recordings.push(rec.clone());
             verify_capture(inspection)?;
@@ -1612,10 +1715,46 @@ fn run_stage(
             if restored == 0 {
                 restore.0 = false;
             }
-            if solved == 0 {
-                restored
+            if solved != 0 || restored != 0 {
+                solved.max(restored)
+            } else if let Some(then) = then.filter(|_| {
+                // only the alignment and calibration this was judged on, unchanged meanwhile
+                let unchanged = |path: &Path, expected: Option<&str>| {
+                    expected.is_some() && setup::fingerprint(path).ok().as_deref() == expected
+                };
+                let registration = match &inspection.snapshot.registration {
+                    Artifact::Valid(hash) => Some(hash.as_str()),
+                    _ => None,
+                };
+                unchanged(&align::registration_path(), registration)
+                    && unchanged(&file::default_path(), accepted_camera_sha256.as_deref())
+            }) {
+                // the sensors stay where they are mounted: carry the alignment into the new
+                // world frame instead of asking for it again
+                log.quiet(|| {
+                    match carry_registration_file(
+                        &then,
+                        &file::default_path(),
+                        &align::registration_path(),
+                    ) {
+                        Ok(Some(written)) => {
+                            // without the reload only the alignment is left to redo
+                            if send_quiet("alignment reload") == 0 {
+                                registration_carried = Some(written);
+                            } else {
+                                println!("cv1touchd did not reload the carried headset alignment");
+                            }
+                            0
+                        }
+                        Ok(None) => 0,
+                        Err(error) => {
+                            println!("headset alignment not carried: {error}");
+                            0
+                        }
+                    }
+                })
             } else {
-                solved
+                0
             }
         }
         Stage::Gravity => {
@@ -1652,12 +1791,6 @@ fn run_stage(
             let tracked_from = tracked
                 .then(|| steamvr.bases.last_of_headset(reference))
                 .flatten();
-            // a headset SteamVR tracks without base stations (Rift S, Quest) has none to measure
-            let lighthouse = vr::Client::connect().map_or(true, |c| {
-                c.devices()
-                    .iter()
-                    .all(|d| d.class != vr::CLASS_HMD || d.tracking_system == "lighthouse")
-            });
             say(&ui::headset_base_plan(
                 tracked_from,
                 reg.as_ref(),
@@ -1668,7 +1801,7 @@ fn run_stage(
                 || {
                     // the recording reads the controllers' poses: fail now, not after the countdown
                     touch_reader()?;
-                    human_action("Button and pulse check: with the headset on you'll press A and go by haptic pulses, so first\nmake sure both work. B on the right controller cancels at any point.");
+                    human_action("Button and pulse check: with the headset on you'll press A and go by haptic pulses, so first\nmake sure both work. To cancel later, take a controller off the headset and press B on the right controller.");
                     confirm_registration_controls_with(
                         |hand, button, name| wait_preparation_press(inspection, hand, button, name),
                         |hand| registration_haptic(hand, 0.12, 80., 0.35),
@@ -1715,9 +1848,9 @@ fn run_stage(
                     let captured = capture_free_named_with_feedback(
                         if quick { 60 } else { 150 },
                         if quick {
-                            "Logging: look down and up, tilt your head, then look over each shoulder, until the long pulse. B cancels."
+                            "Logging: look down and up, tilt your head, then look over each shoulder, until the long pulse. To cancel, take a controller off the headset and press B."
                         } else {
-                            "Logging: two circles left, two right; after the single pulse, look up and down and tilt your head until the long pulse. B cancels."
+                            "Logging: two circles left, two right; after the single pulse, look up and down and tilt your head until the long pulse. To cancel, take a controller off the headset and press B."
                         },
                         false,
                         Some(&base),
@@ -1785,7 +1918,7 @@ fn run_stage(
         }
     }
     if preserve || stage == Stage::Gravity {
-        let mut carried = old;
+        let mut carried = old.clone();
         setup::preserve_camera_update(
             &inspection.snapshot,
             &next.snapshot,
@@ -1803,6 +1936,12 @@ fn run_stage(
             .as_deref()
             .ok_or("the new sensor calibration could not be read back; try again")?;
         setup::record_full_camera_success(&next.snapshot, checkpoint, accepted, recordings)?;
+        if registration_carried
+            .is_some_and(|written| next.snapshot.registration == Artifact::Valid(written))
+            && setup::carry_registration(&inspection.snapshot, &next.snapshot, &old, checkpoint)?
+        {
+            say("Your headset alignment still fits the sensors, so it is kept.");
+        }
     } else {
         setup::record_success(stage, &next.snapshot, checkpoint, recordings)?;
     }
@@ -2135,8 +2274,9 @@ fn run_events(redo: Option<Stage>) -> i32 {
         std::fs::create_dir_all(state_dir()).map_err(|e| e.to_string())?;
         let _lock = control::lock_single_instance(&state_dir().join("setup.lock"))
             .map_err(|_| "another setup guide is running; finish it first".to_string())?;
+        let _prune = PruneOnExit;
         let mut checkpoint = setup::load(&journal_path())
-            .map_err(|e| format!("setup journal: {e}"))?
+            .map_err(|e| journal_error(&journal_path(), &e))?
             .unwrap_or_default();
         ready = drive_events(&mut Live, &mut checkpoint, redo)?;
         Ok(())
@@ -2147,6 +2287,116 @@ fn run_events(redo: Option<Stage>) -> i32 {
     }
     events::emit(done);
     i32::from(!(ready && result.is_ok()))
+}
+
+/// How many stage logs setup keeps.
+const KEPT_LOGS: usize = 5;
+
+/// A file setup wrote: `setup-<Stage>-<ns>.rec`, `.truth.json` or `.log`, as (stage, ns, log).
+fn setup_file(name: &str) -> Option<(&str, u64, bool)> {
+    let rest = name.strip_prefix("setup-")?;
+    let (stage, rest) = rest.split_once('-')?;
+    let (ns, ext) = rest.split_once('.')?;
+    let log = match ext {
+        "log" => true,
+        "rec" | "truth.json" => false,
+        _ => return None,
+    };
+    let stages = [
+        Stage::Camera,
+        Stage::Gravity,
+        Stage::Render,
+        Stage::Registration,
+        Stage::Inputs,
+    ];
+    let valid = stages.iter().any(|s| format!("{s:?}") == stage)
+        && !ns.is_empty()
+        && ns.chars().all(|c| c.is_ascii_digit());
+    if !valid {
+        return None;
+    }
+    Some((stage, ns.parse().ok()?, log))
+}
+
+/// Removes setup's older captures and logs from `dir`: each stage keeps its newest capture (the
+/// recording and its truth file), the newest `KEPT_LOGS` stage logs stay, and so does everything
+/// the progress file still names. Other files are never touched.
+fn prune_setup_files(dir: &Path, keep: &BTreeSet<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let keep: BTreeSet<_> = keep.iter().filter_map(|p| p.file_name()).collect();
+    // (stage, ns, log, modified, path): the clock in the name restarts with the computer, so
+    // age goes by the modification time first
+    let files: Vec<(String, u64, bool, SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let (stage, ns, log) = setup_file(&name)?;
+            let modified = e.metadata().and_then(|m| m.modified()).ok()?;
+            Some((stage.to_owned(), ns, log, modified, e.path()))
+        })
+        .collect();
+    // each capture (a recording and its truth file share a name) by when it was last written
+    let mut captures: BTreeMap<(&str, u64), SystemTime> = BTreeMap::new();
+    for (stage, ns, _, modified, _) in files.iter().filter(|f| !f.2) {
+        let age = captures.entry((stage, *ns)).or_insert(*modified);
+        *age = (*age).max(*modified);
+    }
+    let mut newest_capture: BTreeMap<&str, (SystemTime, u64)> = BTreeMap::new();
+    for (&(stage, ns), &modified) in &captures {
+        let newest = newest_capture.entry(stage).or_insert((modified, ns));
+        *newest = (*newest).max((modified, ns));
+    }
+    let mut logs: Vec<(SystemTime, u64)> =
+        files.iter().filter(|f| f.2).map(|f| (f.3, f.1)).collect();
+    logs.sort_unstable_by(|a, b| b.cmp(a));
+    let kept_logs = &logs[..logs.len().min(KEPT_LOGS)];
+    for (stage, ns, log, modified, path) in &files {
+        let kept = if *log {
+            kept_logs.contains(&(*modified, *ns))
+        } else {
+            newest_capture.get(stage.as_str()).map(|n| n.1) == Some(*ns)
+        };
+        if !kept && !path.file_name().is_some_and(|n| keep.contains(n)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Prunes setup's files when dropped, keeping what the saved progress file names; declared
+/// after the setup lock, so it runs while the lock is still held.
+struct PruneOnExit;
+impl Drop for PruneOnExit {
+    fn drop(&mut self) {
+        prune_now();
+    }
+}
+
+/// `prune_setup_files` in the state folder, keeping what the saved progress file names. Only
+/// while holding the setup lock, between stages.
+fn prune_now() {
+    let Ok(checkpoint) = setup::load(&journal_path()) else {
+        return;
+    };
+    let checkpoint = checkpoint.unwrap_or_default();
+    let named = checkpoint
+        .recordings
+        .values()
+        .flatten()
+        .chain(checkpoint.completed.values().flat_map(|b| &b.recordings))
+        .cloned()
+        .collect();
+    prune_setup_files(&state_dir(), &named);
+}
+
+/// An unreadable setup progress file, and what to do about it.
+fn journal_error(path: &Path, error: &io::Error) -> String {
+    format!(
+        "setup can't read its progress file {} ({error}). Your calibration is unchanged: delete that file and run setup again",
+        path.display()
+    )
 }
 
 /// Why the guide ended when the person quit it.
@@ -2175,7 +2425,7 @@ pub(super) fn run(check_only: bool, json: bool, redo: Option<Stage>) -> i32 {
     let mut checkpoint = match setup::load(&journal_path()) {
         Ok(value) => value.unwrap_or_default(),
         Err(error) => {
-            eprintln!("cv1touch: setup journal: {error}; inspect or move the journal explicitly before retrying.");
+            eprintln!("cv1touch: {}", journal_error(&journal_path(), &error));
             return 1;
         }
     };
@@ -2191,8 +2441,9 @@ pub(super) fn run(check_only: bool, json: bool, redo: Option<Stage>) -> i32 {
         std::fs::create_dir_all(state_dir()).map_err(|e| e.to_string())?;
         let _lock = control::lock_single_instance(&state_dir().join("setup.lock"))
             .map_err(|_| "another setup guide is running; finish it first".to_string())?;
+        let _prune = PruneOnExit;
         checkpoint = setup::load(&journal_path())
-            .map_err(|e| format!("setup journal: {e}"))?
+            .map_err(|e| journal_error(&journal_path(), &e))?
             .unwrap_or_default();
         if let Some(stage) = redo {
             offer_again(stage, &mut checkpoint);
@@ -2960,6 +3211,8 @@ mod tests {
                 "fitting",
                 "timed out waiting",
                 "stale or has",
+                "load the saved sensor calibration",
+                "inspect or move",
             ] {
                 assert!(!line[quote..].contains(jargon), "line {}: {jargon}", n + 1);
             }
@@ -3012,7 +3265,7 @@ mod tests {
             "tilt your head toward each shoulder",
             "one long pulse: done",
             "three quick pulses",
-            "cancels at any time",
+            "To cancel at any time, take a controller off the headset and press B",
             "What you see in the headset during this step doesn't matter",
         ] {
             assert!(
@@ -3031,6 +3284,183 @@ mod tests {
         assert!(!REGISTRATION_PREPARATION.contains("to finish"));
         // its cues are the controllers' haptics: buzzes; beeps are the speakers
         assert!(!REGISTRATION_PREPARATION.contains("beep"));
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_capture_per_stage_and_the_newest_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut names = vec![
+            "setup-Camera-100.rec",
+            "setup-Camera-300.rec",
+            "setup-Registration-200.rec",
+            "setup-Registration-200.truth.json",
+            "setup-Registration-400.rec",
+            "setup-Registration-400.truth.json",
+            "eval-1.rec",
+            "eval-1.truth.json",
+            "setup.json",
+            "setup-Camera-x1.rec",
+            "setup-Manual-1.rec",
+            "setup-Manual-2.rec",
+            "setup-Camera-100.rec.bak",
+            "register-1.json",
+            "setup-Render-5.rec",
+        ];
+        let logs: Vec<String> = (1..=7).map(|i| format!("setup-Gravity-{i}.log")).collect();
+        names.extend(logs.iter().map(String::as_str));
+        // pin one modification time so the test does not depend on filesystem clock granularity
+        let now = SystemTime::now();
+        for name in &names {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(now).unwrap();
+        }
+        // older by the clock, including names whose clock is ahead (from before a restart)
+        let earlier = now - Duration::from_secs(3600);
+        for name in [
+            "setup-Gravity-999.log",
+            "setup-Render-999.rec",
+            "setup-Registration-50.rec",
+        ] {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(earlier).unwrap();
+        }
+        // a recording the progress file still names stays, however old
+        let named = BTreeSet::from([dir.join("setup-Registration-50.rec")]);
+        prune_setup_files(dir, &named);
+        let mut left: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut expected = vec![
+            "eval-1.rec",
+            "eval-1.truth.json",
+            "register-1.json",
+            "setup-Camera-100.rec.bak",
+            "setup-Camera-300.rec",
+            "setup-Camera-x1.rec",
+            "setup-Manual-1.rec",
+            "setup-Manual-2.rec",
+            "setup-Gravity-3.log",
+            "setup-Gravity-4.log",
+            "setup-Gravity-5.log",
+            "setup-Gravity-6.log",
+            "setup-Gravity-7.log",
+            "setup-Registration-400.rec",
+            "setup-Registration-400.truth.json",
+            "setup-Registration-50.rec",
+            "setup-Render-5.rec",
+            "setup.json",
+        ];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn an_unreadable_journal_names_the_file_and_the_fix() {
+        let path = Path::new("state").join("setup.json");
+        let error = io::Error::new(io::ErrorKind::InvalidData, "expected value");
+        let text = journal_error(&path, &error);
+        for needed in [
+            path.display().to_string().as_str(),
+            "expected value",
+            "Your calibration is unchanged",
+            "delete that file and run setup again",
+        ] {
+            assert!(text.contains(needed), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_timed_out_headset_capture_says_what_was_missing() {
+        let mut progress = Progress {
+            pairs: 0,
+            seconds: 0.0,
+            turn_left_deg: 0.0,
+            turn_right_deg: 0.0,
+            needed_deg: 720.0,
+            pitch_deg: None,
+            roll_deg: None,
+            nod_needed_deg: 15.0,
+        };
+        let reason = timeout_reason;
+        assert!(reason(&progress).contains("never tracked the headset"));
+        progress.pairs = 100;
+        progress.turn_left_deg = 720.0;
+        progress.turn_right_deg = 300.0;
+        assert!(reason(&progress).contains("300° to the right"));
+        progress.turn_right_deg = 720.0;
+        progress.pitch_deg = Some((-20.0, 20.0));
+        progress.roll_deg = Some((-5.0, 20.0));
+        assert!(reason(&progress).contains("tilt your head"));
+        progress.roll_deg = Some((-20.0, 20.0));
+        progress.seconds = 9.0;
+        assert!(reason(&progress).contains("only 9 of the 15 seconds"));
+        progress.seconds = 30.0;
+        assert!(reason(&progress).contains("varied enough"));
+        assert!(reason(&progress).starts_with("headset alignment ran out of time"));
+        assert!(reason(&progress).ends_with("your previous calibration is unchanged"));
+    }
+
+    #[test]
+    fn headset_alignment_refuses_without_steamvr_or_a_tracked_headset() {
+        let device = |index, class, system: &str| vr::Device {
+            index,
+            class,
+            serial: String::new(),
+            model: String::new(),
+            tracking_system: system.into(),
+            controller_type: String::new(),
+        };
+        let not_running = "SteamVR is not running; start it and try again".to_string();
+        let closed = headset_tracking(Err(&not_running), |_| true).unwrap_err();
+        let broken = "cannot load OpenVR client library".to_string();
+        let unreachable = headset_tracking(Err(&broken), |_| true).unwrap_err();
+        assert!(unreachable.contains(&broken), "{unreachable}");
+        assert!(closed.starts_with("SteamVR isn't running"), "{closed}");
+        let none = [device(1, vr::CLASS_TRACKING_REFERENCE, "lighthouse")];
+        let missing = headset_tracking(Ok(&none), |_| true).unwrap_err();
+        assert!(
+            missing.starts_with("SteamVR doesn't show a headset"),
+            "{missing}"
+        );
+        let rift = [
+            device(1, vr::CLASS_TRACKING_REFERENCE, "lighthouse"),
+            device(0, vr::CLASS_HMD, "lighthouse"),
+        ];
+        let lost = headset_tracking(Ok(&rift), |i| i != 0).unwrap_err();
+        assert!(
+            lost.starts_with("SteamVR isn't tracking the headset"),
+            "{lost}"
+        );
+        for error in [&closed, &unreachable, &missing, &lost] {
+            assert!(error.ends_with("nothing was logged"), "{error}");
+        }
+        assert_eq!(headset_tracking(Ok(&rift), |i| i == 0), Ok(true));
+        let inside_out = [device(0, vr::CLASS_HMD, "oculus")];
+        assert_eq!(headset_tracking(Ok(&inside_out), |_| true), Ok(false));
+    }
+
+    #[test]
+    fn headset_instructions_press_a_before_seating_the_controllers() {
+        // pressing A while holding the controllers to the headset moves them: A comes first,
+        // and the controllers go on during the countdown
+        for text in [
+            one_line(REGISTRATION_PREPARATION),
+            one_line(QUICK_PREPARATION),
+            headset_start_prompt(false, true).to_string(),
+            headset_start_prompt(true, true).to_string(),
+        ] {
+            let a = text
+                .find("press A")
+                .or_else(|| text.find("Press A"))
+                .unwrap();
+            let seat = text
+                .find("During it")
+                .or_else(|| text.find("During the countdown"));
+            assert!(seat.is_some_and(|seat| a < seat), "{text}");
+        }
     }
 
     #[test]
@@ -3053,7 +3483,7 @@ mod tests {
             "If no long pulse comes, look further down and up and tilt your head further",
             "three quick pulses",
             "If the result is refused, the next try is the full alignment",
-            "cancels at any time",
+            "To cancel at any time, take a controller off the headset and press B",
             "What you see in the headset during this step doesn't matter",
         ] {
             assert!(text.contains(needed), "{needed}");

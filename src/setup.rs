@@ -242,9 +242,10 @@ pub fn begin_stage(stage: Stage, checkpoint: &mut Checkpoint) {
         }
     }
 }
-/// The stages left to do again after `stage` is redone on a finished setup: a full camera solve
-/// measures the floor with the same recording but moves the world the headset alignment was
-/// measured in, and a gravity solve carries the alignment with it.
+/// The stages left to do again after `stage` is redone on a finished setup, at most: a full
+/// camera solve measures the floor with the same recording but moves the world the headset
+/// alignment was measured in (setup carries the alignment along when the sensors that stayed put
+/// agree, `carry_registration`), and a gravity solve carries the alignment with it.
 pub fn redone_after(stage: Stage) -> &'static [Stage] {
     match stage {
         Stage::Camera => &[Stage::Registration],
@@ -346,6 +347,25 @@ pub fn preserve_camera_update(
     }
     *checkpoint = next;
     Ok(())
+}
+
+/// After a full camera solve whose new world frame the headset alignment was carried into:
+/// keeps the alignment done if it was done before (`old` and `before` from before the solve).
+/// Whether it was kept.
+pub fn carry_registration(
+    old: &Snapshot,
+    new: &Snapshot,
+    before: &Checkpoint,
+    checkpoint: &mut Checkpoint,
+) -> Result<bool, String> {
+    if checkpoint.version != 1 || assessment(old, before, Stage::Registration).0 != State::Ready {
+        return Ok(false);
+    }
+    let mut kept = binding(new, Stage::Registration, vec![])?;
+    kept.recordings = before.completed[&Stage::Registration].recordings.clone();
+    checkpoint.completed.insert(Stage::Registration, kept);
+    checkpoint.pending.remove(&Stage::Registration);
+    Ok(true)
 }
 
 /// The camera calibration was rewritten in place (a sensor placed again by the daemon): every
@@ -825,6 +845,34 @@ mod tests {
                 .collect();
             assert_eq!(left, redone_after(stage), "{stage:?}");
         }
+    }
+    #[test]
+    fn a_carried_registration_survives_a_full_camera_solve_only_if_it_was_done() {
+        let temp = Temp::new();
+        let capture = temp.0.join("capture.jsonl");
+        let (old, before) = complete();
+        let mut s = old.clone();
+        s.recordings.insert(capture.clone());
+        s.camera = Artifact::Valid(hash('f'));
+        s.registration = Artifact::Valid(hash('9'));
+        let mut c = before.clone();
+        begin_stage(Stage::Camera, &mut c);
+        record_full_camera_success(&s, &mut c, &hash('f'), vec![capture.clone()]).unwrap();
+        assert!(carry_registration(&old, &s, &before, &mut c).unwrap());
+        assert!(plan(&s, &c).iter().all(|r| r.state == State::Ready));
+        assert_eq!(
+            c.completed[&Stage::Registration].camera_sha256.as_deref(),
+            Some(hash('f').as_str())
+        );
+        // an alignment that was not done before is not made done
+        let mut undone = before.clone();
+        undone.completed.remove(&Stage::Registration);
+        undone.pending.insert(Stage::Registration);
+        let mut c = undone.clone();
+        begin_stage(Stage::Camera, &mut c);
+        record_full_camera_success(&s, &mut c, &hash('f'), vec![capture]).unwrap();
+        assert!(!carry_registration(&old, &s, &undone, &mut c).unwrap());
+        assert!(c.pending.contains(&Stage::Registration));
     }
     #[test]
     fn accepted_full_camera_solve_completes_gravity_with_the_same_capture() {
