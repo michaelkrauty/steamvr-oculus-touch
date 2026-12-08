@@ -171,6 +171,10 @@ pub struct ShmWriter {
     mapping: OwnedSegment,
     // Alignment reloads and the universe watcher can publish concurrently.
     alignment_writer: Mutex<()>,
+    // Windows picks the event to set from the counter value, so concurrent signals must not
+    // interleave their increment and wake; Linux futex wakes need no ordering.
+    #[cfg(windows)]
+    signal_lock: Mutex<()>,
 }
 
 impl ShmWriter {
@@ -194,6 +198,8 @@ impl ShmWriter {
             name: name.to_string(),
             mapping,
             alignment_writer: Mutex::new(()),
+            #[cfg(windows)]
+            signal_lock: Mutex::new(()),
         })
     }
 
@@ -210,6 +216,8 @@ impl ShmWriter {
 
     /// Bumps the update counter and wakes waiting readers; call once per publish batch.
     pub fn signal(&self) {
+        #[cfg(windows)]
+        let _signal = self.signal_lock.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: mapping is live.
         unsafe {
             let word = addr_of_mut!((*self.seg.0).update_futex);
@@ -394,6 +402,39 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn concurrent_signals_count_every_publish() {
+        let w = Arc::new(ShmWriter::create(&test_name("signal"), 1).unwrap());
+        let before = w.seg.update_counter();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let w = Arc::clone(&w);
+                thread::spawn(move || (0..1000).for_each(|_| w.signal()))
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(w.seg.update_counter().wrapping_sub(before), 4000);
+    }
+
+    /// Windows sets the wake event from the counter a signal read, so a signal must not bump the
+    /// counter while another is between its bump and its wake: held here, it waits.
+    #[cfg(windows)]
+    #[test]
+    fn a_signal_waits_for_one_in_progress() {
+        let w = Arc::new(ShmWriter::create(&test_name("signal-order"), 1).unwrap());
+        let before = w.seg.update_counter();
+        let held = w.signal_lock.lock().unwrap();
+        let signaller = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || w.signal())
+        };
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(w.seg.update_counter(), before);
+        drop(held);
+        signaller.join().unwrap();
+        assert_eq!(w.seg.update_counter(), before.wrapping_add(1));
+    }
 
     fn test_name(tag: &str) -> String {
         format!("/cv1touch-test-{}-{tag}", std::process::id())

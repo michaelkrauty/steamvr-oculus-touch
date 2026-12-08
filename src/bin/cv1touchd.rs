@@ -9454,6 +9454,35 @@ fn usage() -> ! {
     daemon_log::exit(2);
 }
 
+/// A named mutex held while the supervisor runs, so the GUI can tell a daemon waiting to be
+/// restarted from a stopped one without touching the lock (gui/src/client.rs opens the name).
+#[cfg(windows)]
+struct SupervisorMutex(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl SupervisorMutex {
+    fn create() -> SupervisorMutex {
+        let name: Vec<u16> = "Local\\cv1touch-supervisor"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: a NUL-terminated name; a null handle (creation failed) is never closed.
+        SupervisorMutex(unsafe {
+            windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, name.as_ptr())
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SupervisorMutex {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: a handle created above, closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
 /// `--supervise`: runs the daemon with the other arguments as a child process, started again
 /// after a failure, its output in a log file (supervise.rs). For Windows, where no service
 /// manager does that; on Linux systemd runs the daemon (cv1touchd.service).
@@ -9509,6 +9538,12 @@ fn supervise(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // only for the default runtime directory, the one the GUI manages
+    #[cfg(windows)]
+    let _alive = control::is_default_runtime(&runtime).then(SupervisorMutex::create);
+    // a request left for a supervisor that has since ended
+    let stop_file = runtime.join(supervise::STOP_FILE);
+    let _ = supervise::take_stop_file(&stop_file);
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -9526,7 +9561,11 @@ fn supervise(args: &[String]) -> i32 {
         daemon
     };
     let mut stopping = supervise::Stopping {
-        requested: Box::new(|| requests.wait(Duration::ZERO)),
+        requested: Box::new(|| {
+            requests
+                .wait(Duration::ZERO)
+                .or_else(|| supervise::take_stop_file(&stop_file))
+        }),
         ask: Box::new(|until| {
             control::request_until(
                 &endpoint,
@@ -11180,29 +11219,23 @@ mod tests {
             .stderr(process::Stdio::null())
             .spawn()
             .unwrap();
+        let log = root.join("state/cv1touch/logs/cv1touchd.log");
         let until = std::time::Instant::now() + Duration::from_secs(20);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break Some(status);
-            }
-            if std::time::Instant::now() >= until {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                break None;
+        let text = loop {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            if text.contains("starting it again") || std::time::Instant::now() >= until {
+                break text;
             }
             thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(
-            status.and_then(|s| s.code()),
-            Some(1),
-            "the supervisor did not run its child to the failure limit"
-        );
-        let text = fs::read_to_string(root.join("state/cv1touch/logs/cv1touchd.log")).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
         assert!(text.contains("started the daemon"), "{text}");
+        assert!(text.contains("starting it again"), "{text}");
     }
 
     // The real supervisor entry point spawns this test executable with an unsupported option.
-    // That child exits before any test or hardware code; repeated failures end supervision.
+    // That child exits before any test or hardware code, and the supervisor schedules a restart.
     #[cfg(unix)]
     #[test]
     #[ignore = "run by the_supervisor_starts_a_child_when_runtime_and_logs_overlap"]

@@ -543,17 +543,26 @@ impl Drop for SetupClient {
     }
 }
 
+/// How long teardown recovery may take in all, connecting, writing and reading included: the
+/// tray gives a quitting window about 3 s, 2 of which go to the setup child.
+const RESTORE_WAIT: Duration = Duration::from_millis(800);
+
 /// Restores tracking if killing the setup child left `cv1touchd` in sensor-capture mode.
 fn restore_tracking_after_kill() {
     let calibration = crate::config_stats::calibration_path();
+    let deadline = Instant::now() + RESTORE_WAIT;
     restore_tracking_with(
-        |line| crate::preview_client::request_once(line).ok(),
+        |line| crate::preview_client::request_fresh(line, deadline).map_err(|e| e.is_some()),
         calibration.as_deref(),
     );
 }
 
-fn restore_tracking_with(mut send: impl FnMut(&str) -> Option<String>, calibration: Option<&Path>) {
-    let Some(reply) = send("status\n") else {
+/// `send` fails with whether the request may have reached the daemon.
+fn restore_tracking_with(
+    mut send: impl FnMut(&str) -> Result<String, bool>,
+    calibration: Option<&Path>,
+) {
+    let Ok(reply) = send("status\n") else {
         return;
     };
     let Some(json) = reply.trim_end().strip_prefix("ok ") else {
@@ -568,8 +577,12 @@ fn restore_tracking_with(mut send: impl FnMut(&str) -> Option<String>, calibrati
     if let Some(path) = calibration.filter(|p| p.is_absolute() && p.is_file()) {
         if let Ok(quoted) = serde_json::to_string(path) {
             let cmd = format!("calibration load {quoted}\n");
-            if send(&cmd).is_some_and(|r| r.starts_with("ok")) {
-                return;
+            // Only a rejection or an unsent request falls back: after a timeout the daemon
+            // may still apply the load, and a queued provisional would then replace it.
+            match send(&cmd) {
+                Ok(r) if !r.starts_with("ok") => {}
+                Err(false) => {}
+                _ => return,
             }
         }
     }
@@ -985,7 +998,7 @@ printf '%s\n' '{{"event":"done","all_ready":false}}'"#
         restore_tracking_with(
             |cmd| {
                 sent.push(cmd.to_owned());
-                Some("ok {\"mode\":\"calibrated\"}\n".into())
+                Ok("ok {\"mode\":\"calibrated\"}\n".into())
             },
             Some(&cal),
         );
@@ -996,7 +1009,7 @@ printf '%s\n' '{{"event":"done","all_ready":false}}'"#
         restore_tracking_with(
             |cmd| {
                 sent.push(cmd.to_owned());
-                Some(if cmd == "status\n" {
+                Ok(if cmd == "status\n" {
                     "ok {\"mode\":\"capture\"}\n".into()
                 } else {
                     "ok\n".into()
@@ -1015,7 +1028,7 @@ printf '%s\n' '{{"event":"done","all_ready":false}}'"#
         restore_tracking_with(
             |cmd| {
                 sent.push(cmd.to_owned());
-                Some(if cmd == "status\n" {
+                Ok(if cmd == "status\n" {
                     "ok {\"mode\":\"capture\"}\n".into()
                 } else if cmd.starts_with("calibration load ") {
                     "err invalid calibration\n".into()
@@ -1040,7 +1053,7 @@ printf '%s\n' '{{"event":"done","all_ready":false}}'"#
         restore_tracking_with(
             |cmd| {
                 sent.push(cmd.to_owned());
-                Some(if cmd == "status\n" {
+                Ok(if cmd == "status\n" {
                     "ok {\"mode\":\"capture\"}\n".into()
                 } else {
                     "ok\n".into()
@@ -1049,6 +1062,41 @@ printf '%s\n' '{{"event":"done","all_ready":false}}'"#
             Some(&missing),
         );
         assert_eq!(sent, ["status\n", "calibration provisional\n"]);
+
+        // Reload with no reply (timeout): the daemon may still apply it, so no fallback.
+        sent.clear();
+        restore_tracking_with(
+            |cmd| {
+                sent.push(cmd.to_owned());
+                (cmd == "status\n")
+                    .then(|| "ok {\"mode\":\"capture\"}\n".into())
+                    .ok_or(true)
+            },
+            Some(&cal),
+        );
+        assert_eq!(sent, ["status\n", expected_load.as_str()]);
+
+        // Reload never sent (no connection): fall back to provisional tracking.
+        sent.clear();
+        restore_tracking_with(
+            |cmd| {
+                sent.push(cmd.to_owned());
+                match cmd {
+                    "status\n" => Ok("ok {\"mode\":\"capture\"}\n".into()),
+                    c if c.starts_with("calibration load ") => Err(false),
+                    _ => Ok("ok\n".into()),
+                }
+            },
+            Some(&cal),
+        );
+        assert_eq!(
+            sent,
+            [
+                "status\n",
+                expected_load.as_str(),
+                "calibration provisional\n",
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

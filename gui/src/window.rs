@@ -181,18 +181,20 @@ pub fn inline_fix(snap: &Snapshot, daemon: Daemon, windows: bool) -> Option<Fix>
             .iter()
             .any(|c| c["ok"] == false && names.contains(&c["name"].as_str().unwrap_or("")))
     };
+    // A failing sensor check needs the installer only when a sensor lacks a driver it can bind,
+    // not when none is plugged in or one is merely not ready.
+    let driver_installable = checks.iter().any(|c| {
+        c["name"] == "sensor_drivers"
+            && c["ok"] == false
+            && c["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("the WinUSB driver"))
+    });
     let status = snap.status.as_ref();
     let alignment = status.map(|s| &s["alignment"]);
     if daemon == Daemon::Stopped {
         Some(Fix::StartDaemon)
-    } else if windows
-        && failed(&[
-            "sensor_streams",
-            "sensor_drivers",
-            "driver_assets",
-            "input_profile",
-        ])
-    {
+    } else if windows && (failed(&["driver_assets", "input_profile"]) || driver_installable) {
         Some(Fix::FinishWindowsSetup)
     } else if checks.iter().any(|c| {
         c["detail"]
@@ -1558,13 +1560,33 @@ mod tests {
         assert_eq!(fix(&snap, true), Some(Fix::StartDaemon));
         let mut snap = healthy();
         snap.doctor.as_mut().unwrap()["checks"][1]["ok"] = json!(false);
-        assert_eq!(fix(&snap, true), Some(Fix::FinishWindowsSetup));
-        assert_eq!(fix(&snap, false), None, "Linux has no finish-setup");
-        for name in ["driver_assets", "input_profile", "sensor_drivers"] {
+        assert_eq!(
+            fix(&snap, true),
+            None,
+            "stream failures alone need no setup"
+        );
+        for (name, detail) in [
+            ("driver_assets", "x"),
+            ("input_profile", "x"),
+            (
+                "sensor_drivers",
+                "1 sensor needs the WinUSB driver: choose Finish",
+            ),
+        ] {
             let mut snap = healthy();
             snap.doctor.as_mut().unwrap()["checks"][1] =
-                json!({"name": name, "ok": false, "detail": "x"});
+                json!({"name": name, "ok": false, "detail": detail});
             assert_eq!(fix(&snap, true), Some(Fix::FinishWindowsSetup), "{name}");
+            assert_eq!(fix(&snap, false), None, "Linux has no finish-setup");
+        }
+        for detail in [
+            "No Rift sensors are plugged in.",
+            "1 sensor is not ready: check the sensor USB connection",
+        ] {
+            let mut snap = healthy();
+            snap.doctor.as_mut().unwrap()["checks"][1] =
+                json!({"name": "sensor_drivers", "ok": false, "detail": detail});
+            assert_eq!(fix(&snap, true), None, "{detail}");
         }
         let mut snap = healthy();
         snap.doctor.as_mut().unwrap()["checks"][1]["detail"] = json!("todo: run setup");

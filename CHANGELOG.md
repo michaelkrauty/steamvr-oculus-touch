@@ -21,6 +21,12 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - Controller calibrations with more than 64 LEDs are rejected; they could overflow memory in the pose code.
 - The SteamVR driver reads the clock separately for each hand, so the second hand's pose age is exact.
 - A controller first seen, or found again, while it is moving fast no longer starts from the assumption that it is nearly at rest, which made the tracker miss the next frames and show the controller in the wrong place. When its motion sensors show fast motion, it starts from the velocity it had if that is less than a second old and it is found where that led, and otherwise allows for hand speeds up to about 6 m/s. A camera frame from before it was found that arrives late no longer changes where it was found or counts as seeing it there.
+- On Windows, the tray icon is added again with growing waits when the shell is not ready at sign-in, instead of the tray exiting.
+- On Windows, the supervisor keeps restarting a failing daemon, waiting up to 60 s between tries, instead of giving up after five quick failures. `cv1touch stop` and the app's Stop and Restart still reach it while it waits. A daemon that refuses its arguments still is not restarted, and the Linux systemd unit no longer restarts it either.
+- On Windows, the app waits for a busy daemon pipe instead of failing, and gives up on a daemon that does not reply instead of hanging.
+- On Windows, the app offers to finish driver and SteamVR setup only when the driver, its assets or the input profile are missing, not when sensors are unplugged or still starting.
+- On Windows, the driver no longer spins waiting for a pose update when several daemon threads publish at once, and cannot miss an update that lands just before it waits.
+- On Windows, OpenHMD reports a thread it could not start as a failure instead of returning an unusable thread.
 
 ## [0.8.4](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.4) - 2026-12-07
 

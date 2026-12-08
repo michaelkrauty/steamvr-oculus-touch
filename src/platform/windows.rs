@@ -229,6 +229,9 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 /// names (driver/src/shm_client.cpp).
 const UPDATE_EVENTS: [&str; 2] = ["update0", "update1"];
 
+/// Upper bound on one blocking wait between counter rechecks.
+const WAIT_SLICE_MS: u64 = 10;
+
 pub fn now_ns() -> u64 {
     static FREQUENCY: OnceLock<u64> = OnceLock::new();
     let frequency = *FREQUENCY.get_or_init(|| {
@@ -462,18 +465,22 @@ impl OpenedSegment {
         self.ptr
     }
 
+    /// Two publishes between the counter check and the wait leave the awaited event reset, so
+    /// the wait runs in bounded slices that recheck the counter.
     pub fn wait(&self, word: *mut u32, last_seen: u32, timeout_ns: u64) {
         // SAFETY: the counter is inside the live mapping.
-        if unsafe { AtomicU32::from_ptr(word) }.load(Ordering::Acquire) != last_seen {
-            return;
-        }
-        let ms = timeout_ns.div_ceil(1_000_000).min(u32::MAX as u64 - 1) as u32;
+        let counter = unsafe { AtomicU32::from_ptr(word) };
         let event = &self.events[(last_seen as usize + 1) % 2];
-        if event.0.is_null() {
-            std::thread::sleep(Duration::from_millis(ms as u64));
-        } else {
-            // SAFETY: our event handle.
-            unsafe { WaitForSingleObject(event.0, ms) };
+        let mut left = timeout_ns.div_ceil(1_000_000);
+        while left > 0 && counter.load(Ordering::Acquire) == last_seen {
+            let ms = left.min(WAIT_SLICE_MS);
+            left -= ms;
+            if event.0.is_null() {
+                std::thread::sleep(Duration::from_millis(ms));
+            } else {
+                // SAFETY: our event handle.
+                unsafe { WaitForSingleObject(event.0, ms as u32) };
+            }
         }
     }
 }

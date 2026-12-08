@@ -26,6 +26,8 @@ use windows_sys::Win32::{
 };
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// Failed icon adds so far; drives the retry backoff.
+static ADD_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
 const TRAY: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
@@ -33,6 +35,32 @@ const OPEN: u32 = WM_APP + 2;
 const QUIT: u32 = WM_APP + 3;
 const MUTEX: &str = "Local\\cv1touch-gui-tray";
 const POLL_TIMER: usize = 1;
+const ADD_TIMER: usize = 2;
+const ADD_RETRIES: u32 = 10;
+
+/// Delay in milliseconds before retry `attempt` of a failed icon add, or
+/// `None` once retries are exhausted and only `TaskbarCreated` can re-add it.
+fn add_retry_delay(attempt: u32) -> Option<u32> {
+    (attempt < ADD_RETRIES).then(|| 500u32.saturating_mul(1 << attempt.min(16)).min(30_000))
+}
+
+/// Adds the icon, scheduling a retry with backoff while the shell refuses it.
+unsafe fn add_icon(hwnd: HWND, report: &Report) {
+    if notify(hwnd, NIM_ADD, report) {
+        ADD_ATTEMPTS.store(0, Ordering::Relaxed);
+        KillTimer(hwnd, ADD_TIMER);
+        return;
+    }
+    let attempt = ADD_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    match add_retry_delay(attempt) {
+        Some(delay) => {
+            SetTimer(hwnd, ADD_TIMER, delay, None);
+        }
+        None => {
+            KillTimer(hwnd, ADD_TIMER);
+        }
+    }
+}
 const CLASS: &[u16] = &[
     99, 118, 49, 116, 111, 117, 99, 104, 45, 116, 114, 97, 121, 0,
 ];
@@ -236,11 +264,23 @@ fn control(action: ServiceAction) {
 unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         message if message != 0 && message == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            ADD_ATTEMPTS.store(0, Ordering::Relaxed);
             let report = with_tray(|tray| tray.report.clone()).unwrap_or_default();
-            notify(hwnd, NIM_ADD, &report);
+            add_icon(hwnd, &report);
+            0
+        }
+        WM_TIMER if w == ADD_TIMER => {
+            let report = with_tray(|tray| tray.report.clone()).unwrap_or_default();
+            add_icon(hwnd, &report);
             0
         }
         OPEN => {
+            // Retries may have run out after the shell's last TaskbarCreated; try again.
+            if ADD_ATTEMPTS.load(Ordering::Relaxed) > 0 {
+                ADD_ATTEMPTS.store(0, Ordering::Relaxed);
+                let report = with_tray(|tray| tray.report.clone()).unwrap_or_default();
+                add_icon(hwnd, &report);
+            }
             open_window();
             0
         }
@@ -390,6 +430,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         }
         WM_DESTROY => {
             KillTimer(hwnd, POLL_TIMER);
+            KillTimer(hwnd, ADD_TIMER);
             notify(hwnd, NIM_DELETE, &Report::default());
             PostQuitMessage(0);
             0
@@ -450,11 +491,8 @@ pub fn run(show_status: bool) -> Result<(), Box<dyn Error>> {
             CloseHandle(mutex);
             return Err(std::io::Error::last_os_error().into());
         }
-        if !notify(hwnd, NIM_ADD, &Report::default()) {
-            DestroyWindow(hwnd);
-            CloseHandle(mutex);
-            return Err(std::io::Error::last_os_error().into());
-        }
+        // The shell may still be starting at sign-in; retry rather than exit.
+        add_icon(hwnd, &Report::default());
         if SetTimer(hwnd, POLL_TIMER, 100, None) == 0 {
             let error = std::io::Error::last_os_error();
             DestroyWindow(hwnd);
@@ -531,4 +569,20 @@ unsafe fn exists(
 ) -> bool {
     let handle = open(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(name).as_ptr());
     !handle.is_null() && CloseHandle(handle) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_retry_backs_off_and_stops() {
+        let delays: Vec<_> = (0..=ADD_RETRIES).map(add_retry_delay).collect();
+        assert_eq!(delays[0], Some(500));
+        assert_eq!(delays[1], Some(1_000));
+        assert_eq!(delays[6], Some(30_000));
+        assert_eq!(delays[9], Some(30_000));
+        assert_eq!(delays[10], None);
+        assert_eq!(add_retry_delay(u32::MAX), None);
+    }
 }

@@ -408,7 +408,8 @@ const STILL_RUNNING: i32 = 2;
 /// have ended (10 s at most), so that what comes next, an uninstaller say, finds their files
 /// free. Each holds a lock in the runtime directory while it runs: this user's daemon, not
 /// another's. A daemon that does not answer yet, because it is starting or its supervisor is
-/// about to start it again, is asked again while either lock is held.
+/// about to start it again, is asked again while either lock is held; a supervisor with no
+/// daemon running is asked through its stop file, as it may wait longer than this to start one.
 fn stop() -> i32 {
     const PATIENCE: Duration = Duration::from_secs(10);
     const STEP: Duration = Duration::from_millis(200);
@@ -416,10 +417,26 @@ fn stop() -> i32 {
     let locks = [runtime.join("daemon.lock"), runtime.join("supervisor.lock")];
     let running = || locks.iter().any(|lock| locked(lock));
     let start = Instant::now();
-    let mut asked = ask_to_stop();
+    let mut asked = answered(ask_to_stop());
+    let mut delivered = unanswered(&asked);
+    let mut wrote = false;
     while asked.is_err() && running() && start.elapsed() < PATIENCE {
+        // written again each step, not once: a supervisor that has just taken its lock deletes
+        // the file as left over from an earlier one, and a daemon it starts is asked directly
+        if !locked(&locks[0]) && locked(&locks[1]) && request_stop_file(&runtime) {
+            wrote = true;
+        }
         std::thread::sleep(STEP);
-        asked = ask_to_stop();
+        asked = answered(ask_to_stop());
+        delivered |= unanswered(&asked);
+    }
+    // a supervisor in backoff, its daemon refused the lock a standalone one holds, is not
+    // stopped by that daemon's answer
+    if locked(&locks[1]) && request_stop_file(&runtime) {
+        wrote = true;
+    }
+    if stop_taken(&asked, delivered, wrote, running()) {
+        asked = Ok("ok stopping".to_string());
     }
     match asked {
         Err(error) => {
@@ -441,6 +458,15 @@ fn stop() -> i32 {
                 STILL_RUNNING
             }
         }
+    }
+}
+
+/// Asks a waiting supervisor to stop through its stop file in `runtime`. The file is only ever
+/// created, never opened if present, so a link put in its place is not followed or truncated.
+fn request_stop_file(runtime: &std::path::Path) -> bool {
+    match platform::fs::create_private(&runtime.join(cv1touch::supervise::STOP_FILE)) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::AlreadyExists,
     }
 }
 
@@ -471,6 +497,29 @@ fn stop_failure(socket: &Path, error: io::Error, running: bool) -> (i32, String)
 
 fn ask_to_stop() -> io::Result<String> {
     daemon_request_for("stop", Duration::from_secs(5), DaemonPurpose::Check)
+}
+
+fn unanswered(asked: &io::Result<String>) -> bool {
+    matches!(asked, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof)
+}
+
+/// Whether a stop request with no answer still counts as taken: it went through the stop file,
+/// or some daemon read it and ended without answering (`delivered`, on any attempt, as later
+/// ones may find no socket while it shuts down) and nothing is left running.
+fn stop_taken(asked: &io::Result<String>, delivered: bool, wrote: bool, running: bool) -> bool {
+    asked.is_err() && (wrote || (delivered && !running))
+}
+
+/// An empty reply, from a daemon that ended after reading the request, as no answer: its
+/// supervisor may restart it unless asked through the stop file.
+fn answered(reply: io::Result<String>) -> io::Result<String> {
+    match reply {
+        Ok(reply) if reply.trim().is_empty() => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the daemon ended without answering",
+        )),
+        reply => reply,
+    }
 }
 
 /// Whether another process holds the lock file `path`.
@@ -7689,6 +7738,51 @@ fn main() {
 }
 #[cfg(test)]
 mod tests {
+    /// A stop read but unanswered counts once both locks clear, even if a later attempt found no
+    /// socket.
+    #[test]
+    fn an_unanswered_stop_counts_once_nothing_runs() {
+        use std::io::{Error, ErrorKind};
+        let gone: std::io::Result<String> = Err(Error::from(ErrorKind::NotFound));
+        assert!(super::stop_taken(&gone, true, false, false));
+        assert!(!super::stop_taken(&gone, true, false, true));
+        assert!(!super::stop_taken(&gone, false, false, false));
+        assert!(super::stop_taken(&gone, false, true, true));
+        assert!(!super::stop_taken(
+            &Ok("ok stopping".into()),
+            true,
+            false,
+            false
+        ));
+        assert!(super::unanswered(&super::answered(Ok(String::new()))));
+    }
+
+    /// A stop request the daemon read but never answered is not taken as acknowledged.
+    #[test]
+    fn an_empty_stop_reply_is_unanswered() {
+        let unanswered = super::answered(Ok(String::new())).unwrap_err();
+        assert_eq!(unanswered.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(super::answered(Ok("\n".into())).is_err());
+        assert_eq!(
+            super::answered(Ok("ok stopping".into())).unwrap(),
+            "ok stopping"
+        );
+    }
+
+    /// The stop file is created, never reopened: one already there, or a link in its place,
+    /// is left as it is and still counts as asked.
+    #[test]
+    fn the_stop_file_is_created_only_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(cv1touch::supervise::STOP_FILE);
+        assert!(super::request_stop_file(tmp.path()));
+        assert!(file.is_file());
+        std::fs::write(&file, b"kept").unwrap();
+        assert!(super::request_stop_file(tmp.path()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+        assert!(!super::request_stop_file(&tmp.path().join("missing")));
+    }
+
     /// Through a running daemon the command is passed on and its reply worded; with none it is
     /// read from or written to the settings file, keeping the tilt; anything else is an error.
     #[test]

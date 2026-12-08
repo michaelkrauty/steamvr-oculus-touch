@@ -472,12 +472,22 @@ impl Worker {
 
 #[cfg(unix)]
 pub fn connect() -> io::Result<Box<dyn Stream>> {
+    connect_within(Duration::ZERO, None)
+}
+
+/// Connects, waiting up to `_busy` for a free Windows pipe instance; a Unix socket never waits.
+#[cfg(unix)]
+fn connect_within(_busy: Duration, deadline: Option<Instant>) -> io::Result<Box<dyn Stream>> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
     let stream = std::os::unix::net::UnixStream::connect(
         std::path::Path::new(&dir).join("cv1touch/control.sock"),
     )?;
-    let timeout = Some(Duration::from_secs(2));
+    let io = Duration::from_secs(2);
+    let timeout = Some(deadline.map_or(io, |d| {
+        d.saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), io)
+    }));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
     Ok(Box::new(stream))
@@ -485,7 +495,27 @@ pub fn connect() -> io::Result<Box<dyn Stream>> {
 
 #[cfg(windows)]
 pub fn connect() -> io::Result<Box<dyn Stream>> {
-    pipe::Pipe::connect().map(|pipe| Box::new(pipe) as Box<dyn Stream>)
+    connect_within(CONNECT_TIMEOUT, None)
+}
+
+/// Connects, waiting up to `busy` for a free pipe instance; reads and writes also give up
+/// at `deadline`.
+#[cfg(windows)]
+fn connect_within(busy: Duration, deadline: Option<Instant>) -> io::Result<Box<dyn Stream>> {
+    pipe::Pipe::connect(busy, deadline).map(|pipe| Box::new(pipe) as Box<dyn Stream>)
+}
+
+/// How long the Windows client waits for a free pipe instance.
+#[cfg(windows)]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long one read or write may take, as for the Unix socket.
+#[cfg(windows)]
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `timeout` as a Win32 wait in milliseconds: at least 1, and never `INFINITE` (`u32::MAX`).
+#[cfg(any(windows, test))]
+fn wait_ms(timeout: Duration) -> u32 {
+    timeout.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32
 }
 
 /// One request on a fresh connection, with its reply line.
@@ -493,13 +523,46 @@ pub fn request_once(line: &str) -> Result<String, PreviewError> {
     Control::new(Box::new(connect)).request(line)
 }
 
+/// One request on a fresh connection that gives up at `deadline`, or `Err(None)` when the
+/// daemon cannot have received it: no connection opened, or the write failed outright.
+pub fn request_fresh(line: &str, deadline: Instant) -> Result<String, Option<PreviewError>> {
+    let busy = deadline.saturating_duration_since(Instant::now());
+    let stream = connect_within(busy, Some(deadline)).map_err(|_| None)?;
+    exchange(stream, line)
+}
+
+/// Writes `line` and reads the reply. A failed write is unsent unless it timed out, which
+/// may leave part of it written; once it is written, any failure is ambiguous.
+fn exchange(mut stream: impl Stream, line: &str) -> Result<String, Option<PreviewError>> {
+    if let Err(e) = stream.write_all(line.as_bytes()) {
+        return Err((e.kind() == io::ErrorKind::TimedOut)
+            .then(|| PreviewError::Other(format!("Could not reach cv1touchd: {e}"))));
+    }
+    let mut reply = String::new();
+    match BufReader::new(stream).read_line(&mut reply) {
+        Ok(_) if reply.ends_with('\n') => Ok(reply),
+        Ok(_) => Err(Some(PreviewError::DaemonStopped)),
+        Err(e) => Err(Some(PreviewError::Other(format!(
+            "Could not read cv1touchd: {e}"
+        )))),
+    }
+}
+
 #[cfg(windows)]
 mod pipe {
-    use std::{io, os::windows::ffi::OsStrExt, path::PathBuf, ptr};
+    use super::{wait_ms, IO_TIMEOUT};
+    use std::{
+        io,
+        os::windows::ffi::OsStrExt,
+        path::PathBuf,
+        ptr,
+        time::{Duration, Instant},
+    };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, LocalFree, ERROR_BROKEN_PIPE, GENERIC_READ, GENERIC_WRITE, HANDLE,
-            INVALID_HANDLE_VALUE,
+            CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
+            ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE,
+            INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
         },
         Security::{
             Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
@@ -507,21 +570,40 @@ mod pipe {
             TOKEN_USER,
         },
         Storage::FileSystem::{
-            CreateFileW, ReadFile, WriteFile, OPEN_EXISTING, SECURITY_IDENTIFICATION,
-            SECURITY_SQOS_PRESENT,
+            CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+            SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
         },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
+        System::{
+            Pipes::WaitNamedPipeW,
+            Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject},
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+        },
     };
 
-    /// A synchronous connection to the daemon's control pipe.
-    pub struct Pipe(HANDLE);
+    /// An owned handle, closed on drop.
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle is open and owned.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// A connection to the daemon's control pipe whose reads and writes give up after
+    /// `IO_TIMEOUT`.
+    pub struct Pipe {
+        pipe: Handle,
+        event: Handle,
+        deadline: Option<Instant>,
+    }
 
     // SAFETY: the handle is owned by this value alone, which one thread uses at a time.
     unsafe impl Send for Pipe {}
 
     impl Pipe {
         /// The daemon's pipe: `\\.\pipe\cv1touch-` and its endpoint path with `\` as `/`.
-        pub fn connect() -> io::Result<Self> {
+        pub fn connect(busy: Duration, deadline: Option<Instant>) -> io::Result<Self> {
             let local = std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
@@ -538,23 +620,48 @@ mod pipe {
                 }))
                 .chain(Some(0))
                 .collect();
-            // SAFETY: a NUL-terminated name; the returned value owns the handle.
-            let handle = unsafe {
-                CreateFileW(
-                    name.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    0,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    // identification only: the daemon may check who we are, not act as us
-                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                    ptr::null_mut(),
-                )
+            let until = Instant::now() + busy;
+            let handle = loop {
+                // SAFETY: a NUL-terminated name; the handle is owned below.
+                let handle = unsafe {
+                    CreateFileW(
+                        name.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        ptr::null(),
+                        OPEN_EXISTING,
+                        // identification only: the daemon may check who we are, not act as us
+                        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                        ptr::null_mut(),
+                    )
+                };
+                if handle != INVALID_HANDLE_VALUE {
+                    break Handle(handle);
+                }
+                let error = io::Error::last_os_error();
+                let left = until.saturating_duration_since(Instant::now());
+                if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) || left.is_zero() {
+                    return Err(error);
+                }
+                // every instance is busy: wait for the daemon to offer the next
+                // SAFETY: a NUL-terminated name.
+                if unsafe { WaitNamedPipeW(name.as_ptr(), wait_ms(left)) } == 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(ERROR_SEM_TIMEOUT as i32) {
+                        return Err(error);
+                    }
+                }
             };
-            if handle == INVALID_HANDLE_VALUE {
+            // SAFETY: an unnamed manual-reset event.
+            let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+            if event.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let pipe = Self(handle);
+            let pipe = Self {
+                pipe: handle,
+                event: Handle(event),
+                deadline,
+            };
             if !pipe.ours()? {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -590,7 +697,7 @@ mod pipe {
                 }
                 let (mut owner, mut descriptor) = (ptr::null_mut(), ptr::null_mut());
                 let error = GetSecurityInfo(
-                    self.0,
+                    self.pipe.0,
                     SE_KERNEL_OBJECT,
                     OWNER_SECURITY_INFORMATION,
                     &mut owner,
@@ -607,40 +714,70 @@ mod pipe {
                 Ok(ours)
             }
         }
-    }
 
-    impl Drop for Pipe {
-        fn drop(&mut self) {
-            // SAFETY: the handle is open and owned.
-            unsafe { CloseHandle(self.0) };
+        /// Waits up to `IO_TIMEOUT`, and not past the deadline, for the operation started with `ov`, cancelling it if it
+        /// has not finished; the bytes it moved.
+        fn finish(&self, ov: &mut OVERLAPPED) -> io::Result<usize> {
+            let mut moved = 0;
+            let timeout = self.deadline.map_or(IO_TIMEOUT, |d| {
+                IO_TIMEOUT.min(d.saturating_duration_since(Instant::now()))
+            });
+            // SAFETY: `ov` is the live overlapped structure of an operation on this pipe.
+            unsafe {
+                if WaitForSingleObject(ov.hEvent, wait_ms(timeout)) == WAIT_TIMEOUT {
+                    CancelIoEx(self.pipe.0, ov);
+                    GetOverlappedResult(self.pipe.0, ov, &mut moved, 1);
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                if GetOverlappedResult(self.pipe.0, ov, &mut moved, 0) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(moved as usize)
+        }
+
+        fn overlapped(&self) -> OVERLAPPED {
+            // SAFETY: zeroed is a valid OVERLAPPED.
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = self.event.0;
+            ov
         }
     }
 
     impl io::Read for Pipe {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let mut n = 0;
+            let mut ov = self.overlapped();
             let len = buf.len().min(u32::MAX as usize) as u32;
-            // SAFETY: `buf` has `len` writable bytes.
-            if unsafe { ReadFile(self.0, buf.as_mut_ptr(), len, &mut n, ptr::null_mut()) } == 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                    return Ok(0);
+            // SAFETY: `buf` has `len` writable bytes and outlives the operation, which `finish`
+            // completes or cancels.
+            if unsafe { ReadFile(self.pipe.0, buf.as_mut_ptr(), len, ptr::null_mut(), &mut ov) }
+                == 0
+            {
+                // SAFETY: no call since the failed one.
+                match unsafe { GetLastError() } {
+                    ERROR_IO_PENDING => {}
+                    ERROR_BROKEN_PIPE => return Ok(0),
+                    e => return Err(io::Error::from_raw_os_error(e as i32)),
                 }
-                return Err(error);
             }
-            Ok(n as usize)
+            match self.finish(&mut ov) {
+                Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
+                other => other,
+            }
         }
     }
 
     impl io::Write for Pipe {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let mut n = 0;
+            let mut ov = self.overlapped();
             let len = buf.len().min(u32::MAX as usize) as u32;
-            // SAFETY: `buf` has `len` readable bytes.
-            if unsafe { WriteFile(self.0, buf.as_ptr(), len, &mut n, ptr::null_mut()) } == 0 {
+            // SAFETY: as in `read`, with `len` readable bytes.
+            if unsafe { WriteFile(self.pipe.0, buf.as_ptr(), len, ptr::null_mut(), &mut ov) } == 0
+                && unsafe { GetLastError() } != ERROR_IO_PENDING
+            {
                 return Err(io::Error::last_os_error());
             }
-            Ok(n as usize)
+            self.finish(&mut ov)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -653,6 +790,34 @@ mod pipe {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    struct Failing(io::ErrorKind, bool);
+    impl io::Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+    }
+    impl io::Write for Failing {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.1 {
+                Ok(buf.len())
+            } else {
+                Err(self.0.into())
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_definite_write_failure_is_unsent() {
+        use io::ErrorKind::{BrokenPipe, TimedOut};
+        assert!(exchange(Failing(BrokenPipe, false), "status\n").is_err_and(|e| e.is_none()));
+        assert!(exchange(Failing(TimedOut, false), "status\n").is_err_and(|e| e.is_some()));
+        assert!(exchange(Failing(TimedOut, true), "status\n").is_err_and(|e| e.is_some()));
+        assert!(exchange(Failing(BrokenPipe, true), "status\n").is_err_and(|e| e.is_some()));
+    }
 
     fn base64_encode(data: &[u8]) -> String {
         const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -790,6 +955,14 @@ pub(crate) mod tests {
         assert!(matches!(parse_reply("ok {"), Err(PreviewError::Other(_))));
         assert!(matches!(parse_reply("ok"), Err(PreviewError::Other(_))));
         assert!(matches!(parse_reply("hello"), Err(PreviewError::Other(_))));
+    }
+
+    #[test]
+    fn pipe_waits_are_bounded_and_never_infinite() {
+        assert_eq!(wait_ms(Duration::ZERO), 1);
+        assert_eq!(wait_ms(Duration::from_micros(10)), 1);
+        assert_eq!(wait_ms(Duration::from_secs(2)), 2000);
+        assert_eq!(wait_ms(Duration::MAX), u32::MAX - 1);
     }
 
     #[test]

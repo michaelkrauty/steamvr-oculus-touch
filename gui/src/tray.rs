@@ -291,6 +291,9 @@ struct HealthState {
     outage: Option<Instant>,
     /// The current outage is a daemon known not to run.
     down: bool,
+    /// The current outage is a daemon down while its supervisor waits to start it again, which
+    /// an offline diagnosis must not turn into stopped.
+    supervised: bool,
     /// Any status probe has finished.
     seen: bool,
     last_failure: Option<Instant>,
@@ -346,11 +349,13 @@ impl HealthState {
                 self.detail = summary(value);
                 self.outage = None;
                 self.down = false;
+                self.supervised = false;
                 false
             }
             Err(error) => {
                 self.status = None;
                 self.down = error.down;
+                self.supervised = error.message == crate::client::SUPERVISOR_WAITING;
                 self.detail.clear();
                 if self.outage.is_none() {
                     self.outage = Some(now);
@@ -368,7 +373,9 @@ impl HealthState {
         if let Some(outage) = self.outage {
             return match self.doctor {
                 _ if self.down => Health::Stopped,
-                Some((Health::Stopped, started)) if started >= outage => Health::Stopped,
+                Some((Health::Stopped, started)) if started >= outage && !self.supervised => {
+                    Health::Stopped
+                }
                 _ => Health::Unknown,
             };
         }
@@ -954,6 +961,16 @@ mod tests {
         assert_eq!(state.health(), Health::Unknown);
         state.doctor = Some((Health::Warning, now));
         assert_eq!(state.health(), Health::Warning);
+    }
+
+    #[test]
+    fn an_offline_doctor_does_not_stop_a_supervised_daemon() {
+        let now = Instant::now();
+        let mut state = HealthState::default();
+        state.status(&Err(crate::client::SUPERVISOR_WAITING.into()), now);
+        state.doctor = Some((Health::Stopped, now));
+        assert_eq!(state.health(), Health::Unknown);
+        assert_eq!(state.report().daemon, Daemon::Running);
     }
 
     #[test]

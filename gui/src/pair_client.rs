@@ -117,11 +117,7 @@ impl Client {
             };
             let result = with_daemon_stopped(
                 &emit,
-                || match client::status() {
-                    Ok(_) => Ok(true),
-                    Err(error) if error.down => Ok(false),
-                    Err(error) => Err(error.message),
-                },
+                || running(client::status()),
                 actions::service,
                 || run(recovery, &commands, &emit),
             );
@@ -148,6 +144,17 @@ impl Drop for Client {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+/// Whether pairing must stop the daemon first. A supervisor waiting to restart it counts as
+/// running: Stop reaches the supervisor, and Start brings the daemon back afterwards.
+fn running(status: client::StatusResult) -> Result<bool, String> {
+    match status {
+        Ok(_) => Ok(true),
+        Err(error) if error.down => Ok(false),
+        Err(error) if error.message == client::SUPERVISOR_WAITING => Ok(true),
+        Err(error) => Err(error.message),
     }
 }
 
@@ -338,6 +345,19 @@ mod tests {
             "headset is not connected"
         );
         assert_eq!(read_stderr(&[b'x'; 8192][..]).len(), 4096);
+    }
+
+    #[test]
+    fn a_waiting_supervisor_is_stopped_for_pairing() {
+        let error = |down, message: &str| {
+            Err(client::StatusError {
+                down,
+                message: message.into(),
+            })
+        };
+        assert_eq!(running(error(false, client::SUPERVISOR_WAITING)), Ok(true));
+        assert_eq!(running(error(true, "down")), Ok(false));
+        assert_eq!(running(error(false, "denied")), Err("denied".into()));
     }
 
     #[test]

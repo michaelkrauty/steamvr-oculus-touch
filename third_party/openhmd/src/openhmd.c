@@ -216,7 +216,13 @@ static void ohmd_set_up_update_thread(ohmd_context* ctx)
 {
 	if(!ctx->update_thread){
 		ctx->update_mutex = ohmd_create_mutex(ctx);
+		if(!ctx->update_mutex)
+			return;
 		ctx->update_thread = ohmd_create_thread(ctx, ohmd_update_thread, ctx);
+		if(!ctx->update_thread){
+			ohmd_destroy_mutex(ctx->update_mutex);
+			ctx->update_mutex = NULL;
+		}
 	}
 }
 

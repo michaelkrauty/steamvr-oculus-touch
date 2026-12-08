@@ -236,22 +236,27 @@ static inline int cv1t_shm_read_alignment(const cv1t_shm *shm, cv1t_alignment *o
 }
 
 #ifdef _WIN32
+#define CV1T_SHM_WAIT_SLICE_MS 10
+
 /* Block until update_futex differs from last_seen, a publish wakes the reader, or timeout_ns passes;
  * returns the current value. events: the opened update0 and update1 (either may be NULL: then it
  * sleeps out the timeout). */
 static inline uint32_t cv1t_shm_wait_events(const cv1t_shm *shm, HANDLE const events[2], uint32_t last_seen, int64_t timeout_ns)
 {
-	if (__atomic_load_n(&shm->update_futex, __ATOMIC_ACQUIRE) == last_seen) {
-		int64_t ms = timeout_ns > 0 ? (timeout_ns + 999999) / 1000000 : 0;
-		if (ms > 0x7fffffff)
-			ms = 0x7fffffff;
-		HANDLE e = events[(last_seen + 1u) % 2u];
+	/* Two publishes between the check and the wait leave the awaited event reset, so wait in
+	 * bounded slices that recheck the counter. */
+	int64_t left = timeout_ns > 0 ? (timeout_ns + 999999) / 1000000 : 0;
+	HANDLE e = events[(last_seen + 1u) % 2u];
+	uint32_t now;
+	while ((now = __atomic_load_n(&shm->update_futex, __ATOMIC_ACQUIRE)) == last_seen && left > 0) {
+		DWORD ms = (DWORD)(left < CV1T_SHM_WAIT_SLICE_MS ? left : CV1T_SHM_WAIT_SLICE_MS);
+		left -= ms;
 		if (e)
-			WaitForSingleObject(e, (DWORD)ms);
+			WaitForSingleObject(e, ms);
 		else
-			Sleep((DWORD)ms);
+			Sleep(ms);
 	}
-	return __atomic_load_n(&shm->update_futex, __ATOMIC_ACQUIRE);
+	return now;
 }
 #else
 /* Block until update_futex differs from last_seen or timeout_ns passes; returns the current value. */
