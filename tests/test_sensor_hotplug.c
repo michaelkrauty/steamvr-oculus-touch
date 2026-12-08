@@ -134,7 +134,7 @@ ohmd_thread *fake_thread(ohmd_context *ctx, unsigned int (*routine)(void *), voi
   t->routine = routine;
   t->arg = arg;
   /* The USB event thread would need a real libusb context: it is not run. */
-  if (routine == sensor_hotplug_thread) {
+  if (routine == sensor_hotplug_thread || routine == rift_start_job_run) {
     t->running = true;
     workers_started++;
     CHECK(pthread_create(&t->thread, NULL, run_thread, t) == 0);

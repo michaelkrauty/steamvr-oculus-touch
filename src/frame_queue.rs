@@ -72,6 +72,13 @@ impl<F> FrameQueue<F> {
             .collect()
     }
 
+    /// The admitted serials and native object lifetimes, without allocating.
+    pub fn admitted(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.frames
+            .iter()
+            .map(|(serial, (lifetime, _))| (serial.as_str(), *lifetime))
+    }
+
     /// Admit the native object `lifetime` a running engine added, without disturbing other
     /// queues: its frames are queued from now on. It replaces another object of its serial and
     /// discards that one's frames; adding the object already admitted changes nothing.

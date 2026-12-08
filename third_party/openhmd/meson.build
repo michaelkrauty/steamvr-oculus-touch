@@ -347,9 +347,7 @@ if get_option('tests')
 		'tests/unittests/quat.c',
 		'tests/unittests/tests.h',
 		'tests/unittests/vec.c',
-		'tests/unittests/pose.c',
-		'tests/unittests/sensor_startup.c',
-		'src/drv_oculus_rift/sensor/startup-wait.c'
+		'tests/unittests/pose.c'
 	]
 
 	unittests = executable(

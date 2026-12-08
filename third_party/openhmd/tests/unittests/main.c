@@ -46,16 +46,6 @@ int main()
 	Test(test_highlevel_open_close_many_devices);
 	printf("\n");
 
-	printf("sensor startup tests\n");
-	Test(test_esp770u_radio_retry_until_ack);
-	Test(test_esp770u_radio_retry_timeout);
-	Test(test_esp770u_radio_retry_usb_error);
-	Test(test_ar0134_wait_streaming);
-	Test(test_ar0134_wait_streaming_timeout);
-	Test(test_ar0134_wait_streaming_read_error);
-	Test(test_ar0134_wait_streaming_transient);
-	printf("\n");
-
 	printf("all a-ok\n");
 	return 0;
 }

@@ -235,6 +235,9 @@ struct Daemon {
     naps: (Mutex<()>, Condvar),
     /// The first critical worker that stopped unexpectedly; read without any worker locks.
     failed_worker: AtomicU8,
+    /// Per worker (`ENGINE_WORKER`, `RADIO_WORKER`): since when its current pass has run (shm
+    /// clock; 0: idle or not running). The main loop judges hangs (`mark_hung_worker`).
+    worker_busy: [std::sync::atomic::AtomicU64; 2],
     /// A client asked the daemon to stop (control `stop`).
     stop_requested: AtomicBool,
     haptics: Mutex<[Option<Haptic>; 2]>,
@@ -251,6 +254,8 @@ struct Daemon {
     sensor_watch: Mutex<sensor_hotplug::Monitor>,
     /// Live stream-stall detector and recovery budget per sensor attachment.
     sensor_health: Mutex<sensor_hotplug::StreamWatch>,
+    /// Headset radio reports seen, a peer activity signal for silent sensor-stall detection.
+    radio_reports: std::sync::atomic::AtomicU64,
     sensor_retirement: Mutex<Option<engine::SensorRetirement>>,
     /// Advanced after each change to the sensors: events queued, a sensor to add.
     sensor_revision: std::sync::atomic::AtomicU64,
@@ -319,6 +324,8 @@ struct Daemon {
     body_leds: Mutex<[Option<BodyLeds>; 2]>,
     /// Asks `universe_watch` to measure now rather than at its next check.
     universe_recheck: AtomicBool,
+    /// Asks `universe_watch` to reread the registration even if its file looks unchanged.
+    registration_reload: AtomicBool,
     /// The base stations' raw poses as the SteamVR driver last reported them (`stations`), with
     /// when they arrived (shm clock).
     driver_stations: Mutex<Option<TimedStationPoses>>,
@@ -427,6 +434,7 @@ impl Daemon {
     /// its flight producer registers before that clock read (see `FlightRecorder::stamp`).
     /// Returns the stamp.
     fn radio_report(&self, report: &[u8]) -> u64 {
+        self.radio_reports.fetch_add(1, Ordering::Relaxed);
         let (producer, at) = self.flight.stamp(shm::now_ns);
         producer.note(recorder::RAW_REPORT, at, &[&1u32.to_le_bytes(), report]);
         if self.rec.active() {
@@ -2569,6 +2577,55 @@ fn sync_live_universe(
     })
 }
 
+/// A value loaded from a file, reloaded when the file's modification time or length changes, and
+/// after a failed load, which may be transient.
+struct FileCache<T, E> {
+    stamp: Option<(std::time::SystemTime, u64, u64)>,
+    value: Option<Result<T, E>>,
+}
+
+impl<T, E> Default for FileCache<T, E> {
+    fn default() -> Self {
+        Self {
+            stamp: None,
+            value: None,
+        }
+    }
+}
+
+/// The file's identity where the platform offers one cheaply, so a replacement is noticed.
+fn file_id(_meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::MetadataExt::ino(_meta)
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+impl<T, E> FileCache<T, E> {
+    fn invalidate(&mut self) {
+        self.value = None;
+    }
+
+    fn get(
+        &mut self,
+        path: &std::path::Path,
+        load: impl FnOnce(&std::path::Path) -> Result<T, E>,
+    ) -> &Result<T, E> {
+        let stamp = fs::metadata(path)
+            .and_then(|m| Ok((m.modified()?, m.len(), file_id(&m))))
+            .ok();
+        if stamp.is_none() || stamp != self.stamp || matches!(self.value, Some(Err(_))) {
+            self.value = None;
+        }
+        self.stamp = stamp;
+        self.value.get_or_insert_with(|| load(path))
+    }
+}
+
 /// Keeps the registration on the headset as SteamVR tracks it. SteamVR tracks the headset in the
 /// frame of the base station it bootstrapped from, and re-solves the stations' poses relative to
 /// each other by centimetres and differently each session (one station by 110 and then 120 mm
@@ -2595,6 +2652,7 @@ fn universe_watch(d: Arc<Daemon>) {
     let mut layouts_at = modified(&layouts_path);
     let mut layouts = align::load_layouts(&layouts_path);
     let mut settings_at = modified(&d.settings_path);
+    let mut registration = FileCache::default();
     let mut settling = align::Settling::default();
     let mut following: Option<align::Follow> = None;
     // since when the base station is placed but SteamVR does not report it, and whether it was said
@@ -2652,7 +2710,10 @@ fn universe_watch(d: Arc<Daemon>) {
                 Err(e) => log!("settings: {e}; base-station pinning left as it was"),
             }
         }
-        let reg = align::load_registration(&align::registration_path());
+        if d.registration_reload.swap(false, Ordering::AcqRel) {
+            registration.invalidate();
+        }
+        let reg = registration.get(&align::registration_path(), align::load_registration);
         {
             let mut pin = d.base_pin.lock().unwrap();
             pin.watch.see(&steamvr_log.bases, std::time::Instant::now());
@@ -3384,7 +3445,12 @@ fn engine_main(d: Arc<Daemon>) {
     let mut reopening_since = None;
     while !d.quit.load(Ordering::Acquire) {
         let (opts, revision) = requested_engine_options(&d);
+        // disarms the teardown pass only after the engine and its native context are destroyed
+        let pass = WorkerPass::new(&d.worker_busy, ENGINE_WORKER);
+        // opening waits on native sensor starts, and the first update finishes initializing
+        pass.begin_startup(shm::now_ns());
         let Some(e) = open_engine(&d, &mut last_err, || Engine::open(&opts, d.clone())) else {
+            pass.idle();
             sleep_interruptible(&d, 1000);
             continue;
         };
@@ -3725,7 +3791,7 @@ fn check_sensor_stalls(
     let verdicts = {
         let mut health = d.sensor_health.lock().unwrap();
         health.sync_present(&present);
-        health.observe(now, &samples)
+        health.observe_with_radio(now, &samples, d.radio_reports.load(Ordering::Relaxed))
     };
     if verdicts.is_empty() {
         return false;
@@ -3825,6 +3891,9 @@ fn finish_engine_run(
 ) {
     reopening_since.get_or_insert_with(std::time::Instant::now);
     engine_unavailable(d, shm::now_ns());
+    // the radio may block in teardown (dropping its HID handle can wait on a pending read), and
+    // so may the scoped workers' joins and native close: `engine_main` disarms after the drop
+    arm_teardown(&d.worker_busy, ENGINE_WORKER);
     join_radio();
 }
 
@@ -3951,6 +4020,119 @@ fn watch_worker_resources<R>(
     run: impl FnOnce(&mut R),
 ) {
     WorkerResources::starting(failed, worker, resources).run_as(worker, panic_only, run);
+}
+
+/// A worker pass running longer than this is taken as a wedged native call.
+const WORKER_HANG_NS: u64 = 30_000_000_000;
+
+/// The longer budget for opening the engine through its first update.
+const ENGINE_STARTUP_NS: u64 = 120_000_000_000;
+
+/// How long shutdown waits for each thread before exiting without it.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Marks one worker's pass in progress, so a pass that never ends is seen by the main loop
+/// (`mark_hung_worker`). Dropping it marks the worker idle.
+struct WorkerPass<'a>(&'a std::sync::atomic::AtomicU64);
+
+impl<'a> WorkerPass<'a> {
+    fn new(busy: &'a [std::sync::atomic::AtomicU64; 2], worker: u8) -> Self {
+        Self(&busy[usize::from(worker - 1)])
+    }
+    fn begin(&self, now: u64) {
+        self.0.store(now.max(1), Ordering::Release);
+    }
+    /// Begins a pass allowed `ENGINE_STARTUP_NS` rather than `WORKER_HANG_NS`.
+    fn begin_startup(&self, now: u64) {
+        self.begin(now + (ENGINE_STARTUP_NS - WORKER_HANG_NS));
+    }
+    fn idle(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+impl Drop for WorkerPass<'_> {
+    fn drop(&mut self) {
+        self.idle();
+    }
+}
+
+/// Starts a teardown pass of `worker` that stays armed until the `WorkerPass` its caller holds
+/// is dropped, so a teardown that never returns is seen as a hang.
+fn arm_teardown(busy: &[std::sync::atomic::AtomicU64; 2], worker: u8) {
+    busy[usize::from(worker - 1)].store(shm::now_ns().max(1), Ordering::Release);
+}
+
+/// How long the whole shutdown may take before the daemon exits without what still blocks it.
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(20);
+
+/// The exit status when shutdown misses its deadline: an asked-for stop still ends as one, so
+/// a supervisor that restarts on failure leaves the daemon stopped.
+fn deadline_status(stop_requested: bool) -> i32 {
+    i32::from(!stop_requested)
+}
+
+/// A stop signal is an asked-for stop, like the control `stop` command.
+fn signal_stop(d: &Daemon, why: &str) -> String {
+    d.stop_requested.store(true, Ordering::Release);
+    format!("{why}: shutting down")
+}
+
+/// Calls `expire` unless the returned sender is dropped within `timeout`.
+fn shutdown_deadline(
+    timeout: Duration,
+    expire: impl FnOnce() + Send + 'static,
+) -> std::sync::mpsc::Sender<()> {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let spawned = thread::Builder::new()
+        .name("cv1t-shutdown".into())
+        .spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(timeout) {
+                expire();
+            }
+        });
+    if let Err(err) = spawned {
+        log!("cannot bound shutdown: {err}");
+    }
+    done
+}
+
+/// Marks a worker whose pass has run longer than `WORKER_HANG_NS` as failed, so the main loop
+/// exits through `exit_on_worker_failure` instead of keeping its heartbeat alive.
+fn mark_hung_worker(busy: &[std::sync::atomic::AtomicU64; 2], failed: &AtomicU8, now: u64) {
+    for (worker, since) in [ENGINE_WORKER, RADIO_WORKER].into_iter().zip(busy) {
+        let since = since.load(Ordering::Acquire);
+        let stalled = now.saturating_sub(since);
+        if since != 0
+            && stalled > WORKER_HANG_NS
+            && failed
+                .compare_exchange(0, worker, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            log!(
+                "a worker made no progress for {} s",
+                stalled / 1_000_000_000
+            );
+        }
+    }
+}
+
+/// Joins `thread` unless it outlasts `timeout`: shutdown then goes on without it.
+fn join_within(thread: thread::JoinHandle<()>, timeout: Duration) -> bool {
+    let until = std::time::Instant::now() + timeout;
+    while !thread.is_finished() {
+        if std::time::Instant::now() >= until {
+            log!(
+                "{} did not stop within {} s",
+                thread.thread().name().unwrap_or("a thread"),
+                timeout.as_secs()
+            );
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = thread.join();
+    true
 }
 
 /// A failed tracker cannot be recovered safely by joining through its possibly poisoned locks.
@@ -5927,8 +6109,14 @@ impl Reposing {
             return false;
         }
         let samples: Vec<calib::refit::RefitSample> = pipe
-            .refit_samples()
-            .into_iter()
+            .refit_samples_iter()
+            // The buffer outlives a rejected refit, so it is borrowed: only samples the job keeps
+            // are copied, and their camera ids then remapped.
+            .filter(|rs| {
+                let known = rs.sample.views.iter();
+                known.filter(|v| id_to_idx.contains_key(&v.camera)).count() >= 2
+            })
+            .cloned()
             .filter_map(|mut rs| {
                 rs.sample.views.retain_mut(|v| {
                     let Some(&idx) = id_to_idx.get(&v.camera) else {
@@ -6742,9 +6930,14 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, sessio
     let mut last_engine_view: [Option<engine::Controller>; 2] = [None; 2];
     let (mut failures, mut next_sensors) = (0u32, 0u64);
     let mut next_heartbeat = 0u64;
-    // A successful native open still initializes lazily in its first update.
+    // A successful native open still initializes lazily in its first update, which stays
+    // under the startup budget `engine_main` armed before opening.
     let mut opening = true;
+    let pass = WorkerPass::new(&d.worker_busy, ENGINE_WORKER);
     while !d.quit.load(Ordering::Acquire) {
+        if !opening {
+            pass.begin(shm::now_ns());
+        }
         if d.reopen.swap(false, Ordering::AcqRel) {
             log!("reopening the engine for {} mode", d.mode.lock().unwrap());
             return;
@@ -6817,7 +7010,12 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, sessio
                     read_ns: shm::now_ns().saturating_sub(read_from),
                 });
             }
-            if !refresh.due(h, &c, now) {
+            if !refresh.due(
+                h,
+                &c,
+                now,
+                d.hand_settled_standby[h].load(Ordering::Acquire),
+            ) {
                 continue;
             }
             publish_hand_state(d, h, &c, shm::now_ns, None);
@@ -7082,15 +7280,17 @@ impl BodyFinder {
 
 /// What the engine thread last published of each hand it publishes, and when: a hand without a
 /// new sample is republished only every `RADIO_REFRESH_NS`, as the radio thread does, instead of
-/// on every engine pass.
+/// on every engine pass. A hand last published in settled standby (`hand_settled_standby`) is not
+/// republished at all until its sample changes, so an idle rig does not wake readers every 20 ms.
 #[derive(Default)]
 struct EngineRefresh {
     last: [Option<(u64, [u64; 5])>; 2],
 }
 
 impl EngineRefresh {
-    /// Whether the engine publishes `c` at `now`, recording it if so.
-    fn due(&mut self, h: usize, c: &engine::Controller, now: u64) -> bool {
+    /// Whether the engine publishes `c` at `now`, recording it if so. `settled`: the hand's last
+    /// publication was settled standby.
+    fn due(&mut self, h: usize, c: &engine::Controller, now: u64, settled: bool) -> bool {
         let sample = [
             c.calibrated as u64,
             c.device_time_ns,
@@ -7098,8 +7298,9 @@ impl EngineRefresh {
             c.last_pose_fix_device_ns,
             c.last_orient_fix_device_ns,
         ];
-        let due = self.last[h]
-            .is_none_or(|(at, last)| last != sample || now.saturating_sub(at) >= RADIO_REFRESH_NS);
+        let due = self.last[h].is_none_or(|(at, last)| {
+            last != sample || (!settled && now.saturating_sub(at) >= RADIO_REFRESH_NS)
+        });
         if due {
             self.last[h] = Some((now, sample));
         }
@@ -7180,19 +7381,7 @@ impl ImageDemand {
         admitted: std::collections::BTreeMap<String, u64>,
     ) -> Self {
         let wanted = (!all).then(|| {
-            let reposing = &sensors.reposing;
-            reposing
-                .probed_since
-                .keys()
-                .map(String::as_str)
-                .chain(reposing.monitor.inspecting())
-                .chain(reposing.monitor.restoring().iter().map(String::as_str))
-                .chain(
-                    sensors
-                        .watch
-                        .iter()
-                        .flat_map(|w| w.monitor.watched_serials()),
-                )
+            Self::serials(sensors)
                 .map(str::to_ascii_uppercase)
                 .collect()
         });
@@ -7201,6 +7390,54 @@ impl ImageDemand {
             wanted,
             admitted,
         }
+    }
+
+    /// The sensors whose images the radio thread's own work needs.
+    fn serials<'a>(sensors: &'a RadioSensors<'_>) -> impl Iterator<Item = &'a str> {
+        let reposing = &sensors.reposing;
+        reposing
+            .probed_since
+            .keys()
+            .map(String::as_str)
+            .chain(reposing.monitor.inspecting())
+            .chain(reposing.monitor.restoring().iter().map(String::as_str))
+            .chain(
+                sensors
+                    .watch
+                    .iter()
+                    .flat_map(|w| w.monitor.watched_serials()),
+            )
+    }
+
+    /// Whether `new` would build this demand, compared without allocating.
+    fn matches<'a>(
+        &self,
+        all: bool,
+        sensors: &RadioSensors<'_>,
+        mut admitted: impl Iterator<Item = (&'a str, u64)>,
+    ) -> bool {
+        let mut n = 0;
+        let same_admitted = admitted.all(|(serial, lifetime)| {
+            n += 1;
+            self.admitted
+                .iter()
+                .any(|(s, l)| *l == lifetime && cv1touch::status::same_sensor(s, serial))
+        }) && n == self.admitted.len();
+        let same_wanted = match &self.wanted {
+            None => all,
+            Some(wanted) => {
+                let has = |serial: &str| {
+                    wanted
+                        .iter()
+                        .any(|s| cv1touch::status::same_sensor(s, serial))
+                };
+                !all && Self::serials(sensors).all(has)
+                    && wanted.iter().all(|w| {
+                        Self::serials(sensors).any(|s| cv1touch::status::same_sensor(s, w))
+                    })
+            }
+        };
+        self.revision == sensors.revision && same_admitted && same_wanted
     }
 
     fn wants_lifetime(&self, serial: &str, lifetime: u64) -> bool {
@@ -7245,11 +7482,18 @@ fn radio_image_pass<D>(
     set_wanted: impl FnOnce(&mut D, &ImageDemand),
 ) -> u64 {
     let now = work(decoder, sensors);
-    let demand = ImageDemand::new(
-        all_sensor_images_wanted(d, started, now),
-        sensors,
-        d.track_in.lock().unwrap().admitted_lifetimes(),
-    );
+    let all = all_sensor_images_wanted(d, started, now);
+    let admitted = {
+        let queue = d.track_in.lock().unwrap();
+        if previous
+            .as_ref()
+            .is_some_and(|p| p.matches(all, sensors, queue.admitted()))
+        {
+            return now;
+        }
+        queue.admitted_lifetimes()
+    };
+    let demand = ImageDemand::new(all, sensors, admitted);
     if previous.as_ref() != Some(&demand) {
         set_wanted(decoder, &demand);
         *previous = Some(demand);
@@ -7716,7 +7960,9 @@ fn radio_main(
     let mut next_drain_hand = HAND_LEFT;
     let mut radio_failed = false;
     let started = shm::now_ns();
+    let pass = WorkerPass::new(&d.worker_busy, RADIO_WORKER);
     while !link.stop.load(Ordering::Acquire) && !radio_failed {
+        pass.idle();
         // Queued frames need immediate service; clock samples wake us in batches.
         let idle_ms = if !d.track_in.lock().unwrap().has_frames()
             && !pipe.has_ready_pending()
@@ -7732,6 +7978,7 @@ fn radio_main(
         };
         // an interrupted wait just reads what is in
         let _ = radio.wait(&d.radio_wake, Some(Duration::from_millis(idle_ms)));
+        pass.begin(shm::now_ns());
         let now = radio_image_pass(
             d,
             dec,
@@ -9886,6 +10133,7 @@ fn handle(d: &Daemon, line: &str) -> String {
             format!("ok {}{unsaved}", if on { "on" } else { "off" })
         }
         Ok(Command::AlignmentReload) => {
+            d.registration_reload.store(true, Ordering::Release);
             d.universe_recheck.store(true, Ordering::Release);
             d.wake_sleepers();
             let notes = publish_current_alignment(d);
@@ -10404,6 +10652,7 @@ fn record_stop_reply(status: &recorder::Status, scoped: bool) -> String {
 
 /// Recording open/drain/sync can wait for storage. Only its own commands serialize, and a
 /// competing recording command refuses at once. Status, haptics and daemon stop stay available.
+/// Haptics never take the dispatch turn, so a pulse never waits behind a slow reply.
 fn handle_control(d: &Daemon, line: &str, one_at_a_time: &Mutex<()>) -> String {
     handle_control_recording(
         d,
@@ -10425,11 +10674,17 @@ fn handle_control_recording<'a>(
     ) -> Result<recorder::ReservedRecording<'a>, String>,
     start: impl FnOnce(recorder::ReservedRecording<'a>) -> Result<(), String>,
 ) -> String {
+    let command = control::parse(line);
+    if matches!(command, Ok(Command::Haptic { .. })) {
+        if d.quit.load(Ordering::Acquire) {
+            return "err daemon is stopping".into();
+        }
+        return handle(d, line);
+    }
     let turn = one_at_a_time.lock().unwrap_or_else(|e| e.into_inner());
     if d.quit.load(Ordering::Acquire) {
         return "err daemon is stopping".into();
     }
-    let command = control::parse(line);
     if matches!(
         &command,
         Ok(Command::RecordStart(..) | Command::RecordStop | Command::RecordStopIf(_))
@@ -10979,6 +11234,7 @@ fn main() {
         quit: AtomicBool::new(false),
         naps: Default::default(),
         failed_worker: AtomicU8::new(0),
+        worker_busy: Default::default(),
         stop_requested: AtomicBool::new(false),
         haptics: Mutex::new([None; 2]),
         session: Mutex::new(recorder::SessionInfo::default()),
@@ -10989,6 +11245,7 @@ fn main() {
         reopen: AtomicBool::new(false),
         sensor_watch: Mutex::new(sensor_watch),
         sensor_health: Mutex::new(Default::default()),
+        radio_reports: std::sync::atomic::AtomicU64::new(0),
         sensor_retirement: Mutex::new(None),
         sensor_revision: std::sync::atomic::AtomicU64::new(0),
         sensor_events: Mutex::new(Default::default()),
@@ -11023,6 +11280,7 @@ fn main() {
         pending_render_fits: Mutex::new(Vec::new()),
         body_leds: Mutex::new([None, None]),
         universe_recheck: AtomicBool::new(false),
+        registration_reload: AtomicBool::new(false),
         driver_stations: Mutex::new(None),
         universe_connection: Mutex::new(UniverseConnection::default()),
         universe_watch_on: AtomicBool::new(true),
@@ -11122,6 +11380,7 @@ fn main() {
     log_running(&d, &shm_name, &sock_path, daemon_log::line);
 
     let shutdown_reason = loop {
+        mark_hung_worker(&d.worker_busy, &d.failed_worker, shm::now_ns());
         exit_on_worker_failure(&d.failed_worker, &d.shm);
         // Opening the engine can block for seconds. Keep liveness and each held hand's
         // absolute deadline independent of the engine and radio workers.
@@ -11129,21 +11388,33 @@ fn main() {
         publish_unavailable(&d, shm::now_ns());
         save_dropouts(&d, dropout_writer.as_ref());
         if let Some(why) = shutdown.wait(Duration::from_millis(200)) {
-            break format!("{why}: shutting down");
+            break signal_stop(&d, &why);
         }
         if d.stop_requested.load(Ordering::Acquire) {
             break "asked to stop: shutting down".to_string();
         }
     };
 
+    // A worker stuck holding a lock the cleanup takes must not keep the daemon from exiting.
+    let _deadline = {
+        let d = Arc::clone(&d);
+        shutdown_deadline(SHUTDOWN_DEADLINE, move || {
+            log!(
+                "shutdown did not finish within {} s; exiting",
+                SHUTDOWN_DEADLINE.as_secs()
+            );
+            d.shm.retire();
+            daemon_log::exit(deadline_status(d.stop_requested.load(Ordering::Acquire)));
+        })
+    };
     // Disconnect before logging or waiting for a control request that may be blocked on I/O.
     let _no_more_requests = shutdown_and_drain(&d, || {
         log!("{shutdown_reason}");
         control.stop()
     });
-    let _ = engine_thread.join();
-    let _ = universe_thread.join();
-    let _ = sensor_thread.join();
+    for thread in [engine_thread, universe_thread, sensor_thread] {
+        join_within(thread, SHUTDOWN_JOIN_TIMEOUT);
+    }
     d.bias_saver.finish();
     finish_recording_shutdown(&d.rec);
     endpoints.remove();
@@ -12034,6 +12305,188 @@ mod tests {
         let panicked = worker.join().is_err();
         assert!(reached_drop, "native teardown did not start");
         (marked, panicked)
+    }
+
+    #[test]
+    fn a_stalled_worker_pass_fails_the_daemon_and_an_idle_one_never_does() {
+        let failed = AtomicU8::new(0);
+        let busy: [std::sync::atomic::AtomicU64; 2] = Default::default();
+        let start = 1_000_000_000;
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let (begun, started) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            // A stand-in radio worker wedged in one pass, as in a native call that never returns.
+            let busy = &busy;
+            let radio = scope.spawn(move || {
+                let pass = WorkerPass::new(busy, RADIO_WORKER);
+                pass.begin(start);
+                begun.send(()).unwrap();
+                let _ = stalled.recv();
+            });
+            started.recv().unwrap();
+            // The engine worker sits idle throughout; only the radio's stall counts.
+            mark_hung_worker(busy, &failed, start + WORKER_HANG_NS);
+            assert_eq!(failed.load(Ordering::Acquire), 0);
+            mark_hung_worker(busy, &failed, start + WORKER_HANG_NS + 1);
+            assert_eq!(failed.load(Ordering::Acquire), RADIO_WORKER);
+            drop(release);
+            radio.join().unwrap();
+        });
+        assert!(busy.iter().all(|b| b.load(Ordering::Acquire) == 0));
+        let failed = AtomicU8::new(0);
+        mark_hung_worker(&busy, &failed, u64::MAX);
+        assert_eq!(failed.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_forever_for_a_stuck_thread() {
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let thread = thread::spawn(move || {
+            let _ = stuck.recv();
+        });
+        assert!(!join_within(thread, Duration::from_millis(50)));
+        drop(release);
+        assert!(join_within(thread::spawn(|| {}), Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_stalled_teardown_fails_the_daemon() {
+        let failed = AtomicU8::new(0);
+        let busy: [std::sync::atomic::AtomicU64; 2] = Default::default();
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let (begun, started) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let busy = &busy;
+            // A stand-in engine joining a radio worker that never finishes its teardown.
+            let engine = scope.spawn(move || {
+                let _teardown = WorkerPass::new(busy, ENGINE_WORKER);
+                arm_teardown(busy, ENGINE_WORKER);
+                // the radio joined; native close still blocks
+                begun.send(()).unwrap();
+                let _ = stalled.recv();
+            });
+            started.recv().unwrap();
+            let since = busy[usize::from(ENGINE_WORKER - 1)].load(Ordering::Acquire);
+            assert_ne!(since, 0);
+            mark_hung_worker(busy, &failed, since + WORKER_HANG_NS + 1);
+            assert_eq!(failed.load(Ordering::Acquire), ENGINE_WORKER);
+            drop(release);
+            engine.join().unwrap();
+        });
+        assert!(busy.iter().all(|b| b.load(Ordering::Acquire) == 0));
+    }
+
+    #[test]
+    fn shutdown_ends_even_while_a_worker_holds_a_lock_it_needs() {
+        let held = Arc::new(Mutex::new(()));
+        let guard = held.lock().unwrap();
+        let (expired, expiry) = std::sync::mpsc::channel();
+        let deadline = shutdown_deadline(Duration::from_millis(50), move || {
+            expired.send(()).unwrap();
+        });
+        let cleanup = {
+            let held = Arc::clone(&held);
+            thread::spawn(move || drop(held.lock().unwrap()))
+        };
+        expiry.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(guard);
+        cleanup.join().unwrap();
+        drop(deadline);
+        // A shutdown that finishes in time cancels its deadline.
+        let (expired, expiry) = std::sync::mpsc::channel();
+        drop(shutdown_deadline(Duration::from_secs(5), move || {
+            expired.send(()).unwrap();
+        }));
+        assert!(expiry.recv().is_err());
+    }
+
+    #[test]
+    fn a_missed_deadline_keeps_an_asked_for_stop() {
+        assert_eq!(deadline_status(true), 0);
+        assert_eq!(deadline_status(false), 1);
+    }
+
+    #[test]
+    fn engine_startup_has_a_longer_finite_budget() {
+        let failed = AtomicU8::new(0);
+        let busy: [std::sync::atomic::AtomicU64; 2] = Default::default();
+        let pass = WorkerPass::new(&busy, ENGINE_WORKER);
+        pass.begin_startup(1);
+        mark_hung_worker(&busy, &failed, 1 + WORKER_HANG_NS + 1);
+        assert_eq!(failed.load(Ordering::Acquire), 0);
+        mark_hung_worker(&busy, &failed, 1 + ENGINE_STARTUP_NS + 1);
+        assert_eq!(failed.load(Ordering::Acquire), ENGINE_WORKER);
+    }
+
+    #[test]
+    fn a_file_cache_rereads_on_invalidate_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registration.json");
+        fs::write(&path, "a").unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut cache = FileCache::default();
+        let read = |p: &std::path::Path| fs::read_to_string(p).map_err(|_| ());
+        assert_eq!(cache.get(&path, read).as_deref(), Ok("a"));
+        // same size, same mtime, written in place: only an explicit reload notices
+        fs::write(&path, "b").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(cache.get(&path, read).as_deref(), Ok("a"));
+        cache.invalidate();
+        assert_eq!(cache.get(&path, read).as_deref(), Ok("b"));
+        // replaced by another file with the same size and mtime
+        let other = dir.path().join("new.json");
+        fs::write(&other, "c").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        fs::rename(&other, &path).unwrap();
+        #[cfg(unix)]
+        assert_eq!(cache.get(&path, read).as_deref(), Ok("c"));
+    }
+
+    #[test]
+    fn a_file_cache_retries_a_failed_load_of_an_unchanged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registration.json");
+        fs::write(&path, "a").unwrap();
+        let mut cache = FileCache::default();
+        assert!(cache.get(&path, |_| Err::<String, _>("busy")).is_err());
+        let reread = cache.get(&path, |p| fs::read_to_string(p).map_err(|_| "busy"));
+        assert_eq!(reread.as_deref(), Ok("a"));
+    }
+
+    #[test]
+    fn a_file_cache_reloads_only_when_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registration.json");
+        let mut cache = FileCache::default();
+        let mut loads = 0;
+        let mut read = |cache: &mut FileCache<String, ()>| {
+            cache
+                .get(&path, |p| {
+                    loads += 1;
+                    Ok(fs::read_to_string(p).unwrap_or_default())
+                })
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(read(&mut cache), "");
+        assert_eq!(read(&mut cache), "");
+        fs::write(&path, "a").unwrap();
+        assert_eq!(read(&mut cache), "a");
+        assert_eq!(read(&mut cache), "a");
+        fs::write(&path, "bc").unwrap();
+        assert_eq!(read(&mut cache), "bc");
+        // A missing file is not cached, so it is reread until it appears.
+        assert_eq!(loads, 4);
     }
 
     #[test]
@@ -13143,6 +13596,7 @@ mod tests {
             quit: AtomicBool::new(false),
             naps: Default::default(),
             failed_worker: AtomicU8::new(0),
+            worker_busy: Default::default(),
             stop_requested: AtomicBool::new(false),
             haptics: Mutex::new([None; 2]),
             session: Mutex::new(Default::default()),
@@ -13153,6 +13607,7 @@ mod tests {
             reopen: AtomicBool::new(false),
             sensor_watch: Mutex::new(sensor_hotplug::Monitor::new(Ok(Vec::new()), &[])),
             sensor_health: Mutex::new(Default::default()),
+            radio_reports: std::sync::atomic::AtomicU64::new(0),
             sensor_retirement: Mutex::new(None),
             sensor_revision: std::sync::atomic::AtomicU64::new(0),
             sensor_events: Mutex::new(Default::default()),
@@ -13185,6 +13640,7 @@ mod tests {
             pending_render_fits: Mutex::new(Vec::new()),
             body_leds: Mutex::new([None, None]),
             universe_recheck: AtomicBool::new(false),
+            registration_reload: AtomicBool::new(false),
             driver_stations: Mutex::new(None),
             universe_connection: Mutex::new(UniverseConnection::default()),
             universe_watch_on: AtomicBool::new(true),
@@ -18135,6 +18591,14 @@ mod tests {
         assert!(d.stop_requested.load(Ordering::Acquire));
     }
 
+    /// A stop signal counts as asked for, so a missed shutdown deadline still exits cleanly.
+    #[test]
+    fn a_stop_signal_is_an_asked_for_stop() {
+        let d = status_daemon();
+        assert_eq!(signal_stop(&d, "SIGTERM"), "SIGTERM: shutting down");
+        assert!(d.stop_requested.load(Ordering::Acquire));
+    }
+
     /// `tilt` pitches the pose SteamVR and its applications see, through the render offset:
     /// applied once to the offsets as fitted (a republish for another setting does not add it
     /// again), saved as it is set, shown in the status, and 0 gives the fitted offsets back
@@ -22764,7 +23228,7 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_republishes_a_hand_without_a_new_sample_only_every_refresh() {
+    fn the_engine_republishes_an_unchanged_hand_only_every_refresh_and_never_in_standby() {
         // `engine_loop`'s publication of a hand in one pass: whether it published.
         fn pass(
             d: &Daemon,
@@ -22777,7 +23241,8 @@ mod tests {
                 refresh.forget(HAND_RIGHT);
                 return false;
             }
-            let due = refresh.due(HAND_RIGHT, c, now);
+            let settled = d.hand_settled_standby[HAND_RIGHT].load(Ordering::Acquire);
+            let due = refresh.due(HAND_RIGHT, c, now, settled);
             if due {
                 publish_hand_state(d, HAND_RIGHT, c, || now, None);
             }
@@ -22812,14 +23277,17 @@ mod tests {
             engine::Controller::default()
         });
         let asleep = reopen_controller(now + 1_000_000_000);
-        let asleep = publications(&d, &hands, &mut refresh, now + 1_000_000_000, |_| asleep);
+        let sample = asleep;
+        let asleep = publications(&d, &hands, &mut refresh, now + 1_000_000_000, |_| sample);
+        // Long past its connect timeout the unchanged hand is settled standby: never republished.
+        let standby = publications(&d, &hands, &mut refresh, now + 60_000_000_000, |_| sample);
         let awake = |t: u64| engine::Controller {
             device_time_ns: t - now,
             ..reopen_controller(t)
         };
         let start = now + 2_000_000_000;
         let moving = publications(&d, &hands, &mut refresh, start, awake);
-        assert_eq!((unseen, asleep, moving), (50, 50, 500));
+        assert_eq!((unseen, asleep, standby, moving), (1, 50, 1, 500));
 
         // The radio thread takes the hand and exits: the engine publishes it on its next pass.
         let last = awake(start + 998_000_000);
@@ -25119,6 +25587,30 @@ mod tests {
             2,
             "the ordinary and panicking diagnostic sinks must both finish"
         );
+    }
+
+    #[test]
+    fn haptics_bypass_a_held_dispatch_turn_and_share_one_connection() {
+        let d = Arc::new(status_daemon());
+        let fixture = socket_dir::SocketDir::new();
+        let runtime = fixture.path().join("control.sock");
+        let server = serve_control(Arc::clone(&d), vec![ipc::Listener::bind(&runtime).unwrap()]);
+        let turn = server.one_at_a_time.lock().unwrap();
+        let mut conn = ipc::Connection::connect(&runtime).unwrap();
+        conn.set_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut replies = Vec::new();
+        for hand in ["left", "right"] {
+            conn.write_all(format!("haptic {hand} 0.0100 320.0 0.500\n").as_bytes())
+                .unwrap();
+            let mut reply = [0u8; 16];
+            let n = std::io::Read::read(&mut conn, &mut reply).unwrap();
+            replies.push(String::from_utf8_lossy(&reply[..n]).into_owned());
+        }
+        drop(turn);
+        let delivered = d.haptics.lock().unwrap().iter().all(Option::is_some);
+        d.shm.retire();
+        assert_eq!(replies, ["ok\n", "ok\n"]);
+        assert!(delivered, "both pulses must reach the radio state");
     }
 
     #[test]

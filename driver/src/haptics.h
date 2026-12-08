@@ -31,12 +31,17 @@ std::string container_socket_path(uint32_t uid);
 bool control_directory_is_private(const std::string &dir, uint32_t uid);
 #endif
 
-/* One client per sending thread. Default clients remember the reachable endpoint; an explicit
+enum class ControlResult { ok, failed, lost };
+
+/* One client per sending thread, keeping its connection between requests. Default clients remember the reachable endpoint; an explicit
  * single path never falls through to another daemon. */
 class ControlClient {
 public:
 	explicit ControlClient(uint32_t timeout_ms = 100);
 	explicit ControlClient(std::string path, std::string fallback = {}, uint32_t timeout_ms = 100);
+	~ControlClient();
+	ControlClient(const ControlClient &) = delete;
+	ControlClient &operator=(const ControlClient &) = delete;
 	/* Success is an "ok..." reply, kept in `reply` when given. */
 	bool send(const std::string &line, std::string *reply = nullptr);
 	const std::string &path() const { return paths_[last_]; }
@@ -46,9 +51,17 @@ public:
 #endif
 
 private:
+	ControlResult reuse(const std::string &line, std::string *reply);
+	void disconnect();
 	std::string paths_[2];
 	unsigned last_ = 0;
 	uint32_t timeout_ms_;
+	uint64_t used_ns_ = 0;
+#ifdef _WIN32
+	void *pipe_ = nullptr, *event_ = nullptr;
+#else
+	int fd_ = -1;
+#endif
 #ifndef _WIN32
 	unsigned warned_long_paths_ = 0;
 	bool path_too_long_ = false;

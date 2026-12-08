@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <inttypes.h>
+#include <math.h>
 
 #include "rift-sensor-usb.h"
 
@@ -61,6 +62,33 @@ struct rift_sensor_usb_device
 	void *frame_cb_data;
 };
 
+static double flash_float(const uint8_t *p)
+{
+	float v;
+	memcpy(&v, p, sizeof v);
+	return v;
+}
+
+static double flash_double(const uint8_t *p)
+{
+	double v;
+	memcpy(&v, p, sizeof v);
+	return v;
+}
+
+/* Rejects intrinsics that are not finite or put the principal point outside the image. */
+static bool sensor_intrinsics_valid(double fx, double fy, double cx, double cy,
+		const double *k, int n_k, int width, int height)
+{
+	if (!isfinite(fx) || !isfinite(fy) || fx <= 0 || fy <= 0 ||
+	    !(cx >= 0 && cx <= width) || !(cy >= 0 && cy <= height))
+		return false;
+	for (int i = 0; i < n_k; i++)
+		if (!isfinite(k[i]))
+			return false;
+	return true;
+}
+
 static int
 rift_sensor_read_calibration(rift_sensor_usb_device *dev)
 {
@@ -88,14 +116,14 @@ rift_sensor_read_calibration(rift_sensor_usb_device *dev)
 
 			/* Fisheye distortion model parameters from firmware */
 			/* FIXME: Need to endian swap for BE systems: */
-			fx = fy = *(float *)(buf + 0x30);
-			cx = *(float *)(buf + 0x34);
-			cy = *(float *)(buf + 0x38);
+			fx = fy = flash_float(buf + 0x30);
+			cx = flash_float(buf + 0x34);
+			cy = flash_float(buf + 0x38);
 
-			k1 = *(float *)(buf + 0x48);
-			k2 = *(float *)(buf + 0x4c);
-			k3 = *(float *)(buf + 0x50);
-			k4 = *(float *)(buf + 0x54);
+			k1 = flash_float(buf + 0x48);
+			k2 = flash_float(buf + 0x4c);
+			k3 = flash_float(buf + 0x50);
+			k4 = flash_float(buf + 0x54);
 
 			LOGI("f = [ %7.3f %7.3f ], c = [ %7.3f %7.3f ]", fx, fy, cx, cy);
 			LOGI("k = [ %9.6f %9.6f %9.6f %9.6f ]", k1, k2, k3, k4);
@@ -104,6 +132,8 @@ rift_sensor_read_calibration(rift_sensor_usb_device *dev)
 			 * k = [ k₁ k₂, k₃, k4 ] for CV1 fisheye distortion
 			 */
 			k[0] = k1; k[1] = k2; k[2] = k3; k[3] = k4;
+			if (!sensor_intrinsics_valid(fx, fy, cx, cy, k, 4, calib->width, calib->height))
+				return -1;
 			calib->dist_fisheye = true;
 			calib->is_cv1 = true;
 			break;
@@ -118,15 +148,15 @@ rift_sensor_read_calibration(rift_sensor_usb_device *dev)
 			}
 
 			/* FIXME: Need to endian swap for BE systems: */
-			fx = *(double *)(buf + 18);
-			fy = *(double *)(buf + 30);
-			cx = *(double *)(buf + 42);
-			cy = *(double *)(buf + 54);
-			k1 = *(double *)(buf + 66);
-			k2 = *(double *)(buf + 78);
-			p1 = *(double *)(buf + 90);
-			p2 = *(double *)(buf + 102);
-			k3 = *(double *)(buf + 114);
+			fx = flash_double(buf + 18);
+			fy = flash_double(buf + 30);
+			cx = flash_double(buf + 42);
+			cy = flash_double(buf + 54);
+			k1 = flash_double(buf + 66);
+			k2 = flash_double(buf + 78);
+			p1 = flash_double(buf + 90);
+			p2 = flash_double(buf + 102);
+			k3 = flash_double(buf + 114);
 
 			LOGI("f = [ %7.3f %7.3f ], c = [ %7.3f %7.3f ]", fx, fy, cx, cy);
 			LOGI("p = [ %9.6f %9.6f ]", p1, p2);
@@ -138,6 +168,8 @@ rift_sensor_read_calibration(rift_sensor_usb_device *dev)
 			k[0] = k1; k[1] = k2;
 			k[2] = p1; k[3] = p2;
 			k[4] = k3;
+			if (!sensor_intrinsics_valid(fx, fy, cx, cy, k, 5, calib->width, calib->height))
+				return -1;
 			calib->dist_fisheye = false;
 			calib->is_cv1 = false;
 			break;

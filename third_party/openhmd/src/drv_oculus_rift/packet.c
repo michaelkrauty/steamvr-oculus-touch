@@ -19,10 +19,10 @@
 #define SKIP16 (buffer+=2)
 #define SKIP_CMD (buffer++)
 #define READ8 *(buffer++);
-#define READ16 *buffer | (*(buffer + 1) << 8); buffer += 2;
-#define READ32 *buffer | (*(buffer + 1) << 8) | (*(buffer + 2) << 16) | (*(buffer + 3) << 24); buffer += 4;
+#define READ16 (uint16_t)(*buffer | ((uint16_t)*(buffer + 1) << 8)); buffer += 2;
+#define READ32 ((uint32_t)*buffer | ((uint32_t)*(buffer + 1) << 8) | ((uint32_t)*(buffer + 2) << 16) | ((uint32_t)*(buffer + 3) << 24)); buffer += 4;
 #define READFLOAT ((float)(*buffer)); buffer += 4;
-#define READFIXED (float)(*buffer | (*(buffer + 1) << 8) | (*(buffer + 2) << 16) | (*(buffer + 3) << 24)) / 1000000.0f; buffer += 4;
+#define READFIXED (float)(int32_t)((uint32_t)*buffer | ((uint32_t)*(buffer + 1) << 8) | ((uint32_t)*(buffer + 2) << 16) | ((uint32_t)*(buffer + 3) << 24)) / 1000000.0f; buffer += 4;
 
 #define WRITE8(_val) *(buffer++) = (_val);
 #define WRITE16(_val) WRITE8((_val) & 0xff); WRITE8(((_val) >> 8) & 0xff);
@@ -34,9 +34,9 @@
  */
 static inline void unpack_3x21bit(float scale, const unsigned char* buffer, vec3f *v)
 {
-	int x = (buffer[0] << 24)          | (buffer[1] << 16) | ((buffer[2] & 0xF8) << 8);
-	int y = ((buffer[2] & 0x07) << 29) | (buffer[3] << 21) | (buffer[4] << 13) | ((buffer[5] & 0xC0) << 5);
-	int z = ((buffer[5] & 0x3F) << 26) | (buffer[6] << 18) | (buffer[7] << 10);
+	int32_t x = (int32_t)(((uint32_t)buffer[0] << 24) | ((uint32_t)buffer[1] << 16) | ((uint32_t)(buffer[2] & 0xF8) << 8));
+	int32_t y = (int32_t)(((uint32_t)(buffer[2] & 0x07) << 29) | ((uint32_t)buffer[3] << 21) | ((uint32_t)buffer[4] << 13) | ((uint32_t)(buffer[5] & 0xC0) << 5));
+	int32_t z = (int32_t)(((uint32_t)(buffer[5] & 0x3F) << 26) | ((uint32_t)buffer[6] << 18) | ((uint32_t)buffer[7] << 10));
 
 	v->x = scale * (x >> 11);
 	v->y = scale * (y >> 11);
@@ -194,9 +194,9 @@ static void decode_sample(const unsigned char* buffer, int32_t* smp)
 	 * them down to the lower in order to get the sign bits correct.
 	 */
 
-	int x = (buffer[0] << 24)          | (buffer[1] << 16) | ((buffer[2] & 0xF8) << 8);
-	int y = ((buffer[2] & 0x07) << 29) | (buffer[3] << 21) | (buffer[4] << 13) | ((buffer[5] & 0xC0) << 5);
-	int z = ((buffer[5] & 0x3F) << 26) | (buffer[6] << 18) | (buffer[7] << 10);
+	int32_t x = (int32_t)(((uint32_t)buffer[0] << 24) | ((uint32_t)buffer[1] << 16) | ((uint32_t)(buffer[2] & 0xF8) << 8));
+	int32_t y = (int32_t)(((uint32_t)(buffer[2] & 0x07) << 29) | ((uint32_t)buffer[3] << 21) | ((uint32_t)buffer[4] << 13) | ((uint32_t)(buffer[5] & 0xC0) << 5));
+	int32_t z = (int32_t)(((uint32_t)(buffer[5] & 0x3F) << 26) | ((uint32_t)buffer[6] << 18) | ((uint32_t)buffer[7] << 10));
 
 	smp[0] = x >> 11;
 	smp[1] = y >> 11;
@@ -377,8 +377,9 @@ bool decode_rift_radio_report(pkt_rift_radio_report *r, const unsigned char* buf
 	SKIP16; // Ignore the echo
 
 	for (int i = 0; i < 2; i++) {
+		/* A bad message invalidates only itself, not its neighbour. */
 		if (!decode_rift_radio_message (&r->message[i], buffer))
-			return false;
+			r->message[i].valid = false;
 		buffer += 28;
 	}
 

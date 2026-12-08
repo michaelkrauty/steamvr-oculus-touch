@@ -63,6 +63,12 @@ static void ar0134_sleep_ms(void *ctx, unsigned ms)
 	ohmd_sleep(ms / 1000.0);
 }
 
+static uint64_t ar0134_now_ms(void *ctx)
+{
+	(void)ctx;
+	return (uint64_t)(ohmd_get_tick() * 1000.0);
+}
+
 /* Sensor setup after stream start */
 int rift_sensor_ar0134_init(libusb_device_handle *devh, bool usb2_mode)
 {
@@ -101,7 +107,7 @@ int rift_sensor_ar0134_init(libusb_device_handle *devh, bool usb2_mode)
 	/* The eSP770U firmware rewrites the sensor timing and exposure registers
 	 * while it enables streaming after stream start. Wait for that before
 	 * configuring anything, or it overwrites our settings. */
-	ret = rift_sensor_ar0134_wait_streaming(ar0134_read_cb, ar0134_sleep_ms,
+	ret = rift_sensor_ar0134_wait_streaming(ar0134_read_cb, ar0134_sleep_ms, ar0134_now_ms,
 			devh, 2500, 10, &val);
 	if (ret < 0) {
 		ohmd_log_fprintf(stderr, "AR0134 did not start streaming: %d (0x301a = 0x%04x)\n",

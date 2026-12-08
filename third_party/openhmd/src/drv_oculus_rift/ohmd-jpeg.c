@@ -107,12 +107,17 @@ ohmd_jpeg_release_frame(ohmd_video_frame *frame, ohmd_jpeg_decoder *jd);
 ohmd_jpeg_decoder *ohmd_jpeg_decoder_new(ohmd_context *ohmd_ctx)
 {
 	ohmd_jpeg_decoder *jd = ohmd_alloc(ohmd_ctx, sizeof(ohmd_jpeg_decoder));
+	if (jd == NULL)
+		return NULL;
 
 	jd->ohmd_ctx = ohmd_ctx;
 	jd->cinfo.err = jpeg_std_error(&jd->err_mgr.base);
 	jd->err_mgr.base.output_message = handle_output_message;
 	jd->err_mgr.base.emit_message = handle_emit_message;
 	jd->err_mgr.base.error_exit = handle_jpeg_error;
+	/* libjpeg reports a failed setup through error_exit, which needs a jump target. */
+	if (setjmp(jd->err_mgr.setjmp_buffer))
+		goto fail;
 	jpeg_create_decompress(&jd->cinfo);
 
 	jd->frames_lock = ohmd_create_mutex(ohmd_ctx);
@@ -120,10 +125,14 @@ ohmd_jpeg_decoder *ohmd_jpeg_decoder_new(ohmd_context *ohmd_ctx)
 	/* Allocate frame store. They will be allocated as needed */
 	jd->alloced_frames = ohmd_alloc(ohmd_ctx, MAX_QUEUE_FRAMES * sizeof (ohmd_video_frame *));
 	jd->free_frames = ohmd_alloc(ohmd_ctx, MAX_QUEUE_FRAMES * sizeof (ohmd_video_frame *));
-
-	jd->n_free_frames = jd->n_alloced_frames = 0;
+	if (jd->frames_lock == NULL || jd->alloced_frames == NULL || jd->free_frames == NULL)
+		goto fail;
 
 	return jd;
+
+fail:
+	ohmd_jpeg_decoder_free(jd);
+	return NULL;
 }
 
 void ohmd_jpeg_decoder_free(ohmd_jpeg_decoder *jd)
@@ -165,10 +174,14 @@ static bool get_output_frame(ohmd_jpeg_decoder *jd, ohmd_video_frame *in, ohmd_v
 	OHMD_ASSERT(jd->n_alloced_frames < MAX_QUEUE_FRAMES);
 
 	ohmd_video_frame *frame = ohmd_alloc(jd->ohmd_ctx, sizeof (ohmd_video_frame));
-	size_t data_size = in->width * in->height;
+	size_t data_size = (size_t)in->width * in->height;
+	if (frame == NULL || (frame->data = ohmd_alloc(jd->ohmd_ctx, data_size)) == NULL) {
+		free(frame);
+		ohmd_unlock_mutex(jd->frames_lock);
+		return false;
+	}
 
 	frame->format = OHMD_VIDEO_FRAME_FORMAT_GRAY8;
-	frame->data = ohmd_alloc(jd->ohmd_ctx, data_size);
 	frame->data_block_size = frame->data_size = data_size;
 
 	frame->releasefn = (ohmd_video_frame_release_func) ohmd_jpeg_release_frame;

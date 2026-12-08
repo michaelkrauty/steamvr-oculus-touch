@@ -195,4 +195,4 @@ jobs:
       - name: Build and run the native tests
         run: |
           cargo build --locked --release
-          meson test -C "$(cat target/release/cv1touch-native-dir)" --no-rebuild --print-errorlogs
+          meson test -C "$(cat target/release/cv1touch-native-dir)" --print-errorlogs

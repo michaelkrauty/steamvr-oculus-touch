@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #ifndef _WIN32
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -200,6 +201,18 @@ bool HapticSender::take_warning(uint64_t now_ns)
 	return false;
 }
 
+/* A complete reply is one line; anything after it (or no newline at all) leaves the stream
+ * out of step, so the caller drops the connection. */
+static ControlResult finish_reply(const std::string &reply, std::string *reply_out)
+{
+	const size_t end = reply.find('\n');
+	if (end == std::string::npos || end + 1 != reply.size() || reply.compare(0, 2, "ok") != 0)
+		return ControlResult::failed;
+	if (reply_out)
+		*reply_out = reply;
+	return ControlResult::ok;
+}
+
 #ifdef _WIN32
 /* One overlapped read or write on the pipe, given up after ms. */
 static bool pipe_io(HANDLE pipe, HANDLE event, bool write, void *buf, DWORD len, DWORD *moved, DWORD ms)
@@ -240,12 +253,12 @@ static bool owned_by_this_user(HANDLE pipe)
 	return ours;
 }
 
-/* One request, one reply line; the 100 ms default keeps a stuck daemon from piling commands up. */
-bool send_control_line(const std::string &path, const std::string &line, uint32_t timeout_ms, std::string *reply_out)
+/* The daemon's pipe, or INVALID_HANDLE_VALUE. */
+static HANDLE open_control_pipe(const std::string &path, uint32_t timeout_ms)
 {
 	const std::wstring name = control_pipe_name(path);
 	if (name.empty() || !timeout_ms)
-		return false;
+		return INVALID_HANDLE_VALUE;
 	auto open = [&] {
 		// identification only: the server may check who we are, not act as us
 		return CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
@@ -255,23 +268,48 @@ bool send_control_line(const std::string &path, const std::string &line, uint32_
 	// every instance busy for a moment: the daemon offers the next one as it accepts
 	if (pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY && WaitNamedPipeW(name.c_str(), timeout_ms))
 		pipe = open();
+	if (pipe != INVALID_HANDLE_VALUE && !owned_by_this_user(pipe)) {
+		CloseHandle(pipe);
+		pipe = INVALID_HANDLE_VALUE;
+	}
+	return pipe;
+}
+
+static bool pipe_closed(DWORD error)
+{
+	return error == ERROR_NO_DATA || error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED;
+}
+
+/* One request, one reply line; the 100 ms default keeps a stuck daemon from piling commands up. */
+static ControlResult exchange_control_line(HANDLE pipe, HANDLE event, const std::string &line, uint32_t timeout_ms,
+					   std::string *reply_out)
+{
+	DWORD moved = 0;
+	if (!pipe_io(pipe, event, true, const_cast<char *>(line.data()), static_cast<DWORD>(line.size()), &moved, timeout_ms))
+		return pipe_closed(GetLastError()) ? ControlResult::lost : ControlResult::failed;
+	if (moved != line.size())
+		return ControlResult::failed;
+	// The request was written, so it may have been handled: from here any failure is final.
+	std::string reply;
+	const uint64_t deadline = cv1t_now_ns() + uint64_t(timeout_ms) * 1'000'000ull;
+	char buf[256];
+	while (reply.find('\n') == std::string::npos && reply.size() < 256) {
+		const uint64_t now = cv1t_now_ns();
+		if (now >= deadline || !pipe_io(pipe, event, false, buf, sizeof buf, &moved,
+						static_cast<DWORD>((deadline - now + 999'999) / 1'000'000)) || !moved)
+			return ControlResult::failed;
+		reply.append(buf, moved);
+	}
+	return finish_reply(reply, reply_out);
+}
+
+bool send_control_line(const std::string &path, const std::string &line, uint32_t timeout_ms, std::string *reply)
+{
+	HANDLE pipe = open_control_pipe(path, timeout_ms);
 	if (pipe == INVALID_HANDLE_VALUE)
 		return false;
-	if (!owned_by_this_user(pipe)) {
-		CloseHandle(pipe);
-		return false;
-	}
 	HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	bool ok = event != nullptr;
-	DWORD moved = 0;
-	ok = ok && pipe_io(pipe, event, true, const_cast<char *>(line.data()), static_cast<DWORD>(line.size()), &moved, timeout_ms) &&
-	     moved == line.size();
-	if (ok) {
-		char reply[256];
-		ok = pipe_io(pipe, event, false, reply, sizeof reply - 1, &moved, timeout_ms) && moved >= 2 && std::strncmp(reply, "ok", 2) == 0;
-		if (ok && reply_out)
-			reply_out->assign(reply, moved);
-	}
+	const bool ok = event && exchange_control_line(pipe, event, line, timeout_ms, reply) == ControlResult::ok;
 	if (event)
 		CloseHandle(event);
 	CloseHandle(pipe);
@@ -324,32 +362,105 @@ static int connect_control_socket(const std::string &path, int *connect_error, u
 }
 
 /* One request, one reply line; the 100 ms default keeps a stuck daemon from piling commands up. */
-static bool exchange_control_line(int fd, const std::string &line, std::string *reply_out)
+static ControlResult exchange_control_line(int fd, const std::string &line, uint32_t timeout_ms,
+					   std::string *reply_out)
 {
-	bool ok = send(fd, line.data(), line.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(line.size());
-	if (ok) {
-		char reply[256];
-		const ssize_t n = read(fd, reply, sizeof reply - 1);
-		ok = n >= 2 && std::strncmp(reply, "ok", 2) == 0;
-		if (ok && reply_out)
-			reply_out->assign(reply, static_cast<size_t>(n));
+	const ssize_t sent = send(fd, line.data(), line.size(), MSG_NOSIGNAL);
+	if (sent < 0)
+		return errno == EPIPE || errno == ECONNRESET ? ControlResult::lost : ControlResult::failed;
+	if (sent != static_cast<ssize_t>(line.size()))
+		return ControlResult::failed;
+	// The request was written, so it may have been handled: from here any failure is final.
+	std::string reply;
+	const uint64_t deadline = cv1t_now_ns() + uint64_t(timeout_ms) * 1'000'000ull;
+	char buf[256];
+	while (reply.find('\n') == std::string::npos && reply.size() < 256) {
+		const uint64_t now = cv1t_now_ns();
+		pollfd p{fd, POLLIN, 0};
+		if (now >= deadline || poll(&p, 1, static_cast<int>((deadline - now + 999'999) / 1'000'000)) <= 0)
+			return ControlResult::failed;
+		const ssize_t n = read(fd, buf, sizeof buf);
+		if (n <= 0)
+			return ControlResult::failed;
+		reply.append(buf, static_cast<size_t>(n));
 	}
-	close(fd);
-	return ok;
+	return finish_reply(reply, reply_out);
 }
 
 bool send_control_line(const std::string &path, const std::string &line, uint32_t timeout_ms, std::string *reply)
 {
 	int error = 0;
 	const int fd = connect_control_socket(path, &error, timeout_ms);
-	return fd >= 0 && exchange_control_line(fd, line, reply);
+	if (fd < 0)
+		return false;
+	const bool ok = exchange_control_line(fd, line, timeout_ms, reply) == ControlResult::ok;
+	close(fd);
+	return ok;
 }
 #endif
 
-bool ControlClient::send(const std::string &line, std::string *reply)
+ControlClient::~ControlClient() { disconnect(); }
+
+void ControlClient::disconnect()
 {
 #ifdef _WIN32
-	return send_control_line(paths_[0], line, timeout_ms_, reply);
+	if (event_)
+		CloseHandle(event_);
+	if (pipe_)
+		CloseHandle(pipe_);
+	pipe_ = event_ = nullptr;
+#else
+	if (fd_ >= 0)
+		close(fd_);
+	fd_ = -1;
+#endif
+}
+
+/* The daemon keeps a connection open between requests and closes it after two idle seconds, so
+ * a connection is reused only well within that. Only a write the peer refused as closed reports
+ * the request lost and sends it again on a new connection; once it is written, a missing or
+ * partial reply fails it and drops the connection, so no command is ever handled twice. */
+ControlResult ControlClient::reuse(const std::string &line, std::string *reply)
+{
+	constexpr uint64_t reuse_ns = 1'500'000'000ull;
+#ifdef _WIN32
+	const bool open = pipe_ != nullptr;
+#else
+	const bool open = fd_ >= 0;
+#endif
+	if (!open)
+		return ControlResult::lost;
+	ControlResult r = ControlResult::lost;
+	if (cv1t_now_ns() - used_ns_ < reuse_ns) {
+#ifdef _WIN32
+		r = exchange_control_line(pipe_, event_, line, timeout_ms_, reply);
+#else
+		r = exchange_control_line(fd_, line, timeout_ms_, reply);
+#endif
+	}
+	if (r == ControlResult::ok)
+		used_ns_ = cv1t_now_ns();
+	else
+		disconnect();
+	return r;
+}
+
+bool ControlClient::send(const std::string &line, std::string *reply)
+{
+	if (const ControlResult r = reuse(line, reply); r != ControlResult::lost)
+		return r == ControlResult::ok;
+#ifdef _WIN32
+	HANDLE pipe = open_control_pipe(paths_[0], timeout_ms_);
+	if (pipe == INVALID_HANDLE_VALUE)
+		return false;
+	pipe_ = pipe;
+	event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	if (!event_) {
+		disconnect();
+		return false;
+	}
+	used_ns_ = cv1t_now_ns();
+	return reuse(line, reply) == ControlResult::ok;
 #else
 	path_too_long_ = false;
 	for (unsigned attempt = 0; attempt < 2; attempt++) {
@@ -377,7 +488,9 @@ bool ControlClient::send(const std::string &line, std::string *reply)
 		}
 		if (fd >= 0) {
 			last_ = which;
-			return exchange_control_line(fd, line, reply);
+			fd_ = fd;
+			used_ns_ = cv1t_now_ns();
+			return reuse(line, reply) == ControlResult::ok;
 		}
 		if (error != ENOENT && error != ECONNREFUSED)
 			return false;

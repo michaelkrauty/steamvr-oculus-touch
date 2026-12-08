@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 michaelkrauty
 
-/* Boundary and invalid-scalar regressions for nxjson's UTF-8 encoder. */
+/* Boundary and invalid-scalar regressions for nxjson's UTF-8 encoder, plus its nesting limit
+ * and locale handling. */
+#include <locale.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -45,5 +47,36 @@ int main(void)
     const nx_json *json = nx_json_parse_utf8(text);
     if (!json || strcmp(json->text_value, "\xf0\x90\x80\x80")) ++errors;
     nx_json_free(json);
+
+    /* Nesting at the limit parses; one level deeper is rejected without recursing further. */
+    char nested[2 * (NX_JSON_MAX_DEPTH + 2) + 1];
+    for (int depth = NX_JSON_MAX_DEPTH; depth <= NX_JSON_MAX_DEPTH + 1; ++depth) {
+        memset(nested, '[', depth);
+        memset(nested + depth, ']', depth);
+        nested[2 * depth] = 0;
+        int err = 0;
+        json = nx_json_parse_silent(nested, unicode_to_utf8, &err);
+        if ((json != NULL) != (depth == NX_JSON_MAX_DEPTH)) ++errors;
+        if (json) nx_json_free(json);
+    }
+
+    /* Numbers parse with '.' under any numeric locale, which a parse never changes. */
+    if (setlocale(LC_NUMERIC, "de_DE.UTF-8") || setlocale(LC_NUMERIC, "fr_FR.UTF-8")
+        || setlocale(LC_NUMERIC, "C.UTF-8") || setlocale(LC_NUMERIC, "en_US.UTF-8")) {
+        char before[64];
+        snprintf(before, sizeof before, "%s", setlocale(LC_NUMERIC, NULL));
+        char number[] = "[1.5]";
+        json = nx_json_parse_utf8(number);
+        if (!json || nx_json_item(json, 0)->dbl_value != 1.5) ++errors;
+        nx_json_free(json);
+        if (strcmp(before, setlocale(LC_NUMERIC, NULL))) ++errors;
+        char exponent[] = "[-2.5e1, 3E-1, 7]";
+        json = nx_json_parse_utf8(exponent);
+        if (!json || nx_json_item(json, 0)->dbl_value != -25.0
+            || nx_json_item(json, 1)->dbl_value != 0.3 || nx_json_item(json, 2)->int_value != 7)
+            ++errors;
+        nx_json_free(json);
+        setlocale(LC_NUMERIC, "C");
+    }
     return errors != 0;
 }

@@ -155,9 +155,12 @@ int fake_serial(libusb_device_handle *handle, uint8_t index,
 ohmd_thread *fake_thread(ohmd_context *ctx, unsigned int (*routine)(void *),
                          void *arg) {
   (void)ctx;
-  (void)routine;
-  (void)arg;
-  return fail_thread ? NULL : (void *)1;
+  if (fail_thread)
+    return NULL;
+  /* Sensor starts run here; the USB event thread would need a real libusb context. */
+  if (routine == rift_start_job_run)
+    routine(arg);
+  return (void *)1;
 }
 void fake_join(ohmd_thread *thread) { (void)thread; }
 rift_sensor_device *fake_sensor_device(ohmd_context *ctx, int id,

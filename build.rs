@@ -81,27 +81,18 @@ fn build_engine(root: &Path, out: &Path) {
         meson.arg("-Db_pie=true");
     }
     run(meson.arg("--wrap-mode=nodownload").arg(&native).arg(root));
-    let jobs = env::var("CARGO_BUILD_JOBS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(4);
-    if windows {
-        // meson compile re-enters the Visual Studio environment the setup found
-        run(Command::new("meson")
-            .arg("compile")
-            .arg("-C")
-            .arg(&native)
-            .arg("-j")
-            .arg(jobs.to_string()));
-    } else {
-        run(Command::new("ninja")
-            .arg("-C")
-            .arg(&native)
-            .arg("-j")
-            .arg(jobs.to_string()));
+    // Only what Cargo links, installs or runs from its own tests; `meson test` builds the rest.
+    let mut targets = vec!["openhmd", "driver_cv1touch"];
+    if !windows {
+        targets.extend(["test_inspection_handoff", "test_native_assert_bridge"]);
     }
-    println!("cargo:rerun-if-env-changed=CARGO_BUILD_JOBS");
+    // meson compile also re-enters the Visual Studio environment the setup found
+    let mut compile = Command::new("meson");
+    compile.arg("compile").arg("-C").arg(&native);
+    if let Some(jobs) = env::var("NUM_JOBS").ok().filter(|n| !n.is_empty()) {
+        compile.arg("-j").arg(jobs);
+    }
+    run(compile.args(targets));
     let lib_dir = native.join("third_party/openhmd");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=openhmd");

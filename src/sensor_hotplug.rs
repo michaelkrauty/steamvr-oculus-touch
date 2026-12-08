@@ -1317,6 +1317,8 @@ pub struct StreamWatch {
     /// serial identity -> (attachment, recoveries used on this attachment)
     budgets: BTreeMap<String, (String, u32)>,
     health: BTreeMap<String, StreamHealth>,
+    /// Last headset radio report total passed to [`Self::observe_with_radio`].
+    radio_total: u64,
 }
 
 fn wedged_detail(serial: &str, damaged: u64) -> String {
@@ -1406,6 +1408,21 @@ impl StreamWatch {
     /// [`STALL_BUDGET_RESET_NS`] of clean streaming clears a sensor's per-attachment recovery
     /// budget.
     pub fn observe(&mut self, now: u64, samples: &[StreamSample]) -> Vec<StreamVerdict> {
+        self.observe_with_radio(now, samples, self.radio_total)
+    }
+
+    /// As [`Self::observe`], also counting headset radio reports since the previous call
+    /// (`radio_total` is a running total) as peer activity. A sensor stalls silently only
+    /// while a peer sensor or the headset radio keeps delivering, so a lone sensor or a
+    /// simultaneous stall of every source is never blamed on one sensor.
+    pub fn observe_with_radio(
+        &mut self,
+        now: u64,
+        samples: &[StreamSample],
+        radio_total: u64,
+    ) -> Vec<StreamVerdict> {
+        let radio_delta = radio_total.saturating_sub(self.radio_total);
+        self.radio_total = radio_total;
         let mut active_ids = BTreeSet::new();
         for sample in samples {
             let id = sensor_identity(&sample.serial);
@@ -1437,7 +1454,8 @@ impl StreamWatch {
                 .filter(|(j, _)| *j != idx)
                 .map(|(_, d)| *d)
                 .max()
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .max(radio_delta);
             let reset = self.windows.get(&id).is_none_or(|w| {
                 sample.frames_received < w.last_received || sample.frames_dropped < w.last_dropped
             });
@@ -3735,6 +3753,51 @@ mod tests {
             assert!(watch.observe(t, &s(step * 52)).is_empty());
         }
         assert!(watch.health("SENSORALPHA").is_none());
+    }
+
+    /// Streams `sensors` for 20 s, then freezes the first one (or all, with `all`) for 120 s
+    /// while the headset radio total advances by `radio` reports per second. Returns verdicts.
+    fn silent_stall_run(sensors: &[&str], all: bool, radio: u64) -> usize {
+        let mut watch = StreamWatch::default();
+        let mut verdicts = 0;
+        for step in 0..140u64 {
+            let samples: Vec<_> = sensors
+                .iter()
+                .enumerate()
+                .map(|(i, serial)| {
+                    let frozen = step >= 20 && (all || i == 0);
+                    sample(
+                        serial,
+                        &format!("port-{i}"),
+                        step.min(if frozen { 20 } else { step }) * 52,
+                        0,
+                    )
+                })
+                .collect();
+            verdicts += watch
+                .observe_with_radio(step * 1_000_000_000, &samples, step * radio)
+                .len();
+        }
+        verdicts
+    }
+
+    #[test]
+    fn lone_sensor_silent_stall_needs_radio_peer() {
+        assert_eq!(silent_stall_run(&["SENSORALPHA"], false, 0), 0);
+        assert!(silent_stall_run(&["SENSORALPHA"], false, 500) > 0);
+    }
+
+    #[test]
+    fn every_source_silent_never_recovers() {
+        assert_eq!(
+            silent_stall_run(&["SENSORALPHA", "SENSORBRAVO"], true, 0),
+            0
+        );
+    }
+
+    #[test]
+    fn peer_sensor_signals_stall_without_headset_radio() {
+        assert!(silent_stall_run(&["SENSORALPHA", "SENSORBRAVO"], false, 0) > 0);
     }
 
     #[test]
