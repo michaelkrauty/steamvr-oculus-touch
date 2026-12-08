@@ -569,6 +569,77 @@ type DoctorCheck = (&'static str, bool, String);
 /// The Oculus USB vendor: the headset, its sensors and the Touch controllers' dongle.
 const OCULUS: u16 = 0x2833;
 
+/// The Rift CV1 headset's USB product ID.
+const RIFT_CV1: u16 = 0x0031;
+
+/// `doctor`'s first check: whether the Rift CV1 headset is on USB. When USB cannot be listed
+/// that is only a warning; the daemon's own open of the headset is checked after.
+fn rift_usb_check(devices: io::Result<Vec<platform::usb::Node>>) -> DoctorCheck {
+    match devices {
+        Ok(nodes) if nodes.iter().any(|n| n.product == RIFT_CV1) => (
+            "headset_usb",
+            true,
+            "the Rift CV1 headset is connected".into(),
+        ),
+        Ok(_) => ("headset_usb", false, status::RIFT_UNPLUGGED.into()),
+        Err(e) => (
+            "headset_usb",
+            true,
+            format!("warning: couldn't list USB devices to look for the Rift CV1 headset ({e})"),
+        ),
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
+/// The newest `<name>.bak-*` copy beside `path` that loads as a calibration.
+fn newest_valid_backup(path: &Path) -> Option<PathBuf> {
+    let prefix = format!("{}.bak-", path.file_name()?.to_string_lossy());
+    let mut backups: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(path.parent()?)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    backups.sort();
+    backups
+        .into_iter()
+        .rev()
+        .map(|(_, p)| p)
+        .find(|p| file::load(p).is_ok())
+}
+
+/// Why the headset can't be used now, for setup: it is not on USB, or the daemon's last open of
+/// it failed.
+fn rift_unusable(status: Option<&serde_json::Value>) -> Option<String> {
+    headset_check(status, || platform::usb::devices(OCULUS))
+        .filter(|(_, ok, _)| !ok)
+        .map(|(_, _, detail)| detail)
+        .or_else(|| status.and_then(status::rift_problem))
+}
+
+/// The headset check for doctor and setup: passed while the daemon has the headset open, else
+/// whether USB lists it (`probe`). None for a daemon too old to say whether it has it open.
+fn headset_check(
+    status: Option<&serde_json::Value>,
+    probe: impl FnOnce() -> io::Result<Vec<platform::usb::Node>>,
+) -> Option<DoctorCheck> {
+    match status.map(|s| &s["rift"]["open"]) {
+        Some(serde_json::Value::Bool(true)) => Some((
+            "headset_usb",
+            true,
+            "the Rift CV1 headset is connected".into(),
+        )),
+        Some(serde_json::Value::Bool(false)) | None => Some(rift_usb_check(probe())),
+        Some(_) => None,
+    }
+}
+
 /// What `doctor` checks, and the daemon's status if it answered. One cause gives one line:
 /// without SteamVR its files are not looked for, and with the daemon down its sensors are not
 /// judged. What setup has not made yet is one "todo" line, not a failure.
@@ -608,6 +679,23 @@ fn doctor_checks() -> (Vec<DoctorCheck>, Option<serde_json::Value>) {
             align::load_render(&align::render_path()).map(|_| ()),
         ),
     ]));
+    if calibration.is_err() {
+        if let Some(backup) = newest_valid_backup(&file::default_path()) {
+            let restore = format!(
+                "its newest backup that loads is {}: copy it to {}, then restart cv1touchd to use it",
+                backup.display(),
+                file::default_path().display()
+            );
+            match checks.iter_mut().find(|c| c.0 == "calibration") {
+                Some(c) => c.2.push_str(&format!(". {}", capitalize(&restore))),
+                None => checks.push((
+                    "calibration",
+                    false,
+                    format!("the sensor calibration is missing, but {restore}"),
+                )),
+            }
+        }
+    }
     #[cfg(windows)]
     checks.push(sensors::doctor_check());
     let ((stream_ok, stream_detail), explained, daemon) =
@@ -621,12 +709,29 @@ fn doctor_checks() -> (Vec<DoctorCheck>, Option<serde_json::Value>) {
         Err(e) => e.to_string(),
     };
     let daemon = daemon.ok().flatten();
+    if let Some(check) = headset_check(daemon.as_ref(), || platform::usb::devices(OCULUS)) {
+        checks.insert(0, check);
+    }
     checks.push(("daemon", daemon.is_some(), detail));
     if daemon.is_some() || !stream_ok {
         checks.push(("sensor_streams", stream_ok, stream_detail));
     }
     if let Some(d) = &daemon {
         checks.extend(daemon_checks(d, &explained));
+        // an unplugged headset is said once, by the USB check
+        if checks.iter().any(|c| c.0 == "headset_usb" && !c.1) {
+            checks.retain(|c| c.0 != "headset");
+        }
+        if let (Some(e), true) = (status::calibration_error(d), calibration.is_ok()) {
+            checks.push((
+                "calibration_loaded",
+                false,
+                format!(
+                    "cv1touchd couldn't load the sensor calibration when it started ({e}) and runs with provisional placement: {}",
+                    sensor_streams::RESTART.trim_start_matches("then ")
+                ),
+            ));
+        }
     }
     (checks, daemon)
 }
@@ -641,6 +746,9 @@ fn daemon_checks(
 ) -> Vec<DoctorCheck> {
     let (ok, detail) = sensor_poses_check(status);
     let mut checks = vec![("sensor_poses", ok, detail)];
+    if let Some(problem) = status::rift_problem(status) {
+        checks.insert(0, ("headset", false, problem));
+    }
     if let Some((ok, note)) = status::sensor_hotplug_check(status, explained) {
         checks.push(("sensor_hotplug", ok, note));
     }
@@ -9237,6 +9345,82 @@ mod tests {
     /// `doctor`'s checks from the daemon's status: the sensors' poses and hot-plug state, and a
     /// warning, which does not fail, while SteamVR tracks the headset from a base station no
     /// registration measured; nothing of the last otherwise.
+    /// The headset's USB presence: connected passes, unplugged fails with the plain advice, and
+    /// a USB listing that fails is a warning.
+    #[test]
+    fn doctor_first_checks_the_headset_is_on_usb() {
+        let node = |product| platform::usb::Node {
+            id: "1-2".into(),
+            product,
+            name: String::new(),
+            driver: None,
+            problem: None,
+            parent: None,
+        };
+        assert!(rift_usb_check(Ok(vec![node(0x0211), node(RIFT_CV1)])).1);
+        assert_eq!(
+            rift_usb_check(Ok(vec![node(0x0211)])),
+            ("headset_usb", false, status::RIFT_UNPLUGGED.to_string())
+        );
+        let listing = rift_usb_check(Err(io::Error::other("denied")));
+        assert!(listing.1 && listing.2.starts_with("warning: "));
+        let unlisted = || -> io::Result<Vec<platform::usb::Node>> { Ok(vec![]) };
+        let open = serde_json::json!({"rift": {"open": true}});
+        assert!(
+            headset_check(Some(&open), || panic!("no USB probe while open"))
+                .unwrap()
+                .1
+        );
+        let legacy = serde_json::json!({"engine_ready": false});
+        assert_eq!(
+            headset_check(Some(&legacy), || panic!("no USB probe")),
+            None
+        );
+        assert!(!headset_check(None, unlisted).unwrap().1);
+        let closed = serde_json::json!({"rift": {"open": false, "error": null}});
+        assert!(!headset_check(Some(&closed), unlisted).unwrap().1);
+        let failing = serde_json::json!({"rift": {"open": false, "error": "no Rift CV1 found"}, "sensors": []});
+        let checks = daemon_checks(&failing, &Default::default());
+        assert_eq!((checks[0].0, checks[0].1), ("headset", false));
+    }
+
+    /// The newest backup beside a damaged calibration that still loads; damaged backups and
+    /// unrelated files are passed over.
+    #[test]
+    fn doctor_names_the_newest_calibration_backup_that_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("calibration.json");
+        assert_eq!(newest_valid_backup(&path), None);
+        let cal: file::CalibrationFile = serde_json::from_value(serde_json::json!({
+            "format": file::FORMAT, "version": 1, "created_unix_s": 1,
+            "world": "test", "source": "synthetic recording",
+            "sensors": [{"serial": "camera1", "orient_xyzw": [0,0,0,1], "pos": [0,0,0], "rms_px": 0, "observations": 100}],
+            "stats": {"reference": "camera1", "gravity_mps2": 9.81, "gravity_spread_deg": 0,
+                "motion_segments": 10, "samples": 1000, "rejected_views": 0}
+        })).unwrap();
+        let at = |name: &str, secs: u64, valid: bool| {
+            let p = tmp.path().join(name);
+            if valid {
+                file::save(&p, &cal).unwrap();
+            } else {
+                std::fs::write(&p, "{\"format").unwrap();
+            }
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+            p
+        };
+        at("calibration.json", 50, false);
+        at("calibration.json.bak-1", 10, true);
+        let newer = at("calibration.json.bak-2", 20, true);
+        at("calibration.json.bak-3", 30, false);
+        at("other.json.bak-4", 40, true);
+        assert_eq!(newest_valid_backup(&path), Some(newer));
+    }
+
     #[test]
     fn doctor_checks_the_daemons_status_including_the_headset_alignment() {
         let status = |base: Option<&str>| {

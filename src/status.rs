@@ -420,8 +420,27 @@ pub fn moved_station_note(value: &serde_json::Value) -> Option<String> {
     ))
 }
 
+/// What every surface says when the Rift CV1 headset is not on USB.
+pub const RIFT_UNPLUGGED: &str = "The Rift CV1 headset is not connected. Plug in its USB cable.";
+
+/// Why the daemon cannot use the headset (`rift` in its status): its last open failed. None
+/// while it is open, before its first open, or from a daemon that does not say.
+pub fn rift_problem(value: &serde_json::Value) -> Option<String> {
+    let rift = &value["rift"];
+    (rift["open"] == false)
+        .then(|| rift["error"].as_str())
+        .flatten()
+        .map(|e| format!("cv1touchd cannot open the Rift CV1 headset: {e}"))
+}
+
+/// Why the daemon could not load the saved sensor calibration at startup, and so runs with
+/// provisional placement (`calibration_error` in its status).
+pub fn calibration_error(value: &serde_json::Value) -> Option<&str> {
+    value["calibration_error"].as_str()
+}
+
 /// The doctor's `sensor_hotplug` check: whether it passes, and the note. A sensor the engine is
-/// opening, one waiting for the headset the engine opens with, or one whose USB change is still
+/// opening, one waiting for the headset the engine opens with (until opening it has failed), or one whose USB change is still
 /// settling needs nothing of its own; one the engine could not open (`open_failed`), or that must
 /// be plugged in again, does.
 pub fn sensor_hotplug_check(
@@ -432,10 +451,8 @@ pub fn sensor_hotplug_check(
     let note = hotplug_note(&pending, value)?;
     let in_progress = value["sensor_hotplug"]["scan_error"].is_null()
         && pending.iter().all(|s| {
-            matches!(
-                s["state"].as_str(),
-                Some("opening" | "waiting_headset" | "checking_usb")
-            )
+            matches!(s["state"].as_str(), Some("opening" | "checking_usb"))
+                || (s["state"] == "waiting_headset" && rift_problem(value).is_none())
         });
     Some((in_progress, note))
 }
@@ -1273,6 +1290,15 @@ mod tests {
             assert_eq!(passed, ok, "{states:?}");
             assert!(note.contains("Sensor SENSORALPHA: Some detail."));
         }
+        let mut headless = pending(&["waiting_headset"]);
+        headless["rift"] = serde_json::json!({"open": false, "error": "no Rift CV1 found"});
+        assert!(!sensor_hotplug_check(&headless, &none).unwrap().0);
+        assert_eq!(
+            rift_problem(&headless).as_deref(),
+            Some("cv1touchd cannot open the Rift CV1 headset: no Rift CV1 found")
+        );
+        headless["rift"] = serde_json::json!({"open": true, "error": null});
+        assert_eq!(rift_problem(&headless), None);
         let mut failed_scan = pending(&["opening"]);
         failed_scan["sensor_hotplug"]["scan_error"] = "USB listing interrupted".into();
         assert_eq!(

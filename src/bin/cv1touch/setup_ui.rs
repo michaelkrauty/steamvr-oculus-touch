@@ -187,7 +187,9 @@ fn visible<'a, 'b>(checks: &'a [CheckView<'b>]) -> Vec<&'a CheckView<'b>> {
     let down = daemon_down(checks);
     checks
         .iter()
-        .filter(|c| shown(c.name) && (!down || matches!(c.name, "daemon" | "steamvr_assets")))
+        .filter(|c| {
+            shown(c.name) && (!down || matches!(c.name, "headset" | "daemon" | "steamvr_assets"))
+        })
         .collect()
 }
 
@@ -479,6 +481,15 @@ mod tests {
         );
         no_steamvr[0].ok = true;
         assert!(!daemon_down(&no_steamvr));
+        let unplugged = [
+            view("headset", false, "plug it in"),
+            view("daemon", false, "cv1touchd isn't running: start it"),
+            view("idle", false, "busy"),
+        ];
+        assert!(
+            checks(&unplugged, 0, &g).contains("headset: plug it in"),
+            "the USB check needs no daemon"
+        );
     }
 
     #[test]
