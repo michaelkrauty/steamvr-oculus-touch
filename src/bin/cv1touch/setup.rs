@@ -3297,7 +3297,6 @@ mod tests {
             "setup-Registration-200.truth.json",
             "setup-Registration-400.rec",
             "setup-Registration-400.truth.json",
-            "setup-Registration-50.rec",
             "eval-1.rec",
             "eval-1.truth.json",
             "setup.json",
@@ -3306,19 +3305,26 @@ mod tests {
             "setup-Manual-2.rec",
             "setup-Camera-100.rec.bak",
             "register-1.json",
+            "setup-Render-5.rec",
         ];
         let logs: Vec<String> = (1..=7).map(|i| format!("setup-Gravity-{i}.log")).collect();
         names.extend(logs.iter().map(String::as_str));
+        // pin one modification time so the test does not depend on filesystem clock granularity
+        let now = SystemTime::now();
         for name in &names {
-            std::fs::write(dir.join(name), b"x").unwrap();
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(now).unwrap();
         }
-        // older by the clock, though its name's clock is ahead (from before a restart)
-        let earlier = SystemTime::now() - Duration::from_secs(3600);
-        for name in ["setup-Gravity-999.log", "setup-Render-999.rec"] {
+        // older by the clock, including names whose clock is ahead (from before a restart)
+        let earlier = now - Duration::from_secs(3600);
+        for name in [
+            "setup-Gravity-999.log",
+            "setup-Render-999.rec",
+            "setup-Registration-50.rec",
+        ] {
             let file = std::fs::File::create(dir.join(name)).unwrap();
             file.set_modified(earlier).unwrap();
         }
-        std::fs::write(dir.join("setup-Render-5.rec"), b"x").unwrap();
         // a recording the progress file still names stays, however old
         let named = BTreeSet::from([dir.join("setup-Registration-50.rec")]);
         prune_setup_files(dir, &named);
