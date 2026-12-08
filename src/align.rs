@@ -918,6 +918,10 @@ pub struct RenderOffset {
     pub rms_mm: f64,
     /// LEDs the fit used (under windows the mesh models).
     pub leds: usize,
+    /// The other controller this one was fitted together with, mirror-consistent; absent from
+    /// a fit made alone, and from older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1197,6 +1201,145 @@ pub fn load_with_identities(
         alignment_for(reg.as_ref(), render.as_ref(), identities),
         notes,
     )
+}
+
+/// One sensor's landmark seen from where it stands (calibration world frame): the ray it lies
+/// on, and how far (pixels) the landmark shifted in that sensor's newest window, if measured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LandmarkRay {
+    pub sensor: String,
+    pub origin: Point3<f64>,
+    pub dir: nalgebra::Vector3<f64>,
+    pub shift_px: Option<f64>,
+    /// The ray its shifted spot lies on, when measured.
+    pub moved_dir: Option<nalgebra::Vector3<f64>>,
+}
+
+/// Rays of two sensors passing within this of each other point at the same base station.
+pub const STATION_RAY_M: f64 = 0.15;
+/// A base station stands at least this far from a sensor.
+pub const STATION_MIN_RANGE_M: f64 = 0.3;
+/// A landmark shifted at least this far moved; one shifted under half of it stayed.
+pub const STATION_SHIFT_PX: f64 = 1.0;
+/// One sensor's rays this close in direction are spots of one light (`landmarks::learn` can
+/// learn several of a station's sweeps); farther apart, they are different lights.
+pub const STATION_SPOT_RAD: f64 = 0.5 * std::f64::consts::PI / 180.0;
+
+/// Where the base stations stand whose landmarks moved: grouping landmarks by the station their
+/// rays meet at, a station is flagged when its landmarks shifted in at least two sensors whose
+/// other stations' landmarks were measured and did not. A sensor that moved shifts all of its landmarks, and only
+/// in that one sensor, so it never flags a station.
+pub fn moved_stations(rays: &[LandmarkRay]) -> Vec<Point3<f64>> {
+    // the closest points of two rays, if both lie ahead of their sensors
+    let meet = |a: &LandmarkRay, b: &LandmarkRay| {
+        let w = a.origin - b.origin;
+        let (ab, aw, bw) = (a.dir.dot(&b.dir), a.dir.dot(&w), b.dir.dot(&w));
+        let det = 1.0 - ab * ab;
+        if det < 1e-9 {
+            return None;
+        }
+        let s = (ab * bw - aw) / det;
+        let t = (bw - ab * aw) / det;
+        let (pa, pb) = (a.origin + a.dir * s, b.origin + b.dir * t);
+        (s >= STATION_MIN_RANGE_M && t >= STATION_MIN_RANGE_M && (pa - pb).norm() <= STATION_RAY_M)
+            .then(|| Point3::from((pa.coords + pb.coords) / 2.0))
+    };
+    let mut group: Vec<usize> = (0..rays.len()).collect();
+    let root = |group: &[usize], mut i: usize| {
+        while group[i] != i {
+            i = group[i];
+        }
+        i
+    };
+    let mut meets: Vec<(usize, Point3<f64>)> = Vec::new();
+    for i in 0..rays.len() {
+        for j in i + 1..rays.len() {
+            if rays[i].sensor == rays[j].sensor {
+                continue;
+            }
+            if let Some(at) = meet(&rays[i], &rays[j]) {
+                let (a, b) = (root(&group, i), root(&group, j));
+                group[a.max(b)] = a.min(b);
+                meets.push((i, at));
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..rays.len()).map(|i| root(&group, i)).collect();
+    let mut out = Vec::new();
+    for g in roots.iter().copied().collect::<BTreeSet<_>>() {
+        let members: Vec<&LandmarkRay> = (0..rays.len())
+            .filter(|&i| roots[i] == g)
+            .map(|i| &rays[i])
+            .collect();
+        let sensors: BTreeSet<&str> = members.iter().map(|r| r.sensor.as_str()).collect();
+        // two rays of one sensor apart in a group: lights whose rays cross, not one station
+        let one_light = members.iter().all(|a| {
+            members
+                .iter()
+                .all(|b| a.sensor != b.sensor || a.dir.angle(&b.dir) <= STATION_SPOT_RAD)
+        });
+        if !one_light {
+            continue;
+        }
+        let moved: Vec<&str> = sensors
+            .iter()
+            .copied()
+            .filter(|&sensor| {
+                // its spots of the station were measured, and all of them shifted
+                let mut spots = members
+                    .iter()
+                    .filter(|r| r.sensor == sensor)
+                    .filter_map(|r| r.shift_px)
+                    .peekable();
+                let here = spots.peek().is_some() && spots.all(|px| px >= STATION_SHIFT_PX);
+                // the sensor itself stayed: its other landmarks were measured, and did not shift
+                let elsewhere: Vec<Option<f64>> = (0..rays.len())
+                    .filter(|&i| roots[i] != g && rays[i].sensor == sensor)
+                    .map(|i| rays[i].shift_px)
+                    .collect();
+                let elsewhere_still = elsewhere.iter().any(Option::is_some)
+                    && elsewhere
+                        .iter()
+                        .flatten()
+                        .all(|&px| px < STATION_SHIFT_PX / 2.0);
+                here && elsewhere_still
+            })
+            .collect();
+        // and their shifted spots are one light too: the rays to them meet
+        let shifted: Vec<LandmarkRay> = members
+            .iter()
+            .filter(|r| moved.contains(&r.sensor.as_str()))
+            .filter_map(|r| {
+                Some(LandmarkRay {
+                    dir: r.moved_dir?,
+                    ..(*r).clone()
+                })
+            })
+            .collect();
+        let agreeing = moved
+            .iter()
+            .filter(|&&sensor| {
+                shifted.iter().any(|a| {
+                    a.sensor == sensor
+                        && shifted
+                            .iter()
+                            .any(|b| b.sensor != sensor && meet(a, b).is_some())
+                })
+            })
+            .count();
+        if agreeing >= 2 {
+            let at: Vec<Point3<f64>> = meets
+                .iter()
+                .filter(|(i, _)| roots[*i] == g)
+                .map(|(_, at)| *at)
+                .collect();
+            let n = at.len().max(1) as f64;
+            out.push(Point3::from(
+                at.iter().map(|p| p.coords).sum::<nalgebra::Vector3<f64>>() / n,
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1649,6 +1792,7 @@ mod tests {
                 model_from_render: PoseEntry::from_iso(&pose(-0.1)),
                 rms_mm: 1.2,
                 leds: 22,
+                partner: None,
             }],
         }
     }
@@ -2028,6 +2172,7 @@ mod tests {
             },
             rms_mm: 0.5,
             leds: 20,
+            partner: None,
         };
         let mut offsets = RenderOffsets {
             format: RENDER_FORMAT.into(),
@@ -2089,5 +2234,162 @@ mod tests {
         assert_ne!(aligned.valid & ffi::CV1T_ALIGN_RENDER_LEFT, 0);
         assert_eq!(aligned.render_pos[HAND_LEFT][0], 3.0);
         assert!((aligned.lighthouse_pos[0] - reg.lighthouse_from_world.pos[0]).abs() < 1e-6);
+    }
+
+    /// Three sensors and two base stations: unmoved, nothing is flagged; a station whose
+    /// landmarks shifted in two sensors is; one sensor whose every landmark shifted is not.
+    #[test]
+    fn a_moved_base_station_is_told_from_a_moved_sensor() {
+        let stations = [Point3::new(2.0, 2.5, 2.0), Point3::new(-2.0, 2.5, -2.0)];
+        let sensors = [
+            ("A", Point3::new(1.5, 1.0, -1.5)),
+            ("B", Point3::new(-1.5, 1.0, 1.5)),
+            ("C", Point3::new(0.0, 1.2, 2.0)),
+        ];
+        let rays = |shift: &dyn Fn(&str, usize) -> f64| {
+            let mut out = Vec::new();
+            for (name, at) in sensors {
+                for (k, st) in stations.iter().enumerate() {
+                    out.push(LandmarkRay {
+                        sensor: name.into(),
+                        origin: at,
+                        dir: (st - at).normalize(),
+                        shift_px: Some(shift(name, k)),
+                        moved_dir: Some((st - at).normalize()),
+                    });
+                }
+            }
+            out
+        };
+        assert!(moved_stations(&rays(&|_, _| 0.1)).is_empty());
+        let moved = moved_stations(&rays(&|_, k| if k == 0 { 1.8 } else { 0.1 }));
+        assert_eq!(moved.len(), 1);
+        assert!((moved[0] - stations[0]).norm() < 0.01, "{}", moved[0]);
+        // station 0 shifted in one sensor only: not enough
+        assert!(
+            moved_stations(&rays(&|s, k| if s == "A" && k == 0 { 1.8 } else { 0.1 })).is_empty()
+        );
+        // sensor A moved: all of its landmarks shifted, in it alone
+        assert!(moved_stations(&rays(&|s, _| if s == "A" { 1.8 } else { 0.1 })).is_empty());
+        // unmeasured landmarks say nothing
+        let mut unknown = rays(&|_, k| if k == 0 { 1.8 } else { 0.1 });
+        for r in &mut unknown {
+            if r.sensor != "A" {
+                r.shift_px = None;
+            }
+        }
+        assert!(moved_stations(&unknown).is_empty());
+        // a sensor whose other landmarks went unmeasured cannot vouch that it stayed
+        let mut unvouched = rays(&|_, k| if k == 0 { 1.8 } else { 0.1 });
+        for r in &mut unvouched {
+            if r.sensor != "C" && r.shift_px == Some(0.1) {
+                r.shift_px = None;
+            }
+        }
+        assert!(moved_stations(&unvouched).is_empty());
+        // two learned spots of station 0 in sensor A, a fraction of a degree apart, count as
+        // one: both shifted, it is still flagged; one of them still, A does not vouch for it
+        let twin = |rays: &mut Vec<LandmarkRay>, px: f64| {
+            let tilt = nalgebra::Rotation3::from_axis_angle(&nalgebra::Vector3::z_axis(), 0.002);
+            let mut spot = rays[0].clone();
+            spot.dir = tilt * spot.dir;
+            spot.shift_px = Some(px);
+            rays.push(spot);
+        };
+        let mut both = rays(&|_, k| if k == 0 { 1.8 } else { 0.1 });
+        twin(&mut both, 1.7);
+        assert_eq!(moved_stations(&both).len(), 1);
+        let mut c_still = rays(&|s, k| if k == 0 && s != "C" { 1.8 } else { 0.1 });
+        twin(&mut c_still, 0.1);
+        assert!(moved_stations(&c_still).is_empty());
+    }
+
+    /// From each sensor's window of blobs: a station whose light shifted 15 px in two sensors
+    /// is flagged, and one turned off, its light gone with nothing in its place, is not.
+    #[test]
+    fn a_far_moved_base_station_is_flagged_and_a_turned_off_one_is_not() {
+        use crate::track::landmarks::spot_offsets;
+        use nalgebra::Vector2;
+        let stations = [Point3::new(2.0, 2.5, 2.0), Point3::new(-2.0, 2.5, -2.0)];
+        let sensors = [
+            ("A", Point3::new(1.5, 1.0, -1.5)),
+            ("B", Point3::new(-1.5, 1.0, 1.5)),
+            ("C", Point3::new(0.0, 1.2, 2.0)),
+        ];
+        let reference = [Vector2::new(200.0, 150.0), Vector2::new(900.0, 400.0)];
+        // station 0's light in each sensor's image, if lit, and where it is
+        type Light<'a> = &'a dyn Fn(&str) -> Option<(Vector2<f64>, Point3<f64>)>;
+        let rays = |light: Light| {
+            let mut out = Vec::new();
+            for (name, at) in sensors {
+                let mut blobs = Vec::new();
+                for _ in 0..40 {
+                    blobs.extend(light(name).map(|(px, _)| px));
+                    blobs.push(reference[1]);
+                }
+                let offsets = spot_offsets(&reference, &blobs, 20);
+                for (k, st) in stations.iter().enumerate() {
+                    let now = if k == 0 {
+                        light(name).map(|(_, p)| p)
+                    } else {
+                        Some(*st)
+                    };
+                    out.push(LandmarkRay {
+                        sensor: name.into(),
+                        origin: at,
+                        dir: (st - at).normalize(),
+                        shift_px: offsets[k].map(|o| o.norm()),
+                        moved_dir: now
+                            .filter(|_| offsets[k].is_some())
+                            .map(|p| (p - at).normalize()),
+                    });
+                }
+            }
+            out
+        };
+        let lit = |px: f64, at: Point3<f64>| Some((reference[0] + Vector2::new(px, 0.0), at));
+        assert!(moved_stations(&rays(&|_| lit(0.0, stations[0]))).is_empty());
+        let bumped_to = stations[0] + nalgebra::Vector3::new(0.1, 0.0, 0.0);
+        let bumped = moved_stations(&rays(&|s| {
+            if s == "C" {
+                lit(0.0, stations[0])
+            } else {
+                lit(15.0, bumped_to)
+            }
+        }));
+        assert_eq!(bumped.len(), 1);
+        assert!((bumped[0] - stations[0]).norm() < 0.01, "{}", bumped[0]);
+        assert!(moved_stations(&rays(&|_| None)).is_empty());
+        // turned off, with an unrelated light near its spot in each of two sensors: their rays
+        // do not meet, so it is no moved station
+        let strays = moved_stations(&rays(&|s| match s {
+            "A" => lit(15.0, Point3::new(2.0, 1.5, 2.0)),
+            "B" => lit(20.0, Point3::new(3.0, 2.5, 1.0)),
+            _ => None,
+        }));
+        assert!(strays.is_empty(), "{strays:?}");
+    }
+
+    /// Rays to two lights that cross in front of both sensors tie both lights into one group;
+    /// such a group is ambiguous and never flagged.
+    #[test]
+    fn crossing_rays_to_two_lights_flag_nothing() {
+        let lights = [Point3::new(0.0, 0.0, 2.0), Point3::new(0.0, 0.0, 4.0)];
+        let mut rays = Vec::new();
+        for (name, at) in [
+            ("A", Point3::new(-1.0, 0.0, 0.0)),
+            ("B", Point3::new(1.0, 0.0, 0.0)),
+        ] {
+            for (k, light) in lights.iter().enumerate() {
+                rays.push(LandmarkRay {
+                    sensor: name.into(),
+                    origin: at,
+                    dir: (light - at).normalize(),
+                    moved_dir: Some((light - at).normalize()),
+                    shift_px: Some(if k == 0 { 1.8 } else { 0.1 }),
+                });
+            }
+        }
+        assert!(moved_stations(&rays).is_empty());
     }
 }

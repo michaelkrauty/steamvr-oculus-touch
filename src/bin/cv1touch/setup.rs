@@ -3560,6 +3560,7 @@ mod tests {
             },
             rms_mm: 0.5,
             leds: 20,
+            partner: None,
         };
         // Mixed legacy + tagged file still serves the original controller (id_a) via legacy fallback.
         let mixed = align::RenderOffsets {

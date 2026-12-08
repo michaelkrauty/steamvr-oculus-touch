@@ -5,7 +5,7 @@
 //! Extraction and correspondence searches run on a normal-priority worker started before
 //! the daemon's radio thread raises its priority. Neither side holds a lock during analysis.
 
-use super::{analyse, Landmark, Shift, COLLECTION_RADIUS_PX};
+use super::{analyse, spot_offsets, Landmark, Shift, COLLECTION_RADIUS_PX, WIDE_SEARCH_PX};
 use crate::status::same_sensor;
 use nalgebra::Vector2;
 use std::collections::BTreeMap;
@@ -19,27 +19,39 @@ use std::thread::{self, JoinHandle};
 
 // All of a sensor's spots together yield about 625 samples/s, so a one-minute window
 // holds about 38k samples and this cap is about 1.7 times that. Overflow is unknown,
-// never a measurement from a truncated window. Two buffers cost 2 MiB per sensor.
+// never a measurement from a truncated window. Samples beyond the collection radius, only for
+// a far shift (`spot_offsets`), have room of their own and are dropped past it, so they never
+// overflow the near ones. Two buffers cost 2.5 MiB per sensor.
 const CAPACITY: usize = 65_536;
+const FAR_CAPACITY: usize = CAPACITY / 4;
+const BUFFER: usize = CAPACITY + FAR_CAPACITY;
 
 struct Work {
     generation: u64,
     sequence: u64,
+    /// When the window began (host clock).
+    start: u64,
     serial: Arc<str>,
     reference: Arc<[Vector2<f64>]>,
     samples: Vec<Vector2<f64>>,
     min_hits: usize,
+    /// Whether the far samples are complete, so a far shift may be read from them.
+    wide: bool,
 }
 struct Done {
     generation: u64,
     sequence: u64,
+    start: u64,
     samples: Vec<Vector2<f64>>,
     shift: Option<Shift>,
+    offsets: Vec<Option<Vector2<f64>>>,
 }
 struct Ready {
     generation: u64,
     sequence: u64,
+    start: u64,
     shift: Option<Shift>,
+    offsets: Vec<Option<Vector2<f64>>>,
 }
 #[derive(Default)]
 struct Exchange {
@@ -57,9 +69,14 @@ struct Sensor {
     samples: Vec<Vector2<f64>>,
     spare: Option<Vec<Vector2<f64>>>,
     overflow: bool,
+    /// Samples in this window beyond the collection radius, and whether any were dropped.
+    far: usize,
+    far_dropped: bool,
     in_flight: bool,
     ready: Option<Ready>,
     unknown: bool,
+    /// Each reference landmark's own displacement in the newest published window.
+    offsets: Option<Vec<Option<Vector2<f64>>>>,
 }
 
 pub struct BackgroundMonitor {
@@ -133,12 +150,15 @@ impl BackgroundMonitor {
                 sequence: 0,
                 enabled: true,
                 start: None,
-                samples: Vec::with_capacity(CAPACITY),
-                spare: Some(Vec::with_capacity(CAPACITY)),
+                samples: Vec::with_capacity(BUFFER),
+                spare: Some(Vec::with_capacity(BUFFER)),
                 overflow: false,
+                far: 0,
+                far_dropped: false,
                 in_flight: false,
                 ready: None,
                 unknown: false,
+                offsets: None,
             })
             .collect();
         let exchanges: Vec<_> = sensors.iter().map(|s| Arc::clone(&s.exchange)).collect();
@@ -158,23 +178,35 @@ impl BackgroundMonitor {
                             // The check is advisory. A panic must leave this window unknown,
                             // not kill the one worker every sensor shares: its jobs would
                             // stay in flight and every later window would be unknown.
+                            // the common shift reads only samples near a landmark; a landmark's
+                            // own offset may come from farther (`spot_offsets`)
+                            let near: Vec<_> = (work.samples.iter().copied())
+                                .filter(|b| {
+                                    work.reference
+                                        .iter()
+                                        .any(|r| (b - r).norm() <= COLLECTION_RADIUS_PX)
+                                })
+                                .collect();
                             let shift = catch_unwind(AssertUnwindSafe(|| {
-                                analysis(
-                                    &work.serial,
-                                    &work.reference,
-                                    &work.samples,
-                                    work.min_hits,
-                                )
+                                analysis(&work.serial, &work.reference, &near, work.min_hits)
                             }))
                             .unwrap_or_else(|_| {
                                 faulted.fetch_add(1, Ordering::Release);
                                 None
                             });
+                            // a truncated far search is no search: only the near samples count
+                            let measured = if work.wide { &work.samples } else { &near };
+                            let offsets = catch_unwind(|| {
+                                spot_offsets(&work.reference, measured, work.min_hits)
+                            })
+                            .unwrap_or_default();
                             exchange.lock().unwrap().done = Some(Done {
                                 generation: work.generation,
                                 sequence: work.sequence,
+                                start: work.start,
                                 samples: work.samples,
                                 shift,
+                                offsets,
                             });
                         }
                     }
@@ -225,15 +257,24 @@ impl BackgroundMonitor {
             return;
         }
         for b in blobs {
-            if s.reference
-                .iter()
-                .any(|r| (b - r).norm_squared() <= COLLECTION_RADIUS_PX.powi(2))
-            {
-                if s.samples.len() == CAPACITY {
-                    s.overflow = true;
-                } else {
-                    s.samples.push(b);
-                }
+            let within = |px: f64| {
+                s.reference
+                    .iter()
+                    .any(|r| (b - r).norm_squared() <= px * px)
+            };
+            let far = !within(COLLECTION_RADIUS_PX);
+            if far && !within(WIDE_SEARCH_PX) {
+                continue;
+            }
+            if far && s.far == FAR_CAPACITY {
+                s.far_dropped = true;
+                continue;
+            }
+            if !far && s.samples.len() - s.far == CAPACITY {
+                s.overflow = true;
+            } else {
+                s.samples.push(b);
+                s.far += usize::from(far);
             }
         }
     }
@@ -266,10 +307,12 @@ impl BackgroundMonitor {
                     exchange.work = Some(Work {
                         generation: s.generation,
                         sequence: s.sequence,
+                        start,
                         serial: Arc::clone(&s.serial),
                         reference: Arc::clone(&s.reference),
                         samples,
                         min_hits: self.min_hits,
+                        wide: !s.far_dropped,
                     });
                     s.in_flight = true;
                     self.worker.as_ref().unwrap().thread().unpark();
@@ -285,6 +328,8 @@ impl BackgroundMonitor {
                 s.unknown = true;
             }
             s.overflow = false;
+            s.far = 0;
+            s.far_dropped = false;
         }
     }
 
@@ -302,7 +347,9 @@ impl BackgroundMonitor {
                 s.ready = Some(Ready {
                     generation: done.generation,
                     sequence: done.sequence,
+                    start: done.start,
                     shift: done.shift,
+                    offsets: done.offsets,
                 });
                 reclaimed += 1;
             }
@@ -310,17 +357,21 @@ impl BackgroundMonitor {
         reclaimed
     }
 
-    /// Nonblocking consumption, also called on radio passes without camera frames.
-    pub fn poll(&mut self, mut visit: impl FnMut(&str, Option<Shift>)) {
+    /// Nonblocking consumption, also called on radio passes without camera frames. `visit`
+    /// gets each published window's shift and when that window began (host clock), or `None`
+    /// and 0 for an unknown window.
+    pub fn poll(&mut self, mut visit: impl FnMut(&str, Option<Shift>, u64)) {
         self.recycle();
         for s in &mut self.sensors {
             if s.unknown {
                 s.unknown = false;
-                visit(&s.serial, None);
+                s.offsets = None;
+                visit(&s.serial, None, 0);
             }
             if let Some(ready) = s.ready.take() {
                 if s.enabled && ready.generation == s.generation && ready.sequence == s.sequence {
-                    visit(&s.serial, ready.shift);
+                    s.offsets = Some(ready.offsets);
+                    visit(&s.serial, ready.shift, ready.start);
                 }
             }
         }
@@ -343,7 +394,10 @@ impl BackgroundMonitor {
             s.samples.clear();
             s.ready = None;
             s.overflow = false;
+            s.far = 0;
+            s.far_dropped = false;
             s.unknown = false;
+            s.offsets = None;
         }
     }
 
@@ -362,7 +416,10 @@ impl BackgroundMonitor {
             s.samples.clear();
             s.ready = None;
             s.overflow = false;
+            s.far = 0;
+            s.far_dropped = false;
             s.unknown = false;
+            s.offsets = None;
         }
     }
 
@@ -389,9 +446,24 @@ impl BackgroundMonitor {
             s.generation += 1;
             s.enabled = false;
             s.samples.clear();
+            s.far = 0;
+            s.far_dropped = false;
             s.ready = None;
             s.unknown = false;
+            s.offsets = None;
         }
+    }
+
+    /// Each watched sensor's reference landmarks with their own displacements in its newest
+    /// published window (`spot_offsets`).
+    #[allow(clippy::type_complexity)]
+    pub fn offsets(
+        &self,
+    ) -> impl Iterator<Item = (&str, &[Vector2<f64>], &[Option<Vector2<f64>>])> {
+        self.sensors.iter().filter(|s| s.enabled).filter_map(|s| {
+            let offsets = s.offsets.as_deref()?;
+            Some((s.serial.as_ref(), s.reference.as_ref(), offsets))
+        })
     }
 }
 impl Drop for BackgroundMonitor {
@@ -424,11 +496,29 @@ mod tests {
         }
         m.tick(start + 1000);
     }
+    /// A published window says when it began, which is when its first frame came.
+    #[test]
+    fn a_published_window_says_when_it_began() {
+        let mut m = BackgroundMonitor::new(reference(), 1000, 20).unwrap();
+        fill(&mut m, 5);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut began = None;
+        while began.is_none() {
+            m.poll(|_, s, start| {
+                assert!(s.is_some());
+                began = Some(start);
+            });
+            assert!(Instant::now() < deadline, "landmark worker timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(began, Some(5));
+    }
+
     fn drain(m: &mut BackgroundMonitor) -> Option<Shift> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut result = None;
-            m.poll(|_, s| result = Some(s));
+            m.poll(|_, s, _| result = Some(s));
             if let Some(s) = result {
                 return s;
             }
@@ -503,7 +593,7 @@ mod tests {
         .unwrap();
         (m, Release(Some(release)), rx)
     }
-    fn wait_idle(m: &mut BackgroundMonitor, mut visit: impl FnMut(&str, Option<Shift>)) {
+    fn wait_idle(m: &mut BackgroundMonitor, mut visit: impl FnMut(&str, Option<Shift>, u64)) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while m.sensors[0].in_flight {
             m.poll(&mut visit);
@@ -519,16 +609,16 @@ mod tests {
         let ptr = m.sensors[0].samples.as_ptr();
         fill(&mut m, 1001);
         assert_eq!(m.sensors[0].samples.as_ptr(), ptr);
-        assert_eq!(m.sensors[0].samples.capacity(), CAPACITY);
+        assert_eq!(m.sensors[0].samples.capacity(), BUFFER);
         assert!(m.sensors[0].exchange.try_lock().unwrap().work.is_none());
         let mut unknown = 0;
-        m.poll(|_, s| {
+        m.poll(|_, s, _| {
             assert!(s.is_none());
             unknown += 1;
         });
         assert_eq!(unknown, 1);
         drop(release);
-        wait_idle(&mut m, |_, s| panic!("stale result {s:?}"));
+        wait_idle(&mut m, |_, s, _| panic!("stale result {s:?}"));
         fill(&mut m, 2001);
         assert!(drain(&mut m).is_some());
     }
@@ -543,7 +633,7 @@ mod tests {
                 m.replace("A", vec![Vector2::new(101.0, 300.0)], 1001);
             }
             drop(release);
-            wait_idle(&mut m, |_, s| panic!("old reference result {s:?}"));
+            wait_idle(&mut m, |_, s, _| panic!("old reference result {s:?}"));
             if replace {
                 fill(&mut m, 1001);
                 assert!((drain(&mut m).unwrap().shift.x - 0.5).abs() < 1e-8);
@@ -573,7 +663,7 @@ mod tests {
             "a frame from before the resume"
         );
         drop(release);
-        wait_idle(&mut m, |_, s| {
+        wait_idle(&mut m, |_, s, _| {
             panic!("a result from before the unplug {s:?}")
         });
         fill(&mut m, 2001);
@@ -605,7 +695,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut results = BTreeMap::new();
             while results.len() < 2 {
-                m.poll(|serial, shift| {
+                m.poll(|serial, shift, _| {
                     results.insert(serial.to_owned(), shift);
                 });
                 assert!(Instant::now() < deadline, "worker result timed out");
@@ -635,14 +725,52 @@ mod tests {
             std::iter::repeat_n(Vector2::new(100.0, 300.0), CAPACITY + 1),
         );
         assert_eq!(m.sensors[0].samples.as_ptr(), ptr);
-        assert_eq!(m.sensors[0].samples.capacity(), CAPACITY);
+        assert_eq!(m.sensors[0].samples.capacity(), BUFFER);
         m.tick(1001);
         let mut unknown = 0;
-        m.poll(|_, s| {
+        m.poll(|_, s, _| {
             assert!(s.is_none());
             unknown += 1;
         });
         assert_eq!(unknown, 1);
         assert!(!m.sensors[0].in_flight);
+    }
+
+    /// A light shifted beyond the collection radius is measured from a complete window; one
+    /// whose far samples were cut short is not, as a second light could have come later.
+    #[test]
+    fn a_truncated_far_search_measures_no_far_shift() {
+        for (n, measured) in [(FAR_CAPACITY, true), (FAR_CAPACITY + 1, false)] {
+            let mut m = BackgroundMonitor::new(reference(), 1000, 20).unwrap();
+            m.frame("A", 1, std::iter::repeat_n(Vector2::new(115.0, 300.0), n));
+            m.tick(1001);
+            drain(&mut m);
+            let offsets: Vec<_> = m.offsets().map(|(_, _, o)| o.to_vec()).collect();
+            assert_eq!(offsets.len(), 1);
+            assert_eq!(offsets[0][0].is_some(), measured, "{n} far samples");
+        }
+    }
+
+    /// Samples beyond the collection radius fill no more than their share: however many come,
+    /// the near ones are still measured.
+    #[test]
+    fn far_samples_never_overflow_the_near_ones() {
+        let mut m = BackgroundMonitor::new(reference(), 1000, 20).unwrap();
+        m.frame(
+            "A",
+            1,
+            std::iter::repeat_n(Vector2::new(120.0, 300.0), CAPACITY + 1),
+        );
+        // near samples up to their own capacity still fit
+        m.frame(
+            "A",
+            1,
+            std::iter::repeat_n(Vector2::new(101.5, 300.0), CAPACITY),
+        );
+        assert_eq!(m.sensors[0].far, FAR_CAPACITY);
+        assert_eq!(m.sensors[0].samples.len(), BUFFER);
+        assert!(!m.sensors[0].overflow);
+        m.tick(1001);
+        assert!(drain(&mut m).is_some());
     }
 }

@@ -37,6 +37,11 @@ const OUTLIER_IMPROVE_FACTOR: f64 = 0.45;
 
 /// Pixel-evidence floor required before a pose-outlier sensor is classified as physically bumped
 /// (so weakly observable depth drift never overwrites the saved calibration).
+/// With only two sensors no single one can stand out against the others (a rigid alignment
+/// splits one sensor's move between both), but their relative pose still shows it: a change of
+/// at least this much is reported as `RefitResult::pair_shift`.
+pub const PAIR_SHIFT_M: f64 = 0.005;
+pub const PAIR_SHIFT_RAD: f64 = 0.30 * std::f64::consts::PI / 180.0;
 const BUMP_MIN_BEFORE_MEDIAN_PX: f64 = 0.40;
 const BUMP_MIN_RMS_DROP_PX: f64 = 0.20;
 const BUMP_MAX_AFTER_RATIO: f64 = 0.60;
@@ -78,7 +83,7 @@ pub struct AlignResult {
 }
 
 /// Fixed-camera, fresh-pose reprojection accuracy over multi-camera samples.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct HeldoutStats {
     pub pooled_rms_px: f64,
     pub total_obs: usize,
@@ -177,7 +182,7 @@ impl Default for RefitOptions {
 }
 
 /// Result for one sensor participating in a joint refit.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RefitSensor {
     /// Index into the caller's input `serials` / `cameras` / `prior` slices.
     pub camera: usize,
@@ -198,7 +203,7 @@ pub struct RefitSensor {
 /// Outcome of a joint multi-camera refit and its chronological held-out validation gate.
 /// `before` and `after` are measured on the exact same held-out observations against the
 /// validated poses returned in `sensors`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RefitResult {
     pub accepted: bool,
     pub reject_reason: Option<String>,
@@ -212,6 +217,9 @@ pub struct RefitResult {
     pub train_rejected_views: usize,
     pub heldout_dropped_views: usize,
     pub outlier_serial: Option<String>,
+    /// With exactly two sensors: how far (metres, radians) their relative pose changed from the
+    /// anchor, when at least `PAIR_SHIFT_M` or `PAIR_SHIFT_RAD`. Either one may have moved.
+    pub pair_shift: Option<(f64, f64)>,
 }
 
 impl RefitResult {
@@ -296,6 +304,18 @@ fn pose_deltas(
         delta_rad.push(d.rotation.angle());
     }
     (poses, delta_m, delta_rad)
+}
+
+/// How far (metres, radians) the second of two sensors' pose relative to the first changed from
+/// `prior` to `fitted`, when at least `PAIR_SHIFT_M` or `PAIR_SHIFT_RAD`; `None` for any other
+/// number of sensors. Independent of the fitted frame's gauge.
+pub fn pair_shift(fitted: &[Isometry3<f64>], prior: &[Isometry3<f64>]) -> Option<(f64, f64)> {
+    let ([f0, f1], [p0, p1]) = (fitted, prior) else {
+        return None;
+    };
+    let d = (p0.inverse() * p1).inverse() * (f0.inverse() * f1);
+    let (m, r) = (d.translation.vector.norm(), d.rotation.angle());
+    (m >= PAIR_SHIFT_M || r >= PAIR_SHIFT_RAD).then_some((m, r))
 }
 
 fn normalized_score(dm: f64, dr: f64) -> f64 {
@@ -1385,6 +1405,7 @@ pub fn joint_refit_against(
         .map(|c| serials[c].clone())
         .collect();
     let outlier_serial = aligned.outlier.map(|c| serials[component[c]].clone());
+    let pair_shift = pair_shift(&fitted_raw, &sub_anchor);
 
     Ok(RefitResult {
         accepted,
@@ -1398,6 +1419,7 @@ pub fn joint_refit_against(
         train_rejected_views,
         heldout_dropped_views,
         outlier_serial,
+        pair_shift,
     })
 }
 
@@ -1682,6 +1704,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Two sensors, one moved 10 mm sideways: the rigid alignment splits the move between
+    /// both, so neither stands out on its own, but the pair's relative shift is reported.
+    /// Unmoved, nothing is.
+    #[test]
+    fn joint_refit_reports_a_two_sensor_pair_shift() {
+        let sc = synth::scene(&SceneParams {
+            pixel_noise: 0.15,
+            pnp_rot_noise_rad: 0.0,
+            pnp_pos_noise_m: 0.0,
+            samples: 300,
+            ..Default::default()
+        });
+        let samples: Vec<RefitSample> = sc
+            .samples
+            .iter()
+            .zip(&sc.world_from_obj)
+            .filter_map(|(sample, &seed)| {
+                let mut sample = sample.clone();
+                sample.views.retain(|v| v.camera < 2);
+                (sample.views.len() == 2).then_some(RefitSample { sample, seed })
+            })
+            .collect();
+        let refit = |stale: &[Isometry3<f64>]| {
+            joint_refit(
+                &sc.serials[..2],
+                &sc.cameras[..2],
+                stale,
+                &sc.leds,
+                &samples,
+                &RefitOptions::default(),
+            )
+            .unwrap()
+        };
+        let still = refit(&sc.world_from_cam[..2]);
+        assert_eq!(still.pair_shift, None);
+        // sensor 0 was moved 10 mm along its own x axis (sideways) to where it is now
+        let mut stale = sc.world_from_cam[..2].to_vec();
+        stale[0] *= iso([-0.010, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        let res = refit(&stale);
+        let (m, _) = res.pair_shift.expect("a pair shift");
+        assert!((m - 0.010).abs() < 0.002, "{:.2} mm", m * 1e3);
+        assert_eq!(res.outlier_serial, None);
+        assert!(
+            res.sensors.iter().all(|s| s.delta_m < 0.008),
+            "the move is split between both"
+        );
     }
 
     #[test]

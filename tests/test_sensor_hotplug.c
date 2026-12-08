@@ -46,6 +46,7 @@ static char sysfs_root[PATH_MAX];
 #define rift_sensor_retired fake_sensor_retired
 #define rift_sensor_lifetime fake_sensor_lifetime
 #define rift_sensor_accept_frames_from fake_sensor_accept
+#define rift_sensor_clear_cv1touch_pose fake_sensor_clear_pose
 #define rift_sensor_get_usb_device fake_sensor_usb_device
 #define rift_sensor_add_device fake_sensor_add_device
 #define rift_sensor_pause_for_model_swap fake_sensor_pause_for_model_swap
@@ -295,6 +296,7 @@ struct fake_sensor {
   uint64_t lifetime;
   bool have_pose;
   ohmd_cv1touch_sensor_pose pose;
+  uint32_t parked_mask; /* inspected with an expired deadline before its frames were let in */
 };
 static struct fake_sensor *made[256];
 static int n_made, live;
@@ -422,6 +424,13 @@ bool fake_sensor_retired(rift_sensor_ctx *sensor) {
   bool retired = s->retired;
   pthread_mutex_unlock(&fake);
   return retired;
+}
+bool fake_sensor_clear_pose(rift_sensor_ctx *sensor, const char *serial, uint64_t timeout_ns,
+    uint32_t mask) {
+  struct fake_sensor *s = (void *)sensor;
+  CHECK(!strcmp(serial, s->serial) && timeout_ns == 1 && s->accept_from == UINT64_MAX);
+  s->parked_mask = mask;
+  return true;
 }
 void fake_sensor_accept(rift_sensor_ctx *sensor, uint64_t ns) {
   ((struct fake_sensor *)sensor)->accept_from = ns;
@@ -939,6 +948,16 @@ static void usb_reset_flag_resets_and_handles_outcomes(int fds) {
   ohmd_cv1touch_sensor_added res = finished();
   CHECK(res.outcome == OHMD_CV1TOUCH_SENSOR_ADD_STARTED);
   CHECK(resets[18] == 0);
+  CHECK(in_roster("TEST000018")->parked_mask == 0);
+
+  /* PARKED keeps it out of tracking before its first frame, without a reset. */
+  CHECK(rift_tracker_release_sensor(tracker, "TEST000018") == 0);
+  CHECK(rift_tracker_add_sensor_with_flags(tracker, "TEST000018", &key, NULL,
+    OHMD_CV1TOUCH_SENSOR_ADD_PARKED) == 0);
+  res = finished();
+  CHECK(res.outcome == OHMD_CV1TOUCH_SENSOR_ADD_STARTED);
+  CHECK(resets[18] == 0);
+  CHECK(in_roster("TEST000018")->parked_mask == ((1u << 1) | (1u << 2)));
 
   /* Stall-recovery add with RESET_USB resets after verifying serial and starts cleanly. */
   CHECK(rift_tracker_release_sensor(tracker, "TEST000018") == 0);

@@ -40,9 +40,17 @@ pub const CONSECUTIVE: u32 = 2;
 /// is written.
 pub const FALSE_ALARM_M: f64 = 0.003;
 pub const FALSE_ALARM_RAD: f64 = 0.2 * std::f64::consts::PI / 180.0;
-/// A probed sensor whose probes bring no pose in this long (no controller in its view, say) is
-/// released, and left alone for `COOLDOWN_NS` after a false alarm or a timeout.
+/// A probed sensor whose probes bring no pose in this much active placement time (see
+/// `Budget`) is reported as still unplaced; it stays out of tracking all the same, but gives up
+/// the search slot (`Monitor::resume_search`). A false alarm is left alone for `COOLDOWN_NS`.
 pub const PATIENCE_NS: u64 = 180_000_000_000;
+/// The longest stretch between two kept probes that counts as active placement time.
+pub const ACTIVE_GAP_NS: u64 = 2_000_000_000;
+/// A moved sensor with no probe kept for `RETRY_NS` frees the search slot, as one whose
+/// placement time ran out does; either tries again `RETRY_UNPLACED_NS` later, when the slot
+/// is free.
+pub const RETRY_NS: u64 = 60_000_000_000;
+pub const RETRY_UNPLACED_NS: u64 = 300_000_000_000;
 pub const COOLDOWN_NS: u64 = 600_000_000_000;
 /// A non-demoting label inspection requests restoration after this long; its native search also
 /// has this deadline. The slot stays occupied until the native side acknowledges restoration.
@@ -85,6 +93,79 @@ pub const fn redo_headset(windows: bool) -> &'static str {
 /// daemon's log and `cv1touch doctor` alike.
 pub fn unsure_advice() -> String {
     format!("cv1touch is still checking whether a sensor moved: fewer than two sensors agree on where the controllers are. Keep the controllers where the sensors can see them; if it stays unsure for several minutes, {REDO_SENSORS}")
+}
+
+/// The placement time a moved sensor has used. Only the time in which a tracked controller
+/// moved in its view counts (each probe the `Reposer` keeps moved at least `THIN_M` or
+/// `THIN_RAD` from the last), so a still controller or an empty view never uses it up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Budget {
+    active_ns: u64,
+    /// When the last probe was kept (or the budget started).
+    last_ns: Option<u64>,
+    gathered: usize,
+}
+
+impl Budget {
+    /// Called on every tick with how many probes the sensor has gathered so far.
+    pub fn tick(&mut self, now_ns: u64, gathered: usize) {
+        // time runs from one kept probe to the next, not from tick to tick
+        if gathered > self.gathered || self.last_ns.is_none() {
+            if let Some(last) = self.last_ns {
+                self.active_ns += now_ns.saturating_sub(last).min(ACTIVE_GAP_NS);
+            }
+            self.last_ns = Some(now_ns);
+        }
+        self.gathered = gathered;
+    }
+
+    /// The active placement time used so far.
+    pub fn active_ns(&self) -> u64 {
+        self.active_ns
+    }
+
+    /// How long since the last probe was kept, or the budget started or restarted.
+    pub fn idle_ns(&self, now_ns: u64) -> u64 {
+        self.last_ns.map_or(0, |last| now_ns.saturating_sub(last))
+    }
+
+    /// Placement starts again at `now_ns` with fresh gathering, keeping the time used.
+    pub fn restart(&mut self, now_ns: u64) {
+        self.last_ns = Some(now_ns);
+        self.gathered = 0;
+    }
+
+    /// Whether `PATIENCE_NS` of active placement time has passed without a pose.
+    pub fn spent(&self) -> bool {
+        self.active_ns >= PATIENCE_NS
+    }
+}
+
+/// A sensor's landmarks shifted at least this far (pixels, over at least two landmarks) say it
+/// moved; under half of it, that it stayed.
+pub const PAIR_LANDMARK_MOVED_PX: f64 = 1.0;
+
+/// Which of two sensors whose relative pose changed moved, from how far each one's landmarks
+/// shifted (`None`: not measured): only when one clearly moved and the other clearly stayed.
+pub fn attribute_pair(landmark_px: [Option<f64>; 2]) -> Option<usize> {
+    let moved = |px: Option<f64>| match px {
+        Some(px) if px >= PAIR_LANDMARK_MOVED_PX => Some(true),
+        Some(px) if px < PAIR_LANDMARK_MOVED_PX / 2.0 => Some(false),
+        _ => None,
+    };
+    match landmark_px.map(moved) {
+        [Some(true), Some(false)] => Some(0),
+        [Some(false), Some(true)] => Some(1),
+        _ => None,
+    }
+}
+
+/// What is said when two sensors moved relative to each other and neither can be told to be
+/// the one that moved.
+pub fn pair_unsure_advice(a: &str, b: &str, moved_mm: f64, turned_deg: f64) -> String {
+    format!(
+        "sensors {a} and {b} moved {moved_mm:.0} mm and {turned_deg:.1} degrees relative to each other, and with only two sensors cv1touch cannot tell which one moved: tracking follows both, but the controllers can sit off where SteamVR expects them. If they do, {REDO_SENSORS}"
+    )
 }
 
 /// Why a sensor judged moved went back into tracking as calibrated (`status`: `pose.cause`).
@@ -465,6 +546,37 @@ impl Monitor {
             *searching = false;
         }
         self.stopping.insert(serial.to_string());
+    }
+
+    /// The search for a handed-over sensor ended without a pose, and the engine keeps it out of
+    /// tracking with nothing to restore: it frees the slot at once, and stays out of judgments.
+    pub fn search_parked(&mut self, serial: &str) {
+        if let Some(searching) = self.handed_over.get_mut(serial) {
+            *searching = false;
+        }
+    }
+
+    /// A moved sensor plugged in again before it was placed: handed over, out of judgments,
+    /// waiting for the slot (`resume_search`).
+    pub fn hand_over_parked(&mut self, serial: &str) {
+        self.handed_over.insert(serial.to_string(), false);
+    }
+
+    /// A handed-over sensor whose search finished without a pose searches again, when no
+    /// other inspection, search, restoration or waiting verdict holds the slot. Returns
+    /// whether it took the slot.
+    pub fn resume_search(&mut self, serial: &str) -> bool {
+        let free = self.inspecting.is_none()
+            && self.stopping.is_empty()
+            && self.deferred.is_none()
+            && !self.handed_over.values().any(|searching| *searching);
+        match self.handed_over.get_mut(serial) {
+            Some(searching) if free => {
+                *searching = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The engine has applied its restored pose and stopped the preceding long search. Its
@@ -927,7 +1039,8 @@ struct Gathering {
     /// Probes kept since the sensor was watched, batches included.
     kept: BTreeMap<(usize, u64), usize>,
     /// The pose of the last probe kept, for thinning.
-    last_kept: Option<Isometry3<f64>>,
+    /// Per hand: thinning is against that controller's last kept pose.
+    last_kept: [Option<Isometry3<f64>>; 2],
     /// A fit awaiting confirmation, with the probes it was fitted on.
     first: Option<Confirmation>,
     lifetimes: [Evidence; 2],
@@ -1005,13 +1118,13 @@ impl Reposer {
         {
             return;
         }
-        if let Some(last) = &g.last_kept {
+        if let Some(last) = &g.last_kept[probe.hand] {
             let d = last.inverse() * probe.world_from_model;
             if d.translation.vector.norm() < THIN_M && d.rotation.angle() < THIN_RAD {
                 return;
             }
         }
-        g.last_kept = Some(probe.world_from_model);
+        g.last_kept[probe.hand] = Some(probe.world_from_model);
         *g.kept
             .entry((probe.hand, probe.identity_epoch))
             .or_default() += 1;
@@ -1068,7 +1181,7 @@ impl Reposer {
         g.probes
             .retain(|p| g.lifetimes[p.hand].permits(p.identity_epoch));
         if g.kept.len() != before {
-            g.last_kept = None;
+            g.last_kept = [None; 2];
         }
         g.attempts.retain(|epochs| {
             epochs
@@ -2426,6 +2539,55 @@ mod tests {
                 on_hand(0, last_window(100, 100, Some((0.0, 0.0))))
             )]
         );
+        assert!(
+            m.handed_over("C"),
+            "an unplaced sensor stays out of judgments"
+        );
+    }
+
+    /// An unplaced sensor searches again only while nothing else holds the slot, and never
+    /// keeps another sensor's verdict from being handed over meanwhile.
+    #[test]
+    fn an_unplaced_sensor_searches_again_only_when_the_slot_is_free() {
+        let mut m = Monitor::new(WINDOW_NS);
+        for w in 0u64..=2 {
+            m.update(
+                1_000 + w * WINDOW_NS,
+                &[
+                    sensor("A", 100 * w, 0, 0.2, 0.1),
+                    sensor("B", 100 * w, 0, 0.2, 0.1),
+                    sensor("C", 100 * w, 100 * w, 0.0, 0.0),
+                    sensor("D", 100 * w, 0, 0.2, 0.1),
+                ],
+            );
+        }
+        assert!(m.handed_over("C"));
+        assert!(!m.resume_search("C"), "it holds the slot already");
+        m.search_finished("C");
+        assert!(!m.resume_search("C"), "its restoration is not acknowledged");
+        m.engine_restored("C");
+        assert!(!m.resume_search("D"), "only a handed-over sensor resumes");
+        assert!(m.resume_search("C"));
+        // parked, it frees the slot at once
+        m.search_parked("C");
+        // D moves while C waits unplaced: D is handed over, and C waits for the slot
+        let mut changes = Vec::new();
+        for w in 3u64..=5 {
+            changes.extend(m.update(
+                1_000 + w * WINDOW_NS,
+                &[
+                    sensor("A", 100 * w, 0, 0.2, 0.1),
+                    sensor("B", 100 * w, 0, 0.2, 0.1),
+                    sensor("D", 100 * w, 100 * (w - 2), 0.0, 0.0),
+                ],
+            ));
+        }
+        assert!(matches!(&changes[..], [Change::Moved { serial, .. }] if serial == "D"));
+        assert!(!m.resume_search("C"));
+        m.released("D");
+        assert!(!m.resume_search("C"), "D's restoration is not acknowledged");
+        m.engine_restored("D");
+        assert!(m.resume_search("C"));
     }
 
     /// D is judged moved while C is inspected. C's inspection stops without an outcome, so no
@@ -3581,5 +3743,89 @@ mod tests {
         }
         assert_eq!(r.gathering[&2].probes.len(), KEEP_PROBES);
         assert_eq!(r.gathered(2), KEEP_PROBES + 50, "kept counts them all");
+    }
+
+    /// Only time with a controller moving in view uses up a placement budget: hours of a still
+    /// or empty view leave it as it was, and steady motion spends it in `PATIENCE_NS`.
+    #[test]
+    fn idle_or_still_time_does_not_use_up_the_placement_budget() {
+        let s = 1_000_000_000;
+        let mut b = Budget::default();
+        // nothing gathered for an hour, ticking every second
+        for t in 0..3600 {
+            b.tick(t * s, 0);
+        }
+        assert_eq!(b.active_ns(), 0);
+        // one probe, then the controller stays still for an hour
+        b.tick(3600 * s, 1);
+        for t in 3601..7200 {
+            b.tick(t * s, 1);
+        }
+        assert!(b.active_ns() <= ACTIVE_GAP_NS && !b.spent());
+        assert_eq!(b.idle_ns(7199 * s), 3599 * s);
+        // a restart keeps the time used and starts the idle time over
+        let used = b.active_ns();
+        b.restart(7200 * s);
+        b.tick(7200 * s, 0);
+        assert_eq!((b.active_ns(), b.idle_ns(7200 * s)), (used, 0));
+        // a long pause between two probes counts no more than the gap
+        b.tick(9000 * s, 2);
+        assert!(b.active_ns() <= 2 * ACTIVE_GAP_NS);
+        // steady motion, a new probe every second, spends it
+        let mut t = 9001;
+        let mut n = 3;
+        while !b.spent() {
+            b.tick(t * s, n);
+            t += 1;
+            n += 1;
+            assert!(t < 9000 + 200, "steady motion must spend the budget");
+        }
+        assert!(b.active_ns() >= PATIENCE_NS);
+        // a probe every 1.5 s, ticks every second: 3 minutes of motion spend it all
+        let mut b = Budget::default();
+        for t in 0..=181 {
+            b.tick(t * s, (2 * t as usize) / 3 + 1);
+        }
+        assert!(
+            b.active_ns() >= PATIENCE_NS - 2 * ACTIVE_GAP_NS,
+            "{}",
+            b.active_ns()
+        );
+    }
+
+    /// A pair is attributed only when one sensor's landmarks clearly moved and the other's
+    /// clearly stayed.
+    #[test]
+    fn a_pair_shift_is_attributed_only_when_the_landmarks_are_decisive() {
+        assert_eq!(attribute_pair([Some(1.5), Some(0.1)]), Some(0));
+        assert_eq!(attribute_pair([Some(0.2), Some(2.0)]), Some(1));
+        assert_eq!(attribute_pair([Some(1.5), Some(1.2)]), None);
+        assert_eq!(attribute_pair([Some(0.7), Some(0.1)]), None);
+        assert_eq!(attribute_pair([Some(1.5), None]), None);
+        assert_eq!(attribute_pair([None, None]), None);
+    }
+
+    /// Two still controllers seen in turn are no motion: each is thinned against its own last
+    /// kept pose, so alternating between them keeps nothing new.
+    #[test]
+    fn alternating_still_controllers_gather_nothing_new() {
+        let mut r = Reposer::default();
+        r.watch(0);
+        let at = |hand: usize, x: f64| Probe {
+            camera: 0,
+            hand,
+            device_id: 1 + hand as i32,
+            identity_epoch: 0,
+            world_from_model: Isometry3::translation(x, 1.0, 0.0),
+            pos_sd: 0.001,
+            blobs: vec![Vector2::zeros()],
+            labels: vec![(1 + hand as i32) << 8],
+            leds: None,
+        };
+        for _ in 0..50 {
+            r.add(at(0, -0.3));
+            r.add(at(1, 0.3));
+        }
+        assert_eq!(r.gathered(0), 2);
     }
 }

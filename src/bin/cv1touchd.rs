@@ -276,8 +276,9 @@ struct Daemon {
     /// Per hand, the percentage of IMU samples the radio lost over the last minute.
     radio_lost_percent: Mutex<[Option<f64>; 2]>,
     pending_frames_dropped: std::sync::atomic::AtomicU64,
-    /// Per sensor serial: its landmarks' newest shift (px) and how many were measured.
-    landmark_shifts: Mutex<std::collections::BTreeMap<String, (f64, f64, usize)>>,
+    /// Per sensor serial: its landmarks' newest shift (px), how many were measured, and when
+    /// that window began (host clock).
+    landmark_shifts: Mutex<std::collections::BTreeMap<String, (f64, f64, usize, u64)>>,
     /// Per sensor serial: where it stands with the pose watch (`repose`), for `status`.
     sensor_poses: Mutex<std::collections::BTreeMap<String, PoseNote>>,
     /// Active live camera extrinsics (`sensor_identity` -> `(serial, world_from_cam)`), seeded
@@ -290,6 +291,18 @@ struct Daemon {
     sensor_agreement: Mutex<std::collections::BTreeMap<String, track::tracker::CameraAgreement>>,
     /// Fewer than two sensors agree with each other (see `repose::Change::Unsure`).
     sensors_unsure: AtomicBool,
+    /// Two sensors whose relative pose changed without telling which moved: their serials and
+    /// how far (mm, degrees). Cleared by the next refit that finds them steady.
+    pair_unsure: Mutex<Option<(String, String, f64, f64)>>,
+    /// Moved sensors unplugged before they were placed (`status::sensor_identity`): plugged in
+    /// again, the engine and the tracker keep them out until they are.
+    quarantined: Mutex<std::collections::BTreeSet<String>>,
+    /// Sensors unplugged this session (`status::sensor_identity`): the pose they were tracked
+    /// at, which they are opened at again (`Reposing::retained`).
+    replug_poses: Mutex<std::collections::BTreeMap<String, nalgebra::Isometry3<f64>>>,
+    /// Where base stations stand (calibration world frame) whose landmarks moved in two or more
+    /// sensors.
+    moved_stations: Mutex<Vec<[f64; 3]>>,
     /// The calibration file the poses came from, which a sensor placed again is written to, and
     /// its fingerprint as loaded or last written: a file changed since is not written over.
     calibration: Mutex<Option<LoadedCalibration>>,
@@ -301,6 +314,8 @@ struct Daemon {
     active_identities: Mutex<[Option<String>; 2]>,
     auto_render_offsets: Mutex<Vec<align::RenderOffset>>,
     pending_render_fits: Mutex<Vec<PendingRenderFit>>,
+    /// Each hand's latest LED model and its controller's identity, for mirrored render fits.
+    body_leds: Mutex<[Option<BodyLeds>; 2]>,
     /// Asks `universe_watch` to measure now rather than at its next check.
     universe_recheck: AtomicBool,
     /// The base stations' raw poses as the SteamVR driver last reported them (`stations`), with
@@ -830,6 +845,8 @@ struct LandmarkWatch {
     alerts: std::collections::BTreeMap<String, LandmarkAlert>,
     /// Consecutive windows without any landmark measured, per sensor.
     missing: std::collections::BTreeMap<String, u32>,
+    /// Whether a window was published since the base stations were last checked.
+    fresh: bool,
 }
 
 impl LandmarkWatch {
@@ -856,6 +873,7 @@ impl LandmarkWatch {
                     },
                     alerts: Default::default(),
                     missing: Default::default(),
+                    fresh: false,
                 })
             }
             Ok(_) => None,
@@ -878,9 +896,62 @@ impl LandmarkWatch {
             .retain(|s, _| !cv1touch::status::same_sensor(s, serial));
     }
 
+    /// After a published window: the base stations whose landmarks moved in two or more
+    /// sensors (`align::moved_stations`), as the sensors in `pipe` stand, for `status`.
+    fn check_stations(&mut self, d: &Daemon, pipe: &Pipeline) {
+        if !mem::take(&mut self.fresh) {
+            return;
+        }
+        let cameras = pipe.registered_sensors();
+        let mut rays = Vec::new();
+        for (serial, reference, offsets) in self.monitor.offsets() {
+            let Some((_, registered, cam)) = cameras
+                .iter()
+                .find(|(_, s, _)| cv1touch::status::same_sensor(s, serial))
+            else {
+                continue;
+            };
+            if pipe.is_probed(registered) || pipe.is_ignored(registered) {
+                continue;
+            }
+            for (r, offset) in reference.iter().zip(offsets) {
+                let Some(dir) = cam.model.unproject(r) else {
+                    continue;
+                };
+                rays.push(align::LandmarkRay {
+                    sensor: cv1touch::status::sensor_identity(serial),
+                    origin: nalgebra::Point3::from(cam.world_from_cam.translation.vector),
+                    dir: cam.world_from_cam.rotation * dir.normalize(),
+                    shift_px: offset.map(|o| o.norm()),
+                    moved_dir: offset
+                        .and_then(|o| cam.model.unproject(&(r + o)))
+                        .map(|d| cam.world_from_cam.rotation * d.normalize()),
+                });
+            }
+        }
+        let moved: Vec<[f64; 3]> = align::moved_stations(&rays)
+            .iter()
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        let mut published = d.moved_stations.lock().unwrap();
+        if moved.len() != published.len() {
+            for p in &moved {
+                log!(
+                    "a base station near ({:.1}, {:.1}, {:.1}) m seems to have moved: its light shifted in two or more sensors",
+                    p[0], p[1], p[2]
+                );
+            }
+            if moved.is_empty() {
+                log!("no base station's light is seen moved any more");
+            }
+        }
+        *published = moved;
+    }
+
     /// Stops watching the sensor `serial`: its landmarks were learned where it stood.
     fn forget(&mut self, d: &Daemon, serial: &str) {
         self.monitor.forget(serial);
+        self.fresh = true;
         self.alerts
             .retain(|s, _| !cv1touch::status::same_sensor(s, serial));
         self.missing
@@ -912,14 +983,19 @@ impl LandmarkWatch {
     fn poll(&mut self, d: &Daemon, now: u64) {
         let alerts = &mut self.alerts;
         let missing = &mut self.missing;
-        let receive = |sensor: &str, shift: Option<track::landmarks::Shift>| {
+        let fresh = &mut self.fresh;
+        let receive = |sensor: &str, shift: Option<track::landmarks::Shift>, start: u64| {
+            *fresh = true;
             let mut out = d.landmark_shifts.lock().unwrap();
             let alert = alerts.entry(sensor.to_owned()).or_default();
             let notice = alert.update(shift.as_ref().map(|s| (s.shift.norm(), s.landmarks)));
             match shift {
                 Some(s) => {
                     missing.remove(sensor);
-                    out.insert(sensor.to_owned(), (s.shift.x, s.shift.y, s.landmarks));
+                    out.insert(
+                        sensor.to_owned(),
+                        (s.shift.x, s.shift.y, s.landmarks, start),
+                    );
                     match notice {
                         Some(LandmarkNotice::Moved) => log!("sensor {sensor}: its landmarks moved ({:+.2}, {:+.2}) px: it may have been knocked (cv1touch calibrate refine REC)", s.shift.x, s.shift.y),
                         Some(LandmarkNotice::Back) => log!("sensor {sensor}: landmarks back in place"),
@@ -1471,6 +1547,9 @@ fn led_entries_hash(model: &[engine::LedEntry]) -> u64 {
     h
 }
 
+/// A controller's identity and its LED model.
+type BodyLeds = (String, Vec<calib::capture::Led>);
+
 struct PendingRenderFit {
     hand: usize,
     identity: String,
@@ -1916,6 +1995,19 @@ fn publish_current_alignment(d: &Daemon) -> Vec<String> {
     notes
 }
 
+/// Whether `hand_name`'s controller `identity` wants an automatic render fit: it has none yet,
+/// or one not fitted together with `partner`, the other hand's controller whose LEDs are known.
+fn auto_fit_wanted(
+    auto: &[align::RenderOffset],
+    hand_name: &str,
+    identity: &str,
+    partner: Option<&str>,
+) -> bool {
+    auto.iter()
+        .find(|h| h.hand == hand_name && h.identity.as_deref() == Some(identity))
+        .is_none_or(|h| partner.is_some() && h.partner.as_deref() != partner)
+}
+
 fn process_pending_render_fits(d: &Daemon) {
     let jobs = mem::take(&mut *d.pending_render_fits.lock().unwrap());
     for PendingRenderFit {
@@ -1933,12 +2025,6 @@ fn process_pending_render_fits(d: &Daemon) {
         let manual_has_exact = manual
             .as_ref()
             .is_some_and(|r| r.has_identity(hand_name, &identity));
-        let auto_has_exact = d
-            .auto_render_offsets
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|h| h.hand == hand_name && h.identity.as_deref() == Some(identity.as_str()));
         let keep_legacy = !swapped
             && manual.as_ref().is_some_and(|r| {
                 r.hands
@@ -1949,50 +2035,144 @@ fn process_pending_render_fits(d: &Daemon) {
                         .iter()
                         .any(|h| h.hand == hand_name && h.identity.is_some())
             });
-        if !manual_has_exact && !auto_has_exact && !keep_legacy && !leds.is_empty() {
-            let obj_path = cv1touch::rendermodel::steamvr_body_obj(hand == HAND_LEFT);
-            if let Ok(text) = std::fs::read_to_string(&obj_path) {
-                if let Ok(mesh) = cv1touch::rendermodel::parse_obj(&text) {
-                    let fit = cv1touch::rendermodel::fit(&leds, &mesh);
-                    if fit.used >= 6 {
-                        let now_s = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_secs());
-                        let entry = align::RenderOffset {
-                            hand: hand_name.into(),
-                            identity: Some(identity.clone()),
-                            model_from_render: align::PoseEntry::from_iso(
-                                &fit.render_from_model.inverse(),
-                            ),
-                            rms_mm: fit.rms_m * 1e3,
-                            leds: fit.used,
-                        };
-                        let snapshot = {
-                            let mut mem_offsets = d.auto_render_offsets.lock().unwrap();
+        let mesh_of = |left: bool| {
+            std::fs::read_to_string(cv1touch::rendermodel::steamvr_body_obj(left))
+                .ok()
+                .and_then(|text| cv1touch::rendermodel::parse_obj(&text).ok())
+        };
+        // with the other hand's LEDs too, both are fitted together, mirror-consistent
+        let other_hand = 1 - hand;
+        let other = {
+            let active = d.active_identities.lock().unwrap()[other_hand].clone();
+            d.body_leds.lock().unwrap()[other_hand]
+                .clone()
+                .filter(|(id, l)| active.as_deref() == Some(id.as_str()) && !l.is_empty())
+        };
+        // a manual offset covers the other controller: one for it, or an untagged one that no
+        // automatic offset for it takes precedence over (`publish_current_alignment`)
+        let manual_other =
+            other.as_ref().is_some_and(|(id, _)| {
+                let other_name = ["left", "right"][other_hand];
+                let manual_has = |tagged: bool| {
+                    manual.as_ref().is_some_and(|r| {
+                        r.hands.iter().any(|h| {
+                            h.hand == other_name
+                                && if tagged {
+                                    h.identity.as_deref() == Some(id.as_str())
+                                } else {
+                                    h.identity.is_none()
+                                }
+                        })
+                    })
+                };
+                let auto_has =
+                    d.auto_render_offsets.lock().unwrap().iter().any(|h| {
+                        h.hand == other_name && h.identity.as_deref() == Some(id.as_str())
+                    });
+                manual_has(true) || (manual_has(false) && !auto_has)
+            });
+        // this controller wants a fit, or only the other one does: its earlier fit, made alone
+        // or with another controller, is redone together with this one
+        // fitted together only when the layouts correspond (`fit_mirrored`): only then does
+        // a fit with another partner want redoing
+        let together = other.as_ref().is_some_and(|(_, l)| {
+            let (left, right) = if hand == HAND_LEFT {
+                (leds.as_slice(), l.as_slice())
+            } else {
+                (l.as_slice(), leds.as_slice())
+            };
+            cv1touch::rendermodel::mirrorable(left, right)
+        });
+        let other_id = other
+            .as_ref()
+            .filter(|_| together)
+            .map(|(id, _)| id.as_str());
+        let (mine_wanted, theirs_wanted) = {
+            let auto = d.auto_render_offsets.lock().unwrap();
+            (
+                !manual_has_exact
+                    && !keep_legacy
+                    && auto_fit_wanted(&auto, hand_name, &identity, other_id),
+                !manual_other
+                    && other_id.is_some_and(|id| {
+                        auto_fit_wanted(&auto, ["left", "right"][other_hand], id, Some(&identity))
+                    }),
+            )
+        };
+        if (mine_wanted || theirs_wanted) && !leds.is_empty() {
+            // the other hand is fitted with this one only together; alone, it is not refitted
+            let other = other
+                .clone()
+                .filter(|_| together)
+                .and_then(|(id, l)| Some((id, l, mesh_of(other_hand == HAND_LEFT)?)));
+            let partner = |id: &str| other.is_some().then(|| id.to_string());
+            if let Some(mesh) = mesh_of(hand == HAND_LEFT) {
+                let (mine, theirs) = cv1touch::rendermodel::fit_hand(
+                    hand == HAND_LEFT,
+                    &leds,
+                    &mesh,
+                    other.as_ref().map(|(_, l, m)| (l.as_slice(), m)),
+                );
+                let mut fits = Vec::new();
+                if mine_wanted {
+                    let with = other.as_ref().and_then(|(id, _, _)| partner(id));
+                    fits.push((hand, identity.clone(), mine, with));
+                }
+                if let (Some((id, _, _)), Some(theirs)) = (&other, theirs) {
+                    if !manual_other {
+                        fits.push((other_hand, id.clone(), theirs, partner(&identity)));
+                    }
+                }
+                fits.retain(|(_, _, fit, _)| fit.used >= 6);
+                if !fits.is_empty() {
+                    let now_s = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let snapshot = {
+                        let mut mem_offsets = d.auto_render_offsets.lock().unwrap();
+                        for (h, id, fit, with) in &fits {
+                            let entry = align::RenderOffset {
+                                hand: ["left", "right"][*h].into(),
+                                identity: Some(id.clone()),
+                                model_from_render: align::PoseEntry::from_iso(
+                                    &fit.render_from_model.inverse(),
+                                ),
+                                rms_mm: fit.rms_m * 1e3,
+                                leds: fit.used,
+                                partner: with.clone(),
+                            };
                             if let Some(slot) = mem_offsets
                                 .iter_mut()
-                                .find(|h| h.hand == entry.hand && h.identity == entry.identity)
+                                .find(|o| o.hand == entry.hand && o.identity == entry.identity)
                             {
                                 *slot = entry;
                             } else {
                                 mem_offsets.push(entry);
                             }
-                            align::RenderOffsets {
-                                format: align::RENDER_FORMAT.into(),
-                                version: align::VERSION,
-                                created_unix_s: now_s,
-                                source: "auto-fit".into(),
-                                hands: mem_offsets.clone(),
-                            }
-                        };
-                        let auto_path = align::auto_render_path();
-                        if let Err(err) = align::save_auto_render(&auto_path, &snapshot) {
-                            log!("{hand_name}: could not save auto-fitted render offset: {err}");
-                        } else {
+                        }
+                        align::RenderOffsets {
+                            format: align::RENDER_FORMAT.into(),
+                            version: align::VERSION,
+                            created_unix_s: now_s,
+                            source: "auto-fit".into(),
+                            hands: mem_offsets.clone(),
+                        }
+                    };
+                    let auto_path = align::auto_render_path();
+                    if let Err(err) = align::save_auto_render(&auto_path, &snapshot) {
+                        log!("{hand_name}: could not save auto-fitted render offset: {err}");
+                    } else {
+                        for (h, _, fit, with) in &fits {
                             log!(
-                                "{hand_name}: auto-fitted render offset ({} LEDs, rms {:.2} mm)",
+                                "{}: auto-fitted render offset ({} LEDs, rms {:.2} mm{})",
+                                ["left", "right"][*h],
                                 fit.used,
-                                fit.rms_m * 1e3
+                                fit.rms_m * 1e3,
+                                if with.is_some() {
+                                    ", mirrored with the other hand"
+                                } else {
+                                    ""
+                                }
                             );
                         }
                     }
@@ -2872,8 +3052,9 @@ trait LiveSensors {
         attachment: &str,
         pose: Option<&engine::SensorPose>,
         reset_usb: bool,
+        parked: bool,
     ) -> Result<bool, String> {
-        let _ = reset_usb;
+        let _ = (reset_usb, parked);
         self.add_sensor(serial, attachment, pose)
     }
     fn poll_sensor_adds(&self) -> Vec<engine::SensorAdded>;
@@ -2897,8 +3078,9 @@ impl LiveSensors for Engine {
         attachment: &str,
         pose: Option<&engine::SensorPose>,
         reset_usb: bool,
+        parked: bool,
     ) -> Result<bool, String> {
-        Engine::add_sensor_with_reset(self, serial, attachment, pose, reset_usb)
+        Engine::add_sensor_with_reset(self, serial, attachment, pose, reset_usb, parked)
     }
     fn poll_sensor_adds(&self) -> Vec<engine::SensorAdded> {
         Engine::poll_sensor_adds(self)
@@ -3008,12 +3190,32 @@ fn service_sensors(
             adds
         };
         for (sensor, reset_usb) in adds {
-            let pose = modes::calibrated_pose(&d.opts.lock().unwrap(), &sensor.serial).cloned();
+            // a sensor plugged in again starts at the pose it had this session, and a moved one
+            // not placed yet starts out of tracking (`Reposing::forget`)
+            let id = cv1touch::status::sensor_identity(&sensor.serial);
+            let pose = d
+                .replug_poses
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map(|iso| {
+                    let (orient, pos) = calib::iso_to_xyzw(iso);
+                    engine::SensorPose {
+                        serial: sensor.serial.clone(),
+                        orient,
+                        pos,
+                    }
+                })
+                .or_else(|| {
+                    modes::calibrated_pose(&d.opts.lock().unwrap(), &sensor.serial).cloned()
+                });
+            let parked = d.quarantined.lock().unwrap().contains(&id);
             match e.add_sensor_with_reset(
                 &sensor.serial,
                 &sensor.attachment,
                 pose.as_ref(),
                 reset_usb,
+                parked,
             ) {
                 Ok(true) => {
                     d.rec
@@ -3269,6 +3471,12 @@ fn begin_engine_session(d: &Daemon) {
     d.sensor_poses.lock().unwrap().clear();
     d.sensor_agreement.lock().unwrap().clear();
     d.sensors_unsure.store(false, Ordering::Relaxed);
+    // landmark evidence and the warnings drawn from it belong to the session that measured it
+    d.landmark_shifts.lock().unwrap().clear();
+    *d.pair_unsure.lock().unwrap() = None;
+    d.quarantined.lock().unwrap().clear();
+    d.replug_poses.lock().unwrap().clear();
+    d.moved_stations.lock().unwrap().clear();
 }
 
 /// One open engine, including setup and the radio scope, borrows its owner's native resources.
@@ -3815,9 +4023,6 @@ impl LoadedCalibration {
 
 /// How many `.bak-*` copies of the calibration file are kept beside it, newest first.
 const KEPT_BACKUPS: usize = 10;
-/// A probed sensor that gathers no labelled sighting of a controller in this long is let go: it
-/// was not it that moved, or nothing was in its view.
-const PROBATION_NS: u64 = 30_000_000_000;
 /// A sensor placed again this many times in `PLACEMENTS_WINDOW_NS` is given up on.
 const MAX_PLACEMENTS: usize = 3;
 const PLACEMENTS_WINDOW_NS: u64 = 1_800_000_000_000;
@@ -3839,6 +4044,9 @@ enum PoseChange {
     /// A sensor judged moved: the engine inspects both hands' labels on it, without tracking
     /// with it, while it is placed again.
     Placing(String),
+    /// A moved sensor that frees the search slot without a pose: its engine search ends at
+    /// once, and the engine still does not track with it, as one inspected after its deadline.
+    Park(String),
     /// The sensor's pose, placed again from the others (or given back, as calibrated, when it
     /// could not be placed: the engine stops its search then).
     Set(Reposed),
@@ -3852,7 +4060,9 @@ enum PoseChange {
 impl PoseChange {
     fn serial(&self) -> &str {
         match self {
-            PoseChange::Inspect(serial, _) | PoseChange::Placing(serial) => serial,
+            PoseChange::Inspect(serial, _)
+            | PoseChange::Placing(serial)
+            | PoseChange::Park(serial) => serial,
             PoseChange::Set(r) => &r.serial,
             PoseChange::Refit(batch) => batch.first().map_or("", |(r, _)| r.serial.as_str()),
         }
@@ -3871,6 +4081,9 @@ struct Reposed {
     moved_mm: f64,
     turned_deg: f64,
     write: bool,
+    /// The other sensors' poses in the world frame this pose is in. Session refits move them
+    /// without writing them, so a written pose is first carried into the saved file's frame.
+    frame: Vec<(String, nalgebra::Isometry3<f64>)>,
 }
 
 /// Confirmation from the engine thread that a bumped sensor's new pose from a joint refit was
@@ -3906,8 +4119,14 @@ fn restore_engine_pose(link: &RadioLink, pipe: &mut Pipeline, serial: &str, remo
     let Some(cam) = pipe.camera(serial) else {
         return;
     };
-    let (orient_xyzw, pos) = calib::iso_to_xyzw(&cam.world_from_cam);
-    let change = PoseChange::Set(Reposed {
+    let change = PoseChange::Set(unwritten_pose(serial, &cam.world_from_cam));
+    link.reposed.lock().unwrap().push((change, removals));
+}
+
+/// A pose for the engine that is not written to the calibration.
+fn unwritten_pose(serial: &str, world_from_cam: &nalgebra::Isometry3<f64>) -> Reposed {
+    let (orient_xyzw, pos) = calib::iso_to_xyzw(world_from_cam);
+    Reposed {
         serial: serial.to_string(),
         orient_xyzw,
         pos,
@@ -3916,8 +4135,8 @@ fn restore_engine_pose(link: &RadioLink, pipe: &mut Pipeline, serial: &str, remo
         moved_mm: 0.0,
         turned_deg: 0.0,
         write: false,
-    });
-    link.reposed.lock().unwrap().push((change, removals));
+        frame: Vec::new(),
+    }
 }
 
 /// The log line for a movement verdict, from the evidence that decided it: the last window's
@@ -3982,8 +4201,16 @@ fn dropped_line(serial: &str) -> String {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum PoseNote {
-    /// It moved: its frames are probed, not tracked with, until it is placed again.
-    Moved { since_ns: u64, attempts: u32 },
+    /// It moved: its frames are probed, not tracked with, until it is placed again or found
+    /// where it was calibrated. `unplaced` once `PATIENCE_NS` of controller motion in its view
+    /// brought no pose; `retry_ns` while it waits to try again (`Reposing::parked`).
+    Moved {
+        since_ns: u64,
+        attempts: u32,
+        unplaced: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_ns: Option<u64>,
+    },
     Placed {
         at_ns: u64,
         moved_mm: f64,
@@ -4049,6 +4276,34 @@ struct SolveJob {
     bodies: [Option<Vec<calib::capture::Led>>; 2],
 }
 
+/// Two sensors whose relative pose changed in an accepted refit that could not tell which of
+/// them moved.
+struct UnsurePair {
+    a: String,
+    b: String,
+    /// When the change was first seen: only landmark windows begun since tell which moved.
+    since_ns: u64,
+    /// When landmarks first told which one moved: the sensors' agreement starts over then, so
+    /// only what they see since vouches for the kept refit.
+    told_ns: Option<u64>,
+    /// Each sensor's landmark shift when a refit last found it steady (`landmark_base`), which
+    /// later windows are measured from (from where the landmarks were learned, without one).
+    before: [Option<(f64, f64)>; 2],
+    /// The second sensor's pose relative to the first as that refit fitted it: a change of
+    /// it is a new shift, judged from landmarks afresh.
+    relative: nalgebra::Isometry3<f64>,
+    /// The newest such refit, until it is attributed.
+    refit: Option<KeptRefit>,
+}
+
+/// An accepted refit kept for later attribution: the removals it was made with, and every
+/// sensor's pose once it was applied, which must still hold when it is attributed.
+struct KeptRefit {
+    res: calib::refit::RefitResult,
+    removals: std::collections::BTreeMap<String, u64>,
+    poses: Vec<(String, nalgebra::Isometry3<f64>)>,
+}
+
 /// One background session-fresh joint sensor refit request.
 struct RefitJob {
     version: u64,
@@ -4106,6 +4361,15 @@ struct Reposing {
     unsure_logged: u64,
     /// When each probed sensor was handed over (tick clock).
     probed_since: std::collections::BTreeMap<String, u64>,
+    /// The active placement time each probed sensor has used, and when its engine label search
+    /// last started (tick clock): a search lasts `PATIENCE_NS`, and is started again while the
+    /// sensor waits to be placed.
+    budgets: std::collections::BTreeMap<String, (repose::Budget, u64)>,
+    /// Moved sensors that freed the search slot without a pose, their placement time spent or
+    /// no probe kept for `RETRY_NS`, and when each tries again: they stay probed, out of
+    /// tracking. Their gathering restarts with each try, as the other sensors' poses may have
+    /// changed meanwhile; a try lasts as long as a first one.
+    parked: std::collections::BTreeMap<String, u64>,
     /// When each sensor was placed again (tick clock), newest last.
     placements: std::collections::BTreeMap<String, Vec<u64>>,
     /// Per sensor: releases in a row (false alarms, timeouts) and when the last was; each one
@@ -4140,6 +4404,20 @@ struct Reposing {
     /// Whether the last refit finished with a rejection (prevents a static elevated residual floor
     /// from shortening the post-rejection backoff indefinitely).
     refit_last_rejected: bool,
+    /// Sensors unplugged this session (`status::sensor_identity`): their anchor and the pose
+    /// they were tracked at, given back when they are plugged in again (`note_sensor_added`).
+    retained:
+        std::collections::BTreeMap<String, (nalgebra::Isometry3<f64>, nalgebra::Isometry3<f64>)>,
+    /// Sensors plugged in again whose retained pose the engine is still to get.
+    reapply: Vec<String>,
+    /// Moved sensors plugged in again before they were placed (`Daemon::quarantined`): they
+    /// stay out of tracking, and are placed as moved ones are.
+    requarantine: Vec<String>,
+    /// Two sensors whose relative pose changed without telling which moved (`d.pair_unsure`).
+    pair_since: Option<UnsurePair>,
+    /// Per sensor (`status::sensor_identity`): its landmark shift when an accepted refit last
+    /// found its pose steady, which a later pair shift's landmarks are measured from.
+    landmark_base: std::collections::BTreeMap<String, (f64, f64)>,
     /// Pose updates already committed to `d.session_poses` and recorded as `SENSOR_POSES`, waiting
     /// for older queued frames (`epoch < target_epoch`) to be consumed under the previous poses.
     pending_poses: std::collections::VecDeque<(u64, PendingPoseUpdate)>,
@@ -4208,6 +4486,8 @@ impl Reposing {
             unsure_until: 0,
             unsure_logged: 0,
             probed_since: Default::default(),
+            budgets: Default::default(),
+            parked: Default::default(),
             placements: Default::default(),
             releases: Default::default(),
             removals: Default::default(),
@@ -4224,6 +4504,11 @@ impl Reposing {
             refit_regime_trims: 0,
             refit_last_rejected: false,
             pending_poses: Default::default(),
+            pair_since: None,
+            landmark_base: Default::default(),
+            retained: Default::default(),
+            reapply: Vec::new(),
+            requarantine: Vec::new(),
         }
     }
 
@@ -4243,6 +4528,16 @@ impl Reposing {
     /// The sensor was removed: whatever it left goes, and its count of removals advances.
     fn forget(&mut self, serial: &str, pipe: &mut Pipeline) {
         let id = cv1touch::status::sensor_identity(serial);
+        if pipe.is_probed(serial) {
+            // kept out when it comes back (`retire_radio_sensor`)
+        } else if let (Some(cam), Some(anchor)) = (pipe.camera(serial), self.anchors.get(&id)) {
+            self.retained
+                .insert(id.clone(), (*anchor, cam.world_from_cam));
+        }
+        self.reapply
+            .retain(|s| !cv1touch::status::same_sensor(s, serial));
+        self.requarantine
+            .retain(|s| !cv1touch::status::same_sensor(s, serial));
         *self.removals.entry(id.clone()).or_default() += 1;
         self.anchors.remove(&id);
         self.refit_skipped.remove(&id);
@@ -4255,10 +4550,14 @@ impl Reposing {
         self.monitor.forget(serial);
         self.probed_since
             .retain(|s, _| !cv1touch::status::same_sensor(s, serial));
+        self.parked
+            .retain(|s, _| !cv1touch::status::same_sensor(s, serial));
         self.placements
             .retain(|s, _| !cv1touch::status::same_sensor(s, serial));
         self.releases
             .retain(|s, _| !cv1touch::status::same_sensor(s, serial));
+        // an unsure pair stays unsure: plugged in again, the sensor comes back at the pose the
+        // pair's refit gave it (`note_sensor_added`)
     }
 
     fn sync_anchors(&mut self, pipe: &Pipeline) {
@@ -4368,6 +4667,16 @@ impl Reposing {
                     w.forget(d, &serial);
                 }
                 let (orient_xyzw, pos) = calib::iso_to_xyzw(&world_from_cam);
+                let frame = pipe
+                    .registered_sensors()
+                    .into_iter()
+                    .filter(|(_, s, _)| {
+                        !cv1touch::status::same_sensor(s, &serial)
+                            && !pipe.is_probed(s)
+                            && !pipe.is_ignored(s)
+                    })
+                    .map(|(_, s, cam)| (s, cam.world_from_cam))
+                    .collect();
                 let change = PoseChange::Set(Reposed {
                     serial: serial.clone(),
                     orient_xyzw,
@@ -4377,6 +4686,7 @@ impl Reposing {
                     moved_mm,
                     turned_deg,
                     write: true,
+                    frame,
                 });
                 link.reposed.lock().unwrap().push((change, removals));
                 d.sensor_poses.lock().unwrap().insert(
@@ -4452,13 +4762,39 @@ impl Reposing {
         refit_applied
     }
 
-    fn note_sensor_added(&mut self, serial: &str, world_from_cam: nalgebra::Isometry3<f64>) {
+    /// A sensor plugged in at its saved pose `world_from_cam`. Returns the pose to track it at:
+    /// the one it had when it was unplugged this session, with its anchor then, so it stays in
+    /// the frame of the session refits and placements the others keep. The calibration they
+    /// came from is this session's: a changed one reopens the engine, and with it this.
+    fn note_sensor_added(
+        &mut self,
+        serial: &str,
+        world_from_cam: nalgebra::Isometry3<f64>,
+    ) -> nalgebra::Isometry3<f64> {
         let id = cv1touch::status::sensor_identity(serial);
-        self.anchors.insert(id.clone(), world_from_cam);
+        let (anchor, pose) = match self.retained.remove(&id) {
+            Some(retained) => {
+                self.reapply.push(serial.to_string());
+                // a kept pair refit holds for it as before
+                let removals = self.removals(serial);
+                let kept = self.pair_since.as_mut().and_then(|p| p.refit.as_mut());
+                if let Some(slot) = kept.and_then(|k| {
+                    k.removals
+                        .iter_mut()
+                        .find(|(s, _)| cv1touch::status::same_sensor(s, serial))
+                }) {
+                    *slot.1 = removals;
+                }
+                retained
+            }
+            None => (world_from_cam, world_from_cam),
+        };
+        self.anchors.insert(id.clone(), anchor);
         self.refit_skipped.insert(id);
         self.refit_regime_trims = 0;
         self.refit_last_rejected = false;
         self.refit_version = self.refit_version.wrapping_add(1);
+        pose
     }
 
     fn repose_busy(&self) -> bool {
@@ -4486,6 +4822,7 @@ impl Reposing {
         pipe.reset_agreement(serial);
         self.probed_since
             .retain(|s, _| !cv1touch::status::same_sensor(s, serial));
+        self.parked.remove(serial);
         let cooldown = if reason == repose::LetGo::Starved {
             self.monitor.starved_retry(serial)
         } else {
@@ -4561,6 +4898,8 @@ impl Reposing {
             PoseNote::Moved {
                 since_ns: now,
                 attempts: 0,
+                unplaced: false,
+                retry_ns: None,
             },
         );
         Some(moved_line(&serial, &by))
@@ -4696,6 +5035,40 @@ impl Reposing {
                     .write(recorder::IDENTITIES_RETIRED, now, &[serial.as_bytes()]);
             }
         }
+        // a moved sensor plugged in again before it was placed waits to be placed, out of tracking
+        for serial in mem::take(&mut self.requarantine) {
+            if pipe.camera(&serial).is_none() {
+                continue;
+            }
+            self.monitor.hand_over_parked(&serial);
+            self.parked.insert(serial.clone(), now);
+            d.sensor_poses.lock().unwrap().insert(
+                serial.clone(),
+                PoseNote::Moved {
+                    since_ns: now,
+                    attempts: 0,
+                    unplaced: false,
+                    retry_ns: Some(now),
+                },
+            );
+            let removals = self.removals(&serial);
+            link.reposed
+                .lock()
+                .unwrap()
+                .push((PoseChange::Park(serial.clone()), removals));
+            log!("sensor {serial}: plugged in again before it was placed; it stays out of tracking until it is");
+        }
+        // a sensor plugged in again gets the pose it had, as the engine's other sensors do
+        for serial in mem::take(&mut self.reapply) {
+            if let Some(cam) = pipe.camera(&serial) {
+                let pose = unwritten_pose(&serial, &cam.world_from_cam);
+                let removals = self.removals(&serial);
+                link.reposed
+                    .lock()
+                    .unwrap()
+                    .push((PoseChange::Refit(vec![(pose, removals)]), removals));
+            }
+        }
         self.apply_ready_poses(d, link, pipe, watch);
         let saved_bumps = link
             .refit_saved
@@ -4772,6 +5145,7 @@ impl Reposing {
                     self.releases.remove(&serial);
                     self.reposer.forget(camera);
                     self.probed_since.remove(&serial);
+                    self.parked.remove(&serial);
                     self.monitor.released(&serial);
                     self.anchors.insert(
                         cv1touch::status::sensor_identity(&serial),
@@ -4808,6 +5182,7 @@ impl Reposing {
                     // frame; our tracker keeps the sensor out, and its frames are dropped
                     pipe.ignore(&serial, true);
                     self.probed_since.remove(&serial);
+                    self.parked.remove(&serial);
                     self.monitor.search_finished(&serial);
                     restore_engine_pose(link, pipe, &serial, self.removals(&serial));
                     d.sensor_poses.lock().unwrap().insert(
@@ -4851,36 +5226,109 @@ impl Reposing {
         let said = self.apply_changes(d, link, pipe, changes, now);
         d.sensors_unsure
             .store(now < self.unsure_until, Ordering::Relaxed);
-        // a probed sensor that gathers no labelled sighting in `PROBATION_NS`, or whose probes
-        // bring no pose in `PATIENCE_NS`, is let go, so that the engine's search on it ends
-        let waited_out: Vec<(String, repose::LetGo)> = self
-            .probed_since
-            .iter()
-            .filter_map(|(serial, since)| {
-                let waited = now.saturating_sub(*since);
-                let gathered = pipe
-                    .camera_id(serial)
-                    .is_some_and(|c| self.reposer.gathered(c) > 0);
-                let reason = if !gathered && waited >= PROBATION_NS {
-                    if repose::IdentityEvidence::starved(&pipe.identity_evidence(serial), [true; 2])
-                    {
-                        repose::LetGo::Starved
-                    } else {
-                        repose::LetGo::Unseen
-                    }
-                } else if waited >= repose::PATIENCE_NS {
-                    repose::LetGo::TimedOut
-                } else {
-                    return None;
-                };
-                Some((serial.clone(), reason))
-            })
-            .collect();
-        for (serial, reason) in waited_out {
-            self.release(d, link, pipe, &serial, now, reason);
-        }
         for probe in std::mem::take(&mut pipe.probes) {
             self.reposer.add(probe);
+        }
+        // A probed sensor stays out of tracking until it is placed again or found where it was
+        // calibrated (a false alarm). Only time with a controller moving in its view counts
+        // toward its placement budget; once that is spent without a pose, status says so. Spent,
+        // or with no probe kept for a while, it frees the search slot, and tries again now and
+        // then while the slot is free, keeping what is left of its budget.
+        self.budgets
+            .retain(|s, _| self.probed_since.contains_key(s) || self.parked.contains_key(s));
+        let mut unplaced = Vec::new();
+        let mut park = Vec::new();
+        let mut renew = Vec::new();
+        for (serial, since) in &self.probed_since {
+            let gathered = pipe
+                .camera_id(serial)
+                .map_or(0, |c| self.reposer.gathered(c));
+            let (budget, searched) = self
+                .budgets
+                .entry(serial.clone())
+                .or_insert((repose::Budget::default(), *since));
+            let was = budget.spent();
+            budget.tick(now, gathered);
+            if budget.spent() && !was {
+                unplaced.push(serial.clone());
+            }
+            if budget.spent() || budget.idle_ns(now) >= repose::RETRY_NS {
+                park.push(serial.clone());
+            } else if now.saturating_sub(*searched) >= repose::PATIENCE_NS {
+                *searched = now;
+                renew.push(serial.clone());
+            }
+        }
+        for serial in renew {
+            let removals = self.removals(&serial);
+            link.reposed
+                .lock()
+                .unwrap()
+                .push((PoseChange::Placing(serial), removals));
+        }
+        for serial in unplaced {
+            if let Some(PoseNote::Moved { unplaced, .. }) =
+                d.sensor_poses.lock().unwrap().get_mut(&serial)
+            {
+                *unplaced = true;
+            }
+            log!(
+                "sensor {serial}: no pose for it after 3 minutes of controller motion in its view; it stays out of tracking until it is placed or found where it was calibrated"
+            );
+        }
+        for serial in park {
+            self.probed_since.remove(&serial);
+            if self.budgets.get(&serial).is_some_and(|(b, _)| b.spent()) {
+                self.budgets.remove(&serial);
+            }
+            if let Some(camera) = pipe.camera_id(&serial) {
+                self.reposer.forget(camera);
+            }
+            self.parked
+                .insert(serial.clone(), now + repose::RETRY_UNPLACED_NS);
+            if let Some(PoseNote::Moved { retry_ns, .. }) =
+                d.sensor_poses.lock().unwrap().get_mut(&serial)
+            {
+                *retry_ns = Some(now + repose::RETRY_UNPLACED_NS);
+            }
+            self.monitor.search_parked(&serial);
+            let removals = self.removals(&serial);
+            link.reposed
+                .lock()
+                .unwrap()
+                .push((PoseChange::Park(serial), removals));
+        }
+        let retry = self
+            .parked
+            .iter()
+            .find(|(_, &at)| now >= at)
+            .map(|(serial, _)| serial.clone());
+        if let Some(serial) = retry.filter(|s| !self.repose_busy() && self.monitor.resume_search(s))
+        {
+            if let Some(camera) = pipe.camera_id(&serial) {
+                self.reposer.watch(camera);
+            }
+            let (budget, searched) = self
+                .budgets
+                .entry(serial.clone())
+                .or_insert((repose::Budget::default(), now));
+            budget.restart(now);
+            *searched = now;
+            self.probed_since.insert(serial.clone(), now);
+            self.parked.remove(&serial);
+            if let Some(PoseNote::Moved { retry_ns, .. }) =
+                d.sensor_poses.lock().unwrap().get_mut(&serial)
+            {
+                *retry_ns = None;
+            }
+            let removals = self.removals(&serial);
+            link.reposed
+                .lock()
+                .unwrap()
+                .push((PoseChange::Placing(serial.clone()), removals));
+            log!(
+                "sensor {serial}: not placed yet; trying again to place it from the other sensors"
+            );
         }
         if let Some(job) = self.reposer.batch() {
             let model = pipe
@@ -4900,10 +5348,12 @@ impl Reposing {
                 log!("the solver thread for moved sensors is gone");
             }
         }
-        let refit_applied = if self.pending_poses.is_empty() {
-            self.tick_session_refit(d, link, pipe, watch, &agreement, now)
-        } else {
+        let refit_applied = if !self.pending_poses.is_empty() {
             false
+        } else if self.recheck_pair(d, link, pipe, watch, &agreement, now) {
+            true
+        } else {
+            self.tick_session_refit(d, link, pipe, watch, &agreement, now)
         };
         let published_agreement = if refit_applied {
             pipe.camera_agreement()
@@ -4912,6 +5362,344 @@ impl Reposing {
         };
         *d.sensor_agreement.lock().unwrap() = published_agreement.into_iter().collect();
         said
+    }
+
+    /// Each sensor's newest landmark shift (px) measured over at least two landmarks, in a
+    /// window begun at or after `since_ns` (any, with 0).
+    fn landmark_shift(d: &Daemon, serial: &str, since_ns: u64) -> Option<(f64, f64)> {
+        let shifts = d.landmark_shifts.lock().unwrap();
+        shifts
+            .iter()
+            .find(|(s, _)| cv1touch::status::same_sensor(s, serial))
+            .filter(|(_, (_, _, n, at))| *n >= 2 && *at >= since_ns)
+            .map(|(_, (x, y, _, _))| (*x, *y))
+    }
+
+    /// How far each of an unsure pair's sensors' landmarks moved (`None`: not measured) from
+    /// where they were when its shift was first seen to the newest window begun since.
+    fn landmark_px(d: &Daemon, pair: &UnsurePair) -> [Option<f64>; 2] {
+        [(&pair.a, pair.before[0]), (&pair.b, pair.before[1])].map(|(serial, before)| {
+            let (x, y) = Self::landmark_shift(d, serial, pair.since_ns)?;
+            let (x0, y0) = before.unwrap_or_default();
+            Some((x - x0).hypot(y - y0))
+        })
+    }
+
+    /// Two sensors whose relative pose changed in an accepted refit: when their landmarks, in
+    /// windows begun since the change was first seen, tell which one moved, the other keeps its
+    /// anchored pose and the moved one is returned to be saved; otherwise the pair is reported
+    /// as unsure. A refit of both without such a shift clears it.
+    fn attribute_pair_shift(
+        &mut self,
+        d: &Daemon,
+        res: &mut calib::refit::RefitResult,
+        now: u64,
+    ) -> Option<String> {
+        let Some((moved_m, turned_rad)) = res.pair_shift.filter(|_| res.sensors.len() == 2) else {
+            // only a refit of both resolves an unsure pair
+            let fitted = |serial: &str| {
+                res.sensors
+                    .iter()
+                    .any(|s| cv1touch::status::same_sensor(&s.serial, serial))
+            };
+            if self
+                .pair_since
+                .as_ref()
+                .is_none_or(|p| fitted(&p.a) && fitted(&p.b))
+            {
+                self.pair_since = None;
+                *d.pair_unsure.lock().unwrap() = None;
+            }
+            // the refit found these sensors steady: their landmarks are where they are now
+            for s in &res.sensors {
+                if let Some(xy) = Self::landmark_shift(d, &s.serial, 0) {
+                    self.landmark_base
+                        .insert(cv1touch::status::sensor_identity(&s.serial), xy);
+                }
+            }
+            return None;
+        };
+        let relative = res.sensors[0].world_from_cam.inverse() * res.sensors[1].world_from_cam;
+        let same_shift = self.pair_since.as_ref().is_some_and(|p| {
+            let change = p.relative.inverse() * relative;
+            cv1touch::status::same_sensor(&p.a, &res.sensors[0].serial)
+                && cv1touch::status::same_sensor(&p.b, &res.sensors[1].serial)
+                && change.translation.vector.norm() < calib::refit::PAIR_SHIFT_M
+                && change.rotation.angle() < calib::refit::PAIR_SHIFT_RAD
+        });
+        if !same_shift {
+            self.pair_since = Some(UnsurePair {
+                a: res.sensors[0].serial.clone(),
+                b: res.sensors[1].serial.clone(),
+                since_ns: now,
+                told_ns: None,
+                before: [0, 1].map(|i| {
+                    let id = cv1touch::status::sensor_identity(&res.sensors[i].serial);
+                    self.landmark_base.get(&id).copied()
+                }),
+                relative,
+                refit: None,
+            });
+        }
+        let landmark_px = self
+            .pair_since
+            .as_ref()
+            .map_or([None; 2], |p| Self::landmark_px(d, p));
+        let anchor = |serial: &str| {
+            self.anchors
+                .get(&cv1touch::status::sensor_identity(serial))
+                .copied()
+        };
+        let limits = daemon_refit_options();
+        let attributed = repose::attribute_pair(landmark_px).and_then(|moved| {
+            let kept = 1 - moved;
+            let kept_anchor = anchor(&res.sensors[kept].serial)?;
+            let moved_anchor = anchor(&res.sensors[moved].serial)?;
+            // the whole change on one sensor must stay within the refit's own limits
+            let relative =
+                res.sensors[kept].world_from_cam.inverse() * res.sensors[moved].world_from_cam;
+            let delta = moved_anchor.inverse() * (kept_anchor * relative);
+            (delta.translation.vector.norm() <= limits.max_sensor_delta_m
+                && delta.rotation.angle() <= limits.max_sensor_delta_rad)
+                .then_some((moved, kept, kept_anchor, moved_anchor))
+        });
+        let Some((moved, kept, kept_anchor, moved_anchor)) = attributed else {
+            let (a, b) = (res.sensors[0].serial.clone(), res.sensors[1].serial.clone());
+            log!(
+                "{}",
+                repose::pair_unsure_advice(&a, &b, moved_m * 1e3, turned_rad.to_degrees())
+            );
+            *d.pair_unsure.lock().unwrap() = Some((a, b, moved_m * 1e3, turned_rad.to_degrees()));
+            return None;
+        };
+        self.pair_since = None;
+        *d.pair_unsure.lock().unwrap() = None;
+        let relative =
+            res.sensors[kept].world_from_cam.inverse() * res.sensors[moved].world_from_cam;
+        for (i, pose, was) in [
+            (kept, kept_anchor, kept_anchor),
+            (moved, kept_anchor * relative, moved_anchor),
+        ] {
+            let s = &mut res.sensors[i];
+            let delta = was.inverse() * pose;
+            s.world_from_cam = pose;
+            s.delta_m = delta.translation.vector.norm();
+            s.delta_rad = delta.rotation.angle();
+        }
+        log!(
+            "sensor {}: its landmarks moved and those of sensor {} did not: it is the one of the two that moved",
+            res.sensors[moved].serial,
+            res.sensors[kept].serial
+        );
+        Some(res.sensors[moved].serial.clone())
+    }
+
+    /// An unsure pair whose landmarks, in windows begun since its shift was first seen, now tell
+    /// which one moved: its refit is applied again and attributed, if the sensors still stand
+    /// where it put them and agree with what they see there (`agreement`, started over when the
+    /// landmarks told); each refit is tried once. Returns whether `pipe` took it.
+    #[allow(clippy::too_many_arguments)]
+    fn recheck_pair(
+        &mut self,
+        d: &Daemon,
+        link: &RadioLink,
+        pipe: &mut Pipeline,
+        watch: &mut Option<LandmarkWatch>,
+        agreement: &[(String, track::tracker::CameraAgreement)],
+        now: u64,
+    ) -> bool {
+        if self.repose_busy() {
+            return false;
+        }
+        let Some(pair) = self.pair_since.as_mut() else {
+            return false;
+        };
+        let landmark_px = Self::landmark_px(d, pair);
+        let agrees = |serial: &str| {
+            agreement.iter().any(|(s, a)| {
+                cv1touch::status::same_sensor(s, serial)
+                    && a.samples >= REFIT_ELEVATED_MIN_SAMPLES
+                    && a.median_px < REFIT_ELEVATED_MEDIAN_PX
+                    && a.bias_px.norm() < REFIT_ELEVATED_BIAS_PX
+            })
+        };
+        if repose::attribute_pair(landmark_px).is_none() {
+            return false;
+        }
+        if pair.told_ns.is_none() {
+            pair.told_ns = Some(now);
+            for serial in [pair.a.clone(), pair.b.clone()] {
+                pipe.reset_agreement(&serial);
+                self.monitor.reset_agreement(&serial);
+            }
+            return false;
+        }
+        if !agrees(&pair.a) || !agrees(&pair.b) {
+            return false;
+        }
+        let Some(kept) = pair.refit.take() else {
+            return false;
+        };
+        if Self::sensor_poses(pipe) != kept.poses {
+            return false;
+        }
+        let applied =
+            self.apply_accepted_refit(d, link, pipe, watch, kept.res, &kept.removals, now);
+        if let Some(pair) = self.pair_since.as_mut() {
+            pair.refit = None;
+        }
+        applied
+    }
+
+    /// Every registered sensor's pose.
+    fn sensor_poses(pipe: &Pipeline) -> Vec<(String, nalgebra::Isometry3<f64>)> {
+        pipe.registered_sensors()
+            .into_iter()
+            .map(|(_, serial, cam)| (serial, cam.world_from_cam))
+            .collect()
+    }
+
+    /// Applies an accepted refit `res`, made with `removals`; returns whether `pipe` took it.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_accepted_refit(
+        &mut self,
+        d: &Daemon,
+        link: &RadioLink,
+        pipe: &mut Pipeline,
+        watch: &mut Option<LandmarkWatch>,
+        mut res: calib::refit::RefitResult,
+        removals: &std::collections::BTreeMap<String, u64>,
+        now: u64,
+    ) -> bool {
+        let still_valid = res.sensors.iter().all(|s| {
+            pipe.camera(&s.serial).is_some()
+                && !pipe.is_probed(&s.serial)
+                && !pipe.is_ignored(&s.serial)
+                && removals.get(&s.serial).copied() == Some(self.removals(&s.serial))
+        });
+        if !still_valid {
+            self.refit_last_at = Some(now);
+            self.refit_cooldown_ns = REFIT_ERROR_COOLDOWN_NS;
+            self.refit_last_samples = pipe.refit_total_samples();
+            return false;
+        }
+        let paired = self.attribute_pair_shift(d, &mut res, now);
+        // an unsure pair keeps the refit, to be attributed once landmarks tell (`tick`)
+        let of_pair = |p: &UnsurePair| {
+            res.pair_shift.is_some()
+                && res.sensors.len() == 2
+                && cv1touch::status::same_sensor(&p.a, &res.sensors[0].serial)
+                && cv1touch::status::same_sensor(&p.b, &res.sensors[1].serial)
+        };
+        if let Some(pair) = self
+            .pair_since
+            .as_mut()
+            .filter(|p| paired.is_none() && of_pair(p))
+        {
+            let mut poses = Self::sensor_poses(pipe);
+            for (serial, pose) in &mut poses {
+                if let Some(s) = res.sensors.iter().find(|s| s.serial == *serial) {
+                    *pose = s.world_from_cam;
+                }
+            }
+            pair.refit = Some(KeptRefit {
+                res: res.clone(),
+                removals: removals.clone(),
+                poses,
+            });
+        }
+        let bumped = res.bumped_sensor().map(|b| b.serial.clone()).or(paired);
+        let persist_bump = bumped
+            .as_ref()
+            .is_some_and(|serial| self.placements.get(serial).map_or(0, Vec::len) < MAX_PLACEMENTS);
+        let mut max_mm = 0.0_f64;
+        let mut max_deg = 0.0_f64;
+        let mut bumped_summary: Option<(String, f64, f64, f64, f64)> = None;
+        let mut pending_sensors = Vec::with_capacity(res.sensors.len());
+        let mut rec_poses = Vec::with_capacity(res.sensors.len());
+        for s in &res.sensors {
+            if pipe.camera(&s.serial).is_none() {
+                continue;
+            }
+            let moved_mm = s.delta_m * 1e3;
+            let turned_deg = s.delta_rad.to_degrees();
+            max_mm = max_mm.max(moved_mm);
+            max_deg = max_deg.max(turned_deg);
+            let write = persist_bump && bumped.as_deref() == Some(s.serial.as_str());
+            rec_poses.push((s.serial.as_str(), s.world_from_cam));
+            let (orient_xyzw, pos) = calib::iso_to_xyzw(&s.world_from_cam);
+            let matches = s.train_obs + s.heldout_obs;
+            pending_sensors.push(PendingRefitSensor {
+                serial: s.serial.clone(),
+                removals: self.removals(&s.serial),
+                world_from_cam: s.world_from_cam,
+                reposed: Reposed {
+                    serial: s.serial.clone(),
+                    orient_xyzw,
+                    pos,
+                    median_px: s.after_median_px,
+                    matches,
+                    moved_mm,
+                    turned_deg,
+                    write,
+                    frame: if write {
+                        res.sensors
+                            .iter()
+                            .filter(|o| o.serial != s.serial)
+                            .map(|o| (o.serial.clone(), o.world_from_cam))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                },
+            });
+            if write {
+                bumped_summary = Some((
+                    s.serial.clone(),
+                    moved_mm,
+                    turned_deg,
+                    s.before_rms_px,
+                    s.after_rms_px,
+                ));
+            }
+        }
+        let (target_epoch, has_older) = Self::record_sensor_poses_fenced(d, now, &rec_poses);
+        self.refit_version = self.refit_version.wrapping_add(1);
+        self.refit_last_at = Some(now);
+        self.refit_cooldown_ns = REFIT_ACCEPT_COOLDOWN_NS;
+        self.refit_last_samples = pipe.refit_total_samples();
+        self.refit_regime_trims = 0;
+        self.refit_last_rejected = false;
+        self.refit_skipped = res
+            .skipped_serials
+            .iter()
+            .map(|s| cv1touch::status::sensor_identity(s))
+            .collect();
+        if let Some((serial, moved_mm, turned_deg, before_px, after_px)) = bumped_summary {
+            log!(
+                "sensor {serial}: moved relative to the other sensors ({moved_mm:.0} mm and {turned_deg:.1} degrees; held-out RMS {before_px:.2} -> {after_px:.2} px); requesting calibration save for its new pose and adjusting {} sensor(s) for this session",
+                res.sensors.len()
+            );
+        } else {
+            log!(
+                "session sensor refit: adjusted {} sensor(s) in memory (held-out RMS {:.2} -> {:.2} px over {} samples, max shift {:.1} mm / {:.2} deg)",
+                res.sensors.len(),
+                res.before.pooled_rms_px,
+                res.after.pooled_rms_px,
+                res.train_samples + res.heldout_samples,
+                max_mm,
+                max_deg
+            );
+        }
+        let update = PendingPoseUpdate::Refit {
+            sensors: pending_sensors,
+        };
+        if has_older {
+            self.pending_poses.push_back((target_epoch, update));
+            false
+        } else {
+            self.apply_pending_pose(d, link, pipe, watch, update)
+        }
     }
 
     /// Polls any completed background session refit and dispatches a fresh job when eligible.
@@ -4947,102 +5735,8 @@ impl Reposing {
             }
             match outcome.result {
                 Ok(res) if res.accepted => {
-                    let still_valid = res.sensors.iter().all(|s| {
-                        pipe.camera(&s.serial).is_some()
-                            && !pipe.is_probed(&s.serial)
-                            && !pipe.is_ignored(&s.serial)
-                            && outcome.removals.get(&s.serial).copied()
-                                == Some(self.removals(&s.serial))
-                    });
-                    if !still_valid {
-                        self.refit_last_at = Some(now);
-                        self.refit_cooldown_ns = REFIT_ERROR_COOLDOWN_NS;
-                        self.refit_last_samples = pipe.refit_total_samples();
-                        continue;
-                    }
-                    let bumped = res.bumped_sensor().map(|b| b.serial.clone());
-                    let persist_bump = bumped.as_ref().is_some_and(|serial| {
-                        self.placements.get(serial).map_or(0, Vec::len) < MAX_PLACEMENTS
-                    });
-                    let mut max_mm = 0.0_f64;
-                    let mut max_deg = 0.0_f64;
-                    let mut bumped_summary: Option<(String, f64, f64, f64, f64)> = None;
-                    let mut pending_sensors = Vec::with_capacity(res.sensors.len());
-                    let mut rec_poses = Vec::with_capacity(res.sensors.len());
-                    for s in &res.sensors {
-                        if pipe.camera(&s.serial).is_none() {
-                            continue;
-                        }
-                        let moved_mm = s.delta_m * 1e3;
-                        let turned_deg = s.delta_rad.to_degrees();
-                        max_mm = max_mm.max(moved_mm);
-                        max_deg = max_deg.max(turned_deg);
-                        let write = persist_bump && bumped.as_deref() == Some(s.serial.as_str());
-                        rec_poses.push((s.serial.as_str(), s.world_from_cam));
-                        let (orient_xyzw, pos) = calib::iso_to_xyzw(&s.world_from_cam);
-                        let matches = s.train_obs + s.heldout_obs;
-                        pending_sensors.push(PendingRefitSensor {
-                            serial: s.serial.clone(),
-                            removals: self.removals(&s.serial),
-                            world_from_cam: s.world_from_cam,
-                            reposed: Reposed {
-                                serial: s.serial.clone(),
-                                orient_xyzw,
-                                pos,
-                                median_px: s.after_median_px,
-                                matches,
-                                moved_mm,
-                                turned_deg,
-                                write,
-                            },
-                        });
-                        if write {
-                            bumped_summary = Some((
-                                s.serial.clone(),
-                                moved_mm,
-                                turned_deg,
-                                s.before_rms_px,
-                                s.after_rms_px,
-                            ));
-                        }
-                    }
-                    let (target_epoch, has_older) =
-                        Self::record_sensor_poses_fenced(d, now, &rec_poses);
-                    self.refit_version = self.refit_version.wrapping_add(1);
-                    self.refit_last_at = Some(now);
-                    self.refit_cooldown_ns = REFIT_ACCEPT_COOLDOWN_NS;
-                    self.refit_last_samples = pipe.refit_total_samples();
-                    self.refit_regime_trims = 0;
-                    self.refit_last_rejected = false;
-                    self.refit_skipped = res
-                        .skipped_serials
-                        .iter()
-                        .map(|s| cv1touch::status::sensor_identity(s))
-                        .collect();
-                    if let Some((serial, moved_mm, turned_deg, before_px, after_px)) =
-                        bumped_summary
+                    if self.apply_accepted_refit(d, link, pipe, watch, res, &outcome.removals, now)
                     {
-                        log!(
-                            "sensor {serial}: moved relative to the other sensors ({moved_mm:.0} mm and {turned_deg:.1} degrees; held-out RMS {before_px:.2} -> {after_px:.2} px); requesting calibration save for its new pose and adjusting {} sensor(s) for this session",
-                            res.sensors.len()
-                        );
-                    } else {
-                        log!(
-                            "session sensor refit: adjusted {} sensor(s) in memory (held-out RMS {:.2} -> {:.2} px over {} samples, max shift {:.1} mm / {:.2} deg)",
-                            res.sensors.len(),
-                            res.before.pooled_rms_px,
-                            res.after.pooled_rms_px,
-                            res.train_samples + res.heldout_samples,
-                            max_mm,
-                            max_deg
-                        );
-                    }
-                    let update = PendingPoseUpdate::Refit {
-                        sensors: pending_sensors,
-                    };
-                    if has_older {
-                        self.pending_poses.push_back((target_epoch, update));
-                    } else if self.apply_pending_pose(d, link, pipe, watch, update) {
                         applied = true;
                     }
                 }
@@ -5262,6 +5956,7 @@ fn apply_reposed_with(
         return false;
     }
     let loaded = d.calibration.lock().unwrap().clone();
+    let mut written_pose = None;
     let written = match loaded {
         Some(loaded) if loaded.revision != session_revision => {
             log!(
@@ -5271,7 +5966,8 @@ fn apply_reposed_with(
             false
         }
         Some(loaded) => match write_reposed(&loaded, r, state_dir) {
-            Ok((backup, sha256)) => {
+            Ok((backup, sha256, pose)) => {
+                written_pose = Some(pose);
                 log!(
                     "sensor {}: wrote its new pose to {}{}",
                     r.serial,
@@ -5310,7 +6006,9 @@ fn apply_reposed_with(
     {
         let mut opts = d.opts.lock().unwrap();
         if d.engine_requested.load(Ordering::Acquire) == session_revision {
-            adopt_reposed_pose(&mut opts, r);
+            // the pose as written, in the saved frame the other sensors reopen in
+            let (orient, pos) = written_pose.unwrap_or((r.orient_xyzw, r.pos));
+            adopt_pose(&mut opts, &r.serial, orient, pos);
         }
     }
     match track::landmarks::forget_in_file(landmarks_path, &r.serial) {
@@ -5386,14 +6084,14 @@ fn apply_refit_batch_with(
 
 /// Keeps a sensor's new pose in the options a reopened engine starts with. The calibration's
 /// own spelling of the serial stays, in whichever letter case it is.
-fn adopt_reposed_pose(opts: &mut EngineOptions, r: &Reposed) {
+fn adopt_pose(opts: &mut EngineOptions, serial: &str, orient: [f32; 4], pos: [f32; 3]) {
     if let Some(p) = opts
         .fixed_poses
         .iter_mut()
-        .find(|p| cv1touch::status::same_sensor(&p.serial, &r.serial))
+        .find(|p| cv1touch::status::same_sensor(&p.serial, serial))
     {
-        p.orient = r.orient_xyzw;
-        p.pos = r.pos;
+        p.orient = orient;
+        p.pos = pos;
     }
 }
 
@@ -5401,11 +6099,15 @@ fn adopt_reposed_pose(opts: &mut EngineOptions, r: &Reposed) {
 /// the new file's fingerprint. Not while `cv1touch setup` runs, and not over a file changed
 /// since the daemon loaded it. Setup's stages bound to the old file are bound to the new one, so
 /// that they stay as they were, and old backups are thinned to `KEPT_BACKUPS`.
+/// The backup of the old calibration file, the new file's fingerprint, and the sensor's pose as
+/// written (`orient_xyzw`, `pos`).
+type WrittenPose = (Option<PathBuf>, String, ([f32; 4], [f32; 3]));
+
 fn write_reposed(
     loaded: &LoadedCalibration,
     r: &Reposed,
     state: &std::path::Path,
-) -> Result<(Option<PathBuf>, String), String> {
+) -> Result<WrittenPose, String> {
     let path = &loaded.path;
     // held until the journal is written too, so that setup cannot start in between
     let _setup_kept_out = match control::lock_single_instance(&state.join("setup.lock")) {
@@ -5423,11 +6125,13 @@ fn write_reposed(
         ));
     }
     let mut cal = calib::file::load(path)?;
+    let saved_from_live = saved_from_live(&cal, &r.serial, &r.frame);
     let entry = cal
         .sensor_mut(&r.serial)
         .ok_or_else(|| format!("{} has no sensor {}", path.display(), r.serial))?;
-    entry.orient_xyzw = r.orient_xyzw;
-    entry.pos = r.pos;
+    let (orient_xyzw, pos) = calib::iso_to_xyzw(&(saved_from_live * reposed_iso(r)));
+    entry.orient_xyzw = orient_xyzw;
+    entry.pos = pos;
     entry.rms_px = r.median_px;
     entry.observations = r.matches;
     let now = std::time::SystemTime::now()
@@ -5450,7 +6154,43 @@ fn write_reposed(
             }
         }
     }
-    Ok((backup, sha256))
+    Ok((backup, sha256, (orient_xyzw, pos)))
+}
+
+/// The rigid motion that carries the live world frame, as the sensors other than `serial` stand
+/// in `frame`, onto the frame they are saved in `cal`: the mean of their per-sensor motions. The
+/// identity when no other sensor is in both.
+fn saved_from_live(
+    cal: &calib::file::CalibrationFile,
+    serial: &str,
+    frame: &[(String, nalgebra::Isometry3<f64>)],
+) -> nalgebra::Isometry3<f64> {
+    let motions: Vec<nalgebra::Isometry3<f64>> = frame
+        .iter()
+        .filter(|(s, _)| !cv1touch::status::same_sensor(s, serial))
+        .filter_map(|(s, live)| {
+            let saved = cal.sensor(s)?;
+            Some(calib::iso_from_xyzw(saved.orient_xyzw, saved.pos) * live.inverse())
+        })
+        .collect();
+    let Some(first) = motions.first() else {
+        return nalgebra::Isometry3::identity();
+    };
+    let mut q = nalgebra::Quaternion::default();
+    let mut t = nalgebra::Vector3::zeros();
+    for m in &motions {
+        let mq = *m.rotation.quaternion();
+        q += if mq.dot(first.rotation.quaternion()) < 0.0 {
+            -mq
+        } else {
+            mq
+        };
+        t += m.translation.vector;
+    }
+    nalgebra::Isometry3::from_parts(
+        (t / motions.len() as f64).into(),
+        nalgebra::UnitQuaternion::from_quaternion(q),
+    )
 }
 
 /// `source` with `note` appended; a source grown past a page keeps its beginning and its end.
@@ -5650,6 +6390,7 @@ fn schedule_render_offset_for_hand(
     if identity.is_empty() {
         return;
     }
+    d.body_leds.lock().unwrap()[hand] = Some((identity.to_string(), leds.to_vec()));
     let swapped = {
         let mut active = d.active_identities.lock().unwrap();
         if active[hand].as_deref() == Some(identity) {
@@ -5872,6 +6613,12 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, sessio
                             log!("sensor {serial}: the engine is looking for its controller LEDs")
                         }
                         Err(err) => log!("sensor {serial}: {err}"),
+                    }
+                }
+                PoseChange::Park(serial) => {
+                    // an inspection already past its deadline: no search, no tracking with it
+                    if let Err(err) = e.inspect_sensor(&serial, [true; 2], 1) {
+                        log!("sensor {serial}: {err}");
                     }
                 }
                 PoseChange::Placing(serial) => {
@@ -6608,9 +7355,15 @@ fn with_radio_sensors<T>(
                     // a new camera, even when no removal came between: nothing an earlier object
                     // of the serial left is attributed to this one
                     retire_radio_sensor(d, pipe, reposing, watch, &serial);
-                    if let Some((model, world_from_cam)) = camera {
+                    if let Some((model, saved)) = camera {
+                        let world_from_cam = reposing.note_sensor_added(&serial, saved);
                         pipe.sensor(&serial, model, world_from_cam);
-                        reposing.note_sensor_added(&serial, world_from_cam);
+                        let id = cv1touch::status::sensor_identity(&serial);
+                        d.replug_poses.lock().unwrap().remove(&id);
+                        if d.quarantined.lock().unwrap().remove(&id) {
+                            pipe.probe(&serial, true);
+                            reposing.requarantine.push(serial.clone());
+                        }
                         Reposing::record_sensor_poses(
                             d,
                             shm::now_ns(),
@@ -6646,7 +7399,17 @@ fn retire_radio_sensor(
     watch: &mut Option<LandmarkWatch>,
     serial: &str,
 ) {
+    if pipe.is_probed(serial) {
+        d.quarantined
+            .lock()
+            .unwrap()
+            .insert(cv1touch::status::sensor_identity(serial));
+    }
     reposing.forget(serial, pipe);
+    let id = cv1touch::status::sensor_identity(serial);
+    if let Some((_, pose)) = reposing.retained.get(&id) {
+        d.replug_poses.lock().unwrap().insert(id, *pose);
+    }
     d.session_poses
         .lock()
         .unwrap()
@@ -6833,9 +7596,10 @@ fn radio_main(
                     pipe,
                     &mut sensors.reposing,
                     sensors.watch,
-                    |_, watch| {
+                    |pipe, watch| {
                         if let Some(w) = watch.as_mut() {
                             w.poll(d, now);
+                            w.check_stations(d, pipe);
                         }
                     },
                 );
@@ -8387,7 +9151,7 @@ fn hold_summary(hand: &str, v: &mut [HoldParts]) -> String {
 struct StatusShared {
     input_calibration: serde_json::Value,
     track_stats: [HandTrackStatus; 2],
-    shifts: std::collections::BTreeMap<String, (f64, f64, usize)>,
+    shifts: std::collections::BTreeMap<String, (f64, f64, usize, u64)>,
     poses: std::collections::BTreeMap<String, PoseNote>,
     agreements: std::collections::BTreeMap<String, track::tracker::CameraAgreement>,
     queue: serde_json::Value,
@@ -8537,7 +9301,7 @@ fn status_json(d: &Daemon) -> String {
                 .shifts
                 .iter()
                 .find(|(s, _)| cv1touch::status::same_sensor(s, &serial))
-                .map(|(_, (x, y, n))| serde_json::json!({"dx": x, "dy": y, "landmarks": n}));
+                .map(|(_, (x, y, n, _))| serde_json::json!({"dx": x, "dy": y, "landmarks": n}));
             let pose = shared
                 .poses
                 .get(&serial)
@@ -8586,7 +9350,7 @@ fn status_json(d: &Daemon) -> String {
     queue["pending_frames_dropped"] =
         serde_json::json!(d.pending_frames_dropped.load(Ordering::Relaxed));
     format!(
-        "ok {{\"generation\":{},\"shm\":{},\"tracker\":\"{:?}\",\"mode\":\"{}\",\"tilt_deg\":{},\"pin_base_station\":{},\"engine_ready\":{},\"input_calibration\":{},\"alignment\":{{\"registration\":{},\"render\":[{},{}],\"universe\":{},\"unmeasured_base\":{},\"headset\":{},\"base_pin\":{}}},\"recording_scoped_stop\":true,\"recording_durable_stop\":true,\"recording_status\":{},\"recording\":{},\"recorded\":{},\"dropped\":{},\"write_errors\":{},\"hands\":[{}],\"sensors\":{},\"sensors_unsure\":{},\"sensor_hotplug\":{},\"sensor_frames_received\":true,\"sensor_video_quality\":true,\"sensor_total\":{},\"sensor_shm_count\":{},\"sensor_shm_truncated\":{},\"camera_queue\":{},\"ignored_sensors\":{},\"calibrated_sensors\":{},\"sensor_streams\":{},\"priority\":{},\"memory_lock\":{}}}",
+        "ok {{\"generation\":{},\"shm\":{},\"tracker\":\"{:?}\",\"mode\":\"{}\",\"tilt_deg\":{},\"pin_base_station\":{},\"engine_ready\":{},\"input_calibration\":{},\"alignment\":{{\"registration\":{},\"render\":[{},{}],\"universe\":{},\"unmeasured_base\":{},\"headset\":{},\"base_pin\":{}}},\"recording_scoped_stop\":true,\"recording_durable_stop\":true,\"recording_status\":{},\"recording\":{},\"recorded\":{},\"dropped\":{},\"write_errors\":{},\"hands\":[{}],\"sensors\":{},\"sensors_unsure\":{},\"sensor_pair_unsure\":{},\"moved_base_stations\":{},\"sensor_hotplug\":{},\"sensor_frames_received\":true,\"sensor_video_quality\":true,\"sensor_total\":{},\"sensor_shm_count\":{},\"sensor_shm_truncated\":{},\"camera_queue\":{},\"ignored_sensors\":{},\"calibrated_sensors\":{},\"sensor_streams\":{},\"priority\":{},\"memory_lock\":{}}}",
         d.shm.generation(),
         serde_json::to_string(d.shm.name()).unwrap(),
         d.tracker,
@@ -8610,6 +9374,11 @@ fn status_json(d: &Daemon) -> String {
         hands_json.join(","),
         serde_json::to_string(&sensors_json).unwrap(),
         d.sensors_unsure.load(Ordering::Relaxed),
+        d.pair_unsure.lock().unwrap().as_ref().map_or_else(
+            || "null".to_string(),
+            |(a, b, mm, deg)| serde_json::json!({"sensors": [a, b], "moved_mm": mm, "turned_deg": deg}).to_string()
+        ),
+        serde_json::to_string(&*d.moved_stations.lock().unwrap()).unwrap(),
         hotplug,
         sensors.len(),
         sensors.len().min(shm::MAX_SENSORS),
@@ -9987,6 +10756,10 @@ fn main() {
         session_poses: Mutex::new(Default::default()),
         sensor_agreement: Mutex::new(Default::default()),
         sensors_unsure: AtomicBool::new(false),
+        pair_unsure: Mutex::new(None),
+        quarantined: Mutex::new(Default::default()),
+        replug_poses: Mutex::new(Default::default()),
+        moved_stations: Mutex::new(Vec::new()),
         calibration: Mutex::new(calibration_path.map(LoadedCalibration::at)),
         own_backups: Mutex::new(Vec::new()),
         universe_shift: Mutex::new(None),
@@ -9995,6 +10768,7 @@ fn main() {
             align::load_render(&align::auto_render_path()).map_or_else(|_| Vec::new(), |r| r.hands),
         ),
         pending_render_fits: Mutex::new(Vec::new()),
+        body_leds: Mutex::new([None, None]),
         universe_recheck: AtomicBool::new(false),
         driver_stations: Mutex::new(None),
         universe_connection: Mutex::new(UniverseConnection::default()),
@@ -10280,6 +11054,7 @@ mod tests {
             .unwrap(),
             alerts: Default::default(),
             missing: Default::default(),
+            fresh: false,
         };
         for (window, shift) in [0.7, 0.0, 0.9, 1.1].into_iter().enumerate() {
             let window = window as u64;
@@ -10368,6 +11143,7 @@ mod tests {
                 .unwrap(),
                 alerts: Default::default(),
                 missing: Default::default(),
+                fresh: false,
             };
             let alert = watch.alerts.entry("A".into()).or_default();
             alert.update(Some((1.2, 2)));
@@ -10375,7 +11151,7 @@ mod tests {
             d.landmark_shifts
                 .lock()
                 .unwrap()
-                .insert("A".into(), (1.2, 0.0, 2));
+                .insert("A".into(), (1.2, 0.0, 2, 0));
             for k in 0..100 {
                 watch.monitor.frame(
                     "A",
@@ -10440,6 +11216,7 @@ mod tests {
             .unwrap(),
             alerts: Default::default(),
             missing: Default::default(),
+            fresh: false,
         };
         let alert = watch.alerts.entry("A".into()).or_default();
         alert.update(Some((1.2, 1)));
@@ -11035,6 +11812,7 @@ mod tests {
             monitor,
             alerts: Default::default(),
             missing: Default::default(),
+            fresh: false,
         });
         // Declared after the watch, so a failed assertion releases analysis before the join.
         struct Release(Option<mpsc::Sender<()>>);
@@ -11976,7 +12754,7 @@ mod tests {
         d.landmark_shifts
             .lock()
             .unwrap()
-            .insert("camera1".into(), (0.5, 0.0, 1));
+            .insert("camera1".into(), (0.5, 0.0, 1, 0));
         let value: serde_json::Value =
             serde_json::from_str(status_json(&d).strip_prefix("ok ").unwrap()).unwrap();
         assert_eq!(value["sensors"][0]["landmark_shift"]["dx"], 0.5);
@@ -11984,6 +12762,7 @@ mod tests {
             monitor: track::landmarks::BackgroundMonitor::new(vec![], 1, 1).unwrap(),
             alerts: Default::default(),
             missing: Default::default(),
+            fresh: false,
         };
         watch.alerts.insert("camera1".into(), Default::default());
         watch.missing.insert("camera1".into(), 1);
@@ -12127,12 +12906,17 @@ mod tests {
             session_poses: Mutex::new(Default::default()),
             sensor_agreement: Mutex::new(Default::default()),
             sensors_unsure: AtomicBool::new(false),
+            pair_unsure: Mutex::new(None),
+            quarantined: Mutex::new(Default::default()),
+            replug_poses: Mutex::new(Default::default()),
+            moved_stations: Mutex::new(Vec::new()),
             calibration: Mutex::new(None),
             own_backups: Mutex::new(Vec::new()),
             universe_shift: Mutex::new(None),
             active_identities: Mutex::new([None, None]),
             auto_render_offsets: Mutex::new(Vec::new()),
             pending_render_fits: Mutex::new(Vec::new()),
+            body_leds: Mutex::new([None, None]),
             universe_recheck: AtomicBool::new(false),
             driver_stations: Mutex::new(None),
             universe_connection: Mutex::new(UniverseConnection::default()),
@@ -13190,6 +13974,7 @@ mod tests {
                 moved_mm: 0.0,
                 turned_deg: 0.0,
                 write: false,
+                frame: Vec::new(),
             },
             |r| given.push(r.serial.clone()),
         );
@@ -13230,6 +14015,7 @@ mod tests {
                 moved_mm: 3.0,
                 turned_deg: 1.0,
                 write: true,
+                frame: Vec::new(),
             }),
             2,
         ));
@@ -13273,6 +14059,7 @@ mod tests {
                         format!("inspect {serial} {hands:?} {removals}")
                     }
                     PoseChange::Placing(serial) => format!("placing {serial} {removals}"),
+                    PoseChange::Park(serial) => format!("park {serial} {removals}"),
                     PoseChange::Set(r) => format!("set {} {} {removals}", r.serial, r.write),
                     PoseChange::Refit(batch) => format!("refit {}", batch.len()),
                 });
@@ -13814,75 +14601,11 @@ mod tests {
         ));
     }
 
-    /// A moved sensor's probation that gathers no labelled sighting in 30 s is let go. When
-    /// the engine found the controllers in its view but neither turned enough on its own to be
-    /// identified, that is no verdict: the sensor is judged again after a short retry and the
-    /// release back-off is not charged. A probation that saw nothing is charged as before.
+    /// A moved sensor stays out of tracking whether nothing comes into its view or the
+    /// controllers in its view stay still: only a placement or a false alarm brings it back.
+    /// Wall-clock time without motion does not use its budget, nor holds the search slot.
     #[test]
-    fn a_starved_probation_is_retried_soon_outside_the_release_back_off() {
-        for seen in [true, false] {
-            let d = status_daemon();
-            let link = RadioLink::default();
-            let mut pipe = Pipeline::new(Default::default());
-            let serial = "CameraA";
-            pipe.sensor(
-                serial,
-                calib::camera::CameraModel {
-                    width: 1280,
-                    height: 960,
-                    fx: 800.0,
-                    fy: 800.0,
-                    cx: 640.0,
-                    cy: 480.0,
-                    k: [0.0; 4],
-                },
-                nalgebra::Isometry3::translation(1.0, 2.0, 3.0),
-            );
-            let mut reposing = Reposing::start();
-            let start = 1_000_000_000;
-            reposing.probed_since.insert(serial.to_string(), start);
-            pipe.probe(serial, true);
-            let mut info = engine::FrameInfo {
-                n_devices: 1,
-                ..Default::default()
-            };
-            for (d, b) in info.serial.iter_mut().zip(serial.bytes()) {
-                *d = b as std::ffi::c_char;
-            }
-            info.devices[0].device_id = calib::DEVICE_RIGHT;
-            info.devices[0].match_flags = if seen { calib::capture::MATCH_GOOD } else { 0 };
-            pipe.frame(&info, &[]);
-            reposing.tick(&d, &link, &mut pipe, &mut None, start + PROBATION_NS);
-            assert!(!reposing.probed_since.contains_key(serial), "seen {seen}");
-            let Some(PoseNote::Released { cause, .. }) =
-                d.sensor_poses.lock().unwrap().get(serial).cloned()
-            else {
-                panic!("seen {seen}: the sensor must be released")
-            };
-            let expected = if seen {
-                repose::LetGo::Starved
-            } else {
-                repose::LetGo::Unseen
-            };
-            assert_eq!(cause, expected);
-            assert_eq!(reposing.releases.contains_key(serial), !seen);
-            // The starved retry counts on: the next one would wait twice as long.
-            let s = 1_000_000_000;
-            assert_eq!(
-                reposing.monitor.starved_retry(serial),
-                if seen { 120 * s } else { 60 * s }
-            );
-            assert!(matches!(
-                mem::take(&mut *link.reposed.lock().unwrap()).as_slice(),
-                [(PoseChange::Set(r), 0)] if r.serial == serial && !r.write
-            ));
-        }
-    }
-
-    /// A moved sensor whose probes bring no position in `PATIENCE_NS` is let go as timed out,
-    /// not as a false alarm or an unseen sensor, with its next check after the cooldown.
-    #[test]
-    fn a_placing_without_a_position_in_time_is_let_go_as_timed_out() {
+    fn a_moved_sensor_stays_out_until_placed_or_confirmed() {
         let d = status_daemon();
         let link = RadioLink::default();
         let mut pipe = Pipeline::new(Default::default());
@@ -13905,32 +14628,412 @@ mod tests {
         let mut reposing = Reposing::start();
         let start = 1_000_000_000;
         reposing.probed_since.insert(serial.to_string(), start);
+        d.sensor_poses.lock().unwrap().insert(
+            serial.into(),
+            PoseNote::Moved {
+                since_ns: start,
+                attempts: 0,
+                unplaced: false,
+                retry_ns: None,
+            },
+        );
         reposing.reposer.watch(camera);
-        reposing.reposer.add(cv1touch::track::pipeline::Probe {
+        let s = 1_000_000_000;
+        let probe = |z: f64| cv1touch::track::pipeline::Probe {
             camera,
             hand: HAND_RIGHT,
             device_id: calib::DEVICE_RIGHT,
             identity_epoch: 0,
-            world_from_model: nalgebra::Isometry3::translation(0.0, 0.0, 1.0),
+            world_from_model: nalgebra::Isometry3::translation(0.0, 0.0, z),
             pos_sd: 0.001,
             blobs: vec![nalgebra::Vector2::zeros()],
             labels: vec![calib::DEVICE_RIGHT << 8],
             leds: None,
-        });
-        assert_eq!(reposing.reposer.gathered(camera), 1);
-        let now = start + repose::PATIENCE_NS;
-        reposing.tick(&d, &link, &mut pipe, &mut None, now);
-        assert!(!reposing.probed_since.contains_key(serial));
-        let Some(PoseNote::Released {
-            cause,
-            next_check_ns,
-            ..
-        }) = d.sensor_poses.lock().unwrap().get(serial).cloned()
-        else {
-            panic!("the sensor must be released")
         };
-        assert_eq!(cause, repose::LetGo::TimedOut);
-        assert_eq!(next_check_ns, now + repose::COOLDOWN_NS);
+        // A still controller in view, then nothing new: it frees the search slot after
+        // `RETRY_NS`, still out of tracking, with its budget as good as unused and kept.
+        let mut now = start;
+        reposing.reposer.add(probe(1.0));
+        while reposing.probed_since.contains_key(serial) {
+            now += s;
+            reposing.tick(&d, &link, &mut pipe, &mut None, now);
+            assert!(now <= start + repose::RETRY_NS + 2 * s);
+        }
+        assert!(now >= start + repose::RETRY_NS);
+        assert!(reposing.parked.contains_key(serial));
+        assert!(pipe.is_probed(serial));
+        assert!(reposing.budgets[serial].0.active_ns() <= repose::ACTIVE_GAP_NS);
+        assert!(
+            !reposing.reposer.watching(camera),
+            "its gathering restarts with a retry"
+        );
+        assert!(matches!(
+            d.sensor_poses.lock().unwrap().get(serial),
+            Some(PoseNote::Moved {
+                unplaced: false,
+                retry_ns: Some(at),
+                ..
+            }) if *at == now + repose::RETRY_UNPLACED_NS
+        ));
+        assert!(link
+            .reposed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(c, _)| matches!(c, PoseChange::Park(s) if s == serial)));
+        assert!(link
+            .reposed
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(c, _)| !matches!(c, PoseChange::Set(_))));
+        // hours later it is still out
+        for _ in 0..100 {
+            now += 60 * s;
+            reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        }
+        assert!(pipe.is_probed(serial));
+    }
+
+    /// A moved sensor left unplaced when its placement time runs out stays out of tracking but
+    /// frees the search slot: refits are not held back, another sensor is still judged moved
+    /// and searched for, and the unplaced one tries again only while the slot is free.
+    #[test]
+    fn an_unplaced_sensor_stays_out_without_holding_the_search_slot() {
+        use cv1touch::track::tracker::CameraAgreement;
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let mut pipe = Pipeline::new(Default::default());
+        let sensors = ["A", "B", "C", "D"];
+        for serial in sensors {
+            pipe.sensor(
+                serial,
+                calib::camera::CameraModel {
+                    width: 1280,
+                    height: 960,
+                    fx: 800.0,
+                    fy: 800.0,
+                    cx: 640.0,
+                    cy: 480.0,
+                    k: [0.0; 4],
+                },
+                nalgebra::Isometry3::identity(),
+            );
+        }
+        d.track_identities
+            .lock()
+            .unwrap()
+            .register(sensors.map(|s| (s.to_string(), 1)));
+        d.track_in
+            .lock()
+            .unwrap()
+            .register(sensors.map(|s| (s.to_string(), 1)));
+        let mut reposing = Reposing::start();
+        // Cumulative checks per window `w`; a moved sensor misses 80 of 100 from `from` on.
+        let agreement = |w: u64, moved: (&str, u64)| {
+            sensors
+                .map(|serial| {
+                    let misses = if serial == moved.0 {
+                        80 * w.saturating_sub(moved.1)
+                    } else {
+                        0
+                    };
+                    let a = CameraAgreement {
+                        checks: 100 * w,
+                        misses,
+                        observed_checks: 100 * w,
+                        observed_misses: misses,
+                        samples: 100 * w - misses,
+                        median_px: 0.1,
+                        bias_px: nalgebra::Vector2::new(0.1, 0.0),
+                    };
+                    (serial.to_string(), [a, CameraAgreement::default()])
+                })
+                .to_vec()
+        };
+        let s = 1_000_000_000;
+        let mut now = 1;
+        for w in 0..=3 {
+            now = 1 + w * repose::WINDOW_NS;
+            let changes = reposing.monitor.update(now, &agreement(w, ("A", 1)));
+            reposing.apply_changes(&d, &link, &mut pipe, changes, now);
+        }
+        assert!(reposing.probed_since.contains_key("A"));
+        // A's placement time runs out with a controller moving in its view and no pose.
+        let camera = pipe.camera_id("A").unwrap();
+        let mut z = 1.0;
+        while reposing.probed_since.contains_key("A") {
+            z += 0.02;
+            reposing.reposer.add(cv1touch::track::pipeline::Probe {
+                camera,
+                hand: HAND_RIGHT,
+                device_id: calib::DEVICE_RIGHT,
+                identity_epoch: 0,
+                world_from_model: nalgebra::Isometry3::translation(0.0, 0.0, z),
+                pos_sd: 0.001,
+                blobs: vec![nalgebra::Vector2::zeros()],
+                labels: vec![calib::DEVICE_RIGHT << 8],
+                leds: None,
+            });
+            now += s;
+            reposing.tick(&d, &link, &mut pipe, &mut None, now);
+            assert!(now < 2 * repose::PATIENCE_NS, "the budget must run out");
+        }
+        assert!(pipe.is_probed("A"), "A stays out of tracking");
+        // the engine keeps it out too, its search ended, with nothing to acknowledge
+        assert!(link
+            .reposed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(c, _)| matches!(c, PoseChange::Park(s) if s == "A")));
+        assert!(link
+            .reposed
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(c, _)| !matches!(c, PoseChange::Set(r) if r.serial == "A")));
+        assert!(
+            !reposing.repose_busy(),
+            "refits and searches are not held back by A"
+        );
+        // B moves: it is judged moved and searched for; A stays out.
+        let start = now + repose::WINDOW_NS;
+        let mut moved = Vec::new();
+        for w in 4..=6 {
+            now = start + (w - 4) * repose::WINDOW_NS;
+            let changes = reposing.monitor.update(now, &agreement(w, ("B", 4)));
+            moved.extend(reposing.apply_changes(&d, &link, &mut pipe, changes, now));
+        }
+        assert!(matches!(&moved[..], [line] if line.starts_with("sensor B: ")));
+        assert!(reposing.probed_since.contains_key("B"));
+        assert!(pipe.is_probed("A") && pipe.is_probed("B"));
+        // A's retry waits while B holds the slot.
+        now += repose::RETRY_UNPLACED_NS;
+        reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        assert!(!reposing.probed_since.contains_key("A"));
+        // B is let go; once its restoration is acknowledged, A tries again, for a while.
+        reposing.release(&d, &link, &mut pipe, "B", now, repose::LetGo::FalseAlarm);
+        link.reposed.lock().unwrap().clear();
+        link.restored.lock().unwrap().push("B".into());
+        now += s;
+        reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        assert!(reposing.probed_since.contains_key("A"));
+        assert!(link
+            .reposed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(c, _)| matches!(c, PoseChange::Placing(s) if s == "A")));
+        now += repose::RETRY_NS;
+        reposing.tick(&d, &link, &mut pipe, &mut None, now);
+        assert!(!reposing.probed_since.contains_key("A"));
+        assert!(pipe.is_probed("A"));
+        assert!(matches!(
+            d.sensor_poses.lock().unwrap().get("A"),
+            Some(PoseNote::Moved { unplaced: true, .. })
+        ));
+    }
+
+    /// Two sensors whose relative pose changed: when one's landmarks moved and the other's did
+    /// not, in windows begun since the shift was first seen, the other keeps its anchored pose
+    /// and the moved one carries the whole change; with no such decisive landmarks the pair is
+    /// reported unsure until they come, and a steady refit clears that.
+    #[test]
+    fn a_two_sensor_shift_is_attributed_by_landmarks_or_reported_unsure() {
+        let d = status_daemon();
+        let mut reposing = Reposing::start();
+        let a0 = nalgebra::Isometry3::translation(1.0, 2.0, 0.0);
+        let b0 = nalgebra::Isometry3::translation(-1.0, 2.0, 0.0);
+        reposing
+            .anchors
+            .insert(cv1touch::status::sensor_identity("A"), a0);
+        reposing
+            .anchors
+            .insert(cv1touch::status::sensor_identity("B"), b0);
+        // B moved 10 mm sideways; the rigid fit split it, shifting both by 5 mm
+        let split = nalgebra::Isometry3::translation(0.005, 0.0, 0.0);
+        let result = || calib::refit::RefitResult {
+            accepted: true,
+            sensors: vec![
+                calib::refit::RefitSensor {
+                    serial: "A".into(),
+                    world_from_cam: split.inverse() * a0,
+                    ..Default::default()
+                },
+                calib::refit::RefitSensor {
+                    serial: "B".into(),
+                    camera: 1,
+                    world_from_cam: split * b0,
+                    ..Default::default()
+                },
+            ],
+            pair_shift: Some((0.010, 0.0)),
+            ..Default::default()
+        };
+        // Decisive landmarks, but from windows begun before the shift was first seen: they
+        // could predate it, so the pair is unsure and nothing is attributed. They are where
+        // later windows are measured from: A's landmarks sit 1.2 px off all along.
+        let t0 = 1_000 * 1_000_000_000;
+        let windows = |a: f64, b: f64, at: u64| {
+            d.landmark_shifts.lock().unwrap().extend([
+                ("A".to_string(), (a, 0.0, 4, at)),
+                ("B".to_string(), (b, 0.0, 4, at)),
+            ]);
+        };
+        windows(1.2, 0.1, t0 - 1);
+        // a refit that found them steady then: there is where their landmarks are measured from
+        let mut steady = calib::refit::RefitResult {
+            pair_shift: None,
+            ..result()
+        };
+        assert_eq!(reposing.attribute_pair_shift(&d, &mut steady, t0 - 1), None);
+        let mut res = result();
+        assert_eq!(reposing.attribute_pair_shift(&d, &mut res, t0), None);
+        assert!(d.pair_unsure.lock().unwrap().is_some());
+        assert_eq!(res, result());
+        // Through the refit path: the unsure refit is applied as it is, and kept.
+        let link = RadioLink::default();
+        let mut pipe = Pipeline::new(Default::default());
+        for (serial, pose) in [("A", a0), ("B", b0)] {
+            pipe.sensor(serial, lifetime_camera().0, pose);
+        }
+        let removals: std::collections::BTreeMap<String, u64> =
+            [("A".to_string(), 0), ("B".to_string(), 0)].into();
+        assert!(reposing.apply_accepted_refit(
+            &d,
+            &link,
+            &mut pipe,
+            &mut None,
+            result(),
+            &removals,
+            t0
+        ));
+        assert_eq!(
+            pipe.camera("A").unwrap().world_from_cam,
+            split.inverse() * a0
+        );
+        assert!(d.pair_unsure.lock().unwrap().is_some());
+        link.reposed.lock().unwrap().clear();
+        reposing.tick(&d, &link, &mut pipe, &mut None, t0 + 1);
+        assert!(link.reposed.lock().unwrap().is_empty());
+        // A later window of each, begun after it: B's landmarks moved 1.6 px since, A's did
+        // not. While the
+        // sensors' agreement at the kept poses is unknown or poor, nothing is saved; once both
+        // agree there, the kept refit is attributed to B and B saved, with no new refit needed.
+        let t1 = t0 + LANDMARK_WINDOW_NS;
+        windows(1.2, 1.7, t0 + 1);
+        let agreeing = |median_px: f64| {
+            ["A", "B"].map(|serial| {
+                let a = track::tracker::CameraAgreement {
+                    samples: REFIT_ELEVATED_MIN_SAMPLES,
+                    median_px,
+                    ..Default::default()
+                };
+                (serial.to_string(), a)
+            })
+        };
+        reposing.tick(&d, &link, &mut pipe, &mut None, t1);
+        assert!(d.pair_unsure.lock().unwrap().is_some());
+        assert_eq!(reposing.pair_since.as_ref().unwrap().told_ns, Some(t1));
+        assert!(!reposing.recheck_pair(&d, &link, &mut pipe, &mut None, &agreeing(0.9), t1));
+        assert!(d.pair_unsure.lock().unwrap().is_some());
+        assert!(reposing.recheck_pair(&d, &link, &mut pipe, &mut None, &agreeing(0.1), t1));
+        assert!(d.pair_unsure.lock().unwrap().is_none());
+        assert!(reposing.pair_since.is_none());
+        assert_eq!(pipe.camera("A").unwrap().world_from_cam, a0);
+        let b = pipe.camera("B").unwrap().world_from_cam;
+        assert!(
+            ((a0.inverse() * b).translation.vector
+                - (a0.inverse() * b0).translation.vector
+                - nalgebra::Vector3::new(0.010, 0.0, 0.0))
+            .norm()
+                < 1e-9
+        );
+        let changes = mem::take(&mut *link.reposed.lock().unwrap());
+        assert!(
+            matches!(&changes[..], [(PoseChange::Refit(batch), _)]
+                if batch.iter().any(|(r, _)| r.serial == "B" && r.write)
+                    && batch.iter().any(|(r, _)| r.serial == "A" && !r.write)),
+            "{changes:?}"
+        );
+        // a new shift starts over: the windows before it no longer count
+        let t2 = t1 + 20_000_000_000;
+        let mut res = result();
+        assert_eq!(reposing.attribute_pair_shift(&d, &mut res, t2), None);
+        assert!(d.pair_unsure.lock().unwrap().is_some());
+        // the whole change beyond the refit's own limits on one sensor is unsure instead
+        windows(1.2, 3.3, t2 + 1);
+        let mut far = result();
+        far.sensors[1].world_from_cam =
+            nalgebra::Isometry3::translation(0.2, 0.0, 0.0) * split * b0;
+        assert_eq!(
+            reposing.attribute_pair_shift(&d, &mut far, t2 + LANDMARK_WINDOW_NS),
+            None
+        );
+        assert!(d.pair_unsure.lock().unwrap().is_some());
+        // a refit of other sensors leaves an unsure pair as it is; a steady one of both clears it
+        let mut others = calib::refit::RefitResult {
+            pair_shift: None,
+            ..result()
+        };
+        for (s, serial) in others.sensors.iter_mut().zip(["C", "D"]) {
+            s.serial = serial.into();
+        }
+        reposing.attribute_pair_shift(&d, &mut others, t2 + LANDMARK_WINDOW_NS);
+        assert!(d.pair_unsure.lock().unwrap().is_some());
+        assert!(reposing.pair_since.is_some());
+        let mut steady = calib::refit::RefitResult {
+            pair_shift: None,
+            ..result()
+        };
+        assert_eq!(
+            reposing.attribute_pair_shift(&d, &mut steady, t2 + LANDMARK_WINDOW_NS),
+            None
+        );
+        assert!(d.pair_unsure.lock().unwrap().is_none());
+        assert!(reposing.pair_since.is_none());
+        // A kept refit no longer holds once another sensor's pose changed since: a third
+        // sensor placed meanwhile leaves it unattributed and dropped.
+        pipe.sensor("C", lifetime_camera().0, nalgebra::Isometry3::identity());
+        let t3 = t2 + 2 * LANDMARK_WINDOW_NS;
+        assert!(reposing.apply_accepted_refit(
+            &d,
+            &link,
+            &mut pipe,
+            &mut None,
+            result(),
+            &removals,
+            t3
+        ));
+        assert!(d.pair_unsure.lock().unwrap().is_some());
+        windows(1.2, 4.9, t3 + 1);
+        let at = t3 + LANDMARK_WINDOW_NS;
+        assert!(!reposing.recheck_pair(&d, &link, &mut pipe, &mut None, &agreeing(0.1), at));
+        pipe.sensor(
+            "C",
+            lifetime_camera().0,
+            nalgebra::Isometry3::translation(0.0, 0.0, 0.5),
+        );
+        link.reposed.lock().unwrap().clear();
+        assert!(!reposing.recheck_pair(&d, &link, &mut pipe, &mut None, &agreeing(0.1), at));
+        assert!(reposing.pair_since.as_ref().unwrap().refit.is_none());
+        assert!(link.reposed.lock().unwrap().is_empty());
+        // a further change of the same pair's relative pose is a new shift, judged from
+        // landmark windows begun after it
+        let mut further = result();
+        further.sensors[1].world_from_cam =
+            nalgebra::Isometry3::translation(0.02, 0.0, 0.0) * split * b0;
+        assert_eq!(
+            reposing.attribute_pair_shift(&d, &mut further, at + 5),
+            None
+        );
+        assert_eq!(reposing.pair_since.as_ref().unwrap().since_ns, at + 5);
+        // the same shift fitted again keeps when it was first seen
+        let mut again = result();
+        again.sensors[1].world_from_cam = further.sensors[1].world_from_cam;
+        reposing.attribute_pair_shift(&d, &mut again, at + 9);
+        assert_eq!(reposing.pair_since.as_ref().unwrap().since_ns, at + 5);
     }
 
     fn hotplug_sensor(serial: &str) -> platform::usb::Sensor {
@@ -14059,7 +15162,7 @@ mod tests {
             attachment: &str,
             pose: Option<&engine::SensorPose>,
         ) -> Result<bool, String> {
-            self.add_sensor_with_reset(serial, attachment, pose, false)
+            self.add_sensor_with_reset(serial, attachment, pose, false, false)
         }
         fn add_sensor_with_reset(
             &self,
@@ -14067,7 +15170,9 @@ mod tests {
             attachment: &str,
             pose: Option<&engine::SensorPose>,
             reset_usb: bool,
+            parked: bool,
         ) -> Result<bool, String> {
+            let _ = parked;
             if self.require_release_before_add {
                 assert!(
                     self.released.lock().unwrap().iter().any(|s| s == serial),
@@ -14435,6 +15540,8 @@ mod tests {
             PoseNote::Moved {
                 since_ns: 1,
                 attempts: 0,
+                unplaced: false,
+                retry_ns: None,
             },
         );
         let mut pipe = Pipeline::new(pipeline::Options::default());
@@ -14495,7 +15602,7 @@ mod tests {
         d.landmark_shifts
             .lock()
             .unwrap()
-            .insert(a.serial.clone(), (1.0, 1.0, 1));
+            .insert(a.serial.clone(), (1.0, 1.0, 1, 0));
         poll_sensors(&d, 1, Ok(vec![b.clone()]));
         poll_sensors(&d, 1 + sensor_hotplug::DEBOUNCE_NS, Ok(vec![b.clone()]));
         assert!(hotplug_states(&d).is_empty());
@@ -15114,6 +16221,7 @@ mod tests {
             .unwrap(),
             alerts: Default::default(),
             missing: Default::default(),
+            fresh: false,
         });
         check(&sensors, true);
     }
@@ -15219,7 +16327,7 @@ mod tests {
                 d.landmark_shifts
                     .lock()
                     .unwrap()
-                    .insert(a.serial.clone(), (0.1, 0.1, 3));
+                    .insert(a.serial.clone(), (0.1, 0.1, 3, 0));
             });
         });
         consume(&mut sensors, &mut pipe, &mut |pipe| {
@@ -16028,6 +17136,98 @@ mod tests {
         }
     }
 
+    /// A sensor unplugged and plugged in again mid-session comes back at the pose it was
+    /// tracked at, with its saved pose still its anchor, so a session refit the others keep
+    /// still holds for it; the engine gets that pose too, without writing it.
+    #[test]
+    fn a_replugged_sensor_keeps_its_session_pose() {
+        let d = live_daemon(vec![]);
+        let link = RadioLink::default();
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let mut watch = None;
+        let mut sensors = radio_sensors(&mut watch);
+        queue_lifetime_event(&d, added("A", 1));
+        queue_lifetime_event(&d, added("B", 1));
+        apply_sensor_events(&d, &mut sensors, &mut pipe);
+        let (model, saved) = lifetime_camera();
+        // a session refit moved A in memory
+        let refit = nalgebra::Isometry3::translation(0.01, 0.0, 0.0);
+        pipe.sensor("A", model, refit);
+        queue_lifetime_event(&d, SensorEvent::Removed("A".into()));
+        queue_lifetime_event(&d, added("A", 2));
+        apply_sensor_events(&d, &mut sensors, &mut pipe);
+        let r = &mut sensors.reposing;
+        assert_eq!(pipe.camera("A").unwrap().world_from_cam, refit);
+        assert_eq!(r.anchors[&cv1touch::status::sensor_identity("A")], saved);
+        r.tick(&d, &link, &mut pipe, &mut None, 1);
+        let changes = mem::take(&mut *link.reposed.lock().unwrap());
+        assert!(
+            matches!(&changes[..], [(PoseChange::Refit(batch), _)]
+                if batch.len() == 1 && batch[0].0.serial == "A" && !batch[0].0.write
+                    && (reposed_iso(&batch[0].0).translation.vector - refit.translation.vector).norm() < 1e-6),
+            "{changes:?}"
+        );
+        // placed again, its anchor is the placement in the session's frame, whatever the
+        // saved file's frame says of it: it comes back there, and so does its anchor
+        let placed = nalgebra::Isometry3::translation(0.0, 0.2, 0.0);
+        r.anchors
+            .insert(cv1touch::status::sensor_identity("A"), placed);
+        pipe.sensor("A", model, placed);
+        queue_lifetime_event(&d, SensorEvent::Removed("A".into()));
+        queue_lifetime_event(&d, added("A", 3));
+        apply_sensor_events(&d, &mut sensors, &mut pipe);
+        assert_eq!(pipe.camera("A").unwrap().world_from_cam, placed);
+        assert_eq!(
+            sensors.reposing.anchors[&cv1touch::status::sensor_identity("A")],
+            placed
+        );
+        // a moved sensor not placed yet stays out of tracking when plugged in again, and waits
+        // to be placed
+        pipe.probe("B", true);
+        queue_lifetime_event(&d, SensorEvent::Removed("B".into()));
+        queue_lifetime_event(&d, added("B", 2));
+        apply_sensor_events(&d, &mut sensors, &mut pipe);
+        assert!(pipe.is_probed("B"));
+        link.reposed.lock().unwrap().clear();
+        sensors
+            .reposing
+            .tick(&d, &link, &mut pipe, &mut None, 10_000_000_000);
+        assert!(sensors.reposing.monitor.handed_over("B"));
+        assert!(link
+            .reposed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(c, _)| matches!(c, PoseChange::Park(s) if s == "B")));
+        assert!(matches!(
+            d.sensor_poses.lock().unwrap().get("B"),
+            Some(PoseNote::Moved { .. })
+        ));
+        // an unsure pair it belongs to stays unsure, its kept refit still good for it
+        sensors.reposing.pair_since = Some(UnsurePair {
+            a: "A".into(),
+            b: "B".into(),
+            since_ns: 0,
+            told_ns: None,
+            before: [None; 2],
+            relative: nalgebra::Isometry3::identity(),
+            refit: Some(KeptRefit {
+                res: Default::default(),
+                removals: [("A".to_string(), 0), ("B".to_string(), 0)].into(),
+                poses: Vec::new(),
+            }),
+        });
+        *d.pair_unsure.lock().unwrap() = Some(("A".into(), "B".into(), 10.0, 0.0));
+        queue_lifetime_event(&d, SensorEvent::Removed("A".into()));
+        queue_lifetime_event(&d, added("A", 4));
+        apply_sensor_events(&d, &mut sensors, &mut pipe);
+        assert!(d.pair_unsure.lock().unwrap().is_some());
+        let r = &sensors.reposing;
+        let kept = r.pair_since.as_ref().unwrap().refit.as_ref().unwrap();
+        assert_eq!(kept.removals["A"], r.removals("A"));
+        assert_eq!(kept.removals["B"], 0);
+    }
+
     /// Every callback carries the native object it came from. Once the radio has applied the
     /// successor's add, the predecessor's frames, searches and identity notices are dropped,
     /// and the successor's are kept.
@@ -16088,7 +17288,7 @@ mod tests {
             d.landmark_shifts
                 .lock()
                 .unwrap()
-                .insert("SENSORALPHA".into(), (1.0, 1.0, 1));
+                .insert("SENSORALPHA".into(), (1.0, 1.0, 1, 0));
             let change = PoseChange::Placing("SENSORALPHA".into());
             let stale = r.removals("SENSORALPHA");
             queue_lifetime_event(&d, added("SENSORALPHA", lifetime));
@@ -16324,6 +17524,7 @@ mod tests {
                 .unwrap(),
                 alerts: Default::default(),
                 missing: Default::default(),
+                fresh: false,
             });
             let mut pipe = Pipeline::new(pipeline::Options::default());
             let mut sensors = radio_sensors(&mut watch);
@@ -16671,6 +17872,33 @@ mod tests {
     /// applied once to the offsets as fitted (a republish for another setting does not add it
     /// again), saved as it is set, shown in the status, and 0 gives the fitted offsets back
     /// exactly.
+    /// An automatic render offset saved before hands were fitted together reads as fitted
+    /// alone, and is fitted again once the other hand's LEDs are known; one fitted together with
+    /// the other controller now in use is not, one fitted with another controller is.
+    #[test]
+    fn a_single_hand_auto_render_offset_is_refitted_mirrored_once_both_hands_are_known() {
+        let legacy: align::RenderOffset = serde_json::from_str(
+            r#"{"hand":"left","identity":"aa","model_from_render":{"orient_xyzw":[0,0,0,1],"pos":[0,0,0]},"rms_mm":0.5,"leds":20}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.partner, None);
+        let auto = [legacy.clone()];
+        assert!(!auto_fit_wanted(&auto, "left", "aa", None));
+        assert!(auto_fit_wanted(&auto, "left", "aa", Some("rr")));
+        assert!(auto_fit_wanted(&auto, "left", "bb", None));
+        let paired = align::RenderOffset {
+            partner: Some("rr".into()),
+            ..legacy
+        };
+        assert!(serde_json::to_string(&paired)
+            .unwrap()
+            .contains(r#""partner":"rr""#));
+        let auto = [paired];
+        assert!(!auto_fit_wanted(&auto, "left", "aa", Some("rr")));
+        assert!(!auto_fit_wanted(&auto, "left", "aa", None));
+        assert!(auto_fit_wanted(&auto, "left", "aa", Some("ss")));
+    }
+
     #[test]
     fn the_tilt_turns_the_render_offset_once_and_is_saved() {
         let d = status_daemon();
@@ -17026,8 +18254,9 @@ mod tests {
             moved_mm: 50.0,
             turned_deg: 0.0,
             write: true,
+            frame: Vec::new(),
         };
-        adopt_reposed_pose(&mut opts, &r);
+        adopt_pose(&mut opts, &r.serial, r.orient_xyzw, r.pos);
         assert_eq!(opts.fixed_poses[0].serial, "camera1");
         assert_eq!(opts.fixed_poses[0].orient, [0.0, 0.0, 1.0, 0.0]);
         assert_eq!(opts.fixed_poses[0].pos, [0.5, 0.25, 0.125]);
@@ -17076,6 +18305,7 @@ mod tests {
             moved_mm: 100.0,
             turned_deg: 0.0,
             write: true,
+            frame: Vec::new(),
         };
         write_reposed(&loaded, &r, &state).unwrap();
         let written = calib::file::load(&path).unwrap();
@@ -17083,6 +18313,105 @@ mod tests {
         assert_eq!(written.sensors[0].pos, [0.1, 2.0, 1.0]);
         assert_eq!(written.sensors[0].observations, 4000);
         assert_eq!(written.sensors.len(), 2);
+    }
+
+    /// A placement fitted against the other sensors' in-memory poses, which a session refit
+    /// moved rigidly away from the saved ones, is written in the saved file's world frame: it
+    /// stands to the saved poses as it stood to the live ones, with no mixed-frame error.
+    #[test]
+    fn a_new_pose_is_written_in_the_saved_calibrations_frame() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let state = dir.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let path = dir.join("calibration.json");
+        let saved = [
+            (
+                "WMTD000000001",
+                nalgebra::Isometry3::translation(0.0, 2.0, 1.0),
+            ),
+            (
+                "WMTD000000002",
+                nalgebra::Isometry3::new(
+                    nalgebra::Vector3::new(2.0, 2.0, 0.0),
+                    nalgebra::Vector3::y() * 1.2,
+                ),
+            ),
+            (
+                "WMTD000000003",
+                nalgebra::Isometry3::new(
+                    nalgebra::Vector3::new(-1.5, 1.8, -1.0),
+                    nalgebra::Vector3::y() * -0.9,
+                ),
+            ),
+        ];
+        let cal = calib::file::CalibrationFile {
+            format: calib::file::FORMAT.into(),
+            version: calib::file::VERSION,
+            created_unix_s: 1,
+            world: "gravity".into(),
+            source: "a test".into(),
+            sensors: saved
+                .iter()
+                .map(|(serial, iso)| {
+                    let (orient_xyzw, pos) = calib::iso_to_xyzw(iso);
+                    calib::file::SensorEntry {
+                        serial: (*serial).into(),
+                        orient_xyzw,
+                        pos,
+                        rms_px: 0.3,
+                        observations: 100,
+                    }
+                })
+                .collect(),
+            stats: calib::file::Stats {
+                reference: "test".into(),
+                gravity_mps2: 9.81,
+                gravity_spread_deg: None,
+                motion_segments: 1,
+                samples: 100,
+                rejected_views: 0,
+            },
+        };
+        calib::file::save(&path, &cal).unwrap();
+        // the live world drifted from the saved one by a session refit
+        let live_from_saved = nalgebra::Isometry3::new(
+            nalgebra::Vector3::new(0.006, -0.002, 0.004),
+            nalgebra::Vector3::new(0.002, 0.004, -0.001),
+        );
+        let frame: Vec<_> = saved[1..]
+            .iter()
+            .map(|(serial, iso)| ((*serial).to_string(), live_from_saved * iso))
+            .collect();
+        let placed_saved = nalgebra::Isometry3::new(
+            nalgebra::Vector3::new(0.1, 2.0, 1.0),
+            nalgebra::Vector3::y() * 0.3,
+        );
+        let (orient_xyzw, pos) = calib::iso_to_xyzw(&(live_from_saved * placed_saved));
+        let r = Reposed {
+            serial: "WMTD000000001".into(),
+            orient_xyzw,
+            pos,
+            median_px: 0.25,
+            matches: 4000,
+            moved_mm: 100.0,
+            turned_deg: 0.0,
+            write: true,
+            frame,
+        };
+        let loaded = LoadedCalibration::at(path.clone());
+        write_reposed(&loaded, &r, &state).unwrap();
+        let written = calib::file::load(&path).unwrap();
+        let e = &written.sensors[0];
+        let got = calib::iso_from_xyzw(e.orient_xyzw, e.pos);
+        let err = got.inverse() * placed_saved;
+        assert!(err.translation.vector.norm() < 1e-5, "{err}");
+        assert!(err.rotation.angle() < 1e-5, "{err}");
+        // the others are untouched
+        for (e, (_, iso)) in written.sensors[1..].iter().zip(&saved[1..]) {
+            let d = calib::iso_from_xyzw(e.orient_xyzw, e.pos).inverse() * iso;
+            assert!(d.translation.vector.norm() < 1e-6);
+        }
     }
 
     /// A sensor's new pose is written into the loaded file only while it is still that file.
@@ -17126,6 +18455,7 @@ mod tests {
             moved_mm: 100.0,
             turned_deg: 0.0,
             write: true,
+            frame: Vec::new(),
         };
         // changed since it was loaded: refused
         let mut other = cal.clone();
@@ -17150,7 +18480,7 @@ mod tests {
         assert!(err.contains("cv1touch setup is running"), "{err}");
         assert_eq!(setup::fingerprint(&path).unwrap(), loaded.sha256);
         drop(lock);
-        let (backup, sha) = write_reposed(&loaded, &r, &state).unwrap();
+        let (backup, sha, _) = write_reposed(&loaded, &r, &state).unwrap();
         assert!(backup.is_some_and(|b| b.exists()));
         let written = calib::file::load(&path).unwrap();
         assert_eq!(written.sensors[0].pos, [0.1, 2.0, 1.0]);
@@ -25758,6 +27088,7 @@ mod tests {
                         moved_mm: 20.0,
                         turned_deg: 0.5,
                         write: true,
+                        frame: Vec::new(),
                     },
                     0,
                 ),
@@ -25771,6 +27102,7 @@ mod tests {
                         moved_mm: 1.0,
                         turned_deg: 0.01,
                         write: false,
+                        frame: Vec::new(),
                     },
                     0,
                 ),

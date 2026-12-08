@@ -656,6 +656,12 @@ fn daemon_checks(
     if let Some(note) = status::base_pin_note(status) {
         checks.push(("base_station_pin", true, format!("warning: {note}")));
     }
+    if let Some(note) = status::pair_unsure_note(status) {
+        checks.push(("sensor_pair", true, format!("warning: {note}")));
+    }
+    if let Some(note) = status::moved_station_note(status) {
+        checks.push(("base_stations", true, format!("warning: {note}")));
+    }
     checks
 }
 
@@ -689,7 +695,21 @@ fn sensor_poses_check(status: &serde_json::Value) -> (bool, String) {
         let serial = s["serial"].as_str().unwrap_or("?");
         let pose = &s["pose"];
         match pose["state"].as_str() {
-            Some("moved") => moved.push(serial),
+            Some("moved") if pose["unplaced"].as_bool() == Some(true) => given_up.push(format!(
+                "sensor {serial} moved, and 3 minutes of controller motion in its view brought no new position for it, so it stays out of tracking: {}move the controllers around in front of it. If that does not place it, {}",
+                pose["retry_ns"].as_u64().map_or(String::new(), |retry| format!(
+                    "it tries again in {} s; then ",
+                    retry.saturating_sub(shm::now_ns()).div_ceil(1_000_000_000)
+                )),
+                track::repose::REDO_SENSORS
+            )),
+            Some("moved") => match pose["retry_ns"].as_u64() {
+                Some(retry) => given_up.push(format!(
+                    "sensor {serial} moved and stays out of tracking: no controller moved in its view for a while, so it tries again to place itself in {} s. Then move the controllers where it sees them",
+                    retry.saturating_sub(shm::now_ns()).div_ceil(1_000_000_000)
+                )),
+                None => moved.push(serial),
+            },
             Some("given_up") => {
                 let cause =
                     serde_json::from_value(pose["cause"].clone()).unwrap_or(GaveUpOn::NoPose);
@@ -1707,6 +1727,7 @@ fn fit_render(rec: Option<&Path>) -> i32 {
             model_from_render: align::PoseEntry::from_iso(&f.render_from_model.inverse()),
             rms_mm: f.rms_m * 1e3,
             leds: f.used,
+            partner: None,
         });
     }
     for (leds, hand) in [(ll, "left"), (lr, "right")] {
@@ -9167,6 +9188,24 @@ mod tests {
         assert!(ok && detail.contains("S1 placed again"), "{detail}");
         let (ok, detail) = sensor_poses_check(&status(false, &[Some("placed"), Some("moved")]));
         assert!(!ok && detail.starts_with("S1 moved"), "{detail}");
+        let waiting = serde_json::json!({"sensors": [{"serial": "S0", "pose": {"state": "moved", "retry_ns": shm::now_ns() + 90_000_000_000u64}}]});
+        let (ok, detail) = sensor_poses_check(&waiting);
+        assert!(!ok);
+        assert!(
+            detail.contains("tries again to place itself in 9"),
+            "{detail}"
+        );
+        let spent = serde_json::json!({"sensors": [{"serial": "S0", "pose": {"state": "moved", "unplaced": true, "retry_ns": shm::now_ns() + 90_000_000_000u64}}]});
+        let (ok, detail) = sensor_poses_check(&spent);
+        assert!(!ok);
+        assert!(detail.contains("it tries again in 9"), "{detail}");
+        let unplaced = serde_json::json!({"sensors": [{"serial": "S0", "pose": {"state": "moved", "unplaced": true}}]});
+        let (ok, detail) = sensor_poses_check(&unplaced);
+        assert!(
+            !ok && detail.contains("stays out of tracking")
+                && detail.ends_with(track::repose::REDO_SENSORS),
+            "{detail}"
+        );
         let (ok, detail) = sensor_poses_check(&status(false, &[Some("moved"), Some("given_up")]));
         assert!(
             !ok && detail.starts_with("sensor S1 moved, and no new position"),

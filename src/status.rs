@@ -385,6 +385,41 @@ pub fn base_pin_note(value: &serde_json::Value) -> Option<String> {
     Some(format!("SteamVR is waiting to see base station {p} before it tracks the headset. If {p} is switched off, restart SteamVR: it then picks another base station"))
 }
 
+/// The daemon's note on two sensors that moved relative to each other when it could not tell
+/// which one moved (`sensor_pair_unsure`).
+pub fn pair_unsure_note(value: &serde_json::Value) -> Option<String> {
+    let pair = &value["sensor_pair_unsure"];
+    let sensors = pair["sensors"].as_array()?;
+    let name = |i: usize| sensors.get(i).and_then(|s| s.as_str()).unwrap_or("?");
+    Some(crate::track::repose::pair_unsure_advice(
+        name(0),
+        name(1),
+        pair["moved_mm"].as_f64().unwrap_or(0.0),
+        pair["turned_deg"].as_f64().unwrap_or(0.0),
+    ))
+}
+
+/// The daemon's note on base stations whose light moved in two or more sensors
+/// (`moved_base_stations`, calibration world frame in metres).
+pub fn moved_station_note(value: &serde_json::Value) -> Option<String> {
+    let at: Vec<String> = value["moved_base_stations"]
+        .as_array()?
+        .iter()
+        .filter_map(|p| {
+            let p: Vec<f64> = p.as_array()?.iter().filter_map(|v| v.as_f64()).collect();
+            (p.len() == 3).then(|| format!("({:.1}, {:.1}, {:.1}) m", p[0], p[1], p[2]))
+        })
+        .collect();
+    if at.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "a base station, or another infrared light, near {} seems to have moved: its light shifted in two or more sensors. If the controllers sit off where SteamVR shows them, {}",
+        at.join(" and another near "),
+        crate::track::repose::redo_headset(cfg!(windows))
+    ))
+}
+
 /// The doctor's `sensor_hotplug` check: whether it passes, and the note. A sensor the engine is
 /// opening, one waiting for the headset the engine opens with, or one whose USB change is still
 /// settling needs nothing of its own; one the engine could not open (`open_failed`), or that must
@@ -1318,5 +1353,38 @@ mod tests {
         let both = BTreeSet::from(["SENSORALPHA".to_string(), "SENSORBRAVO".to_string()]);
         assert_eq!(sensor_stream_health_note(&value, &both), None);
         assert_eq!(sensor_stream_health_check(&value, &both), None);
+    }
+
+    /// Two sensors whose relative pose changed without telling which moved are a warning; a
+    /// status without them says nothing.
+    #[test]
+    fn an_unsure_sensor_pair_is_noted() {
+        assert_eq!(pair_unsure_note(&serde_json::json!({})), None);
+        assert_eq!(
+            pair_unsure_note(&serde_json::json!({"sensor_pair_unsure": null})),
+            None
+        );
+        let note = pair_unsure_note(&serde_json::json!({"sensor_pair_unsure": {"sensors": ["A", "B"], "moved_mm": 10.2, "turned_deg": 0.1}})).unwrap();
+        assert!(
+            note.starts_with("sensors A and B moved 10 mm") && note.contains("cannot tell which"),
+            "{note}"
+        );
+    }
+
+    /// A base station whose light moved is a warning; none says nothing.
+    #[test]
+    fn a_moved_base_station_is_noted() {
+        assert_eq!(moved_station_note(&serde_json::json!({})), None);
+        assert_eq!(
+            moved_station_note(&serde_json::json!({"moved_base_stations": []})),
+            None
+        );
+        let note =
+            moved_station_note(&serde_json::json!({"moved_base_stations": [[2.0, 2.5, -1.25]]}))
+                .unwrap();
+        assert!(
+            note.starts_with("a base station, or another infrared light, near (2.0, 2.5, -1.2) m seems to have moved"),
+            "{note}"
+        );
     }
 }

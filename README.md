@@ -59,7 +59,7 @@ Every step is also available from the command line (`cv1touch pair`, `cv1touch s
 ## Limitations
 
 - Position needs the sensors to see the controller's LEDs. Rotation continues through occlusion from the IMU.
-- If your base stations move, the controllers can become misaligned since they use your base station(s) as a spatial anchor. So, if your in-VR controller models don't line up with the real world, simply redo Headset Alignment in the setup wizard.
+- If your base stations move, the controllers can become misaligned since they use your base station(s) as a spatial anchor. So, if your in-VR controller models don't line up with the real world, simply redo Headset Alignment in the setup wizard. When a moved base station's light shifts in two or more sensors, `cv1touch doctor` warns about it.
 - A VR headset that does not use lighthouses for tracking does not provide a spatial anchor for cv1touch to reference. Therefore, you may need to redo Headset Alignment (~15 seconds in the setup menu) often.
 - Battery levels come from controller firmware and may not warn of a weak battery.
 

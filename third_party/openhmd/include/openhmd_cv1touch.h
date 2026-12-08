@@ -363,6 +363,9 @@ typedef struct ohmd_cv1touch_sensor_added {
 
 /* Flags for ohmd_cv1touch_add_sensor_with_flags. */
 #define OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB 1u
+/* Adopted out of tracking from its first frame: as an inspection of the controllers whose
+ * deadline has passed, it neither searches nor tracks with its pose, until a pose is set. */
+#define OHMD_CV1TOUCH_SENSOR_ADD_PARKED 2u
 
 /* Asks the worker to open and start the sensor serial at attachment `key`. SYSFS keys (Linux) must
  * match the device's pinned directory inode, or the add is STALE without opening it. WINDOWS keys
@@ -373,6 +376,7 @@ typedef struct ohmd_cv1touch_sensor_added {
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_add_sensor(ohmd_device *device, const char *serial,
 	const ohmd_cv1touch_sensor_attachment *key, const ohmd_cv1touch_sensor_pose *pose);
 /* As ohmd_cv1touch_add_sensor, with optional OHMD_CV1TOUCH_SENSOR_ADD_* flags.
+ * OHMD_CV1TOUCH_SENSOR_ADD_PARKED keeps it out of tracking (see above).
  * OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB requests a libusb_reset_device before claiming interfaces
  * and starting the stream (after verifying serial identity). Unknown flags return -1. */
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_add_sensor_with_flags(ohmd_device *device,
