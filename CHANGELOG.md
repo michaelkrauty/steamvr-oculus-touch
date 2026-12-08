@@ -8,6 +8,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 - `cv1touch status --json` reports the radio and USB threads' priority (`priority`) and whether memory is locked (`memory_lock`). `cv1touch status` shows them only when a thread has lost its priority or locking failed.
 - Optional systemd limits for Linux let `cv1touchd` set its own priority and lock its memory without rtkit. See Priority limits in `docs/setup.md`.
+- `cv1touch doctor` and the daemon's status warn when a base station appears to have moved, judged from its light shifting in two or more sensors, by up to about 40 pixels; a single moved sensor, or a base station turned off or hidden, does not trigger it.
+- With two sensors, a refit now notices when their relative position changes. The sensor whose landmarks moved is corrected and saved; only landmark readings taken after the change count. When that cannot be told, status and `cv1touch doctor` say the pair is unsure instead of quietly spreading the error over both, until later readings tell, which then resolves it without another refit.
 
 ### Changed
 
@@ -27,6 +29,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - On Windows, the app offers to finish driver and SteamVR setup only when the driver, its assets or the input profile are missing, not when sensors are unplugged or still starting.
 - On Windows, the driver no longer spins waiting for a pose update when several daemon threads publish at once, and cannot miss an update that lands just before it waits.
 - On Windows, OpenHMD reports a thread it could not start as a failure instead of returning an unusable thread.
+- A sensor judged moved now stays out of tracking until a new position is found for it or it is confirmed where it was calibrated. Only time with a controller moving in its view counts toward its placement time, so an empty or still view no longer returns it at its old position. A sensor still unplaced after that time, or with nothing new in its view for a minute, stays out of tracking but no longer holds up refits or other sensors' checks, and tries again from time to time.
+- A sensor placed again is saved in the calibration's own world frame, even after session refits adjusted the other sensors in memory, so the saved file and the SteamVR registration stay consistent.
+- The daemon's automatic render offset fit now fits both hands together, as setup does, once both controllers' LED models are known, and refits offsets an earlier version fitted one hand at a time.
+- A sensor unplugged and plugged in again during a session comes back at the position the session's refits gave it, in the same frame as the other sensors, instead of its saved one.
 
 ## [0.8.4](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.4) - 2026-12-07
 

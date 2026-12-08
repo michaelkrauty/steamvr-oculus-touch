@@ -535,6 +535,27 @@ fn refine_from_mirrored(leds: &[Led], m: &Mesh, mirrored: Fit) -> Fit {
     }
 }
 
+/// One hand's fit (`left` or right), and the other hand's: both mirror-consistent when the
+/// other's LEDs and mesh are given (`fit_mirrored`), this one on its own (`fit`) otherwise.
+pub fn fit_hand(
+    left: bool,
+    leds: &[Led],
+    mesh: &Mesh,
+    other: Option<(&[Led], &Mesh)>,
+) -> (Fit, Option<Fit>) {
+    match other {
+        Some((o, om)) if left => {
+            let (l, r) = fit_mirrored(leds, o, mesh, om);
+            (l, Some(r))
+        }
+        Some((o, om)) => {
+            let (l, r) = fit_mirrored(o, leds, om, mesh);
+            (r, Some(l))
+        }
+        None => (fit(leds, mesh), None),
+    }
+}
+
 /// Both hands at once. The left and right bodies are mirror images (x -> -x), and so, to about a
 /// millimetre, are the two LED layouts (same LED index, mirrored). Fitted alone, a hand can settle
 /// several degrees off in a minimum that fits its LEDs almost as well (the left Touch did, by
@@ -543,20 +564,20 @@ fn refine_from_mirrored(leds: &[Led], m: &Mesh, mirrored: Fit) -> Fit {
 /// hand is refined locally against its own mesh from that mirrored start so tangential azimuth
 /// differences between the two hands' LED layouts do not bias the normal fit. Layouts that do not
 /// correspond fall back to fitting each hand alone.
-pub fn fit_mirrored(
-    left: &[Led],
-    right: &[Led],
-    left_mesh: &Mesh,
-    right_mesh: &Mesh,
-) -> (Fit, Fit) {
-    let mx = |v: &Vector3<f64>| Vector3::new(-v.x, v.y, v.z);
-    let alone = || (fit(left, left_mesh), fit(right, right_mesh));
+/// Whether the two hands' LED layouts correspond, mirrored, so `fit_mirrored` fits them
+/// together rather than each alone.
+pub fn mirrorable(left: &[Led], right: &[Led]) -> bool {
+    mirror(left, right).is_some()
+}
+
+/// The right model <- mirrored left model map, when the layouts correspond within 3 mm rms.
+fn mirror(left: &[Led], right: &[Led]) -> Option<Isometry3<f64>> {
     if left.len() != right.len() || left.len() < 6 {
-        return alone();
+        return None;
     }
+    let mx = |v: &Vector3<f64>| Vector3::new(-v.x, v.y, v.z);
     let lm: Vec<Vector3<f64>> = left.iter().map(|l| mx(&l.pos)).collect();
     let rp: Vec<Vector3<f64>> = right.iter().map(|l| l.pos).collect();
-    // right model <- mirrored left model
     let s = kabsch(&lm, &rp);
     let misfit = (lm
         .iter()
@@ -565,9 +586,19 @@ pub fn fit_mirrored(
         .sum::<f64>()
         / lm.len() as f64)
         .sqrt();
-    if misfit > 0.003 {
-        return alone();
-    }
+    (misfit <= 0.003).then_some(s)
+}
+
+pub fn fit_mirrored(
+    left: &[Led],
+    right: &[Led],
+    left_mesh: &Mesh,
+    right_mesh: &Mesh,
+) -> (Fit, Fit) {
+    let mx = |v: &Vector3<f64>| Vector3::new(-v.x, v.y, v.z);
+    let Some(s) = mirror(left, right) else {
+        return (fit(left, left_mesh), fit(right, right_mesh));
+    };
     let both: Vec<Led> = right
         .iter()
         .cloned()
@@ -740,6 +771,23 @@ mod tests {
             })
             .collect();
         let (fl, fr) = fit_mirrored(&model_l, &model_r, &left, &right);
+        // one hand's fit, with the other's LEDs at hand, is the mirrored pair's
+        let (one_l, other_r) = fit_hand(true, &model_l, &left, Some((&model_r, &right)));
+        let (one_r, other_l) = fit_hand(false, &model_r, &right, Some((&model_l, &left)));
+        for (a, b) in [
+            (one_l, &fl),
+            (other_l.unwrap(), &fl),
+            (one_r, &fr),
+            (other_r.unwrap(), &fr),
+        ] {
+            assert_eq!(a.render_from_model, b.render_from_model);
+        }
+        let (alone, none) = fit_hand(false, &model_r, &right, None);
+        assert!(none.is_none());
+        assert_eq!(
+            alone.render_from_model,
+            fit(&model_r, &right).render_from_model
+        );
         for (f, truth, hand) in [(fl, truth_l, "left"), (fr, truth_r, "right")] {
             let err = f.render_from_model * truth.inverse();
             assert!(

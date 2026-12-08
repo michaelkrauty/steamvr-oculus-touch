@@ -910,6 +910,10 @@ static void add_one_sensor(rift_tracker_ctx *ctx, const struct sensor_add_reques
 
 	rift_sensor_set_attachment(sensor, &attachment, pin_fd);
 	rift_sensor_accept_frames_from(sensor, UINT64_MAX);
+	/* cv1touch: out of tracking before its first frame, searching nothing, until placed */
+	if (req->flags & OHMD_CV1TOUCH_SENSOR_ADD_PARKED)
+		rift_sensor_clear_cv1touch_pose(sensor, rift_sensor_serial_no(sensor), 1,
+			(1u << 1) | (1u << 2));
 	if (__atomic_load_n(&ctx->hotplug.quit, __ATOMIC_ACQUIRE)) {
 		/* the engine is closing: not worth a second of start */
 		rift_sensor_free(sensor);
@@ -1072,7 +1076,7 @@ int rift_tracker_add_sensor_with_flags(rift_tracker_ctx *ctx, const char *serial
 	struct sensor_add_request req = {0};
 	size_t length = strnlen(serial, sizeof req.serial);
 
-	if (flags & ~OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB)
+	if (flags & ~(OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB | OHMD_CV1TOUCH_SENSOR_ADD_PARKED))
 		return -1;
 	if (length == 0 || length >= sizeof req.serial)
 		return -1;

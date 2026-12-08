@@ -867,11 +867,12 @@ impl Engine {
         attachment: &str,
         pose: Option<&SensorPose>,
     ) -> Result<bool, String> {
-        self.add_sensor_with_reset(serial, attachment, pose, false)
+        self.add_sensor_with_reset(serial, attachment, pose, false, false)
     }
 
     /// As [`Self::add_sensor`]; when `reset_usb` is true, requests a USB device reset before
-    /// claiming interfaces and starting the stream (after confirming the device's serial).
+    /// claiming interfaces and starting the stream (after confirming the device's serial); when
+    /// `parked`, the engine keeps it out of tracking from its first frame until a pose is set.
     /// Engine thread only.
     pub fn add_sensor_with_reset(
         &self,
@@ -879,6 +880,7 @@ impl Engine {
         attachment: &str,
         pose: Option<&SensorPose>,
         reset_usb: bool,
+        parked: bool,
     ) -> Result<bool, String> {
         let serial_c = self::serial(serial)?;
         let key = attachment_key(attachment)
@@ -894,6 +896,10 @@ impl Engine {
             .transpose()?;
         let flags = if reset_usb {
             ffi::OHMD_CV1TOUCH_SENSOR_ADD_RESET_USB
+        } else {
+            0
+        } | if parked {
+            ffi::OHMD_CV1TOUCH_SENSOR_ADD_PARKED
         } else {
             0
         };

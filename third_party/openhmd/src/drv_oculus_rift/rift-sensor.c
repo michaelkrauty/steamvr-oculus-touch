@@ -733,9 +733,17 @@ static bool pending_image_work(const rift_sensor_ctx *sensor)
 		sensor->model_swap_hold;
 }
 
+/* An inspection past its deadline searches no more: it keeps its devices out of fusion
+ * without wanting images. */
+static bool inspection_wants_images(rift_sensor_ctx *sensor)
+{
+	return __atomic_load_n(&sensor->pf.inspection_mask, __ATOMIC_RELAXED) &&
+		!search_deadline_expired(sensor);
+}
+
 static void update_image_demand_locked(rift_sensor_ctx *sensor)
 {
-	bool active = pending_image_work(sensor) || sensor->pf.inspection_mask ||
+	bool active = pending_image_work(sensor) || inspection_wants_images(sensor) ||
 		sensor->long_analysis_busy;
 	__atomic_store_n(&sensor->image_demand_active, active, __ATOMIC_RELEASE);
 }
@@ -762,7 +770,7 @@ static bool sensor_images_wanted(void *data)
 		__atomic_load_n(&sensor->pending_label_updates, __ATOMIC_RELAXED) ||
 		__atomic_load_n(&sensor->pending_label_revoke, __ATOMIC_RELAXED) ||
 		__atomic_load_n(&sensor->model_swap_hold, __ATOMIC_RELAXED) ||
-		__atomic_load_n(&sensor->pf.inspection_mask, __ATOMIC_RELAXED) ||
+		inspection_wants_images(sensor) ||
 		__atomic_load_n(&sensor->long_analysis_busy, __ATOMIC_RELAXED))
 		return true;
 	uint64_t accept_from_ns = __atomic_load_n(&sensor->accept_from_ns, __ATOMIC_RELAXED);

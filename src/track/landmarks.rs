@@ -227,6 +227,77 @@ struct Spot {
     noise: f64,
 }
 
+/// How far a landmark with no spot left near it is searched for: a bumped base station's light
+/// can shift tens of pixels.
+pub const WIDE_SEARCH_PX: f64 = 40.0;
+
+/// Each reference landmark's own displacement (pixels) in a window's blobs, measured apart from
+/// the others: the one displacement to a recurring spot within `WIDE_SEARCH_PX` that carries
+/// it, and each neighbouring landmark with it (spots of one light, learned apart, move
+/// together), to exactly one spot each, none of them another landmark's. A displacement within
+/// the collection radius is preferred; a farther one also takes no spot a farther landmark
+/// without one of its own could claim. `None` otherwise: a light turned off or hidden leaves
+/// no spot behind, so it is not measured. Unlike `Shift`, a landmark that moved alone is still
+/// measured.
+pub fn spot_offsets(
+    reference: &[Vector2<f64>],
+    blobs: &[Vector2<f64>],
+    min_hits: usize,
+) -> Vec<Option<Vector2<f64>>> {
+    let spots: Vec<Vector2<f64>> = observed_spots(blobs, min_hits)
+        .into_iter()
+        .map(|s| s.xy)
+        .collect();
+    let within = |a: &Vector2<f64>, b: &Vector2<f64>, px: f64| (a - b).norm() <= px;
+    let lone: Vec<&Vector2<f64>> = reference
+        .iter()
+        .filter(|r| !spots.iter().any(|s| within(s, r, COLLECTION_RADIUS_PX)))
+        .collect();
+    reference
+        .iter()
+        .map(|r| {
+            let (group, others): (Vec<&Vector2<f64>>, Vec<&Vector2<f64>>) = reference
+                .iter()
+                .partition(|o| within(o, r, 2.0 * COLLECTION_RADIUS_PX));
+            let fits = |d: &Vector2<f64>| {
+                let far = d.norm() > COLLECTION_RADIUS_PX;
+                group.iter().all(|o| {
+                    let mut at = spots
+                        .iter()
+                        .filter(|s| within(s, &(*o + d), SPOT_RADIUS_PX));
+                    let (Some(m), None) = (at.next(), at.next()) else {
+                        return false;
+                    };
+                    // a farther landmark without a spot may claim it, unless that landmark
+                    // moved the same way: then they are spots of one light
+                    let claims = |x: &Vector2<f64>| {
+                        !group.contains(&x)
+                            && within(m, x, WIDE_SEARCH_PX)
+                            && !spots.iter().any(|s| within(s, &(x + d), SPOT_RADIUS_PX))
+                    };
+                    !others.iter().any(|x| within(m, x, COLLECTION_RADIUS_PX))
+                        && !(far && lone.iter().any(|x| claims(x)))
+                })
+            };
+            let found: Vec<Vector2<f64>> = spots
+                .iter()
+                .filter(|s| within(s, r, WIDE_SEARCH_PX))
+                .map(|s| s - r)
+                .filter(fits)
+                .collect();
+            let near: Vec<&Vector2<f64>> = found
+                .iter()
+                .filter(|d| d.norm() <= COLLECTION_RADIUS_PX)
+                .collect();
+            match (&near[..], &found[..]) {
+                ([d], _) => Some(**d),
+                ([], [d]) => Some(*d),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Find recurring modes without reference-centred clipping. Cells seed the search; samples
 /// within a mode determine its centre and uncertainty, independently of its displacement.
 fn observed_spots(blobs: &[Vector2<f64>], min_hits: usize) -> Vec<Spot> {
@@ -773,6 +844,96 @@ mod tests {
             })
             .collect()
     }
+    /// A landmark that moved alone is measured on its own, where the common shift of all of a
+    /// sensor's landmarks is ambiguous; one without a spot is not measured.
+    #[test]
+    fn a_landmark_that_moved_alone_is_measured() {
+        let reference = [
+            Vector2::new(100.0, 100.0),
+            Vector2::new(300.0, 200.0),
+            Vector2::new(500.0, 400.0),
+        ];
+        let mut blobs = Vec::new();
+        for _ in 0..40 {
+            blobs.push(Vector2::new(101.5, 100.0));
+            blobs.push(Vector2::new(300.0, 200.0));
+        }
+        let offsets = spot_offsets(&reference, &blobs, 20);
+        assert!((offsets[0].unwrap() - Vector2::new(1.5, 0.0)).norm() < 0.05);
+        assert!(offsets[1].unwrap().norm() < 0.05);
+        assert_eq!(offsets[2], None);
+    }
+
+    /// Two landmarks close enough to share one spot are not measured from it: one of them
+    /// disappearing is no movement of the other.
+    #[test]
+    fn one_spot_never_measures_two_landmarks() {
+        let reference = [Vector2::new(100.0, 100.0), Vector2::new(102.0, 100.0)];
+        let blobs = vec![Vector2::new(100.0, 100.0); 40];
+        assert_eq!(spot_offsets(&reference, &blobs, 20), [None, None]);
+    }
+
+    /// A light shifted far beyond the collection radius is measured from the one new spot
+    /// near no landmark; a light turned off leaves no spot and is not measured, and two
+    /// candidate spots measure nothing.
+    #[test]
+    fn a_far_shift_is_measured_and_a_vanished_light_is_not() {
+        let reference = [Vector2::new(100.0, 100.0), Vector2::new(300.0, 200.0)];
+        let window = |spots: &[Vector2<f64>]| {
+            let mut blobs = Vec::new();
+            for _ in 0..40 {
+                blobs.extend_from_slice(spots);
+            }
+            spot_offsets(&reference, &blobs, 20)
+        };
+        let still = Vector2::new(300.0, 200.0);
+        let offsets = window(&[Vector2::new(115.0, 100.0), still]);
+        assert!((offsets[0].unwrap() - Vector2::new(15.0, 0.0)).norm() < 0.05);
+        assert!(offsets[1].unwrap().norm() < 0.05);
+        // turned off: nothing in its place
+        let offsets = window(&[still]);
+        assert_eq!(offsets[0], None);
+        assert!(offsets[1].unwrap().norm() < 0.05);
+        // two candidates: ambiguous
+        let offsets = window(&[Vector2::new(115.0, 100.0), Vector2::new(80.0, 110.0), still]);
+        assert_eq!(offsets[0], None);
+        // the spot of a landmark still in place is no far shift of a vanished neighbour
+        let pair = [Vector2::new(100.0, 100.0), Vector2::new(120.0, 100.0)];
+        let blobs = vec![Vector2::new(120.5, 100.0); 40];
+        let offsets = spot_offsets(&pair, &blobs, 20);
+        assert_eq!(offsets[0], None);
+        assert!((offsets[1].unwrap() - Vector2::new(0.5, 0.0)).norm() < 0.05);
+        // two learned spots of one light, 2 px apart, shifted 15 px together: each is measured
+        let twins = [Vector2::new(100.0, 100.0), Vector2::new(102.0, 100.0)];
+        let shift = Vector2::new(15.0, 3.0);
+        let mut blobs = Vec::new();
+        for _ in 0..40 {
+            blobs.extend(twins.iter().map(|t| t + shift));
+        }
+        let offsets = spot_offsets(&twins, &blobs, 20);
+        for o in offsets {
+            assert!((o.unwrap() - shift).norm() < 0.05, "{o:?}");
+        }
+        // or shifted together just past the collection radius: both carry the same shift
+        let shift = Vector2::new(2.7, 0.0);
+        let blobs: Vec<_> = (0..40).flat_map(|_| twins.map(|t| t + shift)).collect();
+        for o in spot_offsets(&twins, &blobs, 20) {
+            assert!((o.unwrap() - shift).norm() < 0.05, "{o:?}");
+        }
+        // spots of one light learned farther apart, shifted 15 px together: still measured
+        let apart = [Vector2::new(100.0, 100.0), Vector2::new(106.0, 100.0)];
+        let shift = Vector2::new(15.0, 0.0);
+        let blobs: Vec<_> = (0..40).flat_map(|_| apart.map(|t| t + shift)).collect();
+        for o in spot_offsets(&apart, &blobs, 20) {
+            assert!((o.unwrap() - shift).norm() < 0.05, "{o:?}");
+        }
+        // and seen where they were learned, each is measured still
+        let blobs: Vec<_> = (0..40).flat_map(|_| twins).collect();
+        for o in spot_offsets(&twins, &blobs, 20) {
+            assert!(o.unwrap().norm() < 0.05, "{o:?}");
+        }
+    }
+
     fn window(m: &mut Monitor, start: u64, xs: &[f64]) -> Vec<Shift> {
         let mut out = None;
         for k in 0..=100u64 {
