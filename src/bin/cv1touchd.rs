@@ -306,8 +306,9 @@ struct Daemon {
     /// The calibration file the poses came from, which a sensor placed again is written to, and
     /// its fingerprint as loaded or last written: a file changed since is not written over.
     calibration: Mutex<Option<LoadedCalibration>>,
-    /// The backups the daemon's own writes made, oldest first (see `thin_own_backups`).
-    own_backups: Mutex<Vec<PathBuf>>,
+    /// Held by `calibration load` from reading the file to installing it, and by the repose
+    /// writer from checking the file to settling it, so that neither sees the other half done.
+    calibration_commit: Mutex<()>,
     /// How the Lighthouse universe moved since the registration (see `universe_watch`), with
     /// the registration it was measured against (its `created_unix_s`).
     universe_shift: Mutex<Option<(u64, nalgebra::Isometry3<f64>)>>,
@@ -3581,7 +3582,9 @@ fn engine_session(
                 }
             })
         });
-        engine_loop(d, e, &link, radio.is_some(), revision);
+        with_repose_writer(scope, d, &link, || {
+            engine_loop(d, e, &link, radio.is_some(), revision)
+        });
         drop(stop);
         finish_engine_run(d, reopening_since, || {
             if let Some(Err(_)) = radio.map(|r| r.join()) {
@@ -3996,9 +3999,38 @@ struct RadioLink {
     reposed: Mutex<Vec<(PoseChange, u64)>>,
     /// Native acknowledgements that a restored pose has stopped its previous search.
     restored: Mutex<Vec<String>>,
-    /// Persisted bump writes confirmed by the engine thread after `write_reposed` succeeds.
+    /// Persisted bump writes confirmed by the repose writer after `write_reposed` succeeds.
     refit_saved: Mutex<Vec<SavedRefitBump>>,
+    /// The repose writer's queue, which keeps calibration writes off the engine thread; without
+    /// it they are written where they are made.
+    repose_writes: Mutex<Option<std::sync::mpsc::Sender<ReposeWrite>>>,
+    /// How many poses the repose writer saved for each sensor (by `sensor_identity`), so that a
+    /// refit's confirmation is dropped once a newer saved pose superseded it.
+    pose_generations: Mutex<std::collections::HashMap<String, u64>>,
 }
+
+/// A sensor's new pose for the repose writer to write into the calibration file.
+struct ReposeWrite {
+    r: Reposed,
+    session_revision: u64,
+    state_dir: PathBuf,
+    landmarks: PathBuf,
+    /// When the pose was made (unix seconds): landmarks learned since were learned where the
+    /// sensor stands now.
+    made_unix_s: u64,
+    origin: ReposeOrigin,
+}
+
+/// What a new pose was made from: how many times each sensor it rests on had been removed
+/// (`sensor_removals_match`), and for a joint refit when it was applied, which a confirmation to
+/// the radio thread carries once it is written.
+struct ReposeOrigin {
+    removals: Vec<(String, u64)>,
+    refit_at: Option<u64>,
+}
+
+/// How long a repose write waits for `setup.lock`, which another configuration write holds.
+const REPOSE_LOCK_PATIENCE: Duration = Duration::from_secs(120);
 
 /// The calibration file the daemon's sensor poses came from.
 #[derive(Clone)]
@@ -4021,8 +4053,6 @@ impl LoadedCalibration {
     }
 }
 
-/// How many `.bak-*` copies of the calibration file are kept beside it, newest first.
-const KEPT_BACKUPS: usize = 10;
 /// A sensor placed again this many times in `PLACEMENTS_WINDOW_NS` is given up on.
 const MAX_PLACEMENTS: usize = 3;
 const PLACEMENTS_WINDOW_NS: u64 = 1_800_000_000_000;
@@ -4071,7 +4101,7 @@ impl PoseChange {
 
 /// A sensor placed again from the others (`repose`): its new pose, and how far it is from the
 /// calibrated one; `write` is false for a pose given back as it was.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Reposed {
     serial: String,
     orient_xyzw: [f32; 4],
@@ -4093,12 +4123,24 @@ struct SavedRefitBump {
     serial: String,
     removals: u64,
     session_revision: u64,
+    /// The sensor's `RadioLink::pose_generations` count for this pose.
+    generation: u64,
     world_from_cam: nalgebra::Isometry3<f64>,
     at_ns: u64,
     moved_mm: f64,
     turned_deg: f64,
     median_px: f64,
     matches: usize,
+}
+
+/// Whether a newer pose for the sensor was saved since `bump`'s, which its confirmation would
+/// undo.
+fn superseded(link: &RadioLink, bump: &SavedRefitBump) -> bool {
+    link.pose_generations
+        .lock()
+        .unwrap()
+        .get(&cv1touch::status::sensor_identity(&bump.serial))
+        != Some(&bump.generation)
 }
 
 fn reposed_iso(r: &Reposed) -> nalgebra::Isometry3<f64> {
@@ -4233,6 +4275,16 @@ enum PoseNote {
         why: &'static str,
         next_check_ns: u64,
     },
+}
+
+impl PoseNote {
+    /// When the radio thread came to it.
+    fn since_ns(&self) -> u64 {
+        match self {
+            PoseNote::Moved { since_ns, .. } | PoseNote::GivenUp { since_ns, .. } => *since_ns,
+            PoseNote::Placed { at_ns, .. } | PoseNote::Released { at_ns, .. } => *at_ns,
+        }
+    }
 }
 
 /// How often the radio thread judges the sensors' agreement and tends the placing.
@@ -5080,23 +5132,41 @@ impl Reposing {
                 || self.removals(&bump.serial) != bump.removals
                 || d.reopen.load(Ordering::Acquire)
                 || d.engine_requested.load(Ordering::Acquire) != bump.session_revision
+                || superseded(link, &bump)
+                // a placement the radio made after the refit was applied
+                || self
+                    .placements
+                    .get(&bump.serial)
+                    .and_then(|times| times.last())
+                    .is_some_and(|&at| at > bump.at_ns)
             {
                 continue;
             }
+            // the saved pose is the one future refits start from, and its landmarks are gone; a
+            // refit solved from the anchor it replaces is not used
             self.anchors.insert(
                 cv1touch::status::sensor_identity(&bump.serial),
                 bump.world_from_cam,
             );
+            self.refit_version = self.refit_version.wrapping_add(1);
+            if let Some(w) = watch.as_mut() {
+                w.forget(d, &bump.serial);
+            }
+            self.stale_landmarks.insert(bump.serial.clone());
+            // a judgement the radio made since stands
+            let mut notes = d.sensor_poses.lock().unwrap();
+            if notes
+                .get(&bump.serial)
+                .is_some_and(|note| note.since_ns() > bump.at_ns)
+            {
+                continue;
+            }
             self.placements
                 .entry(bump.serial.clone())
                 .or_default()
                 .push(bump.at_ns);
             self.releases.remove(&bump.serial);
-            if let Some(w) = watch.as_mut() {
-                w.forget(d, &bump.serial);
-            }
-            self.stale_landmarks.insert(bump.serial.clone());
-            d.sensor_poses.lock().unwrap().insert(
+            notes.insert(
                 bump.serial,
                 PoseNote::Placed {
                     at_ns: bump.at_ns,
@@ -5905,14 +5975,28 @@ impl Reposing {
 /// The engine thread's side: the engine tracks with the new pose, the options keep it for a
 /// reopen, the calibration file records it (with a backup of the old), and the sensor's
 /// landmarks, learned where it stood, are dropped.
-fn apply_reposed(d: &Daemon, e: &Engine, r: &Reposed, session_revision: u64) -> bool {
+fn apply_reposed(
+    d: &Daemon,
+    e: &Engine,
+    link: &RadioLink,
+    r: &Reposed,
+    session_revision: u64,
+    removals: u64,
+) {
     let landmarks = track::landmarks::default_path();
     apply_reposed_with(
         d,
+        link,
         r,
         session_revision,
-        &platform::dirs::get().state,
-        &landmarks,
+        ReposePaths {
+            state_dir: &platform::dirs::get().state,
+            landmarks: &landmarks,
+        },
+        ReposeOrigin {
+            removals: vec![(r.serial.clone(), removals)],
+            refit_at: None,
+        },
         |r| {
             e.set_sensor_pose(
                 &r.serial,
@@ -5925,102 +6009,256 @@ fn apply_reposed(d: &Daemon, e: &Engine, r: &Reposed, session_revision: u64) -> 
 
 fn apply_reposed_with(
     d: &Daemon,
+    link: &RadioLink,
     r: &Reposed,
     session_revision: u64,
-    state_dir: &std::path::Path,
-    landmarks_path: &std::path::Path,
+    paths: ReposePaths<'_>,
+    origin: ReposeOrigin,
     set_pose: impl FnOnce(&Reposed) -> Result<(), String>,
-) -> bool {
+) {
     if let Err(err) = set_pose(r) {
         log!(
             "sensor {}: the engine did not take the pose ({err}); it has what it had",
             r.serial
         );
-        return false;
+        return;
     }
     if !r.write {
-        return false;
+        return;
     }
     if d.reopen.load(Ordering::Acquire) {
         log!(
             "sensor {}: new pose not written: engine is reopening",
             r.serial
         );
-        return false;
+        return;
     }
-    if d.engine_requested.load(Ordering::Acquire) != session_revision {
-        log!(
-            "sensor {}: new pose not written: calibration changed since this engine opened",
-            r.serial
-        );
-        return false;
-    }
-    let loaded = d.calibration.lock().unwrap().clone();
-    let mut written_pose = None;
-    let written = match loaded {
-        Some(loaded) if loaded.revision != session_revision => {
-            log!(
-                "sensor {}: new pose not written: calibration changed since this engine opened",
-                r.serial
-            );
-            false
-        }
-        Some(loaded) => match write_reposed(&loaded, r, state_dir) {
-            Ok((backup, sha256, pose)) => {
-                written_pose = Some(pose);
-                log!(
-                    "sensor {}: wrote its new pose to {}{}",
-                    r.serial,
-                    loaded.path.display(),
-                    backup
-                        .as_ref()
-                        .map_or(String::new(), |b| format!(" (previous: {})", b.display()))
-                );
-                if let Some(c) = d.calibration.lock().unwrap().as_mut() {
-                    if c.revision == session_revision {
-                        c.sha256 = sha256;
-                    }
-                }
-                if let Some(backup) = backup {
-                    thin_own_backups(&mut d.own_backups.lock().unwrap(), backup);
-                }
-                true
-            }
-            Err(err) => {
-                log!("sensor {}: new pose not written: {err}", r.serial);
-                false
-            }
+    let job = ReposeWrite {
+        r: r.clone(),
+        session_revision,
+        state_dir: paths.state_dir.to_path_buf(),
+        landmarks: paths.landmarks.to_path_buf(),
+        made_unix_s: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        origin,
+    };
+    let job = match link.repose_writes.lock().unwrap().as_ref() {
+        Some(writes) => match writes.send(job) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::SendError(job)) => job,
         },
-        None => {
+        None => job,
+    };
+    persist_reposed(d, link, job, || false);
+}
+
+/// The repose writer's side: writes the new pose into the calibration file (`write_reposed`),
+/// waiting for `setup.lock` while `keep_trying`, then keeps the pose for a reopened engine and
+/// confirms a refit's write to the radio thread. Nothing is written once the engine or the
+/// loaded calibration changed since the pose was made.
+fn persist_reposed(
+    d: &Daemon,
+    link: &RadioLink,
+    job: ReposeWrite,
+    mut keep_trying: impl FnMut() -> bool,
+) {
+    let r = &job.r;
+    let current = || {
+        let loaded = d.calibration.lock().unwrap().clone();
+        let current = d.engine_requested.load(Ordering::Acquire) == job.session_revision
+            && loaded
+                .as_ref()
+                .is_some_and(|c| c.revision == job.session_revision)
+            && job
+                .origin
+                .removals
+                .iter()
+                .all(|(serial, removals)| sensor_removals_match(d, serial, *removals));
+        (current, loaded)
+    };
+    let loaded = match current() {
+        (true, Some(loaded)) => loaded,
+        (_, None) => {
             log!(
                 "sensor {}: new pose not written: no calibration file is loaded",
                 r.serial
             );
-            false
+            return;
+        }
+        (false, Some(_)) => {
+            log!(
+                "sensor {}: new pose not written: the calibration or its sensors changed since it was made",
+                r.serial
+            );
+            return;
         }
     };
-    if !written {
-        // the old pose comes back at the next start: its landmarks stay with it
-        return false;
-    }
-    {
-        let mut opts = d.opts.lock().unwrap();
-        if d.engine_requested.load(Ordering::Acquire) == session_revision {
+    let mut generation = 0;
+    let written = write_reposed(
+        &loaded,
+        r,
+        &job.state_dir,
+        (&job.landmarks, job.made_unix_s),
+        || current().0 && keep_trying(),
+        |from, to, (orient, pos)| {
+            use sha2::{Digest, Sha256};
+            const CHANGED: &str = "the calibration or its sensors changed since it was made";
+            // the file as it is, read outside the locks the engine shares: one written without
+            // `setup.lock` since the daemon loaded it is not written over
+            let _settled = d.calibration_commit.lock().unwrap();
+            let previous = cv1touch::config_file::read_regular(to, calib::file::MAX_FILE_BYTES)
+                .map_err(|e| format!("{}: {e}", to.display()))?;
+            if format!("{:x}", Sha256::digest(&previous)) != loaded.sha256 {
+                return Err(format!(
+                    "{} changed since the daemon loaded it",
+                    to.display()
+                ));
+            }
+            let current = |removals: &std::collections::BTreeMap<String, u64>| {
+                d.engine_requested.load(Ordering::Acquire) == job.session_revision
+                    && d.calibration
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|c| c.revision == job.session_revision)
+                    && job.origin.removals.iter().all(|(serial, n)| {
+                        removals
+                            .get(&cv1touch::status::sensor_identity(serial))
+                            .copied()
+                            .unwrap_or(0)
+                            == *n
+                    })
+            };
+            if !current(&d.sensor_removals.lock().unwrap()) {
+                return Err(CHANGED.into());
+            }
+            let read = |path: &Path| {
+                cv1touch::config_file::read_regular(path, calib::file::MAX_FILE_BYTES)
+                    .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+            };
+            let installed = read(from).map_err(|e| format!("{}: {e}", from.display()))?;
+            // tried once: another process holding the file fails the save, not the engine
+            let durable = platform::fs::rename_replacing_once(from, to)
+                .map_err(|e| format!("{}: {e}", to.display()))?;
+            // checked again with the rename made, and the engine's locks not held through it: a
+            // removal or new revision during it puts the file back; otherwise the options a
+            // reopened engine, or a sensor plugged in again, starts with take the pose first
+            let mut opts = d.opts.lock().unwrap();
+            let removals = d.sensor_removals.lock().unwrap();
+            if !current(&removals) {
+                drop((opts, removals));
+                // only this save's file is put back: one another tool wrote since stays
+                if read(to).ok() != Some(installed) {
+                    return Err(format!(
+                        "{CHANGED}; {} was written again since",
+                        to.display()
+                    ));
+                }
+                return Err(match cv1touch::config_file::write(to, &previous) {
+                    Ok(()) => format!("{CHANGED}; the file is as it was"),
+                    Err(e) => format!("{CHANGED}; putting the file back failed: {e}"),
+                });
+            }
             // the pose as written, in the saved frame the other sensors reopen in
-            let (orient, pos) = written_pose.unwrap_or((r.orient_xyzw, r.pos));
             adopt_pose(&mut opts, &r.serial, orient, pos);
+            let mut generations = link.pose_generations.lock().unwrap();
+            let n = generations
+                .entry(cv1touch::status::sensor_identity(&r.serial))
+                .or_default();
+            *n += 1;
+            generation = *n;
+            Ok(durable)
+        },
+    );
+    let (backup, sha256) = match written {
+        Ok(written) => written,
+        Err(err) => {
+            // the old pose comes back at the next start: its landmarks stay with it
+            log!("sensor {}: new pose not written: {err}", r.serial);
+            return;
+        }
+    };
+    log!(
+        "sensor {}: wrote its new pose to {}{}",
+        r.serial,
+        loaded.path.display(),
+        backup
+            .as_ref()
+            .map_or(String::new(), |b| format!(" (previous: {})", b.display()))
+    );
+    if let Some(c) = d.calibration.lock().unwrap().as_mut() {
+        if c.revision == job.session_revision {
+            c.sha256 = sha256;
         }
     }
-    match track::landmarks::forget_in_file(landmarks_path, &r.serial) {
-        Ok(0) => {}
-        Ok(n) => log!(
-            "sensor {}: dropped its {n} landmark(s) from {}, learned where it stood; cv1touch setup learns new ones",
-            r.serial,
-            landmarks_path.display()
-        ),
-        Err(err) => log!("sensor {}: {err}", r.serial),
+    if let Some(at_ns) = job.origin.refit_at {
+        let removals = job
+            .origin
+            .removals
+            .iter()
+            .find(|(serial, _)| *serial == r.serial)
+            .map_or(0, |(_, n)| *n);
+        link.refit_saved.lock().unwrap().push(SavedRefitBump {
+            world_from_cam: reposed_iso(r),
+            serial: r.serial.clone(),
+            removals,
+            session_revision: job.session_revision,
+            generation,
+            at_ns,
+            moved_mm: r.moved_mm,
+            turned_deg: r.turned_deg,
+            median_px: r.median_px,
+            matches: r.matches,
+        });
     }
-    true
+}
+
+/// Runs the repose writer for one engine session, `f` making the writes, and closes it once
+/// `f` returns: queued writes are made, but none waits for `setup.lock` any more. The scope
+/// joins the writer, so that the engine is marked unavailable without waiting for it.
+fn with_repose_writer<'scope, 'env: 'scope, T>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    d: &'env Daemon,
+    link: &'env RadioLink,
+    f: impl FnOnce() -> T,
+) -> T {
+    /// Closes the writer's queue however `f` ends, and stops its waits for `setup.lock`, so
+    /// that joining the writer takes no longer than the writes already queued.
+    struct Close<'a>(&'a RadioLink, Arc<AtomicBool>);
+    impl Drop for Close<'_> {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Release);
+            self.0
+                .repose_writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+        }
+    }
+    let (writes, queue) = std::sync::mpsc::channel::<ReposeWrite>();
+    let closing = Arc::new(AtomicBool::new(false));
+    let writer_closing = Arc::clone(&closing);
+    let writer = thread::Builder::new()
+        .name("cv1t-repose".into())
+        .spawn_scoped(scope, move || {
+            for job in queue {
+                let since = std::time::Instant::now();
+                persist_reposed(d, link, job, || {
+                    !writer_closing.load(Ordering::Acquire)
+                        && !d.quit.load(Ordering::Acquire)
+                        && since.elapsed() < REPOSE_LOCK_PATIENCE
+                });
+            }
+        });
+    match writer {
+        Ok(_) => *link.repose_writes.lock().unwrap() = Some(writes),
+        Err(e) => {
+            log!("could not start the repose writer thread: {e}; writing on the engine thread")
+        }
+    }
+    let _close = Close(link, closing);
+    f()
 }
 
 struct ReposePaths<'a> {
@@ -6047,6 +6285,10 @@ fn apply_refit_batch_with(
     let all_current = batch
         .iter()
         .all(|(r, removals)| sensor_removals_match(d, &r.serial, *removals));
+    let participants: Vec<(String, u64)> = batch
+        .iter()
+        .map(|(r, removals)| (r.serial.clone(), *removals))
+        .collect();
     for (mut r, removals) in batch {
         if !sensor_removals_match(d, &r.serial, removals) {
             continue;
@@ -6058,27 +6300,21 @@ fn apply_refit_batch_with(
             );
             r.write = false;
         }
-        if apply_reposed_with(
+        apply_reposed_with(
             d,
+            link,
             &r,
             session_revision,
-            paths.state_dir,
-            paths.landmarks,
+            ReposePaths {
+                state_dir: paths.state_dir,
+                landmarks: paths.landmarks,
+            },
+            ReposeOrigin {
+                removals: participants.clone(),
+                refit_at: Some(now_ns),
+            },
             &mut set_pose,
-        ) && r.write
-        {
-            link.refit_saved.lock().unwrap().push(SavedRefitBump {
-                world_from_cam: reposed_iso(&r),
-                serial: r.serial,
-                removals,
-                session_revision,
-                at_ns: now_ns,
-                moved_mm: r.moved_mm,
-                turned_deg: r.turned_deg,
-                median_px: r.median_px,
-                matches: r.matches,
-            });
-        }
+        );
     }
 }
 
@@ -6096,26 +6332,37 @@ fn adopt_pose(opts: &mut EngineOptions, serial: &str, orient: [f32; 4], pos: [f3
 }
 
 /// Writes the sensor's new pose into the loaded calibration file: the backup of the old file and
-/// the new file's fingerprint. Not while `cv1touch setup` runs, and not over a file changed
-/// since the daemon loaded it. Setup's stages bound to the old file are bound to the new one, so
-/// that they stay as they were, and old backups are thinned to `KEPT_BACKUPS`.
-/// The backup of the old calibration file, the new file's fingerprint, and the sensor's pose as
-/// written (`orient_xyzw`, `pos`).
-type WrittenPose = (Option<PathBuf>, String, ([f32; 4], [f32; 3]));
-
+/// the new file's fingerprint. Not while `cv1touch setup` or another configuration write holds
+/// `setup.lock`, which is tried again, waiting longer each time, while `keep_trying`; and not over
+/// a file changed since the daemon loaded it; `commit` renames the new file into place, or
+/// refuses to. A file in place but not yet durable counts as written. Setup's stages bound to the old file are bound to
+/// the new one, so that they stay as they were, and the sensor's landmarks in `landmarks`,
+/// learned where it stood, are dropped unless the file was learned after the pose was made.
 fn write_reposed(
     loaded: &LoadedCalibration,
     r: &Reposed,
     state: &std::path::Path,
-) -> Result<WrittenPose, String> {
+    landmarks: (&std::path::Path, u64),
+    mut keep_trying: impl FnMut() -> bool,
+    commit: impl FnOnce(&Path, &Path, ([f32; 4], [f32; 3])) -> Result<bool, String>,
+) -> Result<(Option<PathBuf>, String), String> {
+    let (landmarks, made_unix_s) = landmarks;
     let path = &loaded.path;
-    // held until the journal is written too, so that setup cannot start in between
-    let _setup_kept_out = match control::lock_single_instance(&state.join("setup.lock")) {
-        Ok(lock) => Some(lock),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            return Err("cv1touch setup is running: it will write its own calibration".into());
+    let mut wait = Duration::from_millis(50);
+    // held until the journal and landmarks are written too, so that no other write starts in
+    // between
+    let _setup_kept_out = loop {
+        match control::lock_single_instance(&state.join("setup.lock")) {
+            Ok(lock) => break Some(lock),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if !keep_trying() {
+                    return Err("cv1touch setup or another configuration write is running".into());
+                }
+                thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(500));
+            }
+            Err(_) => break None,
         }
-        Err(_) => None,
     };
     let current = setup::fingerprint(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if current != loaded.sha256 {
@@ -6144,7 +6391,14 @@ fn write_reposed(
             r.serial, r.moved_mm, r.turned_deg
         ),
     );
-    let (backup, sha256) = calib::file::save_with_fingerprint(path, &cal)?;
+    let (replaced, sha256) =
+        calib::file::save_committing(path, &cal, |from, to| commit(from, to, (orient_xyzw, pos)))?;
+    let backup = replaced.backup;
+    if let Some(e) = &replaced.not_durable {
+        // the journal and landmarks stay bound to the file a crash may bring back
+        log!("{e}; setup's stages and the sensor's landmarks are left as they were");
+        return Ok((backup, sha256));
+    }
     let journal = state.join("setup.json");
     if let Ok(Some(mut checkpoint)) = setup::load(&journal) {
         if setup::carry_camera_fingerprint(&mut checkpoint, &loaded.sha256, &sha256) {
@@ -6154,7 +6408,20 @@ fn write_reposed(
             }
         }
     }
-    Ok((backup, sha256, (orient_xyzw, pos)))
+    // landmarks learned since the pose was made were learned where the sensor stands now
+    if track::landmarks::load(landmarks).is_ok_and(|f| f.created_unix_s > made_unix_s) {
+        return Ok((backup, sha256));
+    }
+    match track::landmarks::forget_in_file(landmarks, &r.serial) {
+        Ok(0) => {}
+        Ok(n) => log!(
+            "sensor {}: dropped its {n} landmark(s) from {}, learned where it stood; cv1touch setup learns new ones",
+            r.serial,
+            landmarks.display()
+        ),
+        Err(err) => log!("sensor {}: {err}", r.serial),
+    }
+    Ok((backup, sha256))
 }
 
 /// The rigid motion that carries the live world frame, as the sensors other than `serial` stand
@@ -6210,23 +6477,6 @@ fn note_in_source(source: &str, note: &str) -> String {
         .rev()
         .collect();
     format!("{head} [...] {tail}")
-}
-
-/// Remembers a backup the daemon's own write made, and removes the daemon's oldest ones beyond
-/// `KEPT_BACKUPS`; backups other tools made (setup, calibrate) are never touched.
-fn thin_own_backups(own: &mut Vec<PathBuf>, backup: PathBuf) {
-    own.push(backup);
-    while own.len() > KEPT_BACKUPS {
-        let oldest = own.remove(0);
-        match std::fs::remove_file(&oldest) {
-            Ok(()) => log!(
-                "removed the daemon's oldest backup {}, keeping {KEPT_BACKUPS}",
-                oldest.display()
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => log!("{}: {e}", oldest.display()),
-        }
-    }
 }
 
 struct NewBody {
@@ -6631,7 +6881,7 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, sessio
                 }
                 PoseChange::Set(r) => {
                     set_engine_pose(&mut restoring, r, |r| {
-                        apply_reposed(d, e, r, session_revision);
+                        apply_reposed(d, e, link, r, session_revision, removals);
                     });
                 }
             },
@@ -9502,13 +9752,16 @@ fn handle(d: &Daemon, line: &str) -> String {
             modes::provisional(&current_opts(d)),
             "provisional",
         ),
-        Ok(Command::CalibrationLoad(path)) => match modes::calibrated(&current_opts(d), &path) {
-            Ok((opts, n)) => {
-                switch_mode_with_calibration(d, Some(path.clone()), opts, "calibrated");
-                format!("ok calibrated: {n} sensor poses from {}", path.display())
+        Ok(Command::CalibrationLoad(path)) => {
+            let _settled = d.calibration_commit.lock().unwrap();
+            match modes::calibrated(&current_opts(d), &path) {
+                Ok((opts, n)) => {
+                    switch_mode_with_calibration(d, Some(path.clone()), opts, "calibrated");
+                    format!("ok calibrated: {n} sensor poses from {}", path.display())
+                }
+                Err(e) => format!("err {e}"),
             }
-            Err(e) => format!("err {e}"),
-        },
+        }
         Ok(Command::Stations(v)) => {
             let poses: Vec<(String, nalgebra::Isometry3<f64>)> = v
                 .iter()
@@ -10761,7 +11014,7 @@ fn main() {
         replug_poses: Mutex::new(Default::default()),
         moved_stations: Mutex::new(Vec::new()),
         calibration: Mutex::new(calibration_path.map(LoadedCalibration::at)),
-        own_backups: Mutex::new(Vec::new()),
+        calibration_commit: Mutex::new(()),
         universe_shift: Mutex::new(None),
         active_identities: Mutex::new([None, None]),
         auto_render_offsets: Mutex::new(
@@ -12061,7 +12314,11 @@ mod tests {
             assert!(panicking.join().is_err());
         });
         assert!(state.is_poisoned());
-        let shared = ShmWriter::create(&format!("/cv1t-worker-exit-{}", process::id()), 1).unwrap();
+        let name = format!("/cv1t-worker-exit-{}", process::id());
+        let shared = ShmWriter::create(&name, 1).unwrap();
+        // the process exits without unwinding: its unique lock file goes now, still held
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(shm_lock_file(&name));
         exit_on_worker_failure(&failed, &shared);
         panic!("a failed worker was treated as live");
     }
@@ -12847,6 +13104,14 @@ mod tests {
         );
     }
 
+    /// The lock file `ShmWriter::create` keeps for the segment `name`.
+    #[cfg(unix)]
+    fn shm_lock_file(name: &str) -> String {
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        format!("/dev/shm/cv1touch-locks-{uid}{name}")
+    }
+
     pub(crate) fn status_daemon() -> Daemon {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         // Control servers keep their daemon until the process exits, so the segments go then.
@@ -12856,6 +13121,8 @@ mod tests {
                 let name = format!("/cv1t-dynamic-status-{}-{n}\0", std::process::id());
                 // SAFETY: a NUL-terminated name.
                 unsafe { libc::shm_unlink(name.as_ptr().cast()) };
+                // the lock file kept for the name, unique to this test process
+                let _ = std::fs::remove_file(shm_lock_file(name.trim_end_matches('\0')));
             }
         }
         #[cfg(unix)]
@@ -12911,7 +13178,7 @@ mod tests {
             replug_poses: Mutex::new(Default::default()),
             moved_stations: Mutex::new(Vec::new()),
             calibration: Mutex::new(None),
-            own_backups: Mutex::new(Vec::new()),
+            calibration_commit: Mutex::new(()),
             universe_shift: Mutex::new(None),
             active_identities: Mutex::new([None, None]),
             auto_render_offsets: Mutex::new(Vec::new()),
@@ -18152,28 +18419,6 @@ mod tests {
         assert!(kept.contains("[...]"));
     }
 
-    /// The daemon thins only the backups its own writes made, oldest first.
-    #[test]
-    fn only_the_daemons_own_backups_are_thinned() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let theirs = dir.join("calibration.json.bak-1");
-        std::fs::write(&theirs, "setup's").unwrap();
-        let mut own = Vec::new();
-        for k in 0..KEPT_BACKUPS + 2 {
-            let b = dir.join(format!("calibration.json.bak-{}", 100 + k));
-            std::fs::write(&b, "ours").unwrap();
-            thin_own_backups(&mut own, b);
-        }
-        assert_eq!(own.len(), KEPT_BACKUPS);
-        assert!(theirs.exists(), "another tool's backup stays");
-        assert!(
-            !dir.join("calibration.json.bak-100").exists()
-                && !dir.join("calibration.json.bak-101").exists()
-        );
-        assert!(dir.join("calibration.json.bak-102").exists());
-    }
-
     fn serial_field(name: &str) -> [std::os::raw::c_char; 32] {
         let mut field = [0; 32];
         for (d, b) in field.iter_mut().zip(name.bytes()) {
@@ -18307,7 +18552,15 @@ mod tests {
             write: true,
             frame: Vec::new(),
         };
-        write_reposed(&loaded, &r, &state).unwrap();
+        write_reposed(
+            &loaded,
+            &r,
+            &state,
+            (&dir.join("landmarks.json"), u64::MAX),
+            || false,
+            rename,
+        )
+        .unwrap();
         let written = calib::file::load(&path).unwrap();
         assert_eq!(written.sensors[0].serial, "wmtd000000001");
         assert_eq!(written.sensors[0].pos, [0.1, 2.0, 1.0]);
@@ -18400,7 +18653,16 @@ mod tests {
             frame,
         };
         let loaded = LoadedCalibration::at(path.clone());
-        write_reposed(&loaded, &r, &state).unwrap();
+        let landmarks = state.join("landmarks.json");
+        write_reposed(
+            &loaded,
+            &r,
+            &state,
+            (&landmarks, u64::MAX),
+            || false,
+            |from, to, _| platform::fs::rename_replacing_once(from, to).map_err(|e| e.to_string()),
+        )
+        .unwrap();
         let written = calib::file::load(&path).unwrap();
         let e = &written.sensors[0];
         let got = calib::iso_from_xyzw(e.orient_xyzw, e.pos);
@@ -18461,7 +18723,16 @@ mod tests {
         let mut other = cal.clone();
         other.source = "someone else's".into();
         calib::file::save(&path, &other).unwrap();
-        let err = write_reposed(&loaded, &r, &state).unwrap_err();
+        let landmarks = dir.join("landmarks.json");
+        let err = write_reposed(
+            &loaded,
+            &r,
+            &state,
+            (&landmarks, u64::MAX),
+            || false,
+            rename,
+        )
+        .unwrap_err();
         assert!(err.contains("changed since"), "{err}");
         // as loaded: written, with the pose, a note, and a backup
         let loaded = LoadedCalibration::at(path.clone());
@@ -18476,11 +18747,27 @@ mod tests {
         );
         setup::save(&journal, &checkpoint).unwrap();
         let lock = control::lock_single_instance(&state.join("setup.lock")).unwrap();
-        let err = write_reposed(&loaded, &r, &state).unwrap_err();
-        assert!(err.contains("cv1touch setup is running"), "{err}");
+        let err = write_reposed(
+            &loaded,
+            &r,
+            &state,
+            (&landmarks, u64::MAX),
+            || false,
+            rename,
+        )
+        .unwrap_err();
+        assert!(err.contains("is running"), "{err}");
         assert_eq!(setup::fingerprint(&path).unwrap(), loaded.sha256);
         drop(lock);
-        let (backup, sha, _) = write_reposed(&loaded, &r, &state).unwrap();
+        let (backup, sha) = write_reposed(
+            &loaded,
+            &r,
+            &state,
+            (&landmarks, u64::MAX),
+            || false,
+            rename,
+        )
+        .unwrap();
         assert!(backup.is_some_and(|b| b.exists()));
         let written = calib::file::load(&path).unwrap();
         assert_eq!(written.sensors[0].pos, [0.1, 2.0, 1.0]);
@@ -18493,6 +18780,248 @@ mod tests {
             sha,
             "the checkpoint in the supplied state directory follows the new calibration"
         );
+    }
+
+    /// Renames a staged file into place, as `write_reposed` is given to.
+    fn rename(from: &Path, to: &Path, _: ([f32; 4], [f32; 3])) -> Result<bool, String> {
+        std::fs::rename(from, to)
+            .map(|()| true)
+            .map_err(|e| e.to_string())
+    }
+
+    /// A calibration file of one sensor and the pose `write_reposed` writes into it.
+    fn reposed_fixture(dir: &Path) -> (PathBuf, calib::file::CalibrationFile, Reposed) {
+        let path = dir.join("calibration.json");
+        let cal = calib::file::CalibrationFile {
+            format: calib::file::FORMAT.into(),
+            version: calib::file::VERSION,
+            created_unix_s: 1,
+            world: "gravity".into(),
+            source: "a test".into(),
+            sensors: vec![calib::file::SensorEntry {
+                serial: "WMTD000000001".into(),
+                orient_xyzw: [0.0, 0.0, 0.0, 1.0],
+                pos: [0.0, 2.0, 1.0],
+                rms_px: 0.3,
+                observations: 100,
+            }],
+            stats: calib::file::Stats {
+                reference: "test".into(),
+                gravity_mps2: 9.81,
+                gravity_spread_deg: None,
+                motion_segments: 1,
+                samples: 100,
+                rejected_views: 0,
+            },
+        };
+        calib::file::save(&path, &cal).unwrap();
+        let r = Reposed {
+            serial: "WMTD000000001".into(),
+            orient_xyzw: [0.0, 0.0, 0.0, 1.0],
+            pos: [0.1, 2.0, 1.0],
+            median_px: 0.25,
+            matches: 4000,
+            moved_mm: 100.0,
+            turned_deg: 0.0,
+            write: true,
+            frame: Vec::new(),
+        };
+        (path, cal, r)
+    }
+
+    /// A new pose waits for another configuration write to release `setup.lock`, then is
+    /// written, and the sensor's landmarks go only while the lock is held.
+    #[test]
+    fn a_new_pose_waits_for_another_configuration_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let (path, _, r) = reposed_fixture(tmp.path());
+        let landmarks = tmp.path().join("landmarks.json");
+        let learned = track::landmarks::LandmarkFile {
+            format: track::landmarks::FORMAT.into(),
+            version: 1,
+            created_unix_s: 0,
+            source: "test".into(),
+            landmarks: vec![track::landmarks::Landmark {
+                serial: "WMTD000000001".into(),
+                x: 1.0,
+                y: 2.0,
+                seen: 1.0,
+            }],
+        };
+        track::landmarks::save(&landmarks, &learned).unwrap();
+        let loaded = LoadedCalibration::at(path.clone());
+        let lock = control::lock_single_instance(&state.join("setup.lock")).unwrap();
+        let (contended, waiting) = std::sync::mpsc::channel();
+        let (tries, landmarks_kept) = thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut tries = 0;
+                let written = write_reposed(
+                    &loaded,
+                    &r,
+                    &state,
+                    (&landmarks, u64::MAX),
+                    || {
+                        tries += 1;
+                        let _ = contended.send(());
+                        tries < 10_000
+                    },
+                    rename,
+                );
+                (written, tries)
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            let kept = track::landmarks::load(&landmarks).unwrap().landmarks.len();
+            drop(lock);
+            let (written, tries) = writer.join().unwrap();
+            written.unwrap();
+            (tries, kept)
+        });
+        assert!(tries >= 1, "it waited for the lock");
+        assert_eq!(
+            landmarks_kept, 1,
+            "nothing changes while another write holds the lock"
+        );
+        assert_eq!(
+            calib::file::load(&path).unwrap().sensors[0].pos,
+            [0.1, 2.0, 1.0]
+        );
+        assert!(track::landmarks::load(&landmarks)
+            .unwrap()
+            .landmarks
+            .is_empty());
+        // landmarks learned since a pose was made stay
+        let mut later = learned.clone();
+        later.created_unix_s = 10;
+        track::landmarks::save(&landmarks, &later).unwrap();
+        let loaded = LoadedCalibration::at(path.clone());
+        let queued_with = (&*landmarks, 5);
+        write_reposed(&loaded, &r, &state, queued_with, || false, rename).unwrap();
+        assert_eq!(
+            track::landmarks::load(&landmarks).unwrap().landmarks.len(),
+            1
+        );
+    }
+
+    /// A calibration replaced, or loaded again, while its new pose waited for `setup.lock` is
+    /// left as it is.
+    #[test]
+    fn a_new_pose_is_dropped_when_the_calibration_changed_while_it_waited() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let (path, cal, r) = reposed_fixture(tmp.path());
+        let landmarks = tmp.path().join("landmarks.json");
+        let loaded = LoadedCalibration::at(path.clone());
+        let lock = control::lock_single_instance(&state.join("setup.lock")).unwrap();
+        let (contended, waiting) = std::sync::mpsc::channel();
+        let err = thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let keep_trying = || contended.send(()).is_ok();
+                write_reposed(
+                    &loaded,
+                    &r,
+                    &state,
+                    (&landmarks, u64::MAX),
+                    keep_trying,
+                    rename,
+                )
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            let mut replaced = cal.clone();
+            replaced.source = "calibrated again".into();
+            calib::file::save(&path, &replaced).unwrap();
+            drop(lock);
+            writer.join().unwrap().unwrap_err()
+        });
+        assert!(err.contains("changed since"), "{err}");
+        let on_disk = calib::file::load(&path).unwrap();
+        assert_eq!(on_disk.source, "calibrated again");
+        assert_eq!(on_disk.sensors[0].pos, [0.0, 2.0, 1.0]);
+        // a commit refused at the rename leaves the file, and no backup of it
+        let loaded = LoadedCalibration::at(path.clone());
+        let before = std::fs::read(&path).unwrap();
+        let files = || std::fs::read_dir(tmp.path()).unwrap().count();
+        let count = files();
+        let refused =
+            |_: &Path, _: &Path, _: ([f32; 4], [f32; 3])| Err::<bool, _>("refused".to_string());
+        let err = write_reposed(
+            &loaded,
+            &r,
+            &state,
+            (&landmarks, u64::MAX),
+            || false,
+            refused,
+        )
+        .unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(files(), count);
+    }
+
+    /// The engine thread queues a new pose for the repose writer and does not write it itself;
+    /// a refit's confirmation is superseded only by a newer pose saved.
+    #[test]
+    fn the_engine_thread_leaves_the_write_to_the_repose_writer() {
+        let d = status_daemon();
+        let link = RadioLink::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, _, r) = reposed_fixture(tmp.path());
+        *d.calibration.lock().unwrap() = Some(LoadedCalibration::at(path.clone()));
+        let before = std::fs::read(&path).unwrap();
+        let (writes, queue) = std::sync::mpsc::channel();
+        *link.repose_writes.lock().unwrap() = Some(writes);
+        let landmarks = tmp.path().join("landmarks.json");
+        let apply = |r: &Reposed, refit_at| {
+            apply_reposed_with(
+                &d,
+                &link,
+                r,
+                1,
+                ReposePaths {
+                    state_dir: tmp.path(),
+                    landmarks: &landmarks,
+                },
+                ReposeOrigin {
+                    removals: vec![(r.serial.clone(), 0)],
+                    refit_at,
+                },
+                |_| Ok(()),
+            )
+        };
+        apply(&r, Some(5));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // a pose the engine only tracks with, not saved, leaves the refit's the last one saved
+        let mut tracked = r.clone();
+        tracked.write = false;
+        apply(&tracked, None);
+        let mut newer = r.clone();
+        newer.pos = [0.2, 2.0, 1.0];
+        let refit = queue.try_recv().unwrap();
+        persist_reposed(&d, &link, refit, || false);
+        let saved = mem::take(&mut *link.refit_saved.lock().unwrap());
+        assert_eq!(saved.len(), 1);
+        assert!(!superseded(&link, &saved[0]));
+        // a newer refit, once saved, supersedes it
+        apply(&newer, Some(6));
+        assert!(!superseded(&link, &saved[0]));
+        persist_reposed(&d, &link, queue.try_recv().unwrap(), || false);
+        assert!(superseded(&link, &saved[0]));
+        assert_eq!(calib::file::load(&path).unwrap().sensors[0].pos, newer.pos);
+        let saved = mem::take(&mut *link.refit_saved.lock().unwrap());
+        // a sensor unplugged while a later pose waited: it is not written, and the last saved
+        // refit stays current
+        let mut unplugged = r.clone();
+        unplugged.pos = [0.3, 2.0, 1.0];
+        apply(&unplugged, Some(7));
+        d.sensor_removals
+            .lock()
+            .unwrap()
+            .insert(cv1touch::status::sensor_identity(&r.serial), 1);
+        persist_reposed(&d, &link, queue.try_recv().unwrap(), || false);
+        assert_eq!(calib::file::load(&path).unwrap().sensors[0].pos, newer.pos);
+        assert!(!superseded(&link, &saved[0]));
     }
 
     /// A connected controller the tracker has no state for (it woke, or a wrong lock was dropped)
@@ -27147,6 +27676,11 @@ mod tests {
         assert_eq!(std::fs::read(&cal_path).unwrap(), orig_bytes);
 
         // Case 3: a SavedRefitBump from an older session_revision is ignored on the radio tick.
+        // A's last saved pose, which the confirmations below carry
+        link.pose_generations
+            .lock()
+            .unwrap()
+            .insert(cv1touch::status::sensor_identity("A"), 1);
         let mut pipe = Pipeline::new(pipeline::Options::default());
         let orig_a = nalgebra::Isometry3::identity();
         pipe.sensor(
@@ -27168,6 +27702,8 @@ mod tests {
             serial: "A".into(),
             removals: 0,
             session_revision: 1,
+            // current for its sensor: only the session revision is stale
+            generation: 1,
             world_from_cam: iso_perturbation([0.05, 0.0, 0.0], [1.0, 0.0, 0.0]),
             at_ns: 300,
             moved_mm: 50.0,
@@ -27180,6 +27716,53 @@ mod tests {
         assert!(reposing.stale_landmarks.is_empty());
         let diff = orig_a.inverse() * reposing.anchors["A"];
         assert!(diff.translation.vector.norm() < 1e-12 && diff.rotation.angle() < 1e-12);
+
+        // Case 4: a confirmation older than a placement the radio made since is ignored too; the
+        // same one with no later placement is taken.
+        let bump = || SavedRefitBump {
+            serial: "A".into(),
+            removals: 0,
+            session_revision: d.engine_requested.load(Ordering::Acquire),
+            generation: 1,
+            world_from_cam: iso_perturbation([0.05, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            at_ns: 300,
+            moved_mm: 50.0,
+            turned_deg: 1.0,
+            median_px: 0.2,
+            matches: 200,
+        };
+        reposing.placements.insert("A".into(), vec![400]);
+        link.refit_saved.lock().unwrap().push(bump());
+        reposing.tick(&d, &link, &mut pipe, &mut None, 300 + REPOSE_TICK_NS);
+        assert!(d.sensor_poses.lock().unwrap().is_empty());
+        reposing.placements.clear();
+        // judged moved again since: that stays
+        let moved = PoseNote::Moved {
+            since_ns: 400,
+            attempts: 0,
+            retry_ns: None,
+            unplaced: false,
+        };
+        d.sensor_poses.lock().unwrap().insert("A".into(), moved);
+        link.refit_saved.lock().unwrap().push(bump());
+        reposing.tick(&d, &link, &mut pipe, &mut None, 300 + 2 * REPOSE_TICK_NS);
+        assert!(matches!(
+            d.sensor_poses.lock().unwrap().get("A"),
+            Some(PoseNote::Moved { .. })
+        ));
+        // yet the saved pose is the anchor future refits start from
+        let saved = iso_perturbation([0.05, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let diff = saved.inverse() * reposing.anchors["A"];
+        assert!(diff.translation.vector.norm() < 1e-12 && diff.rotation.angle() < 1e-12);
+        d.sensor_poses.lock().unwrap().clear();
+        link.refit_saved.lock().unwrap().push(bump());
+        reposing.tick(&d, &link, &mut pipe, &mut None, 300 + 3 * REPOSE_TICK_NS);
+        assert!(d.sensor_poses.lock().unwrap().contains_key("A"));
+        // a refit solved from the anchors before it is not used
+        let version = reposing.refit_version;
+        link.refit_saved.lock().unwrap().push(bump());
+        reposing.tick(&d, &link, &mut pipe, &mut None, 300 + 4 * REPOSE_TICK_NS);
+        assert_ne!(reposing.refit_version, version);
     }
 
     #[test]

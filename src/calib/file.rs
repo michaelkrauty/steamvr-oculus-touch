@@ -19,7 +19,7 @@ use crate::status::{same_sensor, sensor_identity};
 pub const FORMAT: &str = "cv1touch-calibration";
 pub const VERSION: u32 = 1;
 /// Resource bound on serialized calibration, independent of the sensor count.
-const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SensorEntry {
@@ -408,8 +408,8 @@ pub fn load(path: &Path) -> Result<CalibrationFile, String> {
     Ok(f)
 }
 
-/// Writes atomically (temp file + rename). An existing file is first renamed to
-/// `<name>.bak-<unix nanoseconds>`, which is returned.
+/// Writes crash-safely (see `config_file::replace_with_backup`): an existing file is first
+/// copied to `<name>.bak-<unix nanoseconds>`, which is returned.
 pub fn save(path: &Path, f: &CalibrationFile) -> Result<Option<PathBuf>, String> {
     save_with_fingerprint(path, f).map(|(backup, _)| backup)
 }
@@ -420,10 +420,29 @@ pub fn save_with_fingerprint(
     path: &Path,
     f: &CalibrationFile,
 ) -> Result<(Option<PathBuf>, String), String> {
+    let text = serialized(path, f)?;
+    let fingerprint = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let backup = crate::config_file::replace_with_backup(path, text.as_bytes())?;
+    Ok((backup, fingerprint))
+}
+
+/// `save_with_fingerprint`, putting the file in place with `commit` (see
+/// `config_file::replace_with_backup_committing`).
+pub fn save_committing(
+    path: &Path,
+    f: &CalibrationFile,
+    commit: impl FnOnce(&Path, &Path) -> Result<bool, String>,
+) -> Result<(crate::config_file::Replaced, String), String> {
+    let text = serialized(path, f)?;
+    let fingerprint = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let replaced =
+        crate::config_file::replace_with_backup_committing(path, text.as_bytes(), commit)?;
+    Ok((replaced, fingerprint))
+}
+
+/// `f` as it is saved, validated and within the size limit.
+fn serialized(path: &Path, f: &CalibrationFile) -> Result<String, String> {
     f.validate()?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
     let text = serde_json::to_string_pretty(f).map_err(|e| e.to_string())? + "\n";
     if text.len() as u64 > MAX_FILE_BYTES {
         return Err(format!(
@@ -431,23 +450,7 @@ pub fn save_with_fingerprint(
             path.display()
         ));
     }
-    let fingerprint = format!("{:x}", Sha256::digest(text.as_bytes()));
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let backup = if path.exists() {
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        name.push(format!(".bak-{now}"));
-        let b = path.with_file_name(name);
-        std::fs::rename(path, &b).map_err(|e| format!("{}: {e}", b.display()))?;
-        Some(b)
-    } else {
-        None
-    };
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok((backup, fingerprint))
+    Ok(text)
 }
 
 #[cfg(test)]

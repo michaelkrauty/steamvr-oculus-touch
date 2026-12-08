@@ -12,6 +12,7 @@ pub mod base_pin;
 pub mod calendar;
 pub mod calib;
 pub mod clock_map;
+pub mod config_file;
 pub mod control;
 pub mod engine;
 pub mod eval;

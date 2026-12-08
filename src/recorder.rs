@@ -1863,7 +1863,6 @@ mod tests {
     use super::*;
     use crate::shm::HAND_RIGHT;
     use std::ffi::c_char;
-    use std::path::PathBuf;
 
     fn blobs() -> [Blob; 2] {
         [
@@ -1940,11 +1939,25 @@ mod tests {
 
     #[test]
     fn a_bare_recording_filename_syncs_and_reads_back() {
-        let path = PathBuf::from(format!(
-            "cv1t-bare-{}-{}.rec",
-            std::process::id(),
-            crate::shm::now_ns()
-        ));
+        // A bare name lands in the working directory, so the test runs again as a child process
+        // working in a temporary directory, which is removed with everything in it.
+        const CHILD: &str = "CV1TOUCH_BARE_RECORDING_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "recorder::tests::a_bare_recording_filename_syncs_and_reads_back",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let path = PathBuf::from("cv1t-bare.rec");
         let r = Recorder::new(4096);
         r.start(&path, 1).unwrap();
         r.write(HAPTIC, 2, &[&[0; 16]]);
@@ -1975,7 +1988,6 @@ mod tests {
         assert!(reader.next().is_none());
         assert!(reader.error().is_none());
         drop(reader);
-        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

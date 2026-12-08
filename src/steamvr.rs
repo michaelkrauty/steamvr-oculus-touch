@@ -1129,38 +1129,14 @@ pub fn enable_multiple_drivers(path: &Path) -> Result<Option<PathBuf>, String> {
         .as_object_mut()
         .ok_or(format!("{}: \"steamvr\" is not an object", path.display()))?
         .insert("activateMultipleDrivers".into(), true.into());
-    write_vrsettings(path, &v, existing)
+    write_vrsettings(path, &v)
 }
 
-/// Writes `v` to steamvr.vrsettings at `path` through a temporary file, the file as it was
-/// (`existing`) kept beside it first.
-fn write_vrsettings(
-    path: &Path,
-    v: &serde_json::Value,
-    existing: Option<String>,
-) -> Result<Option<PathBuf>, String> {
-    let backup = match existing {
-        Some(t) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let b = path.with_file_name(format!("steamvr.vrsettings.bak-{now}"));
-            std::fs::write(&b, t).map_err(|e| format!("{}: {e}", b.display()))?;
-            Some(b)
-        }
-        None => None,
-    };
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(
-        &tmp,
-        serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(backup)
+/// Writes `v` to steamvr.vrsettings at `path` crash-safely, an existing file kept beside it
+/// first (see `config_file::replace_with_backup`).
+fn write_vrsettings(path: &Path, v: &serde_json::Value) -> Result<Option<PathBuf>, String> {
+    let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n";
+    crate::config_file::replace_with_backup(path, text.as_bytes())
 }
 
 /// SteamVR's base-station setting and cv1touch's records in steamvr.vrsettings at `path`
@@ -1208,7 +1184,7 @@ pub fn remove_own_pin(path: &Path) -> Result<bool, String> {
         }
     }
     if changed {
-        write_vrsettings(path, &v, Some(existing))?;
+        write_vrsettings(path, &v)?;
     }
     Ok(changed)
 }
