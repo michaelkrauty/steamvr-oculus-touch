@@ -194,7 +194,7 @@ pub fn openxr_headless() -> bool {
 pub fn runtime() -> Result<Runtime, String> {
     choose_runtime(
         std::env::var(RUNTIME_ENV).ok().as_deref(),
-        || crate::platform::process::running_without_child("vrserver").unwrap_or(false),
+        || crate::platform::process::running("vrserver").unwrap_or(false),
         openxr_headless,
     )
 }
@@ -229,7 +229,7 @@ fn connect_with<T>(
 impl Client {
     pub fn connect() -> Result<Client, String> {
         connect_with(
-            || crate::platform::process::running_without_child("vrserver"),
+            || crate::platform::process::running("vrserver"),
             Self::initialize,
         )
     }

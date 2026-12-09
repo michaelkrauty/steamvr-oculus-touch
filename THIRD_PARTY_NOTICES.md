@@ -48,5 +48,6 @@ The Windows installer ships binaries, which Linux leaves to the distribution's p
 | libjpeg-turbo | statically linked into `openhmd-0.dll` | IJG, BSD-3-Clause and zlib (`libjpeg-turbo-copyright.txt`) |
 | hidapi | statically linked into `openhmd-0.dll` | BSD-3-Clause option (`hidapi-copyright.txt`) |
 | Rust crates | statically linked into `cv1touchd.exe`, `cv1touch.exe`, `cv1touchd-quiet.exe` and `cv1touch-gui.exe`, or used to build them | each crate's own, listed in `rust-crates.txt` with the texts in `rust\` (MIT, Apache-2.0, BSD-3-Clause and the like) |
+| GUI fonts | embedded in `cv1touch-gui.exe` by the `epaint_default_fonts` crate: Hack, Ubuntu Light, Noto Emoji and a subset of emoji-icon-font | MIT with the Bitstream Vera License (Hack), Ubuntu Font Licence 1.0, SIL Open Font License 1.1 (Noto Emoji) and MIT (emoji-icon-font); the texts are in `rust\epaint_default_fonts-<version>\` |
 
 SteamVR is installed separately. Its Oculus input profiles and controller meshes are referenced from that installation; no Oculus firmware, proprietary runtime, mesh, texture, input-profile asset, or SteamVR binary is redistributed here. Oculus, Touch, Meta, Steam, SteamVR, and OpenVR names are used to identify interoperability targets and do not imply endorsement.

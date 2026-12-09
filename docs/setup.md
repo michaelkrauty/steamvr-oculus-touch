@@ -9,19 +9,19 @@ You need Rust 1.95 or newer for the default install with the desktop app (or Rus
 Debian or Ubuntu:
 
 ```sh
-sudo apt install build-essential pkg-config meson ninja-build clang libclang-dev libhidapi-dev libusb-1.0-0-dev libjpeg-dev python3 procps
+sudo apt install build-essential pkg-config meson ninja-build clang libclang-dev libhidapi-dev libusb-1.0-0-dev libjpeg-dev python3
 ```
 
 Arch Linux:
 
 ```sh
-sudo pacman -S --needed base-devel rust meson ninja clang hidapi libusb libjpeg-turbo python procps-ng
+sudo pacman -S --needed base-devel rust meson ninja clang hidapi libusb libjpeg-turbo python
 ```
 
 Fedora:
 
 ```sh
-sudo dnf install gcc-c++ libstdc++-static cargo meson ninja-build clang hidapi-devel libusb1-devel libjpeg-turbo-devel libubsan python3 procps-ng
+sudo dnf install gcc-c++ libstdc++-static cargo meson ninja-build clang hidapi-devel libusb1-devel libjpeg-turbo-devel python3
 ```
 
 CI builds on Ubuntu 24.04 and Fedora 44. Native libraries are linked dynamically, so build on the system you run it on. Cargo needs internet access to fetch the locked crates.

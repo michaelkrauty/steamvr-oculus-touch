@@ -32,10 +32,11 @@ path = "src/bin/cv1touchd_quiet.rs"
 [dependencies]
 libc = "0.2"
 miniz_oxide = "0.8"
-nalgebra = "0.33"
+# without the unused macros feature and its proc-macro crates
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sha2 = "=0.10.9"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Devices_HumanInterfaceDevice", "Win32_Foundation", "Win32_Media_Audio", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
@@ -44,7 +45,8 @@ windows-sys = { version = "0.59", features = ["Win32_Devices_DeviceAndDriverInst
 tempfile = "3"
 
 [build-dependencies]
-bindgen = "0.72"
+# without prettyplease and log: the generated bindings are included, never read
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
 
 # The calibration tests run bundle adjustment on synthetic rooms; unoptimised nalgebra is ~50x slower.
 [profile.test]
