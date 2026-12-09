@@ -100,7 +100,7 @@ impl Sampler {
         });
     }
 
-    pub fn poll(&mut self, client: &vr::Client) -> Frame {
+    pub fn poll(&mut self, client: &dyn vr::Tracker) -> Frame {
         self.sample(shm::now_ns, || client.raw_poses(), |i| client.device(i))
     }
 

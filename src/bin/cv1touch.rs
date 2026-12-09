@@ -114,6 +114,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("fit-render", "fit-render [REC]"),
     ("steamvr", "steamvr install [--legacy-assets SO MANIFEST] | steamvr check [--legacy-assets SO MANIFEST] [--install-script] | steamvr check-stopped | steamvr uninstall"),
     ("vr-devices", "vr-devices"),
+    ("monado-offset", "monado-offset   (Linux: give Monado the headset alignment made through OpenXR)"),
     ("vr-pulse", "vr-pulse INDEX [MS]"),
     ("register", "register --headset"),
     ("register", "register [--force|--check] | register --solve FILE [--force]"),
@@ -646,7 +647,13 @@ fn headset_check(
 fn doctor_checks() -> (Vec<DoctorCheck>, Option<serde_json::Value>) {
     let runtime = steamvr::runtime_root();
     let calibration = file::load(&file::default_path());
-    let mut checks = steamvr_checks(&runtime);
+    let openxr = openxr_probe();
+    let without_steamvr = matches!(openxr, Some(Ok(None)));
+    let mut checks = steamvr_checks(&runtime, without_steamvr);
+    checks.extend(openxr_check(
+        openxr.as_ref(),
+        steamvr::steamvr_present(&runtime),
+    ));
     checks.push(match steamvr::driver_assets() {
         Ok(_) => (
             "driver_assets",
@@ -892,10 +899,19 @@ fn sensor_poses_check(status: &serde_json::Value) -> (bool, String) {
     (true, format!("warning: {detail}"))
 }
 
-/// SteamVR's files cv1touch uses. Without SteamVR at `runtime` that one line says it all.
-fn steamvr_checks(runtime: &Path) -> Vec<DoctorCheck> {
-    let mut checks = vec![if steamvr::steamvr_present(runtime) {
+/// SteamVR's files cv1touch uses. Without SteamVR at `runtime` that one line says it all, and
+/// it is no fault when the active OpenXR runtime gives the headset instead (`openxr`).
+fn steamvr_checks(runtime: &Path, openxr: bool) -> Vec<DoctorCheck> {
+    let present = steamvr::steamvr_present(runtime);
+    let mut checks = vec![if present {
         ("steamvr_runtime", true, runtime.display().to_string())
+    } else if openxr {
+        (
+            "steamvr_runtime",
+            true,
+            "not installed, and not needed: headset alignment goes through the OpenXR runtime"
+                .into(),
+        )
     } else {
         (
             "steamvr_runtime",
@@ -903,7 +919,7 @@ fn steamvr_checks(runtime: &Path) -> Vec<DoctorCheck> {
             steamvr::steamvr_not_found(runtime, steamvr::REINSTALL),
         )
     }];
-    if checks[0].1 {
+    if present {
         let verify = "have Steam verify SteamVR's files (its Properties, Installed Files)";
         let library = vr::runtime_library();
         checks.push(if library.is_file() {
@@ -950,6 +966,53 @@ fn steamvr_checks(runtime: &Path) -> Vec<DoctorCheck> {
         });
     }
     checks
+}
+
+/// The extension the active OpenXR runtime lacks to give the headset without SteamVR, None
+/// when it has them (Linux); why it cannot be asked. None where there is no OpenXR path.
+fn openxr_probe() -> Option<Result<Option<&'static str>, String>> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(cv1touch::openxr::probe().map(|p| {
+            if !p.headless {
+                Some("XR_MND_headless")
+            } else if !p.timespec {
+                Some("XR_KHR_convert_timespec_time")
+            } else {
+                None
+            }
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// `doctor`'s line on the OpenXR runtime (`openxr_probe`): said when it can be used without
+/// SteamVR, and when it cannot while SteamVR is not installed.
+fn openxr_check(
+    probe: Option<&Result<Option<&'static str>, String>>,
+    steamvr_present: bool,
+) -> Option<DoctorCheck> {
+    match probe? {
+        Ok(None) => Some((
+            "openxr_runtime",
+            true,
+            "the active OpenXR runtime runs headless (XR_MND_headless): headset alignment uses it while SteamVR isn't running, and cv1touch monado-offset gives Monado the result".into(),
+        )),
+        _ if steamvr_present => None,
+        Ok(Some(missing)) => Some((
+            "openxr_runtime",
+            false,
+            format!("the active OpenXR runtime lacks {missing}: make Monado the active OpenXR runtime to use the controllers without SteamVR"),
+        )),
+        Err(e) => Some((
+            "openxr_runtime",
+            false,
+            format!("{e}: to use the controllers without SteamVR, install Monado and make it the active OpenXR runtime"),
+        )),
+    }
 }
 
 /// The files setup makes: (check name, what it is, its path, whether it loaded). Those never
@@ -1924,7 +1987,51 @@ fn newest_recording() -> Option<PathBuf> {
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
+/// `monado-offset`: gives Monado the headset alignment made through OpenXR.
+fn monado_offset() -> i32 {
+    match monado_follow() {
+        Ok(Some(line)) => {
+            println!("{line}");
+            0
+        }
+        Ok(None) => {
+            eprintln!("cv1touch: {MONADO_STEAMVR_ALIGNMENT}");
+            1
+        }
+        Err(e) => {
+            eprintln!("cv1touch: {e}");
+            1
+        }
+    }
+}
+
+const MONADO_STEAMVR_ALIGNMENT: &str = "the headset alignment was made through SteamVR, which places the controllers itself; to use them with Monado, run cv1touch setup while Monado runs and SteamVR does not";
+
+/// Gives Monado the saved headset alignment when it was made through OpenXR; the line saying
+/// so, or None for an alignment made through SteamVR.
+fn monado_follow() -> Result<Option<String>, String> {
+    let reg = align::load_registration(&align::registration_path())?;
+    if !reg.through_openxr() {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        cv1touch::monado::apply(&reg.lighthouse_from_world.iso())?;
+        Ok(Some(format!(
+            "Monado's {} tracking origin now follows the headset alignment",
+            cv1touch::monado::ORIGIN
+        )))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Monado runs on Linux only".into())
+    }
+}
+
 fn vr_devices() -> i32 {
+    if vr::runtime() == Ok(vr::Runtime::OpenXr) {
+        return openxr_devices();
+    }
     let c = match vr::Client::connect() {
         Ok(c) => c,
         Err(e) => {
@@ -1949,6 +2056,37 @@ fn vr_devices() -> i32 {
         println!(
             "{:2} class {} {:10} {:14} {:28} {:24} universe {universe} raw {p}{battery}",
             d.index, d.class, d.tracking_system, d.controller_type, d.serial, d.model
+        );
+    }
+    0
+}
+
+/// `vr-devices` through OpenXR: the runtime and its headset.
+fn openxr_devices() -> i32 {
+    let c = match vr::connect_runtime(vr::Runtime::OpenXr) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cv1touch: {e}");
+            return 1;
+        }
+    };
+    println!("OpenXR runtime: {}", c.name());
+    let poses = c.raw_poses();
+    for d in c.devices() {
+        let p =
+            poses
+                .get(d.index as usize)
+                .copied()
+                .flatten()
+                .map_or("not tracked".to_string(), |t| {
+                    let v = t.translation.vector;
+                    format!("({:+.3}, {:+.3}, {:+.3})", v.x, v.y, v.z)
+                });
+        println!(
+            "{:2} headset {:28} universe {} stage {p}",
+            d.index,
+            d.serial,
+            c.universe(&d).unwrap_or(0)
         );
     }
     0
@@ -4024,7 +4162,7 @@ fn start_recording_with(
     Ok(scoped)
 }
 
-/// The headset's orientation (SteamVR) and each Touch's (cv1touchd) at one instant.
+/// The headset's orientation (SteamVR or OpenXR) and each Touch's (cv1touchd) at one instant.
 struct PoseFrame {
     t_ns: u64,
     hmd: nalgebra::UnitQuaternion<f64>,
@@ -4077,7 +4215,7 @@ fn capture_free_named_with_feedback(
         eprintln!("{NOT_CALIBRATED}");
         return Err(1);
     }
-    let client = match vr::Client::connect() {
+    let client = match vr::connect_tracker() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("cv1touch: {e}");
@@ -4085,9 +4223,7 @@ fn capture_free_named_with_feedback(
         }
     };
     let devices = client.devices();
-    let universe = capture_universe(&devices, |d| {
-        client.uint64_property(d.index, vr::PROP_CURRENT_UNIVERSE_ID)
-    });
+    let universe = capture_universe(&devices, |d| client.universe(d));
     let base = base
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state_dir().join(format!("eval-{}", unix_now())));
@@ -4127,7 +4263,7 @@ fn capture_free_named_with_feedback(
         std::thread::spawn(move || {
             let mut sampled = TruthSampler::new(devices);
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let frame = sampled.poll(&client);
+                let frame = sampled.poll(client.as_ref());
                 let now = frame.t_ns;
                 let raw = frame.poses;
                 if let (Some(out), Some(reader), Some(Some(hmd))) = (
@@ -4154,9 +4290,7 @@ fn capture_free_named_with_feedback(
                 universe
             } else {
                 let latest = client.devices();
-                capture_universe(&latest, |d| {
-                    client.uint64_property(d.index, vr::PROP_CURRENT_UNIVERSE_ID)
-                })
+                capture_universe(&latest, |d| client.universe(d))
             };
             (sampled.tracks, sampled.kinds, sampled.systems, end_universe)
         })
@@ -8000,6 +8134,7 @@ fn main() {
         ["eval-holds", base] => eval_holds(Path::new(base)),
         ["eval-rig", base, "--replay"] => eval_rig(Path::new(base), true),
         ["vr-devices"] => vr_devices(),
+        ["monado-offset"] => monado_offset(),
         ["universe"] => universe_cmd(),
         ["universe-watch"] => send("universe-watch"),
         ["universe-watch", on @ ("on" | "off")] => send(&format!("universe-watch {on}")),
@@ -9549,7 +9684,7 @@ mod tests {
     #[test]
     fn doctor_reports_missing_steamvr_once() {
         let runtime = Path::new("/fixture/no/SteamVR");
-        let checks = steamvr_checks(runtime);
+        let checks = steamvr_checks(runtime, false);
         assert_eq!(
             checks,
             [(
@@ -9558,6 +9693,34 @@ mod tests {
                 steamvr::steamvr_not_found(runtime, steamvr::REINSTALL)
             )]
         );
+        // with an OpenXR runtime that gives the headset (Monado), SteamVR is not needed
+        let checks = steamvr_checks(runtime, true);
+        assert_eq!(checks.len(), 1);
+        assert_eq!((checks[0].0, checks[0].1), ("steamvr_runtime", true));
+        assert!(checks[0].2.starts_with("not installed, and not needed"));
+    }
+
+    /// The OpenXR line: said when it gives the headset, and as a fault only without SteamVR.
+    #[test]
+    fn doctor_reports_the_openxr_runtime_where_it_matters() {
+        assert_eq!(openxr_check(None, false), None);
+        let usable = Ok(None);
+        for steamvr in [true, false] {
+            let check = openxr_check(Some(&usable), steamvr).unwrap();
+            assert_eq!((check.0, check.1), ("openxr_runtime", true));
+        }
+        // SteamVR's own OpenXR runtime has no headless sessions: not a fault while SteamVR is there
+        let steamvr_runtime = Ok(Some("XR_MND_headless"));
+        assert_eq!(openxr_check(Some(&steamvr_runtime), true), None);
+        let check = openxr_check(Some(&steamvr_runtime), false).unwrap();
+        assert!(
+            !check.1 && check.2.contains("lacks XR_MND_headless"),
+            "{check:?}"
+        );
+        let none = Err("the OpenXR loader (libopenxr_loader.so.1) is not installed".to_string());
+        assert_eq!(openxr_check(Some(&none), true), None);
+        let check = openxr_check(Some(&none), false).unwrap();
+        assert!(!check.1 && check.2.contains("install Monado"), "{check:?}");
     }
 
     /// The footer appears only after a failure; passes, warnings and todos print one line each.

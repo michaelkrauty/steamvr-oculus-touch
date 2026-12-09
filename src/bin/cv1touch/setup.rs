@@ -33,6 +33,9 @@ struct Inspection {
     engine_ready: Option<bool>,
     /// `moved_sensors` of the daemon's status.
     moved: (Vec<String>, Vec<String>),
+    /// SteamVR is not installed and an OpenXR runtime (Monado) gives the headset instead: nothing
+    /// needs SteamVR's files, and its controller models, which Controller model fits, are not there.
+    without_steamvr: bool,
 }
 
 pub(super) fn journal_path() -> PathBuf {
@@ -222,12 +225,14 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
         .is_some_and(|v| matches!(v["mode"].as_str(), Some("calibrated" | "provisional")));
     let runtime = steamvr::runtime_root();
     let runtime_ok = vr::runtime_library().is_file() && steamvr::touch_profile(&runtime).is_file();
+    let without_steamvr =
+        !runtime_ok && !steamvr::steamvr_present(&runtime) && vr::openxr_headless();
     let loaded = second.as_ref().is_some_and(|v| {
         v["mode"] == "calibrated"
             && !sensors.is_empty()
             && sensors.iter().all(|s| s.placed != 0)
             && v["alignment"]["registration"] == true
-            && v["alignment"]["render"] == serde_json::json!([true, true])
+            && (without_steamvr || v["alignment"]["render"] == serde_json::json!([true, true]))
             && v["input_calibration"]["calibrated"] == serde_json::json!([true, true])
     });
     let starting = second.as_ref().is_some_and(|v| v["engine_ready"] == false);
@@ -267,6 +272,10 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
         Check { name: "render_geometry", ok: matches!(render_sources, Artifact::Valid(_)), detail: if known_identities { "SteamVR's Rift controller models are missing or damaged: have Steam verify SteamVR's files (its Properties, Installed Files)" } else { "press a button on each controller so setup can tell which controllers these are" }.into() },
         Check { name: "tracking_configuration", ok: loaded, detail: if saved { format!("cv1touchd hasn't loaded the saved setup: {restart}") } else { "setup isn't finished: run cv1touch setup".into() } },
     ];
+    // nothing needs SteamVR's files then
+    if without_steamvr {
+        checks.retain(|c| !matches!(c.name, "steamvr_assets" | "render_geometry"));
+    }
     // what needs the daemon cannot be judged without it
     if second.is_none() {
         for check in checks
@@ -300,7 +309,10 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
             && second.as_ref().is_none_or(|v| v["mode"] != "calibrated")
         {
             Some("finish Sensor positions first")
-        } else if matches!(stage, Stage::Render | Stage::Registration) && !runtime_ok {
+        } else if matches!(stage, Stage::Render | Stage::Registration)
+            && !runtime_ok
+            && !without_steamvr
+        {
             Some("SteamVR or cv1touch's SteamVR driver is missing")
         } else {
             None
@@ -337,6 +349,7 @@ fn inspect(checkpoint: &Checkpoint) -> Inspection {
             .collect(),
         engine_ready: second.as_ref().and_then(|v| v["engine_ready"].as_bool()),
         moved: second.as_ref().map(moved_sensors).unwrap_or_default(),
+        without_steamvr,
     }
 }
 
@@ -422,6 +435,10 @@ fn steamvr_problem(runtime: &Path, runtime_ok: bool) -> Option<String> {
 
 fn reports(inspection: &Inspection, checkpoint: &Checkpoint) -> Vec<setup::StageReport> {
     let mut reports = setup::plan(&inspection.snapshot, checkpoint);
+    if inspection.without_steamvr {
+        // Controller model fits SteamVR's models of the controllers, which are not there
+        reports.retain(|r| r.stage != Stage::Render);
+    }
     if !inspection.unplaced.is_empty() && matches!(inspection.snapshot.camera, Artifact::Valid(_)) {
         reports[0].state = if inspection.snapshot.blocked.contains_key(&Stage::Camera) {
             State::Blocked
@@ -1173,7 +1190,7 @@ const REGISTRATION_PREPARATION: &str =
 controllers appear exactly where your hands are. You'll wear the headset and hold both
 controllers against it while you move your head, for about 15 seconds.
 Read all of this now: you won't see this screen with the headset on.
-  1. Put on the headset (SteamVR running).
+  1. Put on the headset (with SteamVR or Monado running).
   2. Press A on the right controller with your thumb. You'll feel a 10-second countdown via
      controller haptic pulses, one a second. Nothing is logged yet.
   3. During the countdown, press the real controllers firmly against the outside of the
@@ -1566,7 +1583,7 @@ fn timeout_reason(progress: &Progress) -> String {
     let both_ways =
         |range: Option<(f64, f64)>| range.is_some_and(|(lo, hi)| lo <= -need && hi >= need);
     let why = if progress.pairs == 0 {
-        "SteamVR never tracked the headset".to_string()
+        "the headset was never tracked".to_string()
     } else if progress.turn_left_deg < progress.needed_deg
         || progress.turn_right_deg < progress.needed_deg
     {
@@ -1589,19 +1606,25 @@ fn timeout_reason(progress: &Progress) -> String {
     format!("headset alignment ran out of time: {why}; your previous calibration is unchanged")
 }
 
-/// Whether SteamVR runs and tracks a headset now; `Ok(true)` when the headset is tracked by
-/// base stations. Polled for up to a second, since a pose can drop out for a moment.
+/// Whether SteamVR (or the OpenXR runtime used without it) runs and tracks a headset now;
+/// `Ok(true)` when the headset is tracked by base stations. Polled for up to a second, since a
+/// pose can drop out for a moment.
 fn headset_ready() -> Result<bool, String> {
-    let client = vr::Client::connect();
+    let runtime = vr::runtime();
+    let name = match runtime {
+        Ok(vr::Runtime::OpenXr) => "the OpenXR runtime",
+        _ => "SteamVR",
+    };
+    let client = runtime.and_then(vr::connect_runtime);
     let mut verdict = Err(String::new());
     for _ in 0..10 {
         let client = match client.as_ref() {
             Ok(client) => client,
-            Err(error) => return headset_tracking(Err(error), |_| false),
+            Err(error) => return headset_tracking(name, Err(error), |_| false),
         };
         let poses = client.raw_poses();
         let devices = client.devices();
-        verdict = headset_tracking(Ok(&devices), |i| {
+        verdict = headset_tracking(name, Ok(&devices), |i| {
             poses.get(i as usize).is_some_and(Option::is_some)
         });
         if verdict.is_ok() {
@@ -1612,9 +1635,11 @@ fn headset_ready() -> Result<bool, String> {
     verdict
 }
 
-/// `devices`: SteamVR's devices, or why it could not be reached (`vr::Client::connect`);
-/// `tracked`: whether the device with this index has a valid pose.
+/// `runtime`: the runtime's name in messages; `devices`: its devices, or why it could not be
+/// reached (`vr::connect_runtime`); `tracked`: whether the device with this index has a valid
+/// pose.
 fn headset_tracking(
+    runtime: &str,
     devices: Result<&[vr::Device], &String>,
     tracked: impl Fn(u32) -> bool,
 ) -> Result<bool, String> {
@@ -1625,7 +1650,7 @@ fn headset_tracking(
         }
         Err(error) => {
             return Err(format!(
-                "cannot connect to SteamVR ({error}); nothing was logged"
+                "cannot connect to {runtime} ({error}); nothing was logged"
             ));
         }
     };
@@ -1633,9 +1658,10 @@ fn headset_tracking(
         return Err("SteamVR doesn't show a headset: connect the headset and check SteamVR shows it, then start headset alignment again; nothing was logged".into());
     };
     if !tracked(hmd.index) {
-        return Err("SteamVR isn't tracking the headset: wake it (move it, or cover the sensor between its lenses) where its tracking can see it, check SteamVR shows it as tracked, then start headset alignment again; nothing was logged".into());
+        return Err(format!("{runtime} isn't tracking the headset: wake it (move it, or cover the sensor between its lenses) where its tracking can see it, check {runtime} shows it as tracked, then start headset alignment again; nothing was logged"));
     }
-    // a headset SteamVR tracks without base stations (Rift S, Quest) has none to measure
+    // a headset SteamVR tracks without base stations (Rift S, Quest), or any through OpenXR, has
+    // none to measure
     Ok(hmd.tracking_system == "lighthouse")
 }
 
@@ -1947,6 +1973,16 @@ fn run_stage(
         }
     } else {
         setup::record_success(stage, &next.snapshot, checkpoint, recordings)?;
+    }
+    // Monado keeps no headset alignment of its own: give it the one just saved or carried
+    let openxr =
+        align::load_registration(&align::registration_path()).is_ok_and(|reg| reg.through_openxr());
+    if openxr && matches!(stage, Stage::Camera | Stage::Gravity | Stage::Registration) {
+        match monado_follow() {
+            Ok(Some(line)) => say(&line),
+            Ok(None) => {}
+            Err(error) => say(&format!("Monado did not take the headset alignment ({error}); run cv1touch monado-offset once Monado runs.")),
+        }
     }
     persist(checkpoint)
 }
@@ -3004,7 +3040,34 @@ mod tests {
             sensors: BTreeSet::from(["CAMTEST".into()]),
             engine_ready: Some(true),
             moved: Default::default(),
+            without_steamvr: false,
         }
+    }
+    /// Without SteamVR, its controller models are not there to fit: setup leaves Controller
+    /// model out rather than waiting on it.
+    #[test]
+    fn without_steamvr_setup_leaves_out_the_controller_model() {
+        let mut inspection = saved();
+        inspection.snapshot.render = Artifact::Missing;
+        inspection.snapshot.render_sources = Artifact::Missing;
+        let checkpoint = Checkpoint::default();
+        let stages = |inspection: &Inspection| {
+            reports(inspection, &checkpoint)
+                .iter()
+                .map(|r| r.stage)
+                .collect::<Vec<_>>()
+        };
+        assert!(stages(&inspection).contains(&Stage::Render));
+        inspection.without_steamvr = true;
+        assert_eq!(
+            stages(&inspection),
+            [
+                Stage::Camera,
+                Stage::Gravity,
+                Stage::Inputs,
+                Stage::Registration
+            ]
+        );
     }
     /// An unplaced sensor makes Sensor positions the next stage; what keeps it waiting stays
     /// the first thing its line says.
@@ -3369,7 +3432,7 @@ mod tests {
             nod_needed_deg: 15.0,
         };
         let reason = timeout_reason;
-        assert!(reason(&progress).contains("never tracked the headset"));
+        assert!(reason(&progress).contains("the headset was never tracked"));
         progress.pairs = 100;
         progress.turn_left_deg = 120.0;
         progress.turn_right_deg = 40.0;
@@ -3398,13 +3461,13 @@ mod tests {
             controller_type: String::new(),
         };
         let not_running = "SteamVR is not running; start it and try again".to_string();
-        let closed = headset_tracking(Err(&not_running), |_| true).unwrap_err();
+        let closed = headset_tracking("SteamVR", Err(&not_running), |_| true).unwrap_err();
         let broken = "cannot load OpenVR client library".to_string();
-        let unreachable = headset_tracking(Err(&broken), |_| true).unwrap_err();
+        let unreachable = headset_tracking("SteamVR", Err(&broken), |_| true).unwrap_err();
         assert!(unreachable.contains(&broken), "{unreachable}");
         assert!(closed.starts_with("SteamVR isn't running"), "{closed}");
         let none = [device(1, vr::CLASS_TRACKING_REFERENCE, "lighthouse")];
-        let missing = headset_tracking(Ok(&none), |_| true).unwrap_err();
+        let missing = headset_tracking("SteamVR", Ok(&none), |_| true).unwrap_err();
         assert!(
             missing.starts_with("SteamVR doesn't show a headset"),
             "{missing}"
@@ -3413,7 +3476,7 @@ mod tests {
             device(1, vr::CLASS_TRACKING_REFERENCE, "lighthouse"),
             device(0, vr::CLASS_HMD, "lighthouse"),
         ];
-        let lost = headset_tracking(Ok(&rift), |i| i != 0).unwrap_err();
+        let lost = headset_tracking("SteamVR", Ok(&rift), |i| i != 0).unwrap_err();
         assert!(
             lost.starts_with("SteamVR isn't tracking the headset"),
             "{lost}"
@@ -3421,9 +3484,30 @@ mod tests {
         for error in [&closed, &unreachable, &missing, &lost] {
             assert!(error.ends_with("nothing was logged"), "{error}");
         }
-        assert_eq!(headset_tracking(Ok(&rift), |i| i == 0), Ok(true));
+        assert_eq!(headset_tracking("SteamVR", Ok(&rift), |i| i == 0), Ok(true));
         let inside_out = [device(0, vr::CLASS_HMD, "oculus")];
-        assert_eq!(headset_tracking(Ok(&inside_out), |_| true), Ok(false));
+        assert_eq!(
+            headset_tracking("SteamVR", Ok(&inside_out), |_| true),
+            Ok(false)
+        );
+        // through OpenXR: the runtime's own words, and nothing to measure
+        let openxr = [device(0, vr::CLASS_HMD, "openxr")];
+        let lost = headset_tracking("the OpenXR runtime", Ok(&openxr), |_| false).unwrap_err();
+        assert!(
+            lost.starts_with("the OpenXR runtime isn't tracking the headset")
+                && lost.contains("check the OpenXR runtime shows it as tracked")
+                && !lost.contains("SteamVR"),
+            "{lost}"
+        );
+        let refused = "cannot start the OpenXR runtime (XrResult -2)".to_string();
+        assert_eq!(
+            headset_tracking("the OpenXR runtime", Err(&refused), |_| true),
+            Err("cannot connect to the OpenXR runtime (cannot start the OpenXR runtime (XrResult -2)); nothing was logged".into())
+        );
+        assert_eq!(
+            headset_tracking("the OpenXR runtime", Ok(&openxr), |_| true),
+            Ok(false)
+        );
     }
 
     #[test]

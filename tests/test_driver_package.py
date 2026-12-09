@@ -63,6 +63,8 @@ class DriverPackageTests(unittest.TestCase):
                         XDG_RUNTIME_DIR=str(self.root / "run"), CV1TOUCH_ASSETS=str(self.assets),
                         CV1TOUCH_STEAMVR=str(self.root / "steamvr"), CV1TOUCH_STEAM_ROOT=str(self.root / "steam"),
                         CV1TOUCH_STUB_LOG=str(self.log), LD_LIBRARY_PATH=LIBRARY_PATH,
+                        # no OpenXR runtime either, whatever this machine's active one is
+                        XR_RUNTIME_JSON=str(self.root / "no-openxr-runtime.json"),
                         PATH=str(mock_bin) + ":" + os.environ["PATH"])
         self.package = self.root / "data/cv1touch/steamvr/cv1touch"
         self.steamvr_input = self.root / "steamvr/drivers/oculus/resources/input"
@@ -228,15 +230,15 @@ class DriverPackageTests(unittest.TestCase):
         self.assertNotIn("verify SteamVR's files", check["detail"])
         _, command, env = self.installer()
         installed = subprocess.run(command, env=env, capture_output=True, text=True)
-        self.assertNotEqual(installed.returncode, 0, installed.stdout + installed.stderr)
-        self.assertIn(f"SteamVR was not found at {self.root / 'steamvr'}", installed.stderr)
-        self.assertIn("install it from Steam", installed.stderr)
-        self.assertIn("CV1TOUCH_STEAMVR", installed.stderr)
-        self.assertIn("start it once", installed.stderr)
-        self.assertIn("run python3 scripts/install.py again", installed.stderr)
-        self.assertNotIn("verify SteamVR's files", installed.stderr)
-        self.assertNotIn("run cv1touch steamvr install", installed.stderr)
-        self.assertFalse((self.root / "prefix/bin/cv1touch").exists())
+        # the rest installs without SteamVR (for Monado), and says how to add SteamVR later
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        self.assertIn(f"SteamVR was not found at {self.root / 'steamvr'}, so its driver was skipped", installed.stdout)
+        self.assertIn("CV1TOUCH_STEAMVR", installed.stdout)
+        self.assertIn("start it once", installed.stdout)
+        self.assertIn("run this installer again", installed.stdout)
+        self.assertNotIn("verify SteamVR's files", installed.stdout + installed.stderr)
+        self.assertNotIn("run cv1touch steamvr install", installed.stdout + installed.stderr)
+        self.assertTrue((self.root / "prefix/bin/cv1touch").exists())
         self.assertFalse(self.package.exists())
         self.assertEqual(self.log_text(), "")
 

@@ -1336,6 +1336,8 @@ fn calibration_card(ui: &mut Ui, view: &View) {
                 ));
             } else if render == Some([true, true]) {
                 chip(ui, Level::Good, "Controllers", "Aligned", "Both controller models are aligned with their tracked LEDs.".into());
+            } else if config.aligned_through_openxr() {
+                chip(ui, Level::Good, "Controllers", "Monado", "Aligned through OpenXR: Monado shows the controllers, so SteamVR's controller model fit isn't needed.".into());
             } else {
                 chip(ui, Level::Warning, "Controllers", "Not aligned", "Run setup to align the controller models.".into());
             }

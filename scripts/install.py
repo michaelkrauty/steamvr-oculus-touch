@@ -488,17 +488,18 @@ def install(args):
         expected = previous.get("service_sha256")
         if unit_path.is_symlink() or not expected or digest(unit_path) != expected:
             raise RuntimeError(f"refusing to replace an unmanaged service: {unit_path}; use --no-service or back it up")
-    if not args.no_steamvr:
+    # Without SteamVR (with Monado, say) everything but its driver registration installs.
+    skip_steamvr = args.no_steamvr
+    if not skip_steamvr and not (steamvr_runtime() / "bin/vrpathreg.sh").is_file():
+        skip_steamvr = True
+        print(f"SteamVR was not found at {steamvr_runtime()}, so its driver was skipped (Monado needs none). If SteamVR "
+              "is installed, start it once or set CV1TOUCH_STEAMVR to its folder, then run this installer again.")
+    if not skip_steamvr:
         active = subprocess.run(["pgrep", "-x", "vrserver"], stdout=subprocess.DEVNULL)
         if active.returncode == 0:
             raise RuntimeError("quit SteamVR before installing; it rewrites settings when exiting")
         if active.returncode != 1:
             raise RuntimeError("could not check whether SteamVR is running")
-        runtime = steamvr_runtime()
-        if not (runtime / "bin/vrpathreg.sh").is_file():
-            raise RuntimeError(f"SteamVR was not found at {runtime}: install it from Steam; if it is installed, start it once "
-                               "so it records where it is installed, or set CV1TOUCH_STEAMVR to its folder; then quit "
-                               "SteamVR and run python3 scripts/install.py again")
     if not args.artifacts and not args.no_build and (problems := build_problems(args.no_service)):
         raise RuntimeError("cannot build cv1touch: " + "; ".join(problems) + "; docs/setup.md lists the packages")
     # Stage inside the prefix: /tmp may be mounted noexec, and staged binaries run before publication.
@@ -555,7 +556,7 @@ def install(args):
             # Validate the registered copy before committing any prefix/service changes. Legacy
             # adoption must compare against the trusted OLD source assets, not the upgrade payload.
             legacy_args = []
-            if not args.no_steamvr:
+            if not skip_steamvr:
                 old_assets = ("lib/cv1touch/driver_cv1touch.so", "lib/cv1touch/driver.vrdrivermanifest")
                 if all(relative in previous["files"] for relative in old_assets):
                     snapshots = []
@@ -596,7 +597,7 @@ def install(args):
             }
             # A failed/partial CLI attempt cannot establish ownership. Keep cleanup tools
             # until a retry succeeds, including when publication after CLI success fails.
-            if previous.get("steamvr_pending") or (not args.no_steamvr and not record["steamvr"]):
+            if previous.get("steamvr_pending") or (not skip_steamvr and not record["steamvr"]):
                 record["steamvr_pending"] = True
             if not args.no_service:
                 record.update(service=str(unit_path), service_sha256=hashlib.sha256(unit.encode()).hexdigest())
@@ -608,7 +609,7 @@ def install(args):
             prefix.mkdir(parents=True, exist_ok=True)
             tray = tray_pids(prefix / "bin/cv1touch-gui") if has_gui and previous.get("files") else []
             replace_transaction(prefix, replacements, {owned_destination(prefix, relative): SONAME for relative in links})
-        if not args.no_steamvr:
+        if not skip_steamvr:
             with stage("Registering the driver with SteamVR"):
                 registered = run([prefix / "bin/cv1touch", "steamvr", "install", *legacy_args])
             # The one change to the user's own settings: say it, with where the old ones are.

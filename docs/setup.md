@@ -69,7 +69,7 @@ Options (`python3 scripts/install.py --help`):
 - `--prefix PATH`: install the binaries and library somewhere other than `~/.local`.
 - `--no-gui`: do not build or install the desktop app (`cv1touch-gui`) or its desktop entry.
 - `--no-service`: do not install or restart the systemd user service.
-- `--no-steamvr`: do not register the SteamVR driver.
+- `--no-steamvr`: do not register the SteamVR driver. Without SteamVR installed, the installer skips it by itself and installs the rest, for use with [Monado](monado.md).
 - `--no-build`, `--target-dir PATH`: reuse an existing release build.
 - `--artifacts DIR`: install a prepared bundle instead of building.
 - `--uninstall`: remove what the installer installed. The installer keeps a copy of itself as `lib/cv1touch/install.py` under the prefix, so it can uninstall without the source folder.
@@ -109,7 +109,7 @@ In the terminal, press Enter to start each stage or `q` to quit; with your hands
 
 1. **Sensor positions** (60 s): slowly wave both controllers around the whole play area, high and low, near and far from each sensor, turning your wrists so the rings face every way. Views shared by two sensors matter most. The same recording also levels the floor and lines up the controller drawn in VR with the real one.
 2. **Buttons and sticks**: release everything, pull both triggers fully, squeeze both grips fully, then circle both sticks against their edges. See [input calibration](input-calibration.md).
-3. **Headset alignment** (about 15 s of head movement): needs SteamVR running with your headset tracking. The guide checks the buttons and haptics first, then explains the whole procedure, since you will not see the screen:
+3. **Headset alignment** (about 15 s of head movement): needs SteamVR (or [Monado](monado.md)) running with your headset tracking. The guide checks the buttons and haptics first, then explains the whole procedure, since you will not see the screen:
    1. Put on the headset and press A on the right controller. A 10-second countdown of pulses follows; nothing is logged yet.
    2. During the countdown, press the controllers firmly against the headset, anywhere on it (one on each side is easiest), without covering its sensors or cameras. From the end of the countdown, keep them from sliding or twisting.
    3. After two quick pulses, look down and up, tilt your head toward each shoulder, then look over your left shoulder and over your right shoulder, as far as is comfortable.
@@ -130,6 +130,8 @@ A stage saved before you used the guide shows as "saved earlier, not verified". 
 Headset alignment measures the base station SteamVR tracks the headset from. When SteamVR sees more than one station, the driver sets SteamVR's `driver_lighthouse.primarybasestation` to that station from the next SteamVR start, and removes the setting when SteamVR closes. It never changes a value you set. To turn this off, run `cv1touch pin-base-station off`; `cv1touch pin-base-station on` turns it back on.
 
 ### Headsets without base stations
+
+With Monado instead of SteamVR, Headset alignment reads the headset through OpenXR; see [cv1touch with Monado](monado.md).
 
 Any headset that works in SteamVR can be used, including Quest over Steam Link, Virtual Desktop or ALVR, Rift S, PSVR2 and Windows Mixed Reality. Keep the headset's own controllers asleep or out of the way while playing with CV1 Touch, and avoid covering the headset's tracking sensors while holding Touch controllers against it during alignment.
 

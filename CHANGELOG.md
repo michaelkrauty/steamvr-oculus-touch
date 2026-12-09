@@ -7,6 +7,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 ### Added
 
 - `cv1touch report` also includes setup logs, base-station layouts, controller render offsets, the last pairing record, seven days of the daemon's journal and component versions.
+- On Linux, the controllers work with Monado without SteamVR. When SteamVR is not running and the active OpenXR runtime supports headless sessions (`XR_MND_headless`), Headset alignment reads the headset's pose through OpenXR, in the runtime's `STAGE` space. `CV1TOUCH_RUNTIME=openvr` or `openxr` picks the runtime. Setup gives Monado the alignment through libmonado, and `cv1touch monado-offset` gives it again after Monado restarts. See `docs/monado.md`.
+- `cv1touch doctor` reports whether the active OpenXR runtime can be used without SteamVR (`openxr_runtime`). Without SteamVR and with such a runtime, the SteamVR checks say SteamVR is not needed instead of failing.
 - `cv1touch status --json` reports the radio and USB threads' priority (`priority`) and whether memory is locked (`memory_lock`). `cv1touch status` shows them only when a thread has lost its priority or locking failed.
 - `cv1touch status --json` reports whether `cv1touchd` has the Rift CV1 headset open and why its last attempt failed (`rift`), and why the saved sensor calibration could not be loaded (`calibration_error`).
 - `cv1touch doctor` and `cv1touch setup` first check that the Rift CV1 headset is connected over USB, and say so plainly when it is not. The desktop app shows an unplugged or unavailable headset as its headline.
@@ -20,6 +22,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - Tracking logs and setup recordings are created readable only by your user (mode 0600).
 - Fisheye camera fitting uses exact derivatives of the lens model instead of numerical ones, so calibration solves are faster and more precise.
 - Removed unused example programs and a benchmark from the source tree.
+- The Linux installer installs everything but the SteamVR driver registration when SteamVR is not installed, instead of stopping. Running it again after installing SteamVR registers the driver.
+- Without SteamVR, setup leaves out Controller model, which fits SteamVR's controller models, and no longer asks to have Steam verify SteamVR's files.
 - Sensor positions also levels the floor and fits the controller model from its 60-second recording, so a fresh setup is Sensor positions, Buttons and sticks, and Headset alignment. Floor level and Controller model show up as steps of their own only when Sensor positions could not do them, for example when SteamVR's controller models are missing, and `cv1touch setup --redo floor` or `--redo model` still redoes either alone.
 - Headset alignment is always the 15-second one: with the controllers held to the headset, look down and up, tilt your head toward each shoulder and look over each shoulder. The minute-long alignment with two full turns each way is gone, and so is the switch to it after a refused result. `--quick` (`cv1touch setup --redo headset --quick`, `cv1touch-gui --setup --stage headset --quick`) and `run headset quick` in `setup --events` are still accepted; `setup --events` no longer reports `quick_available` or `quick`, and the setup window no longer has a separate Quick (15 s) button.
 - Headset alignment asks you to press A first and then hold the controllers against the headset during the 10-second countdown, so pressing A cannot move them. To cancel, take a controller off the headset and press B.
