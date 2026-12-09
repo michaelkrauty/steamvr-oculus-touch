@@ -16,7 +16,21 @@ BINARY = os.environ.get("CV1TOUCH_TEST_BINARY")
 LIBRARY_PATH = os.environ.get("CV1TOUCH_TEST_LIBRARY_PATH")
 
 
+def vrserver_running():
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if comm.read_bytes() == b"vrserver\n":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+VRSERVER_RUNNING = vrserver_running()
+
+
 @unittest.skipUnless(BINARY and LIBRARY_PATH, "requires built CLI and native library path")
+@unittest.skipIf(VRSERVER_RUNNING, "SteamVR (vrserver) is running on this machine")
 class ReportTests(unittest.TestCase):
     def setUp(self):
         temporary = SocketDirectory()
@@ -29,9 +43,6 @@ class ReportTests(unittest.TestCase):
         journalctl.write_text("#!/bin/sh\nprintf '%s\\n' 'fixture: cv1touchd started' "
                               "'fixture: controller waiting'\n")
         journalctl.chmod(0o755)
-        pgrep = self.mock_bin / "pgrep"
-        pgrep.write_text("#!/bin/sh\nexit 1\n")
-        pgrep.chmod(0o755)
         self.env = dict(os.environ, HOME=str(self.root), XDG_CONFIG_HOME=str(self.root / "config"),
                         XDG_STATE_HOME=str(self.root / "state"), XDG_RUNTIME_DIR=str(self.root / "run"),
                         XDG_DATA_HOME=str(self.root / "data"), CV1TOUCH_STEAM_ROOT=str(self.root / "steam"),

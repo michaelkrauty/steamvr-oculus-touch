@@ -2839,7 +2839,7 @@ fn universe_watch(d: Arc<Daemon>) {
             std::time::Instant::now(),
             shm::now_ns(),
             reported,
-            || platform::process::running_without_child("vrserver"),
+            || platform::process::running("vrserver"),
             || cv1touch::vr::Client::connect().map(|client| client.stations()),
             log,
         );

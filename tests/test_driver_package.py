@@ -38,7 +38,21 @@ def driver_profile(text):
             .replace('  "remapping" : "{example}/input/example_remapping.json",\n', "", 1))
 
 
+def vrserver_running():
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if comm.read_bytes() == b"vrserver\n":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+VRSERVER_RUNNING = vrserver_running()
+
+
 @unittest.skipUnless(BINARY and LIBRARY_PATH, "requires built CLI and native library path")
+@unittest.skipIf(VRSERVER_RUNNING, "SteamVR (vrserver) is running on this machine")
 class DriverPackageTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="cv1touch-driver-test-")
@@ -48,10 +62,6 @@ class DriverPackageTests(unittest.TestCase):
         self.assets.mkdir()
         (self.assets / "driver_cv1touch.so").write_bytes(b"original driver")
         (self.assets / "driver.vrdrivermanifest").write_text('{"name":"cv1touch"}')
-        mock_bin = self.root / "mock-bin"
-        mock_bin.mkdir()
-        (mock_bin / "pgrep").write_text("#!/bin/sh\nexit 1\n")
-        (mock_bin / "pgrep").chmod(0o755)
         runtime_bin = self.root / "steamvr/bin"
         runtime_bin.mkdir(parents=True)
         stub = runtime_bin / "vrpathreg.sh"
@@ -64,8 +74,7 @@ class DriverPackageTests(unittest.TestCase):
                         CV1TOUCH_STEAMVR=str(self.root / "steamvr"), CV1TOUCH_STEAM_ROOT=str(self.root / "steam"),
                         CV1TOUCH_STUB_LOG=str(self.log), LD_LIBRARY_PATH=LIBRARY_PATH,
                         # no OpenXR runtime either, whatever this machine's active one is
-                        XR_RUNTIME_JSON=str(self.root / "no-openxr-runtime.json"),
-                        PATH=str(mock_bin) + ":" + os.environ["PATH"])
+                        XR_RUNTIME_JSON=str(self.root / "no-openxr-runtime.json"))
         self.package = self.root / "data/cv1touch/steamvr/cv1touch"
         self.steamvr_input = self.root / "steamvr/drivers/oculus/resources/input"
         self.steamvr_input.mkdir(parents=True)

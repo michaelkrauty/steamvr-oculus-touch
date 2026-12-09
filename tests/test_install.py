@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -32,8 +33,6 @@ root = Path(os.environ["FAKE_ROOT"])
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
 with (root / "calls").open("a") as log:
     log.write(json.dumps([name, *args]) + "\n")
-if name == "pgrep":
-    sys.exit(1)
 if name == "systemctl":
     if "enable" in args:
         (root / "enabled").write_text("enabled")
@@ -257,6 +256,8 @@ class InstallTests(unittest.TestCase):
         command = [sys.executable, str(SCRIPT), "--prefix", str(self.prefix), "--artifacts", str(self.bundle)]
         if not steamvr:
             command.append("--no-steamvr")
+        elif INSTALLER.process_running("vrserver"):
+            self.skipTest("SteamVR (vrserver) is running on this machine")
         if not service:
             command.append("--no-service")
         return subprocess.run(command + list(args), env=self.env, capture_output=True, text=True)
@@ -264,7 +265,7 @@ class InstallTests(unittest.TestCase):
     def fake_integrations(self):
         fakebin = self.root / "fakebin"
         fakebin.mkdir()
-        for path in (self.bundle / "cv1touch", fakebin / "pgrep", fakebin / "systemctl"):
+        for path in (self.bundle / "cv1touch", fakebin / "systemctl"):
             path.write_text(f"#!{sys.executable}\n" + FAKE_INTEGRATION)
             path.chmod(0o755)
         self.env.update(FAKE_ROOT=str(self.root), PATH=str(fakebin))
@@ -368,10 +369,10 @@ class InstallTests(unittest.TestCase):
         args = mock.Mock(prefix=self.prefix, artifacts=self.bundle, no_build=True,
                          no_service=True, no_steamvr=False, no_gui=True)
         with mock.patch.dict(os.environ, self.env), \
-                mock.patch.object(INSTALLER.subprocess, "run", return_value=mock.Mock(returncode=1)) as pgrep, \
+                mock.patch.object(INSTALLER, "process_running", return_value=False) as running, \
                 mock.patch.object(INSTALLER, "run", return_value="") as run:
             INSTALLER.install(args)
-        pgrep.assert_called_once_with(["pgrep", "-x", "vrserver"], stdout=subprocess.DEVNULL)
+        running.assert_called_once_with("vrserver")
         self.assertEqual([call.args[0][1:3] for call in run.call_args_list],
                          [["steamvr", "check"], ["steamvr", "install"]])
         self.assertTrue(INSTALLER.read_manifest(self.prefix)["steamvr"])
@@ -382,10 +383,10 @@ class InstallTests(unittest.TestCase):
         (Path(self.env["CV1TOUCH_STEAMVR"]) / "bin/vrpathreg.sh").unlink()
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.env), mock.patch("sys.stdout", output), \
-                mock.patch.object(INSTALLER.subprocess, "run") as pgrep, \
+                mock.patch.object(INSTALLER, "process_running") as running, \
                 mock.patch.object(INSTALLER, "run") as run:
             INSTALLER.install(args)
-        pgrep.assert_not_called()
+        running.assert_not_called()
         run.assert_not_called()
         self.assertIn("SteamVR was not found at ", output.getvalue())
         self.assertIn("so its driver was skipped (Monado needs none)", output.getvalue())
@@ -773,6 +774,26 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(restart({"DISPLAY": ":0"}, settle=[0])[0])
         self.assertFalse(restart({"DISPLAY": ":0"}, popen=OSError)[0])
 
+    def test_process_running_reads_proc_comm(self):
+        proc = self.root / "proc"
+        proc.mkdir()
+        (proc / "self").mkdir()
+        (proc / "self/comm").write_text("vrserver\n")
+        (proc / "7").mkdir()  # exited or hidden: no comm
+        (proc / "8").mkdir()
+        (proc / "8/comm").write_text("vrserver-helper\n")
+        self.assertFalse(INSTALLER.process_running("vrserver", proc))
+        (proc / "9").mkdir()
+        (proc / "9/comm").write_text("vrserver\n")
+        self.assertTrue(INSTALLER.process_running("vrserver", proc))
+        long = "cv1touch-long-program-name"
+        (proc / "10").mkdir()
+        (proc / "10/comm").write_text(long[:15] + "\n")
+        self.assertTrue(INSTALLER.process_running(long, proc))
+        with mock.patch.object(Path, "read_bytes", side_effect=OSError(errno.EMFILE, "too many open files")):
+            with self.assertRaises(OSError):
+                INSTALLER.process_running("vrserver", proc)
+
     def test_tray_pids_match_the_installed_executable(self):
         proc = self.root / "proc"
         binary = self.prefix / "bin/cv1touch-gui"
@@ -819,6 +840,7 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(settings.exists())
         self.assertFalse((self.prefix / "lib").exists())
         self.assertFalse((self.prefix / "share").exists())
+        self.assertFalse((self.prefix / ".cv1touch-install.lock").exists())
         self.assertTrue((self.prefix / "bin/other-tool").exists())
         self.assertTrue((self.prefix / "bin/empty-before").is_dir())
         # Another installation's entry is left alone.
@@ -844,6 +866,32 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.invoke("--uninstall", "--no-gui").returncode, 0)
         self.assertTrue(autostart.exists())
         self.assertTrue(gui.exists())
+
+    def test_a_lock_removed_while_waiting_is_taken_again(self):
+        prefix = self.root / "lock-prefix"
+        prefix.mkdir()
+        waiting = threading.Event()
+        real_flock = INSTALLER.fcntl.flock
+
+        def flock(file, operation):
+            waiting.set()
+            real_flock(file, operation)
+
+        held = []
+        with INSTALLER.install_lock(prefix) as path:
+            with mock.patch.object(INSTALLER, "fcntl", mock.Mock(flock=flock, LOCK_EX=INSTALLER.fcntl.LOCK_EX)):
+                def waiter():
+                    with INSTALLER.install_lock(prefix) as later:
+                        held.append(later.exists())
+                thread = threading.Thread(target=waiter)
+                thread.start()
+                self.assertTrue(waiting.wait(10))
+                # As an uninstall does before releasing the lock.
+                path.unlink()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        # The waiter locked a file that is still in place, not the one removed under it.
+        self.assertEqual(held, [True])
 
     def test_exec_arg_matches_the_desktop_app_escaping(self):
         self.assertEqual(INSTALLER.exec_arg(Path("/opt/cv1touch/cv1touch-gui")), "/opt/cv1touch/cv1touch-gui")

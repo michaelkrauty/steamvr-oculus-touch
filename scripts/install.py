@@ -125,6 +125,21 @@ def tray_pids(binary, proc=Path("/proc")):
     return pids
 
 
+def process_running(name, proc=Path("/proc")):
+    """Whether any user's process has this name (comm, which the kernel cuts to 15 bytes)."""
+    name = name.encode()[:15]
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_bytes()
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue  # exited during the scan, or hidden by /proc's access policy
+        if comm.removesuffix(b"\n") == name:
+            return True
+    return False
+
+
 SESSION_VARIABLES = (b"DBUS_SESSION_BUS_ADDRESS", b"DISPLAY", b"WAYLAND_DISPLAY")
 
 
@@ -495,11 +510,12 @@ def install(args):
         print(f"SteamVR was not found at {steamvr_runtime()}, so its driver was skipped (Monado needs none). If SteamVR "
               "is installed, start it once or set CV1TOUCH_STEAMVR to its folder, then run this installer again.")
     if not skip_steamvr:
-        active = subprocess.run(["pgrep", "-x", "vrserver"], stdout=subprocess.DEVNULL)
-        if active.returncode == 0:
+        try:
+            active = process_running("vrserver")
+        except OSError:
+            raise RuntimeError("could not check whether SteamVR is running") from None
+        if active:
             raise RuntimeError("quit SteamVR before installing; it rewrites settings when exiting")
-        if active.returncode != 1:
-            raise RuntimeError("could not check whether SteamVR is running")
     if not args.artifacts and not args.no_build and (problems := build_problems(args.no_service)):
         raise RuntimeError("cannot build cv1touch: " + "; ".join(problems) + "; docs/setup.md lists the packages")
     # Stage inside the prefix: /tmp may be mounted noexec, and staged binaries run before publication.
@@ -877,6 +893,28 @@ def remove_empty(directories, stop):
             directory = directory.parent
 
 
+@contextmanager
+def install_lock(prefix):
+    """Hold the prefix's installation lock, yielding its path."""
+    path = prefix / ".cv1touch-install.lock"
+    while True:
+        descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "r+") as lock:
+            held = os.fstat(lock.fileno())
+            if held.st_uid != os.geteuid():
+                raise RuntimeError("installation lock is not owned by this user")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # An uninstall may have removed the file while this process waited: lock the current one.
+            try:
+                current = os.stat(path, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
+                continue
+            yield path
+            return
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path, default=Path.home() / ".local")
@@ -891,12 +929,11 @@ def main():
     try:
         prefix = args.prefix.resolve()
         prefix.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(prefix / ".cv1touch-install.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(descriptor, "r+") as lock:
-            if os.fstat(lock.fileno()).st_uid != os.geteuid():
-                raise RuntimeError("installation lock is not owned by this user")
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with install_lock(prefix) as lock:
             (uninstall if args.uninstall else install)(args)
+            if args.uninstall:
+                # A completed uninstall leaves nothing of its own in the prefix.
+                lock.unlink()
     except subprocess.CalledProcessError as error:
         # The command's own output says what went wrong; its exit status does not.
         print(error.output.rstrip() if error.output else f"cv1touch install: {error}", file=sys.stderr)

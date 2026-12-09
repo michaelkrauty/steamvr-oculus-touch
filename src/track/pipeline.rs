@@ -3299,6 +3299,22 @@ mod tests {
     #[test]
     fn a_crossing_revoked_by_native_identity_does_not_start_placement() {
         use crate::track::repose::{Change, Monitor, WINDOW_NS};
+        // Cargo builds only the engine and the driver; the fixture is built here.
+        let built = std::process::Command::new("meson")
+            .args([
+                "compile",
+                "-C",
+                env!("CV1TOUCH_NATIVE_DIR"),
+                "test_inspection_handoff",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        );
         let output = std::process::Command::new(
             std::path::Path::new(env!("CV1TOUCH_NATIVE_DIR")).join("tests/test_inspection_handoff"),
         )

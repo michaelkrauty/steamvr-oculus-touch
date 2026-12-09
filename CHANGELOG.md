@@ -35,7 +35,9 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - Haptic pulses reuse one control connection to the daemon and no longer wait behind other control commands such as previews or settings writes.
 - While both hands are settled in standby, the daemon no longer republishes them every 20 ms, so SteamVR is not woken about 47 times a second when idle. The daemon also rereads `registration.json` only when it changes, and allocates and wakes its recorder less often.
 - Sensors start concurrently when the engine opens instead of one after another, so multi-sensor rigs do not pay the startup wait once per sensor.
-- `cargo build` and installs compile only the engine, the SteamVR driver and the libraries Rust tests load, not every C test, and honor Cargo's job count.
+- `cargo build` and installs compile only the engine and the SteamVR driver, and honor Cargo's job count. The C tests, and the native fixtures some Rust tests run, are built by `meson test` and by those tests on first use.
+- Fewer crates to build: nalgebra without its unused macros, bindgen without its pretty-printer and logging, and the desktop app's Linux tray on the async-io runtime instead of tokio. sha2 is no longer pinned to one exact version.
+- Linux: the SteamVR running check reads `/proc` instead of running `pgrep`, so cv1touch and its installer no longer need procps. Building on Fedora no longer needs libubsan, which only the native tests use.
 - Headset LED positions are no longer read when headset tracking is off, avoiding unused startup reads and log noise.
 - The optical overlap bridge publishes velocities as measured between exposures, without smoothing, attenuation or clamping.
 - On Linux, `cv1touchd` locks its memory only when the locked-memory limit is unlimited. Under a finite limit, locking could make later allocations fail.
@@ -52,9 +54,9 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 - Linux: a running tray can still open windows after an upgrade replaces its binary, and it no longer wakes 20 times a second. A setup step requested while setup is open brings setup forward and says so instead of being ignored.
 - The main window keeps only the newest status sample and stops polling the daemon while minimized or covered. The sensor window stops requesting previews while hidden, so the daemon stops encoding them.
 - Linux installer: installs one `libopenhmd.so.0` with links for the other library names, checks build tools, libraries and the user session before compiling, stages inside the install prefix so a noexec `/tmp` works, and ignores an empty or relative `XDG_CONFIG_HOME`.
-- Linux installer: upgrades restart a running cv1touch-gui tray, and `--uninstall` removes the tray autostart entry and empty install directories while keeping user data.
+- Linux installer: upgrades restart a running cv1touch-gui tray, and `--uninstall` removes the tray autostart entry, empty install directories and its lock file while keeping user data.
 - Windows release builds refuse to overwrite assets of an already published release.
-- The Windows bundle ships the license texts for the GUI's embedded fonts and drops the license of an unused library.
+- The Windows bundle ships the license texts for the GUI's embedded fonts (MIT, Bitstream Vera, Ubuntu Font Licence and SIL Open Font License), lists those fonts in its third-party notices, fails to build if a font license text is missing, and drops the license of an unused library.
 - A sensor that silently stops delivering frames is reset even with a single sensor, or when every sensor stalls at once, as long as headset radio reports keep arriving.
 - If a daemon tracking thread makes no progress for 30 s, the daemon exits through its normal failure path so it can be restarted, including while it is starting (allowed 120 s) or stopping the engine, and shutdown gives up after 20 s instead of waiting forever for a stuck thread. A stop requested by `cv1touch stop` or a signal still exits cleanly in that case, so it is not restarted.
 - A sensor that stops answering during startup no longer holds up engine start or hot-plug for minutes; the wait now counts time spent in USB transfers.

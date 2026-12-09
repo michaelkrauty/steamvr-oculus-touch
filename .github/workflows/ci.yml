@@ -146,16 +146,20 @@ jobs:
     if: needs.changes.outputs.gui == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["1.95.0", stable]
     env:
       CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
-      RUSTUP_TOOLCHAIN: stable
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust toolchain for this job
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -163,12 +167,14 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             gui/target/
-          key: linux-gui-${{ hashFiles('gui/Cargo.lock') }}
+          key: linux-gui-${{ matrix.rust }}-${{ hashFiles('gui/Cargo.lock') }}
           restore-keys: |
-            linux-gui-
+            linux-gui-${{ matrix.rust }}-
+      - name: Formatting
+        if: matrix.rust == 'stable'
+        run: cargo fmt --manifest-path gui/Cargo.toml -- --check
       - name: Check the GUI
         run: |
-          cargo fmt --manifest-path gui/Cargo.toml -- --check
           cargo clippy --manifest-path gui/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path gui/Cargo.toml --locked
 
@@ -190,8 +196,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the packages the setup guide lists
-        run: dnf -y install gcc-c++ libstdc++-static cargo meson ninja-build clang hidapi-devel libusb1-devel libjpeg-turbo-devel libubsan python3 procps-ng
+      - name: Install the packages the setup guide lists, and libubsan for the native tests
+        run: dnf -y install gcc-c++ libstdc++-static cargo meson ninja-build clang hidapi-devel libusb1-devel libjpeg-turbo-devel libubsan python3
       - name: Build and run the native tests
         run: |
           cargo build --locked --release

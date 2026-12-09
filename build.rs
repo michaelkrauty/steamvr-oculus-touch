@@ -81,11 +81,9 @@ fn build_engine(root: &Path, out: &Path) {
         meson.arg("-Db_pie=true");
     }
     run(meson.arg("--wrap-mode=nodownload").arg(&native).arg(root));
-    // Only what Cargo links, installs or runs from its own tests; `meson test` builds the rest.
-    let mut targets = vec!["openhmd", "driver_cv1touch"];
-    if !windows {
-        targets.extend(["test_inspection_handoff", "test_native_assert_bridge"]);
-    }
+    // Only what Cargo links and installs: `meson test`, and the Rust tests that run native
+    // fixtures, build those on demand.
+    let targets = ["openhmd", "driver_cv1touch"];
     // meson compile also re-enters the Visual Studio environment the setup found
     let mut compile = Command::new("meson");
     compile.arg("compile").arg("-C").arg(&native);
@@ -186,6 +184,7 @@ fn generate_engine(root: &Path, out: &Path) {
         .prepend_enum_name(false)
         .derive_default(true)
         .layout_tests(true)
+        .formatter(bindgen::Formatter::None)
         .generate()
         .expect("bindgen engine headers failed")
         .write_to_file(out.join("bindings.rs"))
@@ -199,6 +198,7 @@ fn generate_openvr(root: &Path, out: &Path) {
         .allowlist_var("(ETrackedDeviceClass|ETrackingUniverseOrigin|EVRApplicationType|ETrackedDeviceProperty|ETrackingResult)_.*")
         .allowlist_type("ETrackedDeviceClass|ETrackingUniverseOrigin|EVRApplicationType|ETrackedDeviceProperty|ETrackedPropertyError|EVRInitError|ETrackingResult")
         .prepend_enum_name(false).derive_default(true).layout_tests(false)
+        .formatter(bindgen::Formatter::None)
         .generate().expect("bindgen pinned OpenVR header failed")
         .write_to_file(out.join("openvr.rs")).expect("write OpenVR bindings");
 }

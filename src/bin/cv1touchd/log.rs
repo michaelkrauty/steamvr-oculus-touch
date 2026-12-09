@@ -917,6 +917,21 @@ mod assertion_tests {
             }
             panic!("native assertion returned");
         }
+        // Cargo builds only the engine and the driver; both tests share one fixture build.
+        static FIXTURE: std::sync::Once = std::sync::Once::new();
+        FIXTURE.call_once(|| {
+            let built = Command::new("meson")
+                .args(["compile", "-C", env!("CV1TOUCH_NATIVE_DIR")])
+                .arg("test_native_assert_bridge")
+                .output()
+                .unwrap();
+            assert!(
+                built.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&built.stdout),
+                String::from_utf8_lossy(&built.stderr)
+            );
+        });
         let mut fds = [-1; 2];
         // SAFETY: two descriptor slots; each returned fd is owned by one File below.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
