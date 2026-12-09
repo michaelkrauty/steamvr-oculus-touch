@@ -1,0 +1,44 @@
+# cv1touch with Monado
+
+On Linux, CV1 Touch controllers also work with [Monado](https://monado.freedesktop.org/), the open source OpenXR runtime, so they can be used with headsets that Monado supports and SteamVR does not on Linux. SteamVR is optional.
+
+## What you need
+
+- Monado with its cv1touch driver (`drv_cv1touch`), as the active OpenXR runtime.
+- The OpenXR loader (`libopenxr_loader.so.1`, in most distributions' `openxr` package) and `libmonado.so`, which Monado installs.
+- The CV1 headset over USB and the CV1 sensors, as with SteamVR.
+
+## Install
+
+Run `python3 scripts/install.py` as described in [setup](setup.md#install). Without SteamVR, it installs the daemon, the command-line tool, the desktop app, the udev rule and the user service, and skips only the SteamVR driver registration. `--no-steamvr` skips it even when SteamVR is installed. Running the installer again after installing SteamVR registers the driver.
+
+`cv1touch doctor` reports the OpenXR runtime as `openxr_runtime`. Without SteamVR it is fine when the active OpenXR runtime runs headless sessions, and the SteamVR checks then say SteamVR is not needed.
+
+## How it fits together
+
+`cv1touchd` tracks the controllers and publishes them in the POSIX shared memory object `/cv1touch`. Monado's cv1touch driver reads it and shows the left and right controllers as Rift CV1 Touch controllers on a tracking origin of their own, named `cv1touch`, in cv1touch's own coordinates. Haptics go back to `cv1touchd` over its control socket, `$XDG_RUNTIME_DIR/cv1touch/control.sock`.
+
+[`common/cv1touch_shm.h`](../common/cv1touch_shm.h) defines the shared memory: each controller's pose (`orient` as x, y, z, w and `pos` in metres), velocities, buttons, touches, trigger, grip, stick and battery, under a seqlock with the reader rules and helpers for C readers. Its `alignment` block carries the SteamVR alignment, which the SteamVR driver applies; Monado gets its alignment through libmonado instead, as below.
+
+## Headset alignment
+
+Headset alignment works as described in [setup](setup.md#guided-setup), with one difference: when SteamVR is not running and the active OpenXR runtime supports headless sessions (`XR_MND_headless`), `cv1touch` reads the headset's pose from it instead of from SteamVR. It opens a session that draws nothing and reads where the headset is in the runtime's `STAGE` space, at the same instants as the controllers (through `XR_KHR_convert_timespec_time`). The alignment is saved in `registration.json` as usual, with `openxr` as its tracking system and an ID made from the headset's name in place of a SteamVR universe ID.
+
+Set `CV1TOUCH_RUNTIME=openvr` or `CV1TOUCH_RUNTIME=openxr` to choose the runtime yourself. Otherwise SteamVR is used while it runs.
+
+Without SteamVR, setup leaves out Controller model, which fits SteamVR's controller models.
+
+Monado places tracking origins itself, so `cv1touch` hands it the result: setup sets the offset of Monado's `cv1touch` tracking origin through libmonado after Headset alignment, Sensor positions and Floor level. Monado keeps the offset until `monado-service` exits. After it starts again, run:
+
+```sh
+cv1touch monado-offset
+```
+
+To do this on every start, add it to the Monado service with `systemctl --user edit monado.service` (the pause lets Monado open its socket first):
+
+```ini
+[Service]
+ExecStartPost=-/bin/sh -c 'sleep 2; exec %h/.local/bin/cv1touch monado-offset'
+```
+
+If the headset alignment was made through SteamVR, `cv1touch monado-offset` refuses it: redo Headset alignment with Monado running and SteamVR closed.

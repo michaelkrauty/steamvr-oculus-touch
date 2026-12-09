@@ -84,6 +84,13 @@ impl ConfigStats {
         Some((r["pos_rms_mm"].as_f64()?, r["rot_rms_deg"].as_f64()?))
     }
 
+    /// Whether the headset alignment was made through OpenXR (Monado) rather than SteamVR.
+    pub fn aligned_through_openxr(&self) -> bool {
+        self.registration
+            .as_ref()
+            .is_some_and(|r| r["reference_system"] == "openxr")
+    }
+
     /// The controller model offsets' RMS (mm) and LED count for each hand.
     pub fn render_fit(&self, hand: &str) -> Option<(f64, u64)> {
         let h = self.render.as_ref()?["hands"]
@@ -145,6 +152,12 @@ mod tests {
         assert_eq!(stats.headset_fit(), Some((2.0, 0.9)));
         assert_eq!(stats.render_fit("right"), Some((0.21, 21)));
         assert_eq!(stats.render_fit("other"), None);
+        assert!(!stats.aligned_through_openxr());
+        write(
+            "registration.json",
+            r#"{"format":"cv1touch-registration","reference_system":"openxr"}"#,
+        );
+        assert!(ConfigStats::load_from(&dir).aligned_through_openxr());
         write("calibration.json", "{not json");
         write(
             "registration.json",

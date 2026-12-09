@@ -3,7 +3,8 @@
 
 //! Minimal OpenVR client (a background application) over the C API, loaded at runtime from
 //! libopenvr_api.so: device list, raw-universe poses and properties. Used by `cv1touch register`
-//! and `cv1touch vr-devices`; SteamVR must be running.
+//! and `cv1touch vr-devices`; SteamVR must be running. `Tracker` is what headset alignment needs
+//! of it, which on Linux an OpenXR runtime without SteamVR also gives (`crate::openxr`).
 
 use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
@@ -108,6 +109,110 @@ pub struct Client {
 // SAFETY: OpenVR's client interfaces may be called from any thread; the client is used by one
 // thread at a time.
 unsafe impl Send for Client {}
+
+/// A runtime's tracked devices and their poses in its tracking space: SteamVR's raw universe, or
+/// an OpenXR runtime's STAGE space, where the headset is the only device.
+pub trait Tracker: Send {
+    fn devices(&self) -> Vec<Device>;
+    /// One inventory slot.
+    fn device(&self, index: u32) -> Option<Device>;
+    /// Poses by device index; `Some` when valid and tracking normally.
+    fn raw_poses(&self) -> Vec<Option<Isometry3<f64>>>;
+    fn universe(&self, device: &Device) -> Option<u64>;
+    /// The runtime, as messages name it.
+    fn name(&self) -> String;
+}
+
+impl Tracker for Client {
+    fn devices(&self) -> Vec<Device> {
+        Client::devices(self)
+    }
+
+    fn device(&self, index: u32) -> Option<Device> {
+        Client::device(self, index)
+    }
+
+    fn raw_poses(&self) -> Vec<Option<Isometry3<f64>>> {
+        Client::raw_poses(self)
+    }
+
+    fn universe(&self, device: &Device) -> Option<u64> {
+        self.uint64_property(device.index, PROP_CURRENT_UNIVERSE_ID)
+    }
+
+    fn name(&self) -> String {
+        "SteamVR".into()
+    }
+}
+
+/// The runtime headset alignment reads the headset from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runtime {
+    OpenVr,
+    OpenXr,
+}
+
+/// Names the runtime: `openvr` or `openxr`.
+pub const RUNTIME_ENV: &str = "CV1TOUCH_RUNTIME";
+
+/// The runtime `named` (by `RUNTIME_ENV`), else SteamVR while it runs, else an OpenXR runtime
+/// that can run headless, else SteamVR, whose connection then says it is not running.
+pub fn choose_runtime(
+    named: Option<&str>,
+    steamvr_running: impl FnOnce() -> bool,
+    openxr_headless: impl FnOnce() -> bool,
+) -> Result<Runtime, String> {
+    match named.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) if n.eq_ignore_ascii_case("openvr") => Ok(Runtime::OpenVr),
+        Some(n) if n.eq_ignore_ascii_case("openxr") => {
+            if cfg!(target_os = "linux") {
+                Ok(Runtime::OpenXr)
+            } else {
+                Err(format!("{RUNTIME_ENV}=openxr is for Linux only"))
+            }
+        }
+        Some(n) => Err(format!("{RUNTIME_ENV}={n}: use openvr or openxr")),
+        None if steamvr_running() => Ok(Runtime::OpenVr),
+        None if openxr_headless() => Ok(Runtime::OpenXr),
+        None => Ok(Runtime::OpenVr),
+    }
+}
+
+/// Whether the active OpenXR runtime can give the headset's pose without SteamVR.
+pub fn openxr_headless() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::openxr::probe().is_ok_and(|p| p.usable())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// The runtime to use now (`choose_runtime`).
+pub fn runtime() -> Result<Runtime, String> {
+    choose_runtime(
+        std::env::var(RUNTIME_ENV).ok().as_deref(),
+        || crate::platform::process::running_without_child("vrserver").unwrap_or(false),
+        openxr_headless,
+    )
+}
+
+/// Connects to the runtime `runtime` chooses.
+pub fn connect_tracker() -> Result<Box<dyn Tracker>, String> {
+    connect_runtime(runtime()?)
+}
+
+pub fn connect_runtime(runtime: Runtime) -> Result<Box<dyn Tracker>, String> {
+    match runtime {
+        Runtime::OpenVr => Ok(Box::new(Client::connect()?)),
+        #[cfg(target_os = "linux")]
+        Runtime::OpenXr => Ok(Box::new(crate::openxr::Client::connect()?)),
+        #[cfg(not(target_os = "linux"))]
+        Runtime::OpenXr => unreachable!("choose_runtime picks OpenXR on Linux only"),
+    }
+}
 
 fn connect_with<T>(
     running: impl FnOnce() -> std::io::Result<bool>,
@@ -370,6 +475,38 @@ impl Drop for Client {
 mod tests {
     use super::*;
     use nalgebra::Vector3;
+
+    #[test]
+    fn runtime_follows_the_setting_then_steamvr_then_a_headless_openxr_runtime() {
+        let never = || -> bool { panic!("not consulted") };
+        assert_eq!(
+            choose_runtime(Some("OpenVR"), never, never),
+            Ok(Runtime::OpenVr)
+        );
+        assert_eq!(
+            choose_runtime(Some(" openxr "), never, never),
+            if cfg!(target_os = "linux") {
+                Ok(Runtime::OpenXr)
+            } else {
+                Err("CV1TOUCH_RUNTIME=openxr is for Linux only".into())
+            }
+        );
+        assert_eq!(
+            choose_runtime(Some("monado"), never, never),
+            Err("CV1TOUCH_RUNTIME=monado: use openvr or openxr".into())
+        );
+        assert_eq!(choose_runtime(None, || true, never), Ok(Runtime::OpenVr));
+        assert_eq!(
+            choose_runtime(Some(""), || true, never),
+            Ok(Runtime::OpenVr)
+        );
+        assert_eq!(choose_runtime(None, || false, || true), Ok(Runtime::OpenXr));
+        // neither: SteamVR's connection explains that it is not running, as before
+        assert_eq!(
+            choose_runtime(None, || false, || false),
+            Ok(Runtime::OpenVr)
+        );
+    }
 
     #[test]
     fn shared_connection_guard_never_initializes_while_steamvr_is_stopped() {

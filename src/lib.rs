@@ -24,6 +24,10 @@ pub mod headset_watch;
 pub mod input_calibration;
 mod log_lines;
 pub mod modes;
+#[cfg(target_os = "linux")]
+pub mod monado;
+#[cfg(target_os = "linux")]
+pub mod openxr;
 pub mod pairing;
 pub mod platform;
 pub mod preview;

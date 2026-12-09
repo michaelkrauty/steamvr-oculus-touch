@@ -364,24 +364,36 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.prefix / "bin/cv1touch").exists())
         self.assertEqual(data.read_text(), "personal calibration")
 
-    def test_missing_steamvr_stops_before_the_build(self):
-        fakebin = self.root / "fakebin"
-        fakebin.mkdir()
-        for name in ("cargo", "pgrep"):
-            (fakebin / name).write_text(f"#!{sys.executable}\n" + FAKE_INTEGRATION)
-            (fakebin / name).chmod(0o755)
-        self.env.pop("CV1TOUCH_STEAMVR")
-        self.env.update(PATH=str(fakebin), FAKE_ROOT=str(self.root))
-        command = [sys.executable, str(SCRIPT), "--prefix", str(self.prefix), "--no-service"]
-        result = subprocess.run(command, env=self.env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, "")
-        usual = self.root / ".steam/steam/steamapps/common/SteamVR"
-        self.assertIn(f"SteamVR was not found at {usual}: install it from Steam; if it is installed, start it once", result.stderr)
-        self.assertIn("run python3 scripts/install.py again", result.stderr)
-        calls = [json.loads(line)[0] for line in (self.root / "calls").read_text().splitlines()]
-        self.assertEqual(calls, ["pgrep"])
-        self.assertFalse((self.prefix / "bin").exists())
+    def test_install_registers_present_steamvr(self):
+        args = mock.Mock(prefix=self.prefix, artifacts=self.bundle, no_build=True,
+                         no_service=True, no_steamvr=False, no_gui=True)
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(INSTALLER.subprocess, "run", return_value=mock.Mock(returncode=1)) as pgrep, \
+                mock.patch.object(INSTALLER, "run", return_value="") as run:
+            INSTALLER.install(args)
+        pgrep.assert_called_once_with(["pgrep", "-x", "vrserver"], stdout=subprocess.DEVNULL)
+        self.assertEqual([call.args[0][1:3] for call in run.call_args_list],
+                         [["steamvr", "check"], ["steamvr", "install"]])
+        self.assertTrue(INSTALLER.read_manifest(self.prefix)["steamvr"])
+
+    def test_install_skips_missing_steamvr(self):
+        args = mock.Mock(prefix=self.prefix, artifacts=self.bundle, no_build=True,
+                         no_service=True, no_steamvr=False, no_gui=True)
+        (Path(self.env["CV1TOUCH_STEAMVR"]) / "bin/vrpathreg.sh").unlink()
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch("sys.stdout", output), \
+                mock.patch.object(INSTALLER.subprocess, "run") as pgrep, \
+                mock.patch.object(INSTALLER, "run") as run:
+            INSTALLER.install(args)
+        pgrep.assert_not_called()
+        run.assert_not_called()
+        self.assertIn("SteamVR was not found at ", output.getvalue())
+        self.assertIn("so its driver was skipped (Monado needs none)", output.getvalue())
+        self.assertIn("then run this installer again.", output.getvalue())
+        record = INSTALLER.read_manifest(self.prefix)
+        self.assertFalse(record["steamvr"])
+        self.assertNotIn("steamvr_pending", record)
+        self.assertTrue((self.prefix / "bin/cv1touchd").is_file())
 
     def test_steamvr_is_looked_for_where_cv1touch_looks(self):
         library = self.root / "library/SteamVR"

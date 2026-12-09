@@ -50,6 +50,7 @@ Every step is also available from the command line (`cv1touch pair`, `cv1touch s
 
 - [Setup, upgrades and removal](docs/setup.md)
 - [cv1touch on Windows](docs/windows.md)
+- [cv1touch with Monado](docs/monado.md) (Linux, SteamVR optional)
 - [Input calibration](docs/input-calibration.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Architecture and expert controls](docs/architecture.md)

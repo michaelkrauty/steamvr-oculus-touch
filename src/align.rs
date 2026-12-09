@@ -17,6 +17,9 @@ use crate::ffi;
 use crate::shm::{Alignment, HAND_LEFT, HAND_RIGHT};
 
 pub const REGISTRATION_FORMAT: &str = "cv1touch-registration";
+/// The tracking system a headset alignment made through OpenXR records for its headset: its
+/// `lighthouse_from_world` is then the OpenXR runtime's STAGE space <- cv1touch world.
+pub const OPENXR_SYSTEM: &str = "openxr";
 pub const RENDER_FORMAT: &str = "cv1touch-render-offsets";
 pub const VERSION: u32 = 1;
 
@@ -178,6 +181,11 @@ pub fn merge_measured(
 }
 
 impl Registration {
+    /// Made through OpenXR (`OPENXR_SYSTEM`) rather than SteamVR.
+    pub fn through_openxr(&self) -> bool {
+        self.reference_system == OPENXR_SYSTEM
+    }
+
     /// `play_area`, or for a registration without one, 1.2 m below the stations' middle.
     pub fn play_area_point(&self) -> Point3<f64> {
         if let Some(p) = self.play_area {
