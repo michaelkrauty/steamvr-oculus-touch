@@ -33,7 +33,7 @@ class EvaluationNoDataTests(unittest.TestCase):
             (root / "Cargo.toml").write_text(
                 '[package]\nname = "eval-caller-regression"\nversion = "0.0.0"\nedition = "2021"\n'
                 '[dependencies]\ncv1touch = { path = ' + json.dumps(str(ROOT)) +
-                ', default-features = false }\nnalgebra = "0.33"\nserde_json = "1"\n'
+                ', default-features = false }\nnalgebra = { version = "0.33", default-features = false, features = ["std"] }\nserde_json = "1"\n'
             )
             # Cargo adds this caller package while retaining production dependency versions.
             (root / "Cargo.lock").write_bytes((ROOT / "Cargo.lock").read_bytes())
