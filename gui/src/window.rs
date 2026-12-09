@@ -113,6 +113,8 @@ pub enum Action {
     /// Windows: `finish-setup`.
     FinishSetup,
     Tilt(f64),
+    /// Change the sleep settings from the first to the second.
+    Sleep(actions::Sleep, actions::Sleep),
     Autostart(bool),
     /// Linux: add or remove the desktop entry and icons.
     Desktop(bool),
@@ -303,6 +305,7 @@ enum Done {
     Report(Result<Saved, String>),
     Finish(Finish),
     Tilt(Result<(), String>),
+    Sleep(Result<(), String>),
     Desktop(Result<(), String>),
 }
 
@@ -347,6 +350,13 @@ impl App {
                 Done::Tilt(result) => {
                     if let Err(error) = result {
                         local.tilt = None;
+                        local.message = Some((Level::Bad, error));
+                    }
+                    self.client.poll();
+                }
+                Done::Sleep(result) => {
+                    if let Err(error) = result {
+                        local.sleep = None;
                         local.message = Some((Level::Bad, error));
                     }
                     self.client.poll();
@@ -501,6 +511,14 @@ impl App {
                 self.local.message = None;
                 self.local.tilt = Some((deg, Instant::now()));
                 self.background(move || actions::set_tilt(deg), Done::Tilt, ctx);
+                Ok(())
+            }
+            Action::Sleep(from, to) => {
+                if let Some(line) = from.command(to) {
+                    self.local.message = None;
+                    self.local.sleep = Some((to, Instant::now()));
+                    self.background(move || actions::set_sleep(&line), Done::Sleep, ctx);
+                }
                 Ok(())
             }
             Action::Autostart(on) => {
@@ -1513,6 +1531,34 @@ mod tests {
         assert!(live_level(&snap) == Level::Quiet);
         snap.video_rates.insert("A".into(), 60.0);
         assert!(live_level(&snap) == Level::Good);
+    }
+
+    /// Sensors asleep with suspended video are green; an unplugged calibrated sensor is still
+    /// listed unplugged.
+    #[test]
+    fn suspended_sensors_are_ready_and_unplugged_ones_are_listed() {
+        let mut snap = Snapshot::default();
+        snap.status = Some(json!({"engine_ready": true, "video_suspended": true,
+            "hands": [{"flags": 17}, {"flags": 17}],
+            "calibrated_sensors": ["A", "B"],
+            "sensors": [{"serial": "a", "placed": 1, "video_suspended": true}]}));
+        snap.doctor = Some(json!({"checks": []}));
+        snap.rates.insert("A".into(), 0.0);
+        snap.video_rates.insert("A".into(), 0.0);
+        let status = snap.status.clone().unwrap();
+        let (label, hint, level) = sensor_state(&snap, &status["sensors"][0]);
+        assert_eq!((label, level), ("Asleep", Level::Good));
+        assert!(hint.contains("controllers idle"));
+        assert_eq!(headline(&snap, &[]), ("Ready to play", Level::Good));
+        let rows = model::inactive_sensors(&status);
+        assert_eq!(
+            rows.iter().map(|r| (r.serial, r.label)).collect::<Vec<_>>(),
+            [("B", "Unplugged")]
+        );
+        // Without the daemon's mark, stopped video is no video.
+        snap.status.as_mut().unwrap()["sensors"][0]["video_suspended"] = json!(null);
+        let status = snap.status.clone().unwrap();
+        assert_eq!(sensor_state(&snap, &status["sensors"][0]).0, "No video");
     }
 
     /// Sleeping controllers (including not yet heard from after a boot or daemon restart) are no

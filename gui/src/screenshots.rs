@@ -226,6 +226,11 @@ fn scenario(name: &str) -> Scene {
             local.autostart = Some(true);
             local.desktop = Some(true);
         }
+        "settings-sleep-deep" => {
+            tab = Tab::Settings;
+            status["controller_sleep_timeout_s"] = json!(0);
+            status["sensor_sleep_mode"] = json!("deep");
+        }
         "stats-playing" => {
             tab = Tab::Stats;
             status["sensors"][0]["landmark_shift"] =
@@ -284,7 +289,7 @@ fn scenario(name: &str) -> Scene {
     }
 }
 
-const SCENARIOS: [(&str, &[&str]); 8] = [
+const SCENARIOS: [(&str, &[&str]); 9] = [
     (
         "overview-playing",
         &[
@@ -312,10 +317,22 @@ const SCENARIOS: [(&str, &[&str]); 8] = [
         &[
             "Controller angle",
             "Reset to 0°",
+            "Put controllers to sleep when inactive",
+            "Sensor sleep",
+            "Step down to deep sleep after",
             "Start tray icon when I log in",
             "Desktop shortcut and window icon",
             "Align controllers to headset (15 s)…",
             "Calibrate buttons & sticks…",
+        ],
+    ),
+    (
+        "settings-sleep-deep",
+        &[
+            "Put controllers to sleep when inactive",
+            "Fast",
+            "Deep",
+            "Off",
         ],
     ),
     ("overview-asleep", &["Asleep", "Press a button to wake it."]),
@@ -441,6 +458,11 @@ fn screenshots_show_each_state_and_the_overview_fits_without_scrolling_or_waste(
                     window::VERSION
                 );
                 assert!(!labels.iter().any(|l| l.contains("Headset: not reported")));
+                assert_eq!(
+                    labels.iter().any(|l| l.contains("Step down to deep sleep")),
+                    name == "settings-tab",
+                    "{name}: deep sleep shows only with fast sleep"
+                );
                 let running = !name.contains("daemon-down");
                 assert_eq!(
                     labels.iter().any(|l| l == "Start daemon"),

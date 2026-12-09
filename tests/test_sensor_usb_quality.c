@@ -12,6 +12,10 @@
 #include "rift-sensor.c"
 #include "test_util.h"
 
+int esp570_setup_unknown_3(libusb_device_handle *devh) { (void)devh; return 0; }
+int rift_sensor_esp770u_init_regs(libusb_device_handle *devh) { (void)devh; return 0; }
+int rift_sensor_esp770u_init_jpeg(libusb_device_handle *devh) { (void)devh; return 0; }
+
 static uint16_t usb_version;
 static int usb_speed;
 static bool expected_usb2;
@@ -77,6 +81,10 @@ int rift_sensor_ar0134_init(libusb_device_handle *handle, bool usb2)
 { CHECK(handle == (void *)2 && usb2 == expected_usb2); return 0; }
 int rift_sensor_esp770u_setup_radio(libusb_device_handle *handle, const uint8_t radio[5])
 { CHECK(handle == (void *)2 && radio != NULL); return 0; }
+int rift_sensor_ar0134_set_standby(libusb_device_handle *handle, bool standby)
+{ (void)handle; (void)standby; CHECK(false); return -1; }
+int rift_sensor_ar0134_free_run(libusb_device_handle *handle)
+{ (void)handle; CHECK(false); return -1; }
 int mt9v034_setup(libusb_device_handle *handle) { (void)handle; CHECK(false); return -1; }
 int mt9v034_set_sync(libusb_device_handle *handle, bool enabled)
 { (void)handle; (void)enabled; CHECK(false); return -1; }

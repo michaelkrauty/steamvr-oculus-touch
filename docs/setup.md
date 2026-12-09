@@ -190,6 +190,14 @@ cv1touch calibrate place SERIAL "$dir/add-sensor.rec"
 
 Solvers reject captures that are too short or inconsistent and keep the previous calibration. `--force` skips those checks; it is for diagnosis only. `cv1touch calibrate`, `calibrate inputs`, `fit-render` and `register --headset` load their result into the running daemon (`calibrate inputs --out` only writes the file). `calibrate solve` only writes its file. After `calibrate refine`, `calibrate gravity` or `calibrate place` with `--write`, restart the daemon: `systemctl --user restart cv1touchd`.
 
+## Sleep
+
+A controller left still sleeps after 60 seconds. While both controllers sleep and nothing else uses the sensors, cv1touchd puts the sensors to sleep too: fast sleep wakes them within about 50 ms of a controller waking, and after 10 minutes they step down to deep sleep, which frees their USB bandwidth and takes about a second to wake. `cv1touch sleep` shows the settings, and these change them at once and keep them:
+
+- `cv1touch sleep controllers SECONDS` (5 to 86400), or `never` to keep still controllers awake.
+- `cv1touch sleep sensors fast|deep|off`: `deep` goes straight to deep sleep, `off` keeps sensor video running.
+- `cv1touch sleep deep MINUTES` (up to 1440), or `never` to stay in fast sleep.
+
 ## Upgrade
 
 Quit SteamVR, select the release, and run the installer again:

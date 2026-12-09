@@ -180,6 +180,8 @@ static void report_discards(struct rift_sensor_uvc_stream *stream, uint64_t now)
 static void count_discard(struct rift_sensor_uvc_stream *stream, enum rift_sensor_uvc_discard reason,
 		bool image)
 {
+	if (stream->waking)
+		return;
 	uint64_t now = uvc_now(stream);
 
 	if (stream->n_discards == 0 && stream->bad_packets == 0)
@@ -357,6 +359,7 @@ static void process_payload_at(struct rift_sensor_uvc_stream *stream, unsigned c
 		stream->reject_next_frame = false;
 		stream->frame_id = frame_id;
 		stream->cur_pts = pts;
+		stream->waking = stream->waking && !stream->have_boundary;
 		stream->have_boundary = true;
 		stream->frame_collected = 0;
 		stream->skip_frame = skip;
@@ -672,6 +675,78 @@ static int setup_iso_transfers(struct rift_sensor_uvc_stream *stream,
 	return -ENOMEM;
 }
 
+/* Runs bridge register setup and UVC PROBE/COMMIT (plus JPEG init on CV1 USB 2).
+ * Clearing alt setting 0 on stop leaves the eSP770U/AR0134 out of streaming until this runs
+ * again before re-entering the streaming alt setting. */
+static int uvc_commit_stream(struct rift_sensor_uvc_stream *stream)
+{
+	int ret;
+	struct uvc_probe_commit_control control = {
+		.bFormatIndex = 1,
+		.bFrameIndex = 1,
+	};
+
+	switch (stream->product_id) {
+	case DK2_PID:
+		control.dwFrameInterval = __cpu_to_le32(166666);
+		control.dwMaxVideoFrameSize = __cpu_to_le32(752 * 480);
+		control.dwMaxPayloadTransferSize = __cpu_to_le32(3000);
+		esp570_setup_unknown_3(stream->devh);
+		break;
+	case CV1_PID:
+		if (stream->usb2_mode) {
+			/* JPEG mode for USB 2 connection */
+			control.bFormatIndex = 2;
+			control.bFrameIndex = 2;
+		} else {
+			control.bFrameIndex = 4;
+		}
+		control.dwFrameInterval = __cpu_to_le32(192000);
+		control.dwMaxVideoFrameSize = __cpu_to_le32(RIFT_SENSOR_FRAME_SIZE);
+		control.dwMaxPayloadTransferSize = __cpu_to_le32(stream->packet_size);
+		control.dwClockFrequency = __cpu_to_le32(RIFT_SENSOR_CLOCK_FREQ);
+
+		ret = rift_sensor_esp770u_init_regs(stream->devh);
+		if (ret < 0) {
+			LOGE("Failed to init CV1 sensor");
+			return ret;
+		}
+		break;
+	default:
+		return 0;
+	}
+
+	ret = rift_sensor_uvc_set_cur(stream->devh, 1, 0, VS_PROBE_CONTROL, &control,
+			sizeof control);
+	if (ret < 0)
+		return ret;
+
+	ret = rift_sensor_uvc_get_cur(stream->devh, 1, 0, VS_PROBE_CONTROL, &control,
+			sizeof control);
+	if (ret < 0) {
+		ohmd_log_printf("failed to get PROBE\n");
+		return ret;
+	}
+
+	ret = rift_sensor_uvc_set_cur(stream->devh, 1, 0, VS_COMMIT_CONTROL, &control,
+			sizeof control);
+	if (ret < 0) {
+		ohmd_log_printf("failed to set COMMIT\n");
+		return ret;
+	}
+
+	/* In JPEG mode, we have some extra init packets to send */
+	if (stream->product_id == CV1_PID && stream->usb2_mode) {
+		ret = rift_sensor_esp770u_init_jpeg(stream->devh);
+		if (ret < 0) {
+			LOGE("Failed to init CV1 sensor in JPEG mode");
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
 int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 		libusb_context *usb_ctx, libusb_device_handle *devh,
 		struct libusb_device_descriptor *desc, bool is_usb2,
@@ -712,17 +787,8 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 	}
 
 
-	struct uvc_probe_commit_control control = {
-		.bFormatIndex = 1,
-		.bFrameIndex = 1,
-	};
-
 	switch (desc->idProduct) {
 	case DK2_PID:
-		control.dwFrameInterval = __cpu_to_le32(166666);
-		control.dwMaxVideoFrameSize = __cpu_to_le32(752 * 480);
-		control.dwMaxPayloadTransferSize = __cpu_to_le32(3000);
-
 		stream->stride = 752;
 		stream->width = 752;
 		stream->height = 480;
@@ -730,38 +796,22 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 
 		packet_size = 3060;
 		alt_setting = 7;
-
-		esp570_setup_unknown_3(devh);
 		break;
 	case CV1_PID:
 		if (is_usb2) {
 			/* JPEG mode for USB 2 connection */
-			control.bFormatIndex = 2;
-			control.bFrameIndex = 2;
 			packet_size = 2048;
 			alt_setting = 2;
 			stream->format = OHMD_VIDEO_FRAME_FORMAT_JPEG;
 		} else {
-			control.bFrameIndex = 4;
 			packet_size = 16384;
 			alt_setting = 2;
 			stream->format = OHMD_VIDEO_FRAME_FORMAT_GRAY8;
 		}
 
-		control.dwFrameInterval = __cpu_to_le32(192000);
-		control.dwMaxVideoFrameSize = __cpu_to_le32(RIFT_SENSOR_FRAME_SIZE);
-		control.dwMaxPayloadTransferSize = __cpu_to_le32(packet_size);
-		control.dwClockFrequency = __cpu_to_le32(RIFT_SENSOR_CLOCK_FREQ);
-
 		stream->stride = RIFT_SENSOR_WIDTH;
 		stream->width = RIFT_SENSOR_WIDTH;
 		stream->height = RIFT_SENSOR_HEIGHT;
-
-		ret = rift_sensor_esp770u_init_regs(devh);
-		if (ret < 0) {
-			LOGE("Failed to init CV1 sensor");
-			return ret;
-		}
 		break;
 	default:
 		ohmd_log_printf("Unknown / unhandled USB device VID/PID 0x%04x / 0x%04x\n",
@@ -769,36 +819,16 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 		return -1;
 	}
 
-	ret = rift_sensor_uvc_set_cur(devh, 1, 0, VS_PROBE_CONTROL, &control,
-			sizeof control);
-	if (ret < 0)
-		return ret;
-
-	ret = rift_sensor_uvc_get_cur(devh, 1, 0, VS_PROBE_CONTROL, &control,
-			sizeof control);
-	if (ret < 0) {
-		ohmd_log_printf("failed to get PROBE\n");
-		return ret;
-	}
-
-	ret = rift_sensor_uvc_set_cur(devh, 1, 0, VS_COMMIT_CONTROL, &control,
-			sizeof control);
-	if (ret < 0) {
-		ohmd_log_printf("failed to set COMMIT\n");
-		return ret;
-	}
-
-	/* In JPEG mode, we have some extra init packets to send */
-	if (desc->idProduct == CV1_PID && is_usb2) {
-		ret = rift_sensor_esp770u_init_jpeg(devh);
-		if (ret < 0) {
-			LOGE("Failed to init CV1 sensor in JPEG mode");
-			return ret;
-		}
-	}
-
+	stream->product_id = desc->idProduct;
+	stream->usb2_mode = is_usb2;
+	stream->packet_size = packet_size;
 	stream->alt_setting = alt_setting;
 	stream->frame_size = stream->stride * stream->height;
+	stream->needs_recommit = false;
+
+	ret = uvc_commit_stream(stream);
+	if (ret < 0)
+		return ret;
 
 	return setup_iso_transfers(stream, packet_size,
 		stream->format == OHMD_VIDEO_FRAME_FORMAT_JPEG, UVC_WHOLE_MS_TRANSFERS);
@@ -836,14 +866,65 @@ static int stream_start_failed(rift_sensor_uvc_stream *stream, int code, int os_
 	return code;
 }
 
+/* Starts assembling at the next boundary and submits every transfer; any parked when the
+ * stream last stopped go in with the rest. A failure leaves the rest submitted for a stop. */
+static int submit_transfers(rift_sensor_uvc_stream *stream, bool waking)
+{
+	int ret = 0;
+
+	stream->video_running = true;
+	stream->cur_frame = NULL;
+	stream->have_frame_id = false;
+	stream->have_pts = false;
+	stream->have_boundary = false;
+	stream->waking = waking;
+	stream->skip_frame = true;
+	stream->frame_delivered = stream->reject_next_frame = false;
+	stream->idle = stream->jpeg_idle = stream->idle_gap = false;
+	stream->frame_collected = 0;
+	stream->jpeg_header_offset = 0;
+	stream->jpeg_scan_started = false;
+	stream->n_parked = 0;
+
+	/* Completion callbacks share this lock: do not expose a partial active count. */
+	libusb_lock_event_waiters(stream->usb_ctx);
+	stream->active_transfers = 0;
+	for (int i = 0; i < stream->num_transfers; i++) {
+		errno = 0;
+		stream->active_transfers++;
+		ret = libusb_submit_transfer(stream->transfer[i]);
+		const int submit_errno = errno;
+		if (ret < 0) {
+			stream->active_transfers--;
+			stream_start_failed(stream, ret, submit_errno);
+			LOGE("failed to submit iso transfer %d. Error %d errno %d", i, ret, errno);
+			break;
+		}
+	}
+	libusb_unlock_event_waiters(stream->usb_ctx);
+	return ret < 0 ? ret : 0;
+}
+
 int rift_sensor_uvc_stream_start(rift_sensor_uvc_stream *stream, uint8_t min_frames,
 	rift_sensor_uvc_stream_frame_cb frame_cb, void *frame_cb_data)
 {
 	int ret, i;
 
-	/* A stopped stream retains buffers until its consumers have joined and clear runs. */
-	if (stream->video_running || stream->alloced_frames || stream->free_frames)
+	/* A stopped stream keeps its frames, which analysis workers may still hold: a restart
+	 * reuses them. Only a partial allocation left by a failed start waits for clear. */
+	bool reuse = stream->alloced_frames && stream->free_frames && stream->n_alloced_frames == min_frames;
+	if (stream->video_running || (!reuse && (stream->alloced_frames || stream->free_frames)))
 		return stream_start_failed(stream, -EBUSY, EBUSY);
+
+	if (stream->needs_recommit && stream->product_id != 0) {
+		errno = 0;
+		ret = uvc_commit_stream(stream);
+		const int commit_errno = errno;
+		if (ret < 0) {
+			stream_start_failed(stream, ret, commit_errno);
+			return ret;
+		}
+	}
 
 	errno = 0;
 	ret = libusb_set_interface_alt_setting(stream->devh, 1, stream->alt_setting);
@@ -855,22 +936,13 @@ int rift_sensor_uvc_stream_start(rift_sensor_uvc_stream *stream, uint8_t min_fra
 		LOGE("Check kernel USB logs; if bandwidth is exhausted, move this sensor to a different USB host controller");
 		return ret;
 	}
-
-	stream->video_running = true;
-	stream->cur_frame = NULL;
-	stream->have_frame_id = false;
-	stream->have_pts = false;
-	stream->have_boundary = false;
-	stream->skip_frame = true;
-	stream->frame_delivered = stream->reject_next_frame = false;
-	stream->idle = stream->jpeg_idle = stream->idle_gap = false;
-	stream->frame_collected = 0;
-	stream->jpeg_header_offset = 0;
-	stream->jpeg_scan_started = false;
+	stream->needs_recommit = false;
 
 	stream->frame_cb = frame_cb;
 	stream->frame_cb_data = frame_cb_data;
 
+	if (reuse)
+		goto submit;
 	/* Allocate frames and put on the free list */
 	stream->alloced_frames = ohmd_alloc(stream->ohmd_ctx, min_frames * sizeof (ohmd_video_frame *));
 	stream->free_frames = ohmd_alloc(stream->ohmd_ctx, min_frames * sizeof (ohmd_video_frame *));
@@ -892,26 +964,11 @@ int rift_sensor_uvc_stream_start(rift_sensor_uvc_stream *stream, uint8_t min_fra
 	}
 	stream->n_free_frames = stream->n_alloced_frames = min_frames;
 
-	/* Submit transfers; any parked when the stream last stopped go in with the rest */
-	stream->n_parked = 0;
-    /* Completion callbacks share this lock: do not expose a partial active count. */
-    libusb_lock_event_waiters(stream->usb_ctx);
-    stream->active_transfers = 0;
-	for (int i = 0; i < stream->num_transfers; i++) {
-		errno = 0;
-		ret = libusb_submit_transfer(stream->transfer[i]);
-		const int submit_errno = errno;
-		if (ret < 0) {
-			stream_start_failed(stream, ret, submit_errno);
-			LOGE("failed to submit iso transfer %d. Error %d errno %d", i, ret, errno);
-            libusb_unlock_event_waiters(stream->usb_ctx);
-			rift_sensor_uvc_stream_stop(stream);
-			return ret;
-		}
-        stream->active_transfers++;
-	}
-    libusb_unlock_event_waiters(stream->usb_ctx);
-	return 0;
+submit:
+	ret = submit_transfers(stream, false);
+	if (ret < 0)
+		rift_sensor_uvc_stream_stop(stream);
+	return ret;
 allocation_failed:
 	stream_start_failed(stream, LIBUSB_ERROR_NO_MEM, ENOMEM);
 	rift_sensor_uvc_stream_stop(stream);
@@ -938,12 +995,44 @@ void rift_sensor_uvc_stream_request_stop(rift_sensor_uvc_stream *stream)
 	stream->video_running = false;
 }
 
-int rift_sensor_uvc_stream_stop(struct rift_sensor_uvc_stream *stream)
+void rift_sensor_uvc_stream_pause(struct rift_sensor_uvc_stream *stream)
 {
-	int ret;
-
 	/* Nonblocking stop requests can be broadcast before any stream drains. */
 	rift_sensor_uvc_stream_request_stop(stream);
+
+	/* Cancel and reap every transfer before leaving the streaming setting, so no URB is in
+	 * flight when the endpoint goes away (WinUSB fails the alt change otherwise) and a later
+	 * start resubmits them all. A completion that was resubmitting when the stop began is
+	 * cancelled on the next pass. */
+	libusb_lock_event_waiters(stream->usb_ctx);
+	while (stream->active_transfers > 0) {
+		for (int i = 0; i < stream->num_transfers; i++)
+			if (stream->transfer[i])
+				libusb_cancel_transfer(stream->transfer[i]);
+		struct timeval tv = {0, 100000};
+		if (libusb_wait_for_event(stream->usb_ctx, &tv) < 0)
+			break;
+	}
+	libusb_unlock_event_waiters(stream->usb_ctx);
+
+	/* The image being assembled goes back to the free list for a restart. */
+	if (stream->cur_frame) {
+		ohmd_video_frame *frame = stream->cur_frame;
+		stream->cur_frame = NULL;
+		rift_sensor_uvc_stream_release_frame(frame, stream);
+	}
+}
+
+int rift_sensor_uvc_stream_resume(struct rift_sensor_uvc_stream *stream)
+{
+	if (stream->video_running || stream->needs_recommit)
+		return -EBUSY;
+	return submit_transfers(stream, true);
+}
+
+int rift_sensor_uvc_stream_stop(struct rift_sensor_uvc_stream *stream)
+{
+	rift_sensor_uvc_stream_pause(stream);
 
 	/* A sensor unplugged while open keeps its handle until the engine closes; it has no
 	 * alternate setting left to clear. Its transfers already said so (libusb reports Windows
@@ -951,22 +1040,11 @@ int rift_sensor_uvc_stream_stop(struct rift_sensor_uvc_stream *stream)
 	 * well, without a system call and leaving errno as it was: report libusb's error for
 	 * everything else. */
 	if (!stream->device_gone || !__atomic_load_n(stream->device_gone, __ATOMIC_RELAXED)) {
-		ret = libusb_set_interface_alt_setting(stream->devh, 1, 0);
+		int ret = libusb_set_interface_alt_setting(stream->devh, 1, 0);
 		if (ret && ret != LIBUSB_ERROR_NO_DEVICE)
 			LOGW("Failed to clear USB alt setting to 0 for sensor: %s", libusb_error_name(ret));
 	}
-
-	libusb_lock_event_waiters(stream->usb_ctx);
-
-	/* Wait for active transfers to finish */
-	while (stream->active_transfers > 0) {
-		ret = libusb_wait_for_event(stream->usb_ctx, NULL);
-		if (ret)
-			break;
-	}
-	libusb_unlock_event_waiters(stream->usb_ctx);
-
-
+	stream->needs_recommit = true;
 	return 0;
 }
 

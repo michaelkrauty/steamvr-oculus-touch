@@ -298,6 +298,20 @@ pub struct EngineOptions {
     pub fixed_poses_only: bool,
     /// Calibrated sensor poses, copied into native context ownership before discovery.
     pub fixed_poses: Vec<SensorPose>,
+    /// Seconds a motionless controller stays awake (0: always, else 5..=86400).
+    pub controller_idle_timeout_s: u32,
+}
+
+/// Sensor video while idle (`Engine::set_video_state`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoState {
+    /// Streaming.
+    #[default]
+    Active = 0,
+    /// Fast sleep: image sensors in standby, waking in about 50 ms.
+    Standby = 1,
+    /// Deep sleep: video stopped and its USB bandwidth freed, waking in about a second.
+    Suspended = 2,
 }
 
 // used by the engine, and by tests on any build
@@ -316,6 +330,7 @@ pub fn build_config(opts: &EngineOptions) -> ffi::ohmd_cv1touch_config {
         hmd_leds_off: opts.hmd_leds_off,
         fixed_poses_only: opts.fixed_poses_only,
         manage_idle_timeout: true,
+        controller_idle_timeout_s: opts.controller_idle_timeout_s,
         ..Default::default()
     }
 }
@@ -962,6 +977,61 @@ impl Engine {
         }
     }
 
+    /// Has the sensor worker bring every sensor's video to `state` while keeping the sensors
+    /// open, calibrated and in the roster; the headset radio keeps running. Never waits for USB:
+    /// Ok(true) while the worker may not have reached the state yet, which `poll_video_state`
+    /// settles. A request while another is applied runs once it ends. Engine thread only.
+    pub fn set_video_state(&self, state: VideoState) -> Result<bool, String> {
+        // SAFETY: this engine owns the device.
+        let n =
+            unsafe { ffi::ohmd_cv1touch_set_video_state(self.hands[HAND_RIGHT], state as c_int) };
+        match n {
+            0 | 1 => Ok(n == 1),
+            _ => Err("the engine could not start its sensor worker".to_string()),
+        }
+    }
+
+    /// Settles `set_video_state`: None while the sensor worker may not have reached the
+    /// requested state, then once Some with the number of sensors a wake released because
+    /// their video did not restart, with their error in their last-start record. Engine thread
+    /// only.
+    pub fn poll_video_state(&self) -> Option<u32> {
+        let mut failed: c_int = 0;
+        // SAFETY: this engine owns the device; `failed` outlives the call.
+        let pending =
+            unsafe { ffi::ohmd_cv1touch_poll_video_state(self.hands[HAND_RIGHT], &mut failed) };
+        (pending == 0).then(|| u32::try_from(failed).unwrap_or(0))
+    }
+
+    /// The video state last requested (`set_video_state`). Engine thread only.
+    pub fn video_state(&self) -> VideoState {
+        // SAFETY: this engine owns the device.
+        match unsafe { ffi::ohmd_cv1touch_get_video_state(self.hands[HAND_RIGHT]) } {
+            1 => VideoState::Standby,
+            2 => VideoState::Suspended,
+            _ => VideoState::Active,
+        }
+    }
+
+    /// Seconds a motionless controller stays awake from now on (0: always, else 5..=86400).
+    /// Err when the engine refuses it.
+    pub fn set_controller_idle_timeout(&self, seconds: u32) -> Result<(), String> {
+        // SAFETY: the context lives as long as this engine; the call is thread-safe.
+        match unsafe { ffi::ohmd_cv1touch_set_controller_idle_timeout(self.ctx, seconds) } {
+            0 => Ok(()),
+            _ => Err(format!(
+                "the engine refused a {seconds} s controller sleep timeout"
+            )),
+        }
+    }
+
+    /// Whether any open, non-retired sensor has an external debug video viewer connected.
+    /// Engine thread only.
+    pub fn has_video_viewers(&self) -> bool {
+        // SAFETY: this engine owns the device.
+        unsafe { ffi::ohmd_cv1touch_has_video_viewers(self.hands[HAND_RIGHT]) == 1 }
+    }
+
     /// Gives the open sensor `serial` the camera -> world pose it tracks with from its next frame
     /// on (its calibrated pose at start, until then). Err when no such sensor is open.
     pub fn set_sensor_pose(
@@ -1466,8 +1536,10 @@ mod tests {
                 orient: [0.0, 0.0, 0.0, 1.0],
                 pos: [1.0, 2.0, 3.0],
             }],
+            controller_idle_timeout_s: 120,
         };
         let cfg = build_config(&opts);
+        assert_eq!(cfg.controller_idle_timeout_s, 120);
         assert!(cfg.fixed_poses_only && cfg.hmd_leds_off && cfg.radio_wait_ms == 2);
         assert!(cfg.manage_idle_timeout);
         let sensors = build_sensor_config(&opts).unwrap();

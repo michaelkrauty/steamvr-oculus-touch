@@ -65,6 +65,8 @@ struct rift_sensor_uvc_stream {
 	bool have_frame_id;
 	/* A boundary has been accepted since this stream started. */
 	bool have_boundary;
+	/* Waking from standby: damage up to the second boundary is the wake's, not counted. */
+	bool waking;
 	bool frame_delivered;
 	bool reject_next_frame;
 	/* Inspect segment lengths only until the camera's JPEG scan begins. */
@@ -88,14 +90,19 @@ struct rift_sensor_uvc_stream {
 	void *wanted_data;
 	uint64_t *frames_received;
 
-	/* USB streaming alt_setting */
+	/* USB streaming alt_setting and setup parameters kept for stream restart */
 	int alt_setting;
+	uint16_t product_id;
+	bool usb2_mode;
+	int packet_size;
+	/* True once a stop cleared alternate setting 0: restart must re-commit UVC setup. */
+	bool needs_recommit;
 	/* Most recent failed start; copied before cleanup can change errno. */
 	ohmd_cv1touch_sensor_stream start_status;
 
 	int num_transfers;
 	struct libusb_transfer **transfer;
-	int active_transfers;
+	atomic_int active_transfers;
 	/* Failed completions/submissions, retried by the engine even if all are parked */
 	struct libusb_transfer **parked;
 	int n_parked;
@@ -125,6 +132,11 @@ int rift_sensor_uvc_stream_clear (rift_sensor_uvc_stream *stream);
 
 int rift_sensor_uvc_stream_start(rift_sensor_uvc_stream *stream, uint8_t min_frames,
 	rift_sensor_uvc_stream_frame_cb frame_cb, void *frame_cb_data);
+
+/* Standby: pause cancels and reaps every transfer but keeps the streaming alternate setting
+ * and UVC setup; resume submits them again. */
+void rift_sensor_uvc_stream_pause(rift_sensor_uvc_stream *stream);
+int rift_sensor_uvc_stream_resume(rift_sensor_uvc_stream *stream);
 
 void rift_sensor_uvc_stream_request_stop(rift_sensor_uvc_stream *stream);
 void rift_sensor_uvc_stream_retry(rift_sensor_uvc_stream *stream, uint64_t now_ns);

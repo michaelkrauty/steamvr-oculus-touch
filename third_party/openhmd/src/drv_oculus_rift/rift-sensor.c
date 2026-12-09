@@ -91,6 +91,7 @@ struct rift_sensor_ctx_s
 	bool images_unwanted; /* atomic, defaults to wanted */
 	bool image_demand_active; /* atomic snapshot of locked internal image demand */
 	bool idle_gap; /* sensor_lock: carry the mark past any rejected or reclaimed frame */
+	int video_state; /* atomic ohmd_cv1touch_video_state: set by the sensor worker's transitions */
 
 	ohmd_mutex *sensor_lock;
 
@@ -910,13 +911,70 @@ fail:
 bool
 rift_sensor_start(rift_sensor_ctx *sensor)
 {
-	return rift_sensor_device_start_video (sensor->dev, NUM_CAPTURE_BUFFERS + 1, frame_captured_cb, sensor);
+	bool ok = rift_sensor_device_start_video (sensor->dev, NUM_CAPTURE_BUFFERS + 1, frame_captured_cb, sensor);
+	if (ok)
+		__atomic_store_n(&sensor->video_state, OHMD_CV1TOUCH_VIDEO_ACTIVE, __ATOMIC_RELEASE);
+	return ok;
 }
 
 void rift_sensor_request_stop(rift_sensor_ctx *sensor)
 {
 	__atomic_store_n(&sensor->search_stopping, true, __ATOMIC_RELAXED);
 	rift_sensor_device_request_stop(sensor->dev);
+}
+
+/* Preserve a post-idle discontinuity across sleep so the first frame after it resets blobwatch
+ * history instead of linking observations from before and after. */
+static void enter_video_state(rift_sensor_ctx *sensor, int state)
+{
+	__atomic_store_n(&sensor->video_state, state, __ATOMIC_RELEASE);
+	if (sensor->sensor_lock) {
+		ohmd_lock_mutex(sensor->sensor_lock);
+		sensor->idle_gap = true;
+		ohmd_unlock_mutex(sensor->sensor_lock);
+	} else {
+		sensor->idle_gap = true;
+	}
+}
+
+void rift_sensor_stop(rift_sensor_ctx *sensor)
+{
+	rift_sensor_device_stop_video(sensor->dev);
+	enter_video_state(sensor, OHMD_CV1TOUCH_VIDEO_SUSPENDED);
+}
+
+bool rift_sensor_standby(rift_sensor_ctx *sensor)
+{
+	if (rift_sensor_device_standby(sensor->dev, true)) {
+		enter_video_state(sensor, OHMD_CV1TOUCH_VIDEO_STANDBY);
+		return true;
+	}
+	LOGW("Sensor %s could not enter standby; suspending its video instead", sensor->serial_no);
+	rift_sensor_stop(sensor);
+	return false;
+}
+
+bool rift_sensor_wake(rift_sensor_ctx *sensor)
+{
+	if (rift_sensor_device_standby(sensor->dev, false)) {
+		__atomic_store_n(&sensor->video_state, OHMD_CV1TOUCH_VIDEO_ACTIVE, __ATOMIC_RELEASE);
+		return true;
+	}
+	LOGW("Sensor %s could not wake from standby; restarting its video", sensor->serial_no);
+	rift_sensor_stop(sensor);
+	return false;
+}
+
+int rift_sensor_video_state(rift_sensor_ctx *sensor)
+{
+	return __atomic_load_n(&sensor->video_state, __ATOMIC_ACQUIRE);
+}
+
+bool rift_sensor_has_video_viewers(rift_sensor_ctx *sensor)
+{
+	(void)sensor;
+	return ohmd_pw_video_stream_connected(sensor->debug_vid_raw) ||
+		ohmd_pw_video_stream_connected(sensor->debug_vid);
 }
 
 void rift_sensor_retry(rift_sensor_ctx *sensor, uint64_t now_ns)

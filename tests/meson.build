@@ -128,6 +128,11 @@ foreach scenario : ['completion-error', 'completion-timeout', 'completion-stall'
                     'completion-overflow', 'completion-controls']
   test('uvc_' + scenario.underscorify(), test_uvc_shutdown, args: [scenario], timeout: 10)
 endforeach
+# Repeated stop and start of a stream with transfers in flight (idle video suspend).
+test_uvc_suspend = executable('test_uvc_suspend', 'test_uvc_suspend.c',
+  c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift'), '-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include'), '-ffunction-sections', '-fdata-sections'],
+  dependencies: [dependency('libusb-1.0')], link_args: ['-Wl,--gc-sections', '-lm'])
+test('uvc_suspend', test_uvc_suspend, timeout: 10)
 test_uvc_frames = executable('test_uvc_frames', 'test_uvc_frames.c',
   c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift'), '-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include'), '-ffunction-sections', '-fdata-sections'],
   dependencies: [dependency('libusb-1.0')], link_args: ['-Wl,--gc-sections', '-lm'])
@@ -291,6 +296,7 @@ test('touch_calibration_wake', test_touch_calibration, args: ['wake'])
 test('touch_calibration_wake_reason', test_touch_calibration, args: ['wake_reason'])
 test('touch_calibration_hotswap', test_touch_calibration, args: ['hotswap'])
 test('touch_calibration_ops', test_touch_calibration, args: ['ops'])
+test('touch_idle_timeout', test_touch_calibration, args: ['idle'])
 
 # Cache I/O failures reach the caller without making valid controller calibration unusable.
 test_config_write = executable('test_config_write', 'test_config_write.c',

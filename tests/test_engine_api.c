@@ -78,6 +78,17 @@ int main(void)
 	CHECK(ohmd_cv1touch_poll_sensor_adds(NULL, added, 2) == -1);
 	CHECK(ohmd_cv1touch_release_sensor(NULL, "CAMERA1") == -1);
 	CHECK(ohmd_cv1touch_retire_sensor(NULL, "CAMERA1") == -1);
+	CHECK(ohmd_cv1touch_set_video_state(NULL, OHMD_CV1TOUCH_VIDEO_STANDBY) == -1);
+	CHECK(ohmd_cv1touch_poll_video_state(NULL, NULL) == -1);
+	CHECK(ohmd_cv1touch_get_video_state(NULL) == -1);
+	CHECK(ohmd_cv1touch_has_video_viewers(NULL) == -1);
+	CHECK(ohmd_cv1touch_set_video_state(NULL, OHMD_CV1TOUCH_VIDEO_ACTIVE) == -1);
+	CHECK(ohmd_cv1touch_set_controller_idle_timeout(NULL, 60) == -1);
+	CHECK(ohmd_cv1touch_set_controller_idle_timeout(ctx, 4) == -1);
+	CHECK(ohmd_cv1touch_set_controller_idle_timeout(ctx, 86401) == -1);
+	CHECK(ohmd_cv1touch_set_controller_idle_timeout(ctx, 0) == 0);
+	CHECK(ohmd_cv1touch_set_controller_idle_timeout(ctx, 5) == 0);
+	CHECK(ohmd_cv1touch_set_controller_idle_timeout(ctx, 86400) == 0);
 	CHECK(sizeof(ohmd_cv1touch_led) == 24);
 	CHECK(sizeof(ohmd_cv1touch_frame_device) == 64);
 	CHECK(sizeof(ohmd_cv1touch_frame_info) == 248);

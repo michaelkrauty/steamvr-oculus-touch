@@ -36,6 +36,11 @@ static char sysfs_root[PATH_MAX];
 #define rift_sensor_new fake_sensor_new
 #define rift_sensor_start fake_sensor_start
 #define rift_sensor_free fake_sensor_free
+#define rift_sensor_stop fake_sensor_stop
+#define rift_sensor_standby fake_sensor_standby
+#define rift_sensor_wake fake_sensor_wake
+#define rift_sensor_video_state fake_sensor_video_state
+#define rift_sensor_has_video_viewers fake_sensor_has_video_viewers
 #define rift_sensor_request_stop fake_sensor_request_stop
 #define rift_sensor_retry fake_sensor_retry
 #define rift_sensor_get_stream_info fake_sensor_stream_info
@@ -297,10 +302,19 @@ struct fake_sensor {
   bool have_pose;
   ohmd_cv1touch_sensor_pose pose;
   uint32_t parked_mask; /* inspected with an expired deadline before its frames were let in */
+  int video_state; /* the state its last transition reached */
+  bool viewer_connected;
+  int video_starts, video_stops, video_standbys, video_wakes;
 };
 static struct fake_sensor *made[256];
 static int n_made, live;
 static int fail_setup, setup_error, fail_start_device;
+/* the next fail_starts_left starts of device fail_starts_device fail */
+static int fail_starts_device, fail_starts_left;
+/* video standby or a wake from it fails on these devices */
+static int fail_standby_device, fail_wake_device;
+enum { V_ACTIVE = OHMD_CV1TOUCH_VIDEO_ACTIVE, V_STANDBY = OHMD_CV1TOUCH_VIDEO_STANDBY,
+  V_SUSPENDED = OHMD_CV1TOUCH_VIDEO_SUSPENDED };
 rift_sensor_device *fake_sensor_device(ohmd_context *ctx, int id, const char *serial,
     libusb_context *usb, libusb_device_handle *handle, const uint8_t radio[5], int *error_code) {
   (void)ctx; (void)id; (void)serial; (void)usb;
@@ -347,24 +361,78 @@ rift_sensor_ctx *fake_sensor_new(ohmd_context *ctx, int id, const char *serial,
 
 /* A start can be held until the test lets it go (or the engine closes). */
 static bool hold_starts;
+static int hold_device; /* when set, only its starts are held */
 static int starts_entered;
 bool fake_sensor_start(rift_sensor_ctx *sensor) {
   struct fake_sensor *s = (void *)sensor;
   no_engine_locks(s->tracker);
   /* a sensor added later is started with its frames held back; one opened with the engine not */
-  CHECK(on_worker() ? s->accept_from == UINT64_MAX : s->accept_from == 0);
+  /* a resumed sensor's frames are held back too until it has started */
+  CHECK(on_worker() || s->video_state == V_SUSPENDED ? s->accept_from == UINT64_MAX : s->accept_from == 0);
+  CHECK(s->video_state != V_STANDBY); /* a full start needs the stream stopped first */
   pthread_mutex_lock(&fake);
   starts_entered++;
+  s->video_starts++;
+  bool fail_now = fail_starts_left > 0 && s->device == fail_starts_device;
+  if (fail_now)
+    fail_starts_left--;
   pthread_cond_broadcast(&fake_changed);
-  while (hold_starts && !__atomic_load_n(&s->tracker->hotplug.quit, __ATOMIC_ACQUIRE)) {
+  while (hold_starts && (!hold_device || s->device == hold_device) &&
+      !__atomic_load_n(&s->tracker->hotplug.quit, __ATOMIC_ACQUIRE)) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_nsec += 10000000;
     if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
     pthread_cond_timedwait(&fake_changed, &fake, &until);
   }
+  bool ok = !fail_now && s->device != fail_start_device;
+  if (ok)
+    s->video_state = V_ACTIVE;
   pthread_mutex_unlock(&fake);
-  return s->device != fail_start_device;
+  return ok;
+}
+void fake_sensor_stop(rift_sensor_ctx *sensor) {
+  struct fake_sensor *s = (void *)sensor;
+  no_engine_locks(s->tracker);
+  CHECK(on_worker() && !s->freed); /* never on the engine thread */
+  pthread_mutex_lock(&fake);
+  CHECK(s->video_state != V_SUSPENDED); /* never stopped twice */
+  s->video_state = V_SUSPENDED;
+  s->video_stops++;
+  pthread_mutex_unlock(&fake);
+}
+/* Standby and a wake from it; a failure suspends the sensor, as the real ones do. */
+static bool fake_sensor_fast(rift_sensor_ctx *sensor, int from, int to, int fail_device, int *count) {
+  struct fake_sensor *s = (void *)sensor;
+  no_engine_locks(s->tracker);
+  CHECK(on_worker() && !s->freed);
+  pthread_mutex_lock(&fake);
+  CHECK(s->video_state == from);
+  (*count)++;
+  bool ok = s->device != fail_device;
+  s->video_state = ok ? to : V_SUSPENDED;
+  s->video_stops += !ok;
+  pthread_mutex_unlock(&fake);
+  return ok;
+}
+bool fake_sensor_standby(rift_sensor_ctx *sensor) {
+  struct fake_sensor *s = (void *)sensor;
+  return fake_sensor_fast(sensor, V_ACTIVE, V_STANDBY, fail_standby_device, &s->video_standbys);
+}
+bool fake_sensor_wake(rift_sensor_ctx *sensor) {
+  struct fake_sensor *s = (void *)sensor;
+  return fake_sensor_fast(sensor, V_STANDBY, V_ACTIVE, fail_wake_device, &s->video_wakes);
+}
+int fake_sensor_video_state(rift_sensor_ctx *sensor) {
+  struct fake_sensor *s = (void *)sensor;
+  pthread_mutex_lock(&fake);
+  int state = s->video_state;
+  pthread_mutex_unlock(&fake);
+  return state;
+}
+bool fake_sensor_has_video_viewers(rift_sensor_ctx *sensor) {
+  struct fake_sensor *s = (void *)sensor;
+  return s->viewer_connected;
 }
 void fake_sensor_stream_info(rift_sensor_ctx *sensor, ohmd_cv1touch_sensor_stream *out) {
   struct fake_sensor *s = (void *)sensor;
@@ -375,6 +443,9 @@ void fake_sensor_stream_info(rift_sensor_ctx *sensor, ohmd_cv1touch_sensor_strea
     out->error_kind = OHMD_CV1TOUCH_STREAM_ERROR_LIKELY_USB_BANDWIDTH;
     out->error_code = LIBUSB_ERROR_IO;
     out->os_error = ENOSPC;
+  } else if (s->device == fail_starts_device && s->video_state != V_ACTIVE) {
+    out->error_kind = OHMD_CV1TOUCH_STREAM_ERROR_OTHER;
+    out->error_code = LIBUSB_ERROR_BUSY - s->video_starts; /* tells the attempts apart */
   } else out->alt_setting = 2;
 }
 void fake_sensor_set_attachment(rift_sensor_ctx *sensor, const ohmd_cv1touch_sensor_attachment *a, int pin) {
@@ -433,7 +504,10 @@ bool fake_sensor_clear_pose(rift_sensor_ctx *sensor, const char *serial, uint64_
   return true;
 }
 void fake_sensor_accept(rift_sensor_ctx *sensor, uint64_t ns) {
-  ((struct fake_sensor *)sensor)->accept_from = ns;
+  __atomic_store_n(&((struct fake_sensor *)sensor)->accept_from, ns, __ATOMIC_RELEASE);
+}
+static uint64_t accepted_from(struct fake_sensor *s) {
+  return __atomic_load_n(&s->accept_from, __ATOMIC_ACQUIRE);
 }
 const struct libusb_device *fake_sensor_usb_device(rift_sensor_ctx *sensor) {
   return (const void *)(uintptr_t)((struct fake_sensor *)sensor)->device;
@@ -469,8 +543,10 @@ void fake_sensor_request_stop(rift_sensor_ctx *sensor) {
   no_engine_locks(s->tracker);
   s->stopping = true;
 }
+static int retries;
 void fake_sensor_retry(rift_sensor_ctx *sensor, uint64_t now) {
   (void)now;
+  retries++;
   no_engine_locks(((struct fake_sensor *)sensor)->tracker);
 }
 void fake_sensor_free(rift_sensor_ctx *sensor) {
@@ -1011,6 +1087,291 @@ static void usb_reset_flag_resets_and_handles_outcomes(int fds) {
   fixture_camera(19, false);
 }
 
+/* Engine passes until the worker has applied the last video request; the sensors released. */
+static int settle(void) {
+  int released = 0;
+  for (int i = 0; i < 5000; i++) {
+    int failed = -1;
+    int pending = rift_tracker_poll_video_state(tracker, &failed);
+    CHECK((pending == 0 || pending == 1) && failed >= 0);
+    released += failed;
+    if (!pending)
+      return released;
+    usleep(1000);
+  }
+  CHECK(!"video did not settle in 5 s");
+  return released;
+}
+static void all_video(int state) {
+  for (size_t i = 0; i < tracker->n_sensors; i++)
+    CHECK(((struct fake_sensor *)tracker->sensors[i])->video_state == state);
+}
+
+/* Idle video suspend: 200 suspend and resume cycles stop and restart every roster sensor
+ * exactly once each, on the worker, keep every handle, pin and record, and only let in frames
+ * from after each resume. A start that fails once is retried; one that keeps failing leaves the
+ * roster with its first error recorded; a sensor added while suspended joins suspended;
+ * unplugging and closing while suspended leak nothing. */
+static void suspend_and_resume_cycles_cleanly(int fds) {
+  plug(1, "TEST000001");
+  plug(12, "TEST000012");
+  open_tracker();
+  CHECK(tracker->n_sensors == 2 && tracker->n_sensor_streams == 2);
+  CHECK(rift_tracker_get_video_state(tracker) == V_ACTIVE);
+  CHECK(!rift_tracker_has_video_viewers(tracker));
+  in_roster("TEST000001")->viewer_connected = true;
+  CHECK(rift_tracker_has_video_viewers(tracker));
+  in_roster("TEST000001")->viewer_connected = false;
+  CHECK(!rift_tracker_has_video_viewers(tracker));
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 0); /* already running */
+  CHECK(rift_tracker_poll_video_state(tracker, NULL) == 0);
+  int open_fds = fd_count();
+  for (int cycle = 1; cycle <= 200; cycle++) {
+    CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1);
+    CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) >= 0); /* no second stop */
+    CHECK(rift_tracker_get_video_state(tracker) == V_SUSPENDED);
+    CHECK(settle() == 0);
+    CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 0);
+    all_video(V_SUSPENDED);
+    uint64_t before = fake_now(NULL);
+    CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1);
+    CHECK(rift_tracker_get_video_state(tracker) == V_ACTIVE);
+    CHECK(settle() == 0);
+    for (size_t i = 0; i < tracker->n_sensors; i++) {
+      struct fake_sensor *s = (void *)tracker->sensors[i];
+      CHECK(s->video_state == V_ACTIVE && s->video_stops == cycle && s->video_starts == cycle + 1);
+      CHECK(s->accept_from >= before);
+    }
+    CHECK(tracker->n_sensors == 2 && live == 2 && handles == 2 && fd_count() == open_fds);
+  }
+  ohmd_cv1touch_sensor_stream stream;
+  CHECK(rift_tracker_get_sensor_stream(tracker, 0, &stream) == 0 && stream.alt_setting == 2);
+  CHECK(tracker->sensor_streams[0].pin_fd >= 0 && stream.attachment.kind == OHMD_CV1TOUCH_ATTACHMENT_SYSFS);
+
+  /* the first attempt fails, the serial retry succeeds */
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1 && settle() == 0);
+  fail_starts_device = 12;
+  fail_starts_left = 1;
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1 && settle() == 0);
+  CHECK(fail_starts_left == 0 && in_roster("TEST000012") && in_roster("TEST000012")->video_state == V_ACTIVE);
+
+  /* both attempts fail: released, with the first attempt's error */
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1 && settle() == 0);
+  struct fake_sensor *failing = in_roster("TEST000012");
+  int first_error = LIBUSB_ERROR_BUSY - (failing->video_starts + 1);
+  fail_starts_left = 2;
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1);
+  CHECK(settle() == 1);
+  CHECK(rift_tracker_get_video_state(tracker) == V_ACTIVE);
+  CHECK(tracker->n_sensors == 1 && in_roster("TEST000001") && !in_roster("TEST000012"));
+  wait_freed(failing);
+  CHECK(failing->retired_when_freed && live == 1);
+  CHECK(tracker->n_sensor_streams == 2);
+  CHECK(rift_tracker_get_sensor_stream(tracker, 1, &stream) == 0 && !strcmp(stream.serial, "TEST000012"));
+  CHECK(stream.error_code == first_error && stream.error_kind == OHMD_CV1TOUCH_STREAM_ERROR_OTHER);
+  CHECK(stream.attachment.kind == OHMD_CV1TOUCH_ATTACHMENT_SYSFS && tracker->sensor_streams[1].pin_fd >= 0);
+  fail_starts_device = fail_starts_left = 0;
+
+  /* a sensor added while suspended joins suspended and resumes with the rest */
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1 && settle() == 0);
+  fixture_camera(2, true);
+  plug(2, "TEST000002");
+  ohmd_cv1touch_sensor_attachment key = sysfs_key(2);
+  CHECK(rift_tracker_add_sensor(tracker, "TEST000002", &key, NULL) == 0);
+  ohmd_cv1touch_sensor_added added = finished();
+  CHECK(added.outcome == OHMD_CV1TOUCH_SENSOR_ADD_STARTED);
+  struct fake_sensor *late = in_roster("TEST000002");
+  CHECK(settle() == 0);
+  CHECK(late && late->video_state == V_SUSPENDED && late->video_stops == 1);
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1 && settle() == 0);
+  CHECK(late->video_state == V_ACTIVE && late->video_starts == 2);
+
+  /* unplugged while suspended: released as usual, then the rest close suspended */
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1 && settle() == 0);
+  unplug(2);
+  CHECK(rift_tracker_release_sensor(tracker, "TEST000002") == 0);
+  wait_freed(late);
+  CHECK(tracker->n_sensors == 1 && live == 1);
+  close_tracker(fds);
+  fixture_camera(2, false);
+}
+
+/* The engine thread only queues video requests: a resume held in its USB start leaves every
+ * call returning at once. Sleep requested mid-resume suspends once it ends, and the failures of
+ * that superseded resume release nothing; a wake requested before a suspend is applied leaves
+ * video running. A sensor released mid-pass is freed only after the pass, and is not counted
+ * as failed. */
+static void video_requests_never_block_and_the_last_one_wins(int fds) {
+  plug(1, "TEST000001");
+  plug(12, "TEST000012");
+  open_tracker();
+  wait_start_entered(2);
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1 && settle() == 0);
+  all_video(V_SUSPENDED);
+
+  /* controllers sleep again while a resume is in its USB start, one sensor failing it */
+  hold_starts = true;
+  fail_starts_device = 12;
+  fail_starts_left = 2;
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1);
+  wait_start_entered(4);
+  CHECK(rift_tracker_poll_video_state(tracker, NULL) == 1);
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1);
+  CHECK(rift_tracker_get_video_state(tracker) == V_SUSPENDED);
+  let_starts_go();
+  CHECK(settle() == 0);
+  CHECK(tracker->n_sensors == 2);
+  all_video(V_SUSPENDED);
+  fail_starts_device = fail_starts_left = 0;
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1 && settle() == 0);
+  CHECK(tracker->n_sensors == 2);
+  all_video(V_ACTIVE);
+
+  /* a wake before the suspend is applied: running at the end, whatever ran in between */
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1);
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1);
+  CHECK(settle() == 0 && rift_tracker_get_video_state(tracker) == V_ACTIVE);
+  all_video(V_ACTIVE);
+
+  /* released mid-resume: freed after the pass, not counted as failed */
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1 && settle() == 0);
+  hold_starts = true;
+  int entered = starts_entered;
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1);
+  wait_start_entered(entered + 2);
+  struct fake_sensor *gone = in_roster("TEST000012");
+  unplug(12);
+  CHECK(rift_tracker_release_sensor(tracker, "TEST000012") == 0);
+  usleep(20000);
+  pthread_mutex_lock(&fake);
+  CHECK(!gone->freed);
+  pthread_mutex_unlock(&fake);
+  let_starts_go();
+  CHECK(settle() == 0);
+  wait_freed(gone);
+  CHECK(tracker->n_sensors == 1 && live == 1);
+  all_video(V_ACTIVE);
+
+  /* closing during a resume ends its held start and leaks nothing */
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1 && settle() == 0);
+  hold_starts = true;
+  entered = starts_entered;
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1);
+  wait_start_entered(entered + 1);
+  close_tracker(fds);
+  hold_starts = false;
+}
+
+/* Fast sleep. Standby and waking keep each stream in place, frames counting from each
+ * sensor's own wake; suspending from standby and waking from there restart them, each counting
+ * from its own start. A sensor whose standby fails is suspended while the rest stand by, and one
+ * whose wake fails is restarted in the same pass; every pass handles each sensor from the state
+ * it is in. A sensor added while asleep joins suspended, gets a full start at the next wake and
+ * stands by normally after it. Nothing retries sleeping streams, and closing in standby leaks
+ * nothing. */
+static void standby_and_its_fallbacks(int fds) {
+  plug(1, "TEST000001");
+  plug(12, "TEST000012");
+  open_tracker();
+  struct fake_sensor *a = in_roster("TEST000001"), *b = in_roster("TEST000012");
+  for (int cycle = 1; cycle <= 100; cycle++) {
+    CHECK(rift_tracker_set_video_state(tracker, V_STANDBY) == 1);
+    CHECK(rift_tracker_get_video_state(tracker) == V_STANDBY);
+    CHECK(settle() == 0 && rift_tracker_set_video_state(tracker, V_STANDBY) == 0);
+    all_video(V_STANDBY);
+    int retried = retries;
+    rift_tracker_retry_video(tracker, fake_now(NULL));
+    CHECK(retries == retried);
+    uint64_t before = fake_now(NULL);
+    CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1 && settle() == 0);
+    all_video(V_ACTIVE);
+    CHECK(a->video_standbys == cycle && a->video_wakes == cycle && b->video_wakes == cycle);
+    CHECK(a->video_starts == 1 && a->video_stops == 0 && b->video_starts == 1 && b->video_stops == 0);
+    CHECK(a->accept_from >= before && b->accept_from >= a->accept_from);
+  }
+  rift_tracker_retry_video(tracker, fake_now(NULL));
+  CHECK(retries > 0);
+
+  /* standby, then suspended; waking restarts them, the fast one not held behind the slow one */
+  CHECK(rift_tracker_set_video_state(tracker, V_STANDBY) == 1 && settle() == 0);
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1 && settle() == 0);
+  all_video(V_SUSPENDED);
+  CHECK(a->video_stops == 1 && b->video_stops == 1);
+  hold_device = 12;
+  hold_starts = true;
+  int entered = starts_entered;
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1);
+  wait_start_entered(entered + 2);
+  for (int i = 0; i < 5000 && accepted_from(a) == UINT64_MAX; i++)
+    usleep(1000);
+  CHECK(accepted_from(a) != UINT64_MAX && accepted_from(b) == UINT64_MAX);
+  CHECK(rift_tracker_poll_video_state(tracker, NULL) == 1);
+  let_starts_go();
+  hold_device = 0;
+  CHECK(settle() == 0);
+  all_video(V_ACTIVE);
+  CHECK(b->accept_from > a->accept_from && a->video_starts == 2 && b->video_starts == 2);
+
+  /* a failed standby suspends only that sensor; the next wake restarts it and wakes the other */
+  fail_standby_device = 12;
+  CHECK(rift_tracker_set_video_state(tracker, V_STANDBY) == 1 && settle() == 0);
+  CHECK(a->video_state == V_STANDBY && b->video_state == V_SUSPENDED && b->video_stops == 2);
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1 && settle() == 0);
+  all_video(V_ACTIVE);
+  CHECK(a->video_starts == 2 && b->video_starts == 3);
+  /* mixed sleep deepened: only the standby one is stopped */
+  CHECK(rift_tracker_set_video_state(tracker, V_STANDBY) == 1 && settle() == 0);
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1 && settle() == 0);
+  all_video(V_SUSPENDED);
+  CHECK(a->video_stops == 2 && b->video_stops == 3);
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1 && settle() == 0);
+  CHECK(a->video_starts == 3 && b->video_starts == 4);
+  fail_standby_device = 0;
+
+  /* a failed wake falls back to a full start in the same pass */
+  fail_wake_device = 1;
+  CHECK(rift_tracker_set_video_state(tracker, V_STANDBY) == 1 && settle() == 0);
+  all_video(V_STANDBY);
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1 && settle() == 0);
+  all_video(V_ACTIVE);
+  CHECK(a->video_stops == 3 && a->video_starts == 4 && b->video_starts == 4);
+  fail_wake_device = 0;
+
+  /* the last request wins */
+  CHECK(rift_tracker_set_video_state(tracker, V_STANDBY) == 1);
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1);
+  CHECK(settle() == 0 && rift_tracker_get_video_state(tracker) == V_ACTIVE);
+  all_video(V_ACTIVE);
+  CHECK(rift_tracker_set_video_state(tracker, V_SUSPENDED) == 1);
+  CHECK(rift_tracker_set_video_state(tracker, V_STANDBY) == 1);
+  CHECK(settle() == 0 && rift_tracker_get_video_state(tracker) == V_STANDBY);
+  for (size_t i = 0; i < tracker->n_sensors; i++)
+    CHECK(((struct fake_sensor *)tracker->sensors[i])->video_state != V_ACTIVE);
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1 && settle() == 0);
+  all_video(V_ACTIVE);
+
+  /* added while in standby: joins suspended, restarts at the wake, then stands by normally */
+  CHECK(rift_tracker_set_video_state(tracker, V_STANDBY) == 1 && settle() == 0);
+  fixture_camera(2, true);
+  plug(2, "TEST000002");
+  ohmd_cv1touch_sensor_attachment key = sysfs_key(2);
+  CHECK(rift_tracker_add_sensor(tracker, "TEST000002", &key, NULL) == 0);
+  CHECK(finished().outcome == OHMD_CV1TOUCH_SENSOR_ADD_STARTED);
+  struct fake_sensor *late = in_roster("TEST000002");
+  CHECK(settle() == 0 && late->video_state == V_SUSPENDED && late->video_standbys == 0);
+  CHECK(a->video_state == V_STANDBY && b->video_state == V_STANDBY);
+  CHECK(rift_tracker_set_video_state(tracker, V_ACTIVE) == 1 && settle() == 0);
+  all_video(V_ACTIVE);
+  CHECK(late->video_starts == 2);
+  CHECK(rift_tracker_set_video_state(tracker, V_STANDBY) == 1 && settle() == 0);
+  all_video(V_STANDBY);
+  CHECK(late->video_standbys == 1);
+
+  /* closing in standby: every sensor is freed, which leaves its alternate setting */
+  close_tracker(fds);
+  fixture_camera(2, false);
+}
+
 int main(void) {
   const char *tmp = getenv("TMPDIR");
   CHECK(snprintf(sysfs_root, sizeof sysfs_root, "%s/cv1t-hotplug-XXXXXX", tmp ? tmp : ".") < (int)sizeof sysfs_root);
@@ -1032,6 +1393,9 @@ int main(void) {
   a_windows_key_matches_an_unheld_sensor_by_serial(fds);
   a_sensor_being_adopted_stays_held(fds);
   usb_reset_flag_resets_and_handles_outcomes(fds);
+  suspend_and_resume_cycles_cleanly(fds);
+  video_requests_never_block_and_the_last_one_wins(fds);
+  standby_and_its_fallbacks(fds);
   CHECK(workers_started > 0);
   ohmd_ctx_destroy(ctx);
   fixture_camera(1, false);

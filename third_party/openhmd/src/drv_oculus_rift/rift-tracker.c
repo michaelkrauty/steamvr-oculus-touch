@@ -184,6 +184,11 @@ struct sensor_add_result {
  * opens the next one: on Windows a sensor's old handle must close before its new arrival opens.
  * `lock` is a leaf: nothing else is locked while it is held. The worker starts with the first
  * add or release, from the engine thread, whose scheduling, affinity and signal mask it keeps. */
+struct video_failure {
+	uint64_t lifetime;
+	ohmd_cv1touch_sensor_stream stream; /* the first attempt's status */
+};
+
 struct sensor_hotplug {
 	ohmd_thread *thread;
 	ohmd_mutex *lock;
@@ -201,6 +206,14 @@ struct sensor_hotplug {
 	rift_sensor_ctx **frees;
 	size_t n_frees, free_capacity;
 	bool freeing;                      /* the worker is currently calling rift_sensor_free */
+	/* Idle video sleep: the engine thread sets video_state and video_dirty; the worker clears
+	 * video_dirty and brings every roster sensor to video_state, while video_busy. A request
+	 * during a pass runs as a further pass once it ends. video_deep has that pass suspend the
+	 * sensors still streaming (one adopted while asleep) even when the state is standby. */
+	int video_state;
+	bool video_dirty, video_busy, video_deep;
+	struct video_failure *video_failures; /* the last pass's failed resumes */
+	size_t n_video_failures, video_failure_capacity;
 };
 
 struct rift_tracker_ctx_s
@@ -237,6 +250,10 @@ struct rift_tracker_ctx_s
 
 	uint32_t cv1touch_search_skip; /* atomic: rift_tracker_set_search_skip */
 	bool cv1touch_images_unwanted; /* atomic: true when set_images_wanted marked all sensors unwanted */
+	/* engine thread only: the state rift_tracker_set_video_state asked for, and whether the
+	 * worker may not have reached it yet (until rift_tracker_poll_video_state settles it) */
+	int video_state;
+	bool video_transitioning;
 };
 
 static void rift_tracked_device_send_imu_debug(rift_tracked_device_priv *dev);
@@ -656,14 +673,20 @@ static enum sensor_open try_open_sensor(rift_tracker_ctx *ctx, libusb_device *de
 typedef struct {
 	rift_sensor_ctx *sensor;
 	ohmd_cv1touch_sensor_stream first; /* the first attempt's status, once it failed */
+	const bool *quit;                  /* optional: no attempt starts once it is set */
+	ohmd_context *accept_ctx;          /* optional: frames count from the end of its start */
 } sensor_start;
 
-/* A failed retry reports the first attempt's error: the retry can fail only because the first
- * attempt kept the stream's buffers, which says nothing about why the sensor failed to start. */
+/* A failed retry reports the first attempt's error: a retry that fails again usually does so
+ * for the same reason, and the first attempt's report says more about it. */
 static bool start_sensor_job(void *item, bool retry)
 {
 	sensor_start *s = item;
+	if (s->quit && __atomic_load_n(s->quit, __ATOMIC_ACQUIRE))
+		return false;
 	bool ok = rift_sensor_start(s->sensor);
+	if (ok && s->accept_ctx)
+		rift_sensor_accept_frames_from(s->sensor, ohmd_monotonic_get(s->accept_ctx));
 	if (!ok && !retry)
 		rift_sensor_get_stream_info(s->sensor, &s->first);
 	return ok;
@@ -979,6 +1002,102 @@ static void add_one_sensor(rift_tracker_ctx *ctx, const struct sensor_add_reques
 	res->sensor = sensor;
 }
 
+/* cv1touch: worker. Whether a pass towards `target` changes a sensor in `state`: a suspended
+ * sensor stays suspended in standby. */
+static bool video_moves(int state, int target)
+{
+	return state != target && !(target == OHMD_CV1TOUCH_VIDEO_STANDBY && state == OHMD_CV1TOUCH_VIDEO_SUSPENDED);
+}
+
+/* cv1touch: worker. Brings every roster sensor that is not retired to the video state the
+ * engine asked for, each from the state it is in; `deep` suspends streaming sensors even for
+ * standby. Only this thread frees a sensor that has been in the roster (or the engine, once
+ * this pass ends), so the ones taken here stay valid through the pass. */
+static void apply_video_state(rift_tracker_ctx *ctx, int target, bool deep)
+{
+	struct sensor_hotplug *h = &ctx->hotplug;
+	size_t n = 0;
+
+	ohmd_lock_mutex(ctx->roster_lock);
+	size_t cap = ctx->n_sensors;
+	sensor_start *starts = cap ? calloc(cap, sizeof *starts) : NULL;
+	for (size_t i = 0; starts && i < cap; i++) {
+		rift_sensor_ctx *sensor = ctx->sensors[i];
+		if (!rift_sensor_retired(sensor) && video_moves(rift_sensor_video_state(sensor), target))
+			starts[n++].sensor = sensor;
+	}
+	ohmd_unlock_mutex(ctx->roster_lock);
+	if (cap && !starts)
+		LOGE("Could not allocate a video state change");
+
+	if (target != OHMD_CV1TOUCH_VIDEO_ACTIVE) {
+		size_t standby = 0;
+		for (size_t k = 0; k < n && !__atomic_load_n(&h->quit, __ATOMIC_ACQUIRE); k++) {
+			if (target == OHMD_CV1TOUCH_VIDEO_STANDBY && !deep)
+				standby += rift_sensor_standby(starts[k].sensor);
+			else
+				rift_sensor_stop(starts[k].sensor);
+		}
+		if (n)
+			LOGI("Put video of %zu Rift Sensors to sleep, %zu in standby", n, standby);
+		free(starts);
+		return;
+	}
+
+	/* Standby sensors wake in place; one that cannot is suspended and joins the full starts */
+	size_t n_full = 0, woke = 0;
+	for (size_t k = 0; k < n; k++) {
+		rift_sensor_ctx *sensor = starts[k].sensor;
+		if (rift_sensor_video_state(sensor) == OHMD_CV1TOUCH_VIDEO_STANDBY &&
+		    !__atomic_load_n(&h->quit, __ATOMIC_ACQUIRE) && rift_sensor_wake(sensor)) {
+			rift_sensor_accept_frames_from(sensor, ohmd_monotonic_get(ctx->ohmd_ctx));
+			woke++;
+		} else {
+			starts[n_full++].sensor = sensor;
+		}
+	}
+
+	rift_start_job *jobs = n_full ? calloc(n_full, sizeof *jobs) : NULL;
+	ohmd_thread **threads = n_full ? calloc(n_full, sizeof *threads) : NULL;
+	bool *ok = n_full ? calloc(n_full, sizeof *ok) : NULL;
+	if (n_full && (!jobs || !threads || !ok)) {
+		/* They stay asleep, and settling releases them to be added again */
+		LOGE("Could not allocate a video resume");
+		n_full = 0;
+	}
+	for (size_t k = 0; k < n_full; k++) {
+		/* No frame counts until its radio follows the headset again */
+		rift_sensor_accept_frames_from(starts[k].sensor, UINT64_MAX);
+		starts[k].quit = &h->quit;
+		starts[k].accept_ctx = ctx->ohmd_ctx;
+		jobs[k].item = starts + k;
+	}
+	rift_start_all(ctx->ohmd_ctx, ok, n_full, start_sensor_job, jobs, threads);
+	size_t failed = 0;
+	for (size_t k = 0; k < n_full; k++) {
+		if (ok[k])
+			continue;
+		rift_sensor_ctx *sensor = starts[k].sensor;
+		struct video_failure f = { .lifetime = rift_sensor_lifetime(sensor), .stream = starts[k].first };
+		if (!f.stream.serial[0])
+			rift_sensor_get_stream_info(sensor, &f.stream);
+		/* Without room, settling records its latest status instead */
+		ohmd_lock_mutex(h->lock);
+		struct video_failure *failures = reserve_entries(h->video_failures, &h->video_failure_capacity,
+			h->n_video_failures + 1, sizeof *h->video_failures);
+		if (failures) {
+			h->video_failures = failures;
+			h->video_failures[h->n_video_failures++] = f;
+		}
+		ohmd_unlock_mutex(h->lock);
+		failed++;
+	}
+	if (n)
+		LOGI("Woke video of %zu Rift Sensors: %zu from standby, %zu restarted, %zu failed",
+			n, woke, n_full - failed, failed);
+	free(starts); free(jobs); free(threads); free(ok);
+}
+
 static unsigned int sensor_hotplug_thread(void *arg)
 {
 	rift_tracker_ctx *ctx = arg;
@@ -998,6 +1117,17 @@ static unsigned int sensor_hotplug_thread(void *arg)
 			rift_sensor_free(sensor);
 			ohmd_lock_mutex(h->lock);
 			h->freeing = false;
+			ohmd_cond_broadcast(h->cond);
+		} else if (h->video_dirty) {
+			int state = h->video_state;
+			bool deep = h->video_deep;
+			h->video_dirty = h->video_deep = false;
+			h->video_busy = true;
+			h->n_video_failures = 0; /* only the last pass's failures can still be stopped */
+			ohmd_unlock_mutex(h->lock);
+			apply_video_state(ctx, state, deep);
+			ohmd_lock_mutex(h->lock);
+			h->video_busy = false;
 			ohmd_cond_broadcast(h->cond);
 		} else if (h->n_requests > 0) {
 			struct sensor_add_request req = h->requests[0];
@@ -1060,6 +1190,13 @@ static void free_on_worker(rift_tracker_ctx *ctx, rift_sensor_ctx *sensor)
 		h->adopting = NULL;
 	}
 	if (!frees) {
+		/* Out of the roster already, so no later video pass takes it; wait out the current one */
+		if (h->thread) {
+			ohmd_lock_mutex(h->lock);
+			while (h->video_busy)
+				ohmd_cond_wait(h->cond, h->lock);
+			ohmd_unlock_mutex(h->lock);
+		}
 		LOGW("Freeing Rift Sensor %s on the engine thread", rift_sensor_serial_no(sensor));
 		rift_sensor_free(sensor);
 	}
@@ -1179,6 +1316,24 @@ int rift_tracker_add_sensor_with_flags(rift_tracker_ctx *ctx, const char *serial
 	return ret;
 }
 
+/* Engine thread: has the worker bring every roster sensor's video to `state`. */
+static bool request_video_state(rift_tracker_ctx *ctx, int state, bool deep)
+{
+	struct sensor_hotplug *h = &ctx->hotplug;
+
+	if (!start_hotplug_worker(ctx))
+		return false;
+	ohmd_lock_mutex(h->lock);
+	h->video_state = state;
+	h->video_deep |= deep;
+	h->video_dirty = true;
+	ohmd_cond_signal(h->cond);
+	ohmd_unlock_mutex(h->lock);
+	ctx->video_state = state;
+	ctx->video_transitioning = true;
+	return true;
+}
+
 /* Engine thread: a started sensor joins the roster, unless it duplicates an open one. */
 static void adopt_sensor(rift_tracker_ctx *ctx, struct sensor_add_result *res)
 {
@@ -1221,6 +1376,9 @@ static void adopt_sensor(rift_tracker_ctx *ctx, struct sensor_add_result *res)
 	/* Its earlier frames were exposed before its radio followed the headset */
 	rift_sensor_accept_frames_from(sensor, res->start_done_ns);
 	res->added.lifetime = rift_sensor_lifetime(sensor);
+	/* Started by the worker while video was asleep: it joins suspended */
+	if (ctx->video_state != OHMD_CV1TOUCH_VIDEO_ACTIVE)
+		request_video_state(ctx, ctx->video_state, true);
 }
 
 int rift_tracker_poll_sensor_adds(rift_tracker_ctx *ctx, ohmd_cv1touch_sensor_added *out, int max)
@@ -1266,6 +1424,92 @@ int rift_tracker_release_sensor(rift_tracker_ctx *ctx, const char *serial)
 {
 	release_serial(ctx, serial);
 	return 0;
+}
+
+/* Replaces serial's last-start record, keeping its attachment and pin. */
+static void update_sensor_stream(rift_tracker_ctx *ctx, const ohmd_cv1touch_sensor_stream *stream)
+{
+	for (size_t i = 0; i < ctx->n_sensor_streams; i++) {
+		ohmd_cv1touch_sensor_stream *rec = &ctx->sensor_streams[i].stream;
+		if (cv1touch_sensor_serial_equal(rec->serial, stream->serial)) {
+			ohmd_cv1touch_sensor_attachment attachment = rec->attachment;
+			*rec = *stream;
+			rec->attachment = attachment;
+			return;
+		}
+	}
+	if (!record_sensor_stream(ctx, stream, -1))
+		LOGE("Could not retain sensor stream diagnostics");
+}
+
+int rift_tracker_set_video_state(rift_tracker_ctx *ctx, int state)
+{
+	if (state == ctx->video_state)
+		return ctx->video_transitioning ? 1 : 0;
+	return request_video_state(ctx, state, false) ? 1 : -1;
+}
+
+/* Engine thread: once the worker has reached the requested state, records each woken
+ * sensor's stream and releases every one still asleep, as a failed start is, for the owner to
+ * add again. Returns how many it released. */
+static int settle_video(rift_tracker_ctx *ctx)
+{
+	struct sensor_hotplug *h = &ctx->hotplug;
+
+	ohmd_lock_mutex(h->lock);
+	bool settled = !h->video_dirty && !h->video_busy;
+	struct video_failure *failures = settled ? h->video_failures : NULL;
+	size_t n_failures = settled ? h->n_video_failures : 0;
+	if (settled) {
+		h->video_failures = NULL;
+		h->n_video_failures = h->video_failure_capacity = 0;
+	}
+	ohmd_unlock_mutex(h->lock);
+	if (!settled)
+		return 0;
+	ctx->video_transitioning = false;
+
+	int failed = 0;
+	for (size_t i = 0; ctx->video_state == OHMD_CV1TOUCH_VIDEO_ACTIVE && i < ctx->n_sensors; i++) {
+		rift_sensor_ctx *sensor = ctx->sensors[i];
+		if (rift_sensor_retired(sensor))
+			continue;
+		ohmd_cv1touch_sensor_stream stream;
+		rift_sensor_get_stream_info(sensor, &stream);
+		for (size_t k = 0; k < n_failures; k++)
+			if (failures[k].lifetime == rift_sensor_lifetime(sensor))
+				stream = failures[k].stream;
+		update_sensor_stream(ctx, &stream);
+		if (rift_sensor_video_state(sensor) == OHMD_CV1TOUCH_VIDEO_ACTIVE)
+			continue;
+		LOGW("Failed to resume video stream for sensor %s", stream.serial);
+		release_serial(ctx, stream.serial);
+		failed++;
+		i = (size_t)-1; /* the roster changed: look again from the start */
+	}
+	free(failures);
+	return failed;
+}
+
+int rift_tracker_poll_video_state(rift_tracker_ctx *ctx, int *out_failed)
+{
+	int failed = ctx->video_transitioning ? settle_video(ctx) : 0;
+	if (out_failed)
+		*out_failed = failed;
+	return ctx->video_transitioning ? 1 : 0;
+}
+
+int rift_tracker_get_video_state(rift_tracker_ctx *ctx)
+{
+	return ctx->video_state;
+}
+
+bool rift_tracker_has_video_viewers(rift_tracker_ctx *ctx)
+{
+	for (size_t i = 0; i < ctx->n_sensors; i++)
+		if (!rift_sensor_retired(ctx->sensors[i]) && rift_sensor_has_video_viewers(ctx->sensors[i]))
+			return true;
+	return false;
 }
 
 /* Engine thread, at close: the worker can be in a sensor's start or free. */
@@ -1485,7 +1729,8 @@ rift_tracker_frame_release (rift_tracker_ctx *ctx, uint64_t local_ts, uint64_t f
 
 void rift_tracker_retry_video(rift_tracker_ctx *ctx, uint64_t now_ns)
 {
-	if (ctx)
+	/* Sleeping streams have nothing to retry, and the worker owns them until they settle */
+	if (ctx && ctx->video_state == OHMD_CV1TOUCH_VIDEO_ACTIVE && !ctx->video_transitioning)
 		for (size_t i = 0; i < ctx->n_sensors; i++)
 			rift_sensor_retry(ctx->sensors[i], now_ns);
 }
@@ -1532,6 +1777,7 @@ rift_tracker_free (rift_tracker_ctx *tracker_ctx)
 	free(h->requests);
 	free(h->done);
 	free(h->frees);
+	free(h->video_failures);
 	if (h->cond) ohmd_destroy_cond(h->cond);
 	if (h->lock) ohmd_destroy_mutex(h->lock);
 

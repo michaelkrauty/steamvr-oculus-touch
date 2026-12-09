@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 michaelkrauty
 
-//! The Settings tab: the controller angle, desktop integration and quick maintenance
+//! The Settings tab: the controller angle, sleep, desktop integration and quick maintenance
 //! shortcuts. Every change goes through the daemon or the CLI, which save it.
 
 use super::*;
+use actions::{SensorSleep, Sleep};
 
 /// What the window knows about the settings besides the daemon's status.
 #[derive(Default)]
@@ -15,6 +16,8 @@ pub struct Local {
     pub desktop: Option<bool>,
     /// A value just asked for, shown until the daemon's status confirms it.
     pub tilt: Option<(f64, Instant)>,
+    /// Sleep settings just asked for, likewise.
+    pub sleep: Option<(Sleep, Instant)>,
     /// The last change's error.
     pub message: Option<(Level, String)>,
     /// `finish-setup`: Some(None) while it runs, then its result.
@@ -44,7 +47,62 @@ impl Local {
         }) {
             self.tilt = None;
         }
+        if self
+            .sleep
+            .is_some_and(|(sleep, at)| Sleep::read(status) == sleep || at.elapsed() > CONFIRM)
+        {
+            self.sleep = None;
+        }
     }
+}
+
+/// The sleep settings shown: those just set, the daemon's, or the saved ones.
+fn sleep(view: &View) -> Sleep {
+    view.local
+        .sleep
+        .map(|s| s.0)
+        .or_else(|| view.snap.status.as_ref().map(Sleep::read))
+        .unwrap_or_else(|| Sleep::read(view.config.settings.as_ref().unwrap_or(&Value::Null)))
+}
+
+/// A checkbox that turns a timeout on or off (0) and a value for it while on. Returns
+/// the new timeout.
+fn timeout(
+    ui: &mut Ui,
+    enabled: bool,
+    label: &str,
+    tip: &str,
+    shown: u32,
+    (default, range, unit): (u32, std::ops::RangeInclusive<u32>, &str),
+) -> Option<u32> {
+    let mut new = None;
+    ui.horizontal(|ui| {
+        let mut on = shown > 0;
+        if ui
+            .add_enabled(enabled, egui::Checkbox::new(&mut on, label))
+            .on_hover_text(tip)
+            .on_disabled_hover_text(tip)
+            .changed()
+        {
+            new = Some(if on { default } else { 0 });
+        }
+        let id = ui.make_persistent_id(label);
+        let current = if on { shown } else { default };
+        let mut value = ui.data(|d| d.get_temp::<u32>(id)).unwrap_or(current);
+        let field = ui
+            .add_enabled(
+                enabled && on,
+                egui::DragValue::new(&mut value).range(range).suffix(unit),
+            )
+            .on_hover_text(tip);
+        if field.dragged() || field.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, value));
+        } else if field.drag_stopped() || field.lost_focus() || field.changed() {
+            ui.data_mut(|d| d.remove::<u32>(id));
+            new = new.or((value != current).then_some(value));
+        }
+    });
+    new
 }
 
 /// The angle shown: the one just set, the daemon's, or the saved one.
@@ -57,6 +115,13 @@ fn tilt(view: &View) -> f64 {
 }
 
 const TILT_TIP: &str = "How far the controllers are shown pitched from how they are tracked, with the front end up for positive angles. Some games hold a tool or a gun at an angle that feels wrong; tilting the controllers here changes how it sits in your hand. 0° shows them exactly as tracked.";
+const CONTROLLER_SLEEP_TIP: &str = "Let the controllers sleep after this long without moving; press a button to wake one. Keeping them awake drains their AA batteries faster and keeps the sensors awake too.";
+const DEEP_SLEEP_TIP: &str = "After this long in fast sleep, the sensors step down to deep sleep, which wakes slower but frees USB bandwidth. Unchecked, they stay in fast sleep.";
+const SENSOR_SLEEP: [(SensorSleep, &str, &str); 3] = [
+    (SensorSleep::Fast, "Fast", "The sensors stop sending video while the controllers sleep and wake in about 50 ms."),
+    (SensorSleep::Deep, "Deep", "The sensors power down while the controllers sleep, freeing USB bandwidth; they wake in about 1.3 s."),
+    (SensorSleep::Off, "Off", "The sensors keep sending video while the controllers sleep."),
+];
 const AUTOSTART_TIP: &str = "Start cv1touch's tray icon when you log in, so that its status and menu are always one click away. The tracking itself does not need it.";
 
 pub(super) fn tab(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
@@ -101,6 +166,55 @@ pub(super) fn tab(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
         });
         if !running {
             ui.label(weak("Start the daemon to change the angle."));
+        }
+    });
+    card(ui, |ui| {
+        title(ui, "Sleep");
+        let from = sleep(view);
+        let mut to = from;
+        if let Some(seconds) = timeout(
+            ui,
+            running,
+            "Put controllers to sleep when inactive",
+            CONTROLLER_SLEEP_TIP,
+            from.controllers,
+            (60, 5..=86400, " s"),
+        ) {
+            to.controllers = seconds;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Sensor sleep");
+            for (mode, label, tip) in SENSOR_SLEEP {
+                if ui
+                    .add_enabled(
+                        running,
+                        egui::Button::selectable(from.sensors == mode, label),
+                    )
+                    .on_hover_text(tip)
+                    .on_disabled_hover_text(tip)
+                    .clicked()
+                {
+                    to.sensors = mode;
+                }
+            }
+        });
+        if from.sensors == SensorSleep::Fast {
+            if let Some(minutes) = timeout(
+                ui,
+                running,
+                "Step down to deep sleep after",
+                DEEP_SLEEP_TIP,
+                from.deep_minutes,
+                (10, 1..=1440, " min"),
+            ) {
+                to.deep_minutes = minutes;
+            }
+        }
+        if to != from {
+            *action = Some(Action::Sleep(from, to));
+        }
+        if !running {
+            ui.label(weak("Start the daemon to change how things sleep."));
         }
     });
     card(ui, |ui| {
@@ -439,16 +553,30 @@ mod tests {
                 report: None,
                 local,
             };
-            tilt(&view)
+            (tilt(&view), sleep(&view))
         };
+        let defaults = Sleep::read(&Value::Null);
         // No daemon and no file: the daemon's defaults.
-        assert_eq!(shown(&snap, &config, &local), 0.0);
-        config.settings = Some(json!({"format": "cv1touch-settings", "tilt_deg": -7.5}));
-        assert_eq!(shown(&snap, &config, &local), -7.5);
+        assert_eq!(shown(&snap, &config, &local), (0.0, defaults));
+        config.settings = Some(json!({"format": "cv1touch-settings", "tilt_deg": -7.5,
+            "sensor_sleep_mode": "off"}));
+        let saved = Sleep {
+            sensors: SensorSleep::Off,
+            ..defaults
+        };
+        assert_eq!(shown(&snap, &config, &local), (-7.5, saved));
+        // An older daemon's status lacks the sleep fields: its defaults.
         snap.status = Some(json!({"tilt_deg": 3.0}));
-        assert_eq!(shown(&snap, &config, &local), 3.0);
+        assert_eq!(shown(&snap, &config, &local), (3.0, defaults));
+        let asked = Sleep {
+            controllers: 0,
+            ..defaults
+        };
         local.tilt = Some((10.5, Instant::now()));
-        assert_eq!(shown(&snap, &config, &local), 10.5);
+        local.sleep = Some((asked, Instant::now()));
+        assert_eq!(shown(&snap, &config, &local), (10.5, asked));
+        local.confirm(Some(&json!({"controller_sleep_timeout_s": 0})));
+        assert!(local.sleep.is_none());
     }
 
     #[cfg(target_os = "linux")]

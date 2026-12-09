@@ -32,6 +32,7 @@ static void rift_sensor_usb_stop (rift_sensor_device *device);
 static void rift_sensor_usb_free (rift_sensor_device *device);
 static void rift_sensor_usb_request_stop(rift_sensor_device *device);
 static void rift_sensor_usb_retry(rift_sensor_device *device, uint64_t now_ns);
+static bool rift_sensor_usb_standby(rift_sensor_device *device, bool standby);
 
 static rift_sensor_device_funcs usb_device_funcs =
 {
@@ -40,6 +41,7 @@ static rift_sensor_device_funcs usb_device_funcs =
 	rift_sensor_usb_free,
 	rift_sensor_usb_request_stop,
 	rift_sensor_usb_retry,
+	rift_sensor_usb_standby,
 };
 
 struct rift_sensor_usb_device
@@ -55,7 +57,10 @@ struct rift_sensor_usb_device
 	uint16_t usb_pid;
 	bool usb2_mode;
 
+	/* Interface 1 is on its streaming alternate setting, transfers running or in standby */
 	int stream_started;
+	/* AR0134 is currently held in 0x10d8 soft standby */
+	bool in_standby;
 	struct rift_sensor_uvc_stream uvc_stream;
 
 	rift_sensor_device_frame_cb frame_cb;
@@ -298,6 +303,7 @@ static bool rift_sensor_usb_start(rift_sensor_device *base_dev, uint8_t min_fram
 		base_dev->stream_status = dev->uvc_stream.start_status;
 	ASSERT_MSG(ret >= 0, fail, "could not start streaming\n");
 	dev->stream_started = 1;
+	dev->in_standby = false;
 
 	/* Enable radio sync */
 	switch (dev->usb_pid) {
@@ -365,12 +371,44 @@ static void rift_sensor_usb_retry(rift_sensor_device *device, uint64_t now_ns)
 		rift_sensor_uvc_stream_retry(&dev->uvc_stream, now_ns);
 }
 
+/* The AR0134 stops exposing before the transfers are reaped, and starts again only once they
+ * are resubmitted. */
+static bool rift_sensor_usb_standby(rift_sensor_device *device, bool standby)
+{
+	rift_sensor_usb_device *dev = (rift_sensor_usb_device *)device;
+	if (!dev->stream_started || dev->usb_pid != CV1_PID)
+		return false;
+	if (standby) {
+		if (rift_sensor_ar0134_set_standby(dev->usb_devh, true) < 0)
+			return false;
+		dev->in_standby = true;
+		rift_sensor_uvc_stream_pause(&dev->uvc_stream);
+		return true;
+	}
+	if (rift_sensor_uvc_stream_resume(&dev->uvc_stream) != 0)
+		return false;
+	if (rift_sensor_ar0134_set_standby(dev->usb_devh, false) < 0)
+		return false;
+	dev->in_standby = false;
+	return true;
+}
+
 void
 rift_sensor_usb_stop (rift_sensor_device *dev)
 {
 	rift_sensor_usb_device *udev = (rift_sensor_usb_device *)(dev);
 
 	if (udev->stream_started) {
+		bool was_standby = udev->in_standby;
+		udev->in_standby = false;
+		if (was_standby) {
+			/* Pause any transfers before letting the sensor free-run so no frame is queued
+			 * while the bridge drains its pipeline for alt 0. */
+			rift_sensor_uvc_stream_pause(&udev->uvc_stream);
+			if (udev->usb_pid == CV1_PID &&
+			    !__atomic_load_n(&udev->base.usb_gone, __ATOMIC_RELAXED))
+				(void)rift_sensor_ar0134_free_run(udev->usb_devh);
+		}
 		rift_sensor_uvc_stream_stop(&udev->uvc_stream);
 		udev->stream_started = false;
 	}
@@ -383,8 +421,7 @@ rift_sensor_usb_free (rift_sensor_device *base_dev)
 		return;
 
 	rift_sensor_usb_device *dev = (rift_sensor_usb_device *)(base_dev);
-	if (dev->stream_started)
-		rift_sensor_uvc_stream_stop(&dev->uvc_stream);
+	rift_sensor_usb_stop(base_dev);
 
 	rift_sensor_uvc_stream_clear(&dev->uvc_stream);
 

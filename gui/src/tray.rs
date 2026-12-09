@@ -340,7 +340,15 @@ fn summary(value: &Value) -> String {
             }
         })
         .collect();
-    let sensors = format!("{sensors} sensor{}", if sensors == 1 { "" } else { "s" });
+    let asleep = if value["video_suspended"] == true {
+        " asleep"
+    } else {
+        ""
+    };
+    let sensors = format!(
+        "{sensors} sensor{}{asleep}",
+        if sensors == 1 { "" } else { "s" }
+    );
     if hands.is_empty() {
         sensors
     } else {
@@ -1078,6 +1086,29 @@ mod tests {
             now,
         );
         assert_eq!(state.health(), Health::Ready);
+    }
+
+    /// Suspended sensor video is healthy; an unplugged sensor still needs attention through the
+    /// doctor's USB check, which sees past the suspended state.
+    #[test]
+    fn suspended_sensors_are_ready_and_unplugged_ones_still_warn() {
+        let now = Instant::now();
+        let asleep = json!({"engine_ready": true, "video_suspended": true,
+            "hands": [{"flags": 17}, {"flags": 17}],
+            "sensors": [{"serial": "A", "placed": 1, "video_suspended": true},
+                        {"serial": "B", "placed": 1, "video_suspended": true}]});
+        let mut state = HealthState {
+            doctor: Some((Health::Ready, now)),
+            ..Default::default()
+        };
+        state.status(&Ok(asleep.clone()), now);
+        assert_eq!(state.health(), Health::Ready);
+        assert_eq!(state.detail, "2 sensors asleep · L asleep R asleep");
+        let unplugged = json!({"daemon": {}, "checks": [{"name": "sensor_streams", "ok": false,
+            "detail": "B isn't connected: check its USB cable"}]});
+        state.doctor = Some((Health::from_doctor(&unplugged), now));
+        state.status(&Ok(asleep), now);
+        assert_eq!(state.health(), Health::Warning);
     }
 
     #[test]
