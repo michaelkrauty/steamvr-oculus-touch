@@ -45,7 +45,7 @@ Open **cv1touch** from the Start menu, or click the tray icon, to see the status
 | **Save report** | Saves one zip file with logs, settings and calibration and shows where it went. Nothing is uploaded. |
 | **Start daemon**, **Restart daemon**, **Stop daemon** | Manage the daemon by hand. The window and tray menu show the actions that apply. |
 
-Diagnostic reports automatically redact home paths, device serial numbers, hostnames, and network addresses (the report still contains your room's sensor calibration).
+Diagnostic reports automatically redact home paths, your login name, device serial numbers, and network addresses. The report still contains your room's sensor calibration, and SteamVR's log names your other VR devices and the VR applications that ran.
 
 The command-line tools are in `%LOCALAPPDATA%\Programs\cv1touch\bin`. `cv1touch sensors` shows whether each sensor has WinUSB; `cv1touch sensors remove` takes it off. Settings and calibration are in `%LOCALAPPDATA%\cv1touch`, and the daemon's log is `%LOCALAPPDATA%\cv1touch\state\logs\cv1touchd.log`.
 

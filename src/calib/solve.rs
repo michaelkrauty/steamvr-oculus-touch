@@ -823,7 +823,7 @@ mod tests {
         check(&sol, &Acceptance::default()).unwrap();
     }
 
-    /// Review Focus 2: wrong-but-confident sightings are rejected, not fitted.
+    /// Wrong-but-confident sightings are rejected, not fitted.
     #[test]
     fn solve_rejects_mislabelled_views() {
         let p = short(TrajectoryParams {
@@ -889,7 +889,7 @@ mod tests {
         assert!(err.contains("segments") && err.contains("wave"), "{err}");
     }
 
-    /// Review Focus 1: a sensor without enough usable observations is named, not installed.
+    /// A sensor without enough usable observations is named, not installed.
     #[test]
     fn sensor_without_enough_observations_is_an_error() {
         let (_, sol) = solve_trajectory(

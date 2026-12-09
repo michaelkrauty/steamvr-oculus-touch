@@ -41,7 +41,7 @@ Spread the sensors across USB controllers. If a sensor's video keeps stopping, `
 
 ## Priority limits (optional)
 
-On Linux, `cv1touchd` asks rtkit to raise the priority of its radio and USB threads. rtkit can take that priority away while the computer is overloaded; the daemon then asks again. With these limits installed, the daemon sets the priority itself and keeps its memory from being swapped out:
+On Linux, `cv1touchd` asks rtkit to raise the priority (nice level) of its radio and USB threads; it does not use real-time scheduling. rtkit can take that priority away while the computer is overloaded; the daemon then asks again. With these limits installed, the daemon sets the priority itself and keeps its memory from being swapped out:
 
 ```sh
 sudo install -D -m 0644 systemd/cv1touch-user-limits.conf "/etc/systemd/system/user@$(id -u).service.d/cv1touch-limits.conf"
@@ -72,7 +72,7 @@ Options (`python3 scripts/install.py --help`):
 - `--no-steamvr`: do not register the SteamVR driver.
 - `--no-build`, `--target-dir PATH`: reuse an existing release build.
 - `--artifacts DIR`: install a prepared bundle instead of building.
-- `--uninstall`: remove what the installer installed.
+- `--uninstall`: remove what the installer installed. The installer keeps a copy of itself as `lib/cv1touch/install.py` under the prefix, so it can uninstall without the source folder.
 
 If the installer cannot find SteamVR, set `CV1TOUCH_STEAMVR` to the SteamVR folder, and `CV1TOUCH_STEAM_ROOT` to the Steam folder that holds `config/steamvr.vrsettings`. If it says SteamVR's Oculus Touch input profile is missing, have Steam verify SteamVR's files and run it again.
 
@@ -95,7 +95,7 @@ systemctl --user start cv1touchd
 
 Pairing writes the headset's radio address into the controller without unpairing any previous controller, so several controllers for one hand can stay paired to the same headset. Two of them answer in the same radio slot and drown each other out while both are awake, so cv1touchd has the one you set down fall asleep within a few seconds; until it does, the one you picked up tracks poorly and misses button presses. A controller set down this way keeps falling asleep after a second of stillness until cv1touchd next sees it wake or its battery is taken out.
 
-`--listen` lists the controllers that ask without pairing any, and `--normal` returns a headset left in pairing mode back to normal mode. The headset returns to normal mode at the end, or on Ctrl+C, and every run saves what was paired before and after in `$XDG_STATE_HOME/cv1touch/pairing/` (on Windows, `%LOCALAPPDATA%\cv1touch\state\pairing\`).
+`--listen` lists the controllers that ask without pairing any, `--events` runs pairing for a graphical front end with one JSON object per line, and `--normal` returns a headset left in pairing mode back to normal mode. The headset returns to normal mode at the end, or on Ctrl+C, and every run saves what was paired before and after in `$XDG_STATE_HOME/cv1touch/pairing/` (on Windows, `%LOCALAPPDATA%\cv1touch\state\pairing\`).
 
 ## Guided setup
 
@@ -160,7 +160,9 @@ A sensor that is bumped or moved is placed again automatically while at least tw
 
 Plug sensors in or out while the daemon runs; it notices within about two seconds. `cv1touch status` and `cv1touch doctor` say why a new sensor is waiting and what to do. There is no fixed sensor limit, only USB bandwidth and CPU. To keep a sensor closed, pass `--ignore-sensor SERIAL` to `cv1touchd` (repeatable).
 
-To add a sensor to a calibrated room, log both controllers moving where it and the calibrated sensors can see them, then place it:
+To add a sensor to a calibrated room, run `cv1touch setup --redo sensors` (or redo Sensor positions in the desktop app). With the calibrated sensors where they were, setup places only the new ones and keeps the existing calibration.
+
+To place one by hand instead, log both controllers moving where it and the calibrated sensors can see them, then place it:
 
 ```sh
 dir="${XDG_STATE_HOME:-$HOME/.local/state}/cv1touch"
@@ -184,7 +186,9 @@ cv1touch calibrate place SERIAL "$dir/add-sensor.rec"
 | Buttons and sticks | `cv1touch calibrate inputs` |
 | Headset alignment | `cv1touch register --headset` |
 
-Solvers reject captures that are too short or inconsistent and keep the previous calibration. `--force` skips those checks; it is for diagnosis only. Restart the daemon after writing a calibration from the command line: `systemctl --user restart cv1touchd`.
+`cv1touch calibrate inputs --hand left|right` recalibrates one hand.
+
+Solvers reject captures that are too short or inconsistent and keep the previous calibration. `--force` skips those checks; it is for diagnosis only. `cv1touch calibrate`, `calibrate inputs`, `fit-render` and `register --headset` load their result into the running daemon (`calibrate inputs --out` only writes the file). `calibrate solve` only writes its file. After `calibrate refine`, `calibrate gravity` or `calibrate place` with `--write`, restart the daemon: `systemctl --user restart cv1touchd`.
 
 ## Upgrade
 

@@ -181,10 +181,9 @@ fn final_residual_counts() {
     let new_count = PROJECTIONS.with(Cell::get);
     assert_eq!(result_bits(&old), result_bits(&new));
     assert_eq!(new.unwrap().pairs.len(), 12);
-    // Two successful 12-pair final evaluations; no metrics or outlier pass skipped.
-    assert_eq!((old_count, new_count), (1128, 984));
-    assert_eq!(old_count - new_count, 144);
-    println!("12-pair fit camera projections: {old_count} -> {new_count}, saved 144");
+    // Analytical Jacobians: one projection per LED evaluation on both paths.
+    assert_eq!((old_count, new_count), (192, 192));
+    println!("12-pair fit camera projections: {old_count} -> {new_count}");
 }
 
 #[test]

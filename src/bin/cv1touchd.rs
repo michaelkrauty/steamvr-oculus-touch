@@ -3370,7 +3370,7 @@ fn service_sensors(
                     )
                     .is_empty();
                     notes.push(if unposed {
-                        format!("sensor {serial}: opened {plugged} s after it was plugged in ({times}); it has no calibrated pose, so it only observes (run `cv1touch calibrate`)")
+                        format!("sensor {serial}: opened {plugged} s after it was plugged in ({times}); it has no calibrated pose, so it only observes (run cv1touch calibrate)")
                     } else {
                         format!("sensor {serial}: tracking with it now ({plugged} s after it was plugged in; {times})")
                     });
@@ -3641,7 +3641,7 @@ fn engine_session(
     clear_sensor_events(d);
     d.sensor_removals.lock().unwrap().clear();
     for serial in modes::unposed_sensors(opts, &open) {
-        log!("sensor {serial} has no calibrated pose: it only observes (run `cv1touch calibrate`)");
+        log!("sensor {serial} has no calibrated pose: it only observes (run cv1touch calibrate)");
     }
     let link = RadioLink::default();
     // dropped after the scope below has joined the radio thread and the engine loop returned
@@ -6591,7 +6591,7 @@ fn write_reposed(
     let current = setup::fingerprint(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if current != loaded.sha256 {
         return Err(format!(
-            "{} changed since the daemon loaded it: restart cv1touchd, or run `cv1touch calibration load`, to use it as it is",
+            "{} changed since the daemon loaded it: restart cv1touchd, or run cv1touch calibration load, to use it as it is",
             path.display()
         ));
     }
@@ -10775,7 +10775,7 @@ fn startup_calibration(
     // only a file known to be absent is no calibration; one that can't be looked for is an error
     if !explicit && matches!(path.try_exists(), Ok(false)) {
         log!(
-            "no calibration at {}: provisional placement (run `cv1touch setup`)",
+            "no calibration at {}: provisional placement (run cv1touch setup)",
             path.display()
         );
         return Ok((modes::provisional(base), "provisional".into(), None, None));
@@ -10786,9 +10786,7 @@ fn startup_calibration(
             Ok((o, "calibrated".into(), Some(path), None))
         }
         Err(e) if !explicit => {
-            log!(
-                "{e}: provisional placement until it is fixed or replaced (run `cv1touch doctor`)"
-            );
+            log!("{e}: provisional placement until it is fixed or replaced (run cv1touch doctor)");
             Ok((
                 modes::provisional(base),
                 "provisional".into(),
@@ -11818,6 +11816,9 @@ mod tests {
         alert.update(Some((1.2, 1)));
         let mut info = engine::FrameInfo::default();
         info.serial[0] = b'A' as _;
+        // A window the worker could not take (its exchange was briefly locked) is unknown. That
+        // is the production behavior, so a matched window is retried until one is measured.
+        let mut base = 1;
         for (window, xs) in [(0, vec![101.2]), (1, vec![99.4, 101.2])] {
             let blobs: Vec<_> = xs
                 .into_iter()
@@ -11828,24 +11829,28 @@ mod tests {
                     ..Default::default()
                 })
                 .collect();
-            for k in 0..=100 {
-                info.frame_start_host_ns =
-                    1 + window * LANDMARK_WINDOW_NS + k * LANDMARK_WINDOW_NS / 100;
-                watch.frame(&info, &blobs);
-                watch.poll(&d, info.frame_start_host_ns);
-            }
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while if window == 0 {
-                !d.landmark_shifts.lock().unwrap().contains_key("A")
-            } else {
-                !watch.missing.contains_key("A")
-            } {
-                watch.poll(&d, info.frame_start_host_ns);
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "landmark worker timed out"
-                );
-                thread::sleep(Duration::from_millis(1));
+            for _attempt in 0..10 {
+                watch.missing.clear();
+                for k in 0..=100 {
+                    info.frame_start_host_ns = base + k * LANDMARK_WINDOW_NS / 100;
+                    watch.frame(&info, &blobs);
+                    watch.poll(&d, info.frame_start_host_ns);
+                }
+                base += LANDMARK_WINDOW_NS;
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !watch.missing.contains_key("A")
+                    && (window == 1 || !d.landmark_shifts.lock().unwrap().contains_key("A"))
+                {
+                    watch.poll(&d, info.frame_start_host_ns);
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "landmark worker timed out"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                if window == 1 || !watch.missing.contains_key("A") {
+                    break;
+                }
             }
             assert_eq!(
                 d.landmark_shifts.lock().unwrap().contains_key("A"),

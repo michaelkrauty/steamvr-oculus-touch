@@ -252,9 +252,10 @@ pub fn redone_after(stage: Stage) -> &'static [Stage] {
         _ => &[],
     }
 }
+#[cfg(test)]
 /// Remember an exact successful capture before running its solver. Saving this
 /// checkpoint does not claim that calibration succeeded.
-pub fn record_capture(
+pub(crate) fn record_capture(
     stage: Stage,
     snapshot: &Snapshot,
     checkpoint: &mut Checkpoint,

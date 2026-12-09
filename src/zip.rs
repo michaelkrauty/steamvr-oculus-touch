@@ -71,7 +71,7 @@ fn unix_time_field(at: SystemTime) -> [u8; 9] {
 /// a space or a dot, none a name Windows keeps for devices (CON, NUL, COM1, with or without an
 /// extension), and no control character or one of `\:<>"|?*` anywhere: a name every system's
 /// unpacker writes where it says.
-fn plain_name(name: &str) -> bool {
+pub fn plain_name(name: &str) -> bool {
     let device = |part: &str| {
         let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
         matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")

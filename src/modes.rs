@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(o.fixed_poses[0].serial, "WMTD000000001");
     }
 
-    /// Review Focus 4: a bad file is an error (the daemon then keeps its current mode).
+    /// A bad file is an error (the daemon then keeps its current mode).
     #[test]
     fn failed_load_is_an_error_and_changes_nothing() {
         let tmp = tempfile::tempdir().unwrap();

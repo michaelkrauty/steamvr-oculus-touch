@@ -409,12 +409,6 @@ pub struct RefTrack {
     pub kind: String,
 }
 
-impl RefTrack {
-    pub fn is_controller(&self) -> bool {
-        self.kind.is_empty() || self.kind == "controller"
-    }
-}
-
 pub fn truth_samples(rows: &[[f64; 8]]) -> Vec<TruthSample> {
     rows.iter()
         .map(|s| TruthSample {

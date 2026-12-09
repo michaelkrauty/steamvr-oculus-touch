@@ -571,7 +571,7 @@ mod tests {
         );
     }
 
-    /// Review Focus 4 (file side): every malformed file is refused with a reason.
+    /// Every malformed file is refused with a reason.
     #[test]
     fn rejects_other_versions_duplicates_and_bad_quaternions() {
         let mut f = CalibrationFile::example();

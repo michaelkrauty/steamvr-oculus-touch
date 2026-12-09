@@ -6,6 +6,7 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ### Added
 
+- `cv1touch report` also includes setup logs, base-station layouts, controller render offsets, the last pairing record, seven days of the daemon's journal and component versions.
 - `cv1touch status --json` reports the radio and USB threads' priority (`priority`) and whether memory is locked (`memory_lock`). `cv1touch status` shows them only when a thread has lost its priority or locking failed.
 - `cv1touch status --json` reports whether `cv1touchd` has the Rift CV1 headset open and why its last attempt failed (`rift`), and why the saved sensor calibration could not be loaded (`calibration_error`).
 - `cv1touch doctor` and `cv1touch setup` first check that the Rift CV1 headset is connected over USB, and say so plainly when it is not. The desktop app shows an unplugged or unavailable headset as its headline.
@@ -15,6 +16,10 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ### Changed
 
+- Diagnostic reports redact more personal data, such as user names in paths, device serials and network addresses in every included file.
+- Tracking logs and setup recordings are created readable only by your user (mode 0600).
+- Fisheye camera fitting uses exact derivatives of the lens model instead of numerical ones, so calibration solves are faster and more precise.
+- Removed unused example programs and a benchmark from the source tree.
 - Headset alignment asks you to press A first and then hold the controllers against the headset during the 10-second countdown, so pressing A cannot move them. To cancel, take a controller off the headset and press B.
 - Redoing Sensor positions keeps Headset alignment when the sensors are where they were, instead of always asking for it again.
 - Setup keeps only the newest recording of each stage and its five newest logs, so old setup recordings no longer fill the disk.
@@ -28,6 +33,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ### Fixed
 
+- A test that could fail intermittently on a busy machine is now reliable.
+- Documentation: thread priority (a nice level, not real-time scheduling), adding a sensor through setup, which calibration commands reload the daemon, sensor start retries, `cv1touch sensors` on Linux, the installer's uninstall copy, and missing command options. `cv1touch` usage now lists `calibrate inputs --hand`, `eval-capture --frames` and `steamvr check-stopped`, and its help lists `cv1touch sensors` on Linux too.
 - Headset alignment checks that SteamVR is running and tracking the headset before you put it on, and says which of the two is wrong, instead of failing after the countdown.
 - A headset alignment that runs out of time is a failure: it ends with three quick pulses and says what was missing, instead of the one long pulse that means success.
 - Setup says "finish Sensor positions first" where it said "load the saved sensor calibration before this stage". When its progress file cannot be read, it names the file and says to delete it and run setup again; your calibration is unchanged.

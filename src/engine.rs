@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 michaelkrauty
 
-//! Safe wrapper over the vendored OpenHMD engine. Not Send: create and use it on one thread
-//! (OpenHMD does no locking with its auto-update thread disabled).
+//! Safe wrapper over the vendored OpenHMD engine. Not Send: create and use it on one thread, the
+//! engine thread, with OpenHMD's auto-update thread disabled. Only `SensorRetirement` reaches it
+//! from another thread.
 
 use std::ffi::{c_char, c_int};
 #[cfg(feature = "engine")]

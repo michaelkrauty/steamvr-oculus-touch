@@ -1,6 +1,6 @@
 #!/bin/sh
 # The driver exports only HmdDriverFactory and needs no C++ runtime from the host: vrserver
-# loads it beside SteamVR's own runtime libraries (Review Focus 3).
+# loads it beside SteamVR's own runtime libraries.
 set -e
 so="$1"
 exports=$(nm -D --defined-only "$so" | awk '{print $NF}' | grep -v -E '^(_init|_fini|__bss_start|_edata|_end)$' || true)

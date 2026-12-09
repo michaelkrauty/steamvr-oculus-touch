@@ -454,7 +454,8 @@ pub fn save(dir: &Path, d: &Dropout, unix_s: u64) -> io::Result<PathBuf> {
     );
     let path = dir.join(&name);
     let tmp = dir.join(format!(".{name}.tmp"));
-    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+    let _ = std::fs::remove_file(&tmp);
+    let written = crate::platform::fs::create_private(&tmp).and_then(|mut f| {
         f.write_all(&encode(d))?;
         f.sync_all()
     });
@@ -1100,6 +1101,23 @@ mod tests {
     }
 
     /// A recording is what `recorder::Reader` reads back, and the directory keeps the newest ten.
+    #[cfg(unix)]
+    #[test]
+    fn saved_recordings_are_private_to_their_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let d = Dropout {
+            hand: 0,
+            last_report_ns: S,
+            began_in_use: false,
+            skipped_records: 0,
+            records: Vec::new(),
+        };
+        let path = save(tmp.path(), &d, 1).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
     #[test]
     fn saved_recordings_read_back_and_the_newest_are_kept() {
         let tmp = tempfile::tempdir().unwrap();

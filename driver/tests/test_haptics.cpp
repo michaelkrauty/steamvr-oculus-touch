@@ -29,7 +29,7 @@
 
 using namespace cv1t;
 
-/* Review Focus 5: what apps send, into what the daemon accepts. */
+/* what apps send, into what the daemon accepts. */
 static void clamps_what_apps_send()
 {
 	const float nan = std::numeric_limits<float>::quiet_NaN();

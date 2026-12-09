@@ -2333,7 +2333,7 @@ fn run_events(redo: Option<Stage>) -> i32 {
 const KEPT_LOGS: usize = 5;
 
 /// A file setup wrote: `setup-<Stage>-<ns>.rec`, `.truth.json` or `.log`, as (stage, ns, log).
-fn setup_file(name: &str) -> Option<(&str, u64, bool)> {
+pub(super) fn setup_file(name: &str) -> Option<(&str, u64, bool)> {
     let rest = name.strip_prefix("setup-")?;
     let (stage, rest) = rest.split_once('-')?;
     let (ns, ext) = rest.split_once('.')?;

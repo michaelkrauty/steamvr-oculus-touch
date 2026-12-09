@@ -28,7 +28,7 @@
 //! written after the frame's FRAME_OBS; additive to v2).
 //! Tracking threads only copy into a ring under a mutex (no I/O); a writer thread does the file I/O.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -256,9 +256,10 @@ impl SessionInfo {
         (sensors, new)
     }
 
+    #[cfg(test)]
     /// Like `plan`, but keys each controller's LED model by its content hash so a live controller
     /// swap during an active recording writes a new `LED_MODEL` record.
-    pub fn plan_models(
+    pub(crate) fn plan_models(
         &mut self,
         sensors: &[String],
         models: &[(i32, Option<u64>)],
@@ -302,9 +303,10 @@ impl SessionInfo {
         (sensors, actions)
     }
 
+    #[cfg(test)]
     /// Marks controller `device`'s LED model (`model_hash`) written; true if this device had no
     /// model yet or its model changed since the last record.
-    pub fn model_written(&mut self, device: i32, model_hash: u64) -> bool {
+    pub(crate) fn model_written(&mut self, device: i32, model_hash: u64) -> bool {
         self.model_generation_written(device, model_hash, 0) == ModelRecord::Model
     }
 
@@ -393,8 +395,8 @@ pub struct Stats {
 }
 
 /// Absolute ceilings leave room for long evaluation captures; free space is checked separately.
-pub const RECORDING_BYTES: u64 = 8 << 30;
-pub const FRAME_RECORDING_BYTES: u64 = 16 << 30;
+pub(crate) const RECORDING_BYTES: u64 = 8 << 30;
+pub(crate) const FRAME_RECORDING_BYTES: u64 = 16 << 30;
 
 fn disk_reserve(space: DiskSpace) -> u64 {
     // More than thirty 64 MiB rings even on a small disk; at most 20 GiB on a large one.
@@ -679,7 +681,7 @@ impl ReservedRecording<'_> {
             path,
             start_host_ns,
             || {
-                let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+                let file = crate::platform::fs::create_private(path)?;
                 Ok(Box::new(FileSink {
                     file,
                     path: path.to_path_buf(),
@@ -912,7 +914,7 @@ impl Recorder {
         self.start_with_frames(path, start_host_ns, false)
     }
 
-    pub fn start_with_frames(
+    pub(crate) fn start_with_frames(
         &self,
         path: &Path,
         start_host_ns: u64,
@@ -1011,10 +1013,7 @@ impl Recorder {
     pub fn start_in_background(&self, path: &Path, start_host_ns: u64) -> Result<Starting, String> {
         let file_path = path.to_path_buf();
         self.start_in_background_with(path, start_host_ns, move || {
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&file_path)?;
+            let file = crate::platform::fs::create_private(&file_path)?;
             Ok(Box::new(FileSink {
                 file,
                 path: file_path,
@@ -1321,7 +1320,8 @@ impl Recorder {
         self.stop_wait(None, None)
             .map_or_else(|| self.stats(), |s| s.stats)
     }
-    pub fn stop_if(&self, path: &Path) -> Option<Stats> {
+    #[cfg(test)]
+    pub(crate) fn stop_if(&self, path: &Path) -> Option<Stats> {
         self.stop_wait(Some(path), None).map(|s| s.stats)
     }
 
@@ -1532,7 +1532,7 @@ pub fn decode_frame_obs(payload: &[u8]) -> Option<(FrameInfo, Vec<Blob>)> {
 /// A GRAY8 frame as its rows' runs of pixels above `floor`: tracking frames are black but for the
 /// blobs, so this keeps every visible pixel at a few kilobytes a frame. Payload: the frame info,
 /// width, height (u16 each), floor (u8), three pad bytes, then (y, x, n: u16; n pixels) per run.
-pub fn encode_frame(
+pub(crate) fn encode_frame(
     info: &FrameInfo,
     width: usize,
     height: usize,
@@ -1868,6 +1868,7 @@ mod tests {
     use super::*;
     use crate::shm::HAND_RIGHT;
     use std::ffi::c_char;
+    use std::fs::OpenOptions;
 
     fn blobs() -> [Blob; 2] {
         [
@@ -1910,6 +1911,19 @@ mod tests {
         info.serial[..3].copy_from_slice(&[b'W' as c_char, b'M' as c_char, b'T' as c_char]);
         let b = blobs();
         r.write(FRAME_OBS, 444, &[as_bytes(&info), slice_bytes(&b)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recordings_are_private_to_their_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Recorder::new(4096);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cv1t-private.rec");
+        r.start(&path, 1).unwrap();
+        r.stop();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
@@ -2607,7 +2621,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// Review Focus 4: failures are reported, nothing is overwritten, the recorder stays inactive.
+    /// failures are reported, nothing is overwritten, the recorder stays inactive.
     #[test]
     fn start_errors() {
         let r = Recorder::new(1 << 16);

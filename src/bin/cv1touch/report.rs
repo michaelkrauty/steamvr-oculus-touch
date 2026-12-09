@@ -2,13 +2,15 @@
 // Copyright 2026 michaelkrauty
 
 //! `cv1touch report`: one zip file with what it takes to see what went wrong on someone else's
-//! computer. A summary (version, system, `doctor`'s checks, the Oculus USB devices and the
-//! drivers they run with, which programs run, the daemon's status, setup's state), the daemon's
-//! and SteamVR's logs (their ends), cv1touch's settings and calibration with its record of headset
-//! alignments, and the radio's traffic
-//! around the controllers' last dropouts (`cv1touch::flight`). Nothing else: no other recordings,
-//! nothing outside cv1touch's and SteamVR's files. Home paths, device serial numbers, journal
-//! hostnames and network addresses are redacted automatically from text entries.
+//! computer. A summary (versions of cv1touch, its daemon and its SteamVR driver, system,
+//! `doctor`'s checks, the Oculus USB devices and the drivers they run with, which programs run,
+//! the daemon's status, setup's state), the daemon's logs and last week of its journal, SteamVR's
+//! logs (their ends), the newest setup stage logs and pairing record, cv1touch's settings,
+//! calibration, station layouts and render offsets with its record of headset alignments, the
+//! driver's manifest, and the radio's traffic around the controllers' last dropouts
+//! (`cv1touch::flight`). Nothing else: no other recordings, nothing outside cv1touch's and
+//! SteamVR's files. Home paths, the login name, device serial numbers, the hostname field of
+//! journal lines and network addresses are redacted automatically from text entries.
 
 use super::*;
 use cv1touch::calendar::Utc;
@@ -20,6 +22,54 @@ use std::io::{Read, Seek, SeekFrom};
 const LOG_TAIL: u64 = 4 << 20;
 /// How many of the newest dropout recordings a report sends.
 const DROPOUTS: usize = 3;
+/// How many of the newest setup stage logs a report sends.
+const SETUP_LOGS: usize = 5;
+
+/// The files directly in `dir` whose names `keep` accepts, newest first.
+fn newest(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| keep(&e.file_name().to_string_lossy()))
+        .map(|e| (modified(&e.path()), e.path()))
+        .collect();
+    found.sort_by(|a, b| b.cmp(a));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn is_setup_log(name: &str) -> bool {
+    super::guided_setup::setup_file(name).is_some_and(|(_, _, log)| log)
+}
+
+/// A record `cv1touch pair` saved: `<unix seconds>-<check|before|after>.json`.
+fn is_pairing_record(name: &str) -> bool {
+    name.strip_suffix(".json")
+        .and_then(|n| n.split_once('-'))
+        .is_some_and(|(s, label)| {
+            !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && matches!(label, "check" | "before" | "after")
+        })
+}
+
+/// A pairing record without the radio addresses that identify the hardware: the headset's
+/// and each controller's. `None` if it is not JSON.
+fn pairing_without_addresses(data: &[u8]) -> Option<Vec<u8>> {
+    let mut record: serde_json::Value = serde_json::from_slice(data).ok()?;
+    let object = record.as_object_mut()?;
+    object.remove("headset");
+    if let Some(devices) = object.get_mut("devices").and_then(|d| d.as_array_mut()) {
+        for info in devices.iter_mut().filter_map(|d| d.get_mut("info")) {
+            if let Some(info) = info.as_object_mut() {
+                info.remove("address");
+            }
+        }
+    }
+    serde_json::to_vec_pretty(&record).ok()
+}
 
 /// At most the last `max` bytes of `data`, from the start of a line, with a note saying how much
 /// was left out; `before` bytes came before `data` (left out already).
@@ -163,6 +213,8 @@ fn summary(created: SystemTime, report: &mut Report) -> String {
             cv1touch::ffi::CV1T_SHM_VERSION
         ),
         format!("System: {}", platform::system::description()),
+        format!("Daemon: {}", daemon_version()),
+        format!("SteamVR driver: {}", driver_library_metadata()),
         String::new(),
         "Checks (cv1touch doctor)".into(),
     ];
@@ -234,6 +286,59 @@ fn summary(created: SystemTime, report: &mut Report) -> String {
     text.join("\n") + "\n"
 }
 
+/// What the installed daemon says its version is (`cv1touchd --version`), from beside this
+/// program, where both are installed.
+fn daemon_version() -> String {
+    let name = if cfg!(windows) {
+        "cv1touchd.exe"
+    } else {
+        "cv1touchd"
+    };
+    let Some(path) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(name)))
+    else {
+        return "cannot find it".into();
+    };
+    let mut command = Command::new(&path);
+    platform::process::without_window(&mut command);
+    match command
+        .arg("--version")
+        .stdin(process::Stdio::null())
+        .stderr(process::Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            format!("{text} ({})", file_metadata(&path))
+        }
+        Ok(out) => format!("{} --version: {}", path.display(), out.status),
+        Err(e) => format!("{}: {e}", path.display()),
+    }
+}
+
+/// The installed driver library's size and modification time.
+fn driver_library_metadata() -> String {
+    let lib = if cfg!(windows) {
+        "bin/win64/driver_cv1touch.dll"
+    } else {
+        "bin/linux64/driver_cv1touch.so"
+    };
+    let path = steamvr::driver_dir().join(lib);
+    format!("{} ({})", path.display(), file_metadata(&path))
+}
+
+fn file_metadata(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) => format!(
+            "{} bytes, modified {}",
+            m.len(),
+            m.modified().map_or("unknown".into(), |t| Utc::of(t).iso())
+        ),
+        Err(e) => e.to_string(),
+    }
+}
+
 /// Drain the whole stream, retaining only the suffix and one byte of line-boundary context.
 /// Memory is bounded by `max`, even for a single unterminated line; I/O is not bounded.
 #[cfg(unix)]
@@ -282,14 +387,16 @@ fn journal_output(command: &mut Command) -> io::Result<(process::ExitStatus, Vec
     Ok((status?, data?))
 }
 
-/// The daemon's journal for this boot (Linux, where systemd runs it).
+/// The daemon's journal for the last week (Linux, where systemd runs it): a problem from an
+/// earlier boot is often what the report is about.
 #[cfg(unix)]
 fn journal(report: &mut Report) {
     let output = journal_output(Command::new("journalctl").args([
         "--user",
         // Not `-u cv1touchd`: journald files many of the daemon's lines under another scope.
         "_COMM=cv1touchd",
-        "-b",
+        "--since",
+        "7 days ago",
         "--no-pager",
         "-o",
         "short-iso-precise",
@@ -314,7 +421,7 @@ fn journal(_report: &mut Report) {}
 
 /// The settings and calibration cv1touch keeps, which are small, by the folder they go in; not
 /// its recordings.
-fn kept() -> [(&'static str, PathBuf); 9] {
+fn kept() -> [(&'static str, PathBuf); 11] {
     [
         ("config", file::default_path()),
         ("config", align::registration_path()),
@@ -327,6 +434,8 @@ fn kept() -> [(&'static str, PathBuf); 9] {
         // how far each headset alignment moved the controllers: whether the headset's space
         // stays put from one session to the next
         ("state", align::history_path()),
+        ("state", align::layouts_path()),
+        ("state", align::auto_render_path()),
     ]
 }
 
@@ -378,6 +487,43 @@ fn collect() -> Report {
         let name = format!("state/{}", path.file_name().unwrap().to_string_lossy());
         report.recording(&name, &path);
     }
+    for path in newest(&dirs.state, is_setup_log)
+        .into_iter()
+        .take(SETUP_LOGS)
+    {
+        let name = format!("state/{}", path.file_name().unwrap().to_string_lossy());
+        report.log(&name, &path, false);
+    }
+    if let Some(path) = newest(&dirs.state.join("pairing"), is_pairing_record)
+        .into_iter()
+        .next()
+    {
+        let name = format!(
+            "state/pairing/{}",
+            path.file_name().unwrap().to_string_lossy()
+        );
+        report.log(&name, &path, false);
+        if let Some((n, data, _)) = report.files.last_mut().filter(|(n, ..)| *n == name) {
+            match pairing_without_addresses(data) {
+                Some(clean) => *data = clean,
+                None => {
+                    report.missing.push(format!("{n}: not a pairing record"));
+                    report.files.pop();
+                }
+            }
+        }
+    }
+    let driver = steamvr::driver_dir();
+    report.log(
+        "driver/driver.vrdrivermanifest",
+        &driver.join("driver.vrdrivermanifest"),
+        false,
+    );
+    report.log(
+        "driver/cv1touch-owned.json",
+        &driver.join(".cv1touch-owned.json"),
+        false,
+    );
     report.listing(&dirs.config);
     report.listing(&dirs.state);
     // an interrupted log rotation leaves its logs in a staging folder and can leave a file in
@@ -473,7 +619,16 @@ struct Redactor {
     home_patterns: Vec<HomePattern>,
     /// `(uppercase_serial, alias)`, sorted longest-serial-first.
     serials: Vec<(String, String)>,
+    /// Login names redacted wherever they stand as a whole word.
+    users: Vec<String>,
+    /// Controller fingerprints seen so far, shared by every entry so one controller keeps one
+    /// alias across the whole report.
+    controllers: std::cell::RefCell<Vec<String>>,
 }
+
+/// JSON keys whose values are schema labels (`left`, `right`, ...), never personal text, so a
+/// login name that happens to match a label does not rewrite it.
+const LABEL_KEYS: [&str; 6] = ["hand", "side", "device", "kind", "role", "mode"];
 
 impl Redactor {
     fn discover(home_dirs: &[String], texts: &[&str]) -> Self {
@@ -547,10 +702,16 @@ impl Redactor {
         Self {
             home_patterns,
             serials,
+            users: Vec::new(),
+            controllers: Default::default(),
         }
     }
 
     fn redact_str(&self, input: &str, is_journal: bool) -> String {
+        self.redact_str_users(input, is_journal, true)
+    }
+
+    fn redact_str_users(&self, input: &str, is_journal: bool, users: bool) -> String {
         let mut s = if is_journal {
             redact_journal_hostnames(input)
         } else {
@@ -560,9 +721,13 @@ impl Redactor {
             s = replace_home_path(&s, &pat.needle, pat.case_insensitive);
         }
         s = redact_generic_user_paths(&s);
+        for user in self.users.iter().filter(|_| users) {
+            s = replace_user(&s, user);
+        }
         for (serial_upper, alias) in &self.serials {
             s = replace_serial(&s, serial_upper, alias);
         }
+        s = redact_radio_addresses(&s);
         s = redact_network_addresses(&s);
         s
     }
@@ -580,12 +745,77 @@ impl Redactor {
         }
         out
     }
+
+    /// A JSON file with only its string values redacted, so keys, literals and layout stay as
+    /// they were; `None` if it does not parse, since text redaction cannot find the
+    /// controller identities it may hold.
+    fn redact_json(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        serde_json::from_str::<serde_json::Value>(text).ok()?;
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        let mut key = String::new();
+        let mut controllers = self.controllers.borrow_mut();
+        while let Some(open) = rest.find('"') {
+            out.push_str(&rest[..=open]);
+            let body = &rest[open + 1..];
+            let mut close = 0;
+            let mut escaped = false;
+            for (i, b) in body.bytes().enumerate() {
+                match b {
+                    _ if escaped => escaped = false,
+                    b'\\' => escaped = true,
+                    b'"' => {
+                        close = i;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let (value, after) = body.split_at(close);
+            let is_key = after[1..].trim_start().starts_with(':');
+            let literal = &rest[open..open + close + 2];
+            let decoded = serde_json::from_str::<String>(literal).unwrap_or_default();
+            let replaced = if is_key {
+                key = decoded;
+                None
+            } else if key == "identity" || key == "partner" {
+                // Controller fingerprints are stable across sessions; an alias per report keeps
+                // mirrored pairs linkable without publishing them.
+                let n = match controllers.iter().position(|c| *c == decoded) {
+                    Some(n) => n,
+                    None => {
+                        controllers.push(decoded);
+                        controllers.len() - 1
+                    }
+                };
+                Some(format!("CONTROLLER-{}", n + 1))
+            } else {
+                let users = !LABEL_KEYS.contains(&key.as_str());
+                Some(self.redact_str_users(&decoded, false, users)).filter(|r| *r != decoded)
+            };
+            match replaced {
+                Some(r) => {
+                    out.pop();
+                    out.push_str(&serde_json::to_string(&r).unwrap());
+                }
+                None => {
+                    out.push_str(value);
+                    out.push('"');
+                }
+            }
+            rest = &after[1..];
+        }
+        out.push_str(rest);
+        Some(out.into_bytes())
+    }
 }
 
 fn redact_report(
     summary: &mut String,
-    files: &mut [(String, Vec<u8>, SystemTime)],
+    files: &mut Vec<(String, Vec<u8>, SystemTime)>,
     homes: &[String],
+    users: &[String],
 ) {
     let mut owned_texts: Vec<String> = Vec::new();
     for (name, data, _) in files.iter() {
@@ -603,15 +833,144 @@ fn redact_report(
     for t in &owned_texts {
         refs.push(t.as_str());
     }
-    let redactor = Redactor::discover(homes, &refs);
+    let mut redactor = Redactor::discover(homes, &refs);
+    redactor.users = users.to_vec();
     *summary = redactor.redact_str(summary, false);
-    for (name, data, _) in files.iter_mut() {
+    files.retain_mut(|(name, data, _)| {
         if is_binary_entry(name) {
-            continue;
+            return true;
         }
-        let is_journal = name == "logs/journal.txt";
-        *data = redactor.redact_bytes(data, is_journal);
+        if name.ends_with(".json") {
+            let Some(redacted) = redactor.redact_json(data) else {
+                let name = redactor.redact_str(name, false);
+                summary.push_str(&format!(
+                    "\nOmitted {name}: not valid JSON, so its identities could not be redacted.\n"
+                ));
+                return false;
+            };
+            *data = redacted;
+        } else {
+            *data = redactor.redact_bytes(data, name == "logs/journal.txt");
+        }
+        true
+    });
+}
+
+/// The login name, from the environment and from standard user home directories
+/// (`/home/<name>`, `/Users/<name>`, `C:\Users\<name>`).
+fn local_user_names(homes: &[String]) -> Vec<String> {
+    let mut users: Vec<String> = Vec::new();
+    let from_env = ["USER", "LOGNAME", "USERNAME"]
+        .into_iter()
+        .filter_map(|var| std::env::var(var).ok());
+    let from_homes = homes.iter().filter_map(|h| {
+        let trimmed = h.trim().trim_end_matches(['/', '\\']);
+        let sep = trimmed.rfind(['/', '\\'])?;
+        is_user_container_dir(&trimmed[..sep]).then(|| trimmed[sep + 1..].to_string())
+    });
+    for name in from_env.chain(from_homes) {
+        let name = name.trim();
+        if !name.is_empty() && !users.iter().any(|u| u.eq_ignore_ascii_case(name)) {
+            users.push(name.to_string());
+        }
     }
+    users.sort_by_key(|u| std::cmp::Reverse(u.len()));
+    users
+}
+
+/// Login names that are also ordinary words or too short to be told from parts of other text.
+/// These are redacted only as a whole path segment (`/run/media/<name>/`), never in prose, so a
+/// user named `steam` or `vr` does not turn every mention of SteamVR's words into `<USER>`.
+fn is_ambiguous_user(name: &str) -> bool {
+    const COMMON: [&str; 27] = [
+        "true",
+        "false",
+        "null",
+        "admin",
+        "administrator",
+        "user",
+        "users",
+        "root",
+        "home",
+        "test",
+        "guest",
+        "owner",
+        "default",
+        "public",
+        "media",
+        "system",
+        "steam",
+        "steamvr",
+        "oculus",
+        "cv1touch",
+        "driver",
+        "server",
+        "local",
+        "info",
+        "error",
+        "linux",
+        "windows",
+    ];
+    name.chars().count() < 4 || COMMON.iter().any(|w| w.eq_ignore_ascii_case(name))
+}
+
+/// Replaces `user` (ASCII case-insensitively) with `<USER>` where it is a whole word: not
+/// joined to letters or digits on either side. An ambiguous name ([`is_ambiguous_user`]) is
+/// replaced only as a whole path segment.
+fn replace_user(input: &str, user: &str) -> String {
+    if user.is_empty() {
+        return input.to_string();
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b >= 0x80;
+    let path_only = is_ambiguous_user(user);
+    let bytes = input.as_bytes();
+    let n = user.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + n <= bytes.len() && bytes[i..i + n].eq_ignore_ascii_case(user.as_bytes()) {
+            let prev = i.checked_sub(1).map(|p| bytes[p]);
+            let next = bytes.get(i + n).copied();
+            let ok = if path_only {
+                matches!(prev, Some(b'/' | b'\\'))
+                    && next.is_none_or(|b| matches!(b, b'/' | b'\\') || !is_path_name_byte(b))
+                    && !is_user_container_segment(bytes, i, n)
+            } else {
+                !prev.is_some_and(word) && !next.is_some_and(word)
+            };
+            if ok {
+                out.push_str("<USER>");
+                i += n;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Standard top-level user container segments (`/home/...`, `/Users/...`, `C:\Users\...`)
+/// must stay intact even when the login name happens to be `home` or `users`.
+fn is_user_container_segment(bytes: &[u8], i: usize, n: usize) -> bool {
+    if !matches!(bytes.get(i + n), Some(b'/' | b'\\')) {
+        return false;
+    }
+    let seg = &bytes[i..i + n];
+    if seg.eq_ignore_ascii_case(b"home") {
+        return i >= 1 && bytes[i - 1] == b'/' && (i == 1 || !is_path_name_byte(bytes[i - 2]));
+    }
+    if seg.eq_ignore_ascii_case(b"users") {
+        let unix = i >= 1 && bytes[i - 1] == b'/' && (i == 1 || !is_path_name_byte(bytes[i - 2]));
+        let win = i >= 3
+            && bytes[i - 3].is_ascii_alphabetic()
+            && bytes[i - 2] == b':'
+            && matches!(bytes[i - 1], b'/' | b'\\')
+            && (i == 3 || !bytes[i - 4].is_ascii_alphanumeric());
+        return unix || win;
+    }
+    false
 }
 
 fn is_path_name_byte(b: u8) -> bool {
@@ -1224,6 +1583,42 @@ fn parse_ipv6_at(bytes: &[u8], start: usize) -> Option<usize> {
     Some(total_end)
 }
 
+/// Redacts headset radio addresses logged as `Radio address 0x<hex>` (case-insensitive).
+fn redact_radio_addresses(input: &str) -> String {
+    const PREFIX: &[u8] = b"radio address ";
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + PREFIX.len() + 10 <= bytes.len()
+            && bytes[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let hex_prefix = i + PREFIX.len();
+            if bytes[hex_prefix] == b'0' && matches!(bytes[hex_prefix + 1], b'x' | b'X') {
+                let start = hex_prefix + 2;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                let digits = end - start;
+                if (8..=16).contains(&digits)
+                    && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+                {
+                    out.push_str(&input[i..hex_prefix]);
+                    out.push_str("<RADIO-ADDRESS>");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn redact_network_addresses(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -1258,9 +1653,20 @@ fn redact_network_addresses(input: &str) -> String {
 /// The report as a zip file at `path`, which must not exist yet: created readable by this user
 /// only (on Windows, as the folder's files are), as the files it copies are.
 fn write(path: &Path, created: SystemTime, report: &mut Report) -> io::Result<()> {
+    // one file under a name the archive cannot hold must not lose the whole report
+    let (files, bad): (Vec<_>, Vec<_>) = std::mem::take(&mut report.files)
+        .into_iter()
+        .partition(|(name, ..)| cv1touch::zip::plain_name(name));
+    report.files = files;
+    for (name, ..) in bad {
+        report
+            .missing
+            .push(format!("{name:?}: not a name a zip can hold"));
+    }
     let mut summary = summary(created, report);
     let homes = local_home_dirs();
-    redact_report(&mut summary, &mut report.files, &homes);
+    let users = local_user_names(&homes);
+    redact_report(&mut summary, &mut report.files, &homes, &users);
     save(path, platform::fs::create_private, |file| {
         let mut zip = ZipWriter::new(io::BufWriter::new(file));
         zip.add("report.txt", summary.as_bytes(), created)?;
@@ -1297,12 +1703,15 @@ fn default_name(created: SystemTime) -> String {
 /// What the report holds, for the person sending it.
 const CONTENTS: &str = concat!(
     "It holds:\n",
-    "- cv1touch's logs, settings and calibration, and its saved headset alignments (the ",
-    "calibration says where your sensors stand in your room);\n",
-    "- SteamVR's log (which also names your other VR devices);\n",
-    "- the Oculus devices plugged in, and your system's version;\n",
+    "- cv1touch's logs (including the last 7 days of the daemon's journal and the newest setup ",
+    "and pairing logs), settings and calibration, and its saved headset alignments and station ",
+    "layouts (the calibration says where your sensors stand in your room);\n",
+    "- SteamVR's log (which also names your other VR devices and the VR applications that ran);\n",
+    "- the Oculus devices plugged in, the installed cv1touch versions, and your system's version;\n",
     "- what the controllers' radio sent around their last dropouts (no sensor images).\n",
-    "Home paths, device serial numbers, hostnames, and network addresses are redacted automatically.\n",
+    "Home paths, your login name, device serial numbers, network addresses, and the hostname on ",
+    "journal lines are redacted automatically. Other text, such as names you gave your devices or ",
+    "computer elsewhere, is not.\n",
     "Nothing else: no other tracking logs, and no other files."
 );
 
@@ -1795,7 +2204,7 @@ mod tests {
             ),
         ];
 
-        redact_report(&mut summary, &mut files, &homes);
+        redact_report(&mut summary, &mut files, &homes, &[]);
 
         assert!(
             summary.contains("<HOME>/.config/cv1touch/calibration.json"),
@@ -1999,5 +2408,236 @@ mod tests {
         ] {
             assert!(!out.contains(leaked), "leaked {leaked} in {out}");
         }
+    }
+
+    #[test]
+    fn the_login_name_is_redacted_as_a_whole_word_everywhere() {
+        let input = "/run/media/Alice/usb app key system.generated.alice.exe alicex malice alice_1";
+        assert_eq!(
+            replace_user(input, "alice"),
+            "/run/media/<USER>/usb app key system.generated.<USER>.exe alicex malice <USER>_1"
+        );
+    }
+
+    #[test]
+    fn a_short_or_common_login_name_is_redacted_only_as_a_path_segment() {
+        assert!(
+            is_ambiguous_user("vr") && is_ambiguous_user("Steam") && !is_ambiguous_user("alice")
+        );
+        assert_eq!(
+            replace_user("steam started SteamVR from /run/media/steam/games", "steam"),
+            "steam started SteamVR from /run/media/<USER>/games"
+        );
+        assert_eq!(
+            replace_user("vr is up at /home/vr", "vr"),
+            "vr is up at /home/<USER>"
+        );
+    }
+
+    #[test]
+    fn login_names_come_from_home_directories_too() {
+        let users = local_user_names(&[
+            "/home/somebody".into(),
+            r"C:\Users\Other".into(),
+            "/tmp/sandbox/home".into(),
+        ]);
+        assert!(users.iter().any(|u| u == "somebody"));
+        assert!(users.iter().any(|u| u == "Other"));
+        assert!(!users.iter().any(|u| u.eq_ignore_ascii_case("home")));
+        assert_eq!(
+            replace_user("at /home/<USER>/work and /run/media/home/usb", "home"),
+            "at /home/<USER>/work and /run/media/<USER>/usb"
+        );
+        assert_eq!(
+            replace_user(
+                r"at /Users/<USER>/doc and C:\Users\<USER>\doc and /run/media/users/usb",
+                "users"
+            ),
+            r"at /Users/<USER>/doc and C:\Users\<USER>\doc and /run/media/<USER>/usb"
+        );
+    }
+
+    #[test]
+    fn radio_addresses_in_logs_are_redacted() {
+        let mut summary = String::from("ok");
+        let mut files = vec![(
+            "logs/journal.txt".to_string(),
+            b"Dec 08 16:46:52 box cv1touchd[1]: Opened Rift Sensor 0 w/ Serial WMTD300A000001. Connecting to Radio address 0x0123456789\n".to_vec(),
+            SystemTime::UNIX_EPOCH,
+        )];
+        redact_report(&mut summary, &mut files, &[], &[]);
+        let text = String::from_utf8(files[0].1.clone()).unwrap();
+        assert!(!text.contains("0123456789"), "{text}");
+        assert!(!text.contains("WMTD300A000001"), "{text}");
+        assert!(
+            text.contains("Connecting to Radio address <RADIO-ADDRESS>"),
+            "{text}"
+        );
+        assert!(text.contains("Serial SENSOR-1."), "{text}");
+    }
+    #[test]
+    fn the_newest_setup_logs_are_picked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        for (i, name) in [
+            "setup-Camera-1.log",
+            "setup-Camera-2.log",
+            "setup-Camera-3.rec",
+            "x.log",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(t0 + std::time::Duration::from_secs(i as u64))
+                .unwrap();
+        }
+        let names: Vec<String> = newest(tmp.path(), is_setup_log)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["setup-Camera-2.log", "setup-Camera-1.log"]);
+    }
+
+    #[test]
+    fn station_layouts_and_auto_render_offsets_are_kept() {
+        let names: Vec<String> = kept()
+            .iter()
+            .map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "station-layouts.json"));
+        assert!(names.iter().any(|n| n == "auto-render-offsets.json"));
+    }
+    #[test]
+    fn json_entries_redact_only_string_values() {
+        let mut r = Redactor::discover(&[], &[]);
+        r.users = vec!["false".into(), "alice".into()];
+        let out = r
+            .redact_json(br#"{"alice": false, "who": "alice ran it", "n": null}"#)
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#"{"alice": false, "who": "<USER> ran it", "n": null}"#
+        );
+        assert!(r.redact_json(b"not json alice").is_none());
+    }
+
+    #[test]
+    fn json_entries_redact_escaped_strings_and_alias_controllers() {
+        let mut r = Redactor::discover(&[], &[]);
+        r.users = vec!["Élodie".into()];
+        let out = r
+            .redact_json(br#"{"who": "\u00c9lodie ran it", "k": "a\u00e9"}"#)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"{"who": "<USER> ran it", "k": "a\u00e9"}"#
+        );
+        let out = r.redact_json(
+            br#"[{"identity": "LHR-AAAA", "partner": "LHR-BBBB"}, {"identity": "LHR-BBBB", "partner": "LHR-AAAA"}]"#,
+        ).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"[{"identity": "CONTROLLER-1", "partner": "CONTROLLER-2"}, {"identity": "CONTROLLER-2", "partner": "CONTROLLER-1"}]"#
+        );
+        assert!(is_ambiguous_user("false") && is_ambiguous_user("true"));
+    }
+
+    #[test]
+    fn report_aliases_span_entries_skip_labels_and_drop_bad_json() {
+        let at = SystemTime::UNIX_EPOCH;
+        let mut files = vec![
+            (
+                "a.json".into(),
+                br#"{"identity": "X1", "hand": "left"}"#.to_vec(),
+                at,
+            ),
+            (
+                "b.json".into(),
+                br#"[{"identity": "X2"}, {"partner": "X1", "who": "left"}]"#.to_vec(),
+                at,
+            ),
+            (
+                "auto-render-offsets.json".into(),
+                br#"{"identity": "X3""#.to_vec(),
+                at,
+            ),
+        ];
+        let mut summary = String::new();
+        redact_report(&mut summary, &mut files, &[], &["left".into()]);
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            String::from_utf8(files[0].1.clone()).unwrap(),
+            r#"{"identity": "CONTROLLER-1", "hand": "left"}"#
+        );
+        assert_eq!(
+            String::from_utf8(files[1].1.clone()).unwrap(),
+            r#"[{"identity": "CONTROLLER-2"}, {"partner": "CONTROLLER-1", "who": "<USER>"}]"#
+        );
+        assert!(
+            summary.contains("Omitted auto-render-offsets.json"),
+            "{summary}"
+        );
+        assert!(!summary.contains("X3"));
+    }
+
+    #[test]
+    fn pairing_records_lose_their_radio_addresses() {
+        let rec = br#"{"format":"f","created_unix_s":1,"headset":"aa bb cc","boot_mode":"normal",
+            "devices":[{"device":"Left","info":{"device":"Left","address":305419896,"serial":"s",
+            "firmware":"1"},"error":null},{"device":"Right","info":null,"error":"asleep"}]}"#;
+        let out = String::from_utf8(pairing_without_addresses(rec).unwrap()).unwrap();
+        assert!(
+            !out.contains("aa bb cc") && !out.contains("305419896"),
+            "{out}"
+        );
+        assert!(out.contains("firmware") && out.contains("asleep"), "{out}");
+        assert!(pairing_without_addresses(b"nope").is_none());
+    }
+
+    #[test]
+    fn only_names_setup_and_pairing_write_are_collected() {
+        assert!(is_setup_log("setup-Gravity-12.log"));
+        for bad in [
+            "setup-a:b.log",
+            "setup-Gravity-12.rec",
+            "setup-Nope-1.log",
+            "setup-.log",
+        ] {
+            assert!(!is_setup_log(bad), "{bad}");
+        }
+        assert!(is_pairing_record("1700000000-before.json"));
+        for bad in [
+            "x-before.json",
+            "1-other.json",
+            "1:2-check.json",
+            "notes.json",
+        ] {
+            assert!(!is_pairing_record(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_unzippable_name_is_left_out_not_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.zip");
+        let mut report = Report {
+            files: vec![
+                ("state/a:b.log".into(), b"x".to_vec(), SystemTime::now()),
+                ("state/ok.log".into(), b"y".to_vec(), SystemTime::now()),
+            ],
+            missing: Vec::new(),
+            listed: Vec::new(),
+        };
+        write(&path, SystemTime::now(), &mut report).unwrap();
+        assert_eq!(report.files.len(), 1);
+        let zip = std::fs::read(&path).unwrap();
+        let has = |n: &[u8]| zip.windows(n.len()).any(|w| w == n);
+        assert!(has(b"state/ok.log") && !has(b"state/a:b.log"));
     }
 }

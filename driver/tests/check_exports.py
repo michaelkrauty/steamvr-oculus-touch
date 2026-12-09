@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 michaelkrauty
 """The Windows twin of check_exports.sh: the driver DLL exports only HmdDriverFactory and needs no
-C/C++ runtime DLL from the host, since vrserver loads it beside its own (Review Focus 3)."""
+C/C++ runtime DLL from the host, since vrserver loads it beside its own."""
 import re
 import struct
 import sys
