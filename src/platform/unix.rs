@@ -1386,28 +1386,8 @@ impl Drop for OutputRedirect {
 /// The kernel keeps a process's name (comm) in 16 bytes, NUL included.
 const PROCESS_NAME_MAX: usize = 15;
 
-/// `name` is plain (no regular expression characters): pgrep matches it as written.
+/// Reads /proc rather than starting a child: the daemon has locked memory and real-time threads.
 pub fn process_running(name: &str) -> io::Result<bool> {
-    let status = std::process::Command::new("pgrep")
-        .args(["-x", "--"])
-        .arg(&name[..name.len().min(PROCESS_NAME_MAX)])
-        .stdout(std::process::Stdio::null())
-        .status()
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => {
-                io::Error::new(e.kind(), "pgrep is not installed (it comes with procps)")
-            }
-            _ => io::Error::new(e.kind(), format!("pgrep: {e}")),
-        })?;
-    match status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(io::Error::other(format!("pgrep exited {status}"))),
-    }
-}
-
-/// Read the kernel's names without forking: the daemon has locked memory and real-time threads.
-pub fn process_running_without_child(name: &str) -> io::Result<bool> {
     process_running_in(Path::new("/proc"), name)
 }
 
@@ -1422,8 +1402,8 @@ fn process_running_in(proc: &Path, name: &str) -> io::Result<bool> {
         match std::fs::read(entry.path().join("comm")) {
             Ok(comm) if comm.strip_suffix(b"\n").unwrap_or(&comm) == name => return Ok(true),
             Ok(_) => {}
-            // Processes can exit during the scan, or be hidden by /proc's access policy, as
-            // with pgrep. Other errors (including exhausted descriptors) are not "not running".
+            // Processes can exit during the scan, or be hidden by /proc's access policy.
+            // Other errors (including exhausted descriptors) are not "not running".
             Err(e)
                 if matches!(
                     e.kind(),

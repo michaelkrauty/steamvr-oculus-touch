@@ -111,11 +111,14 @@ $crates = @('The Rust crates the Windows build uses (pinned in Cargo.lock and gu
 foreach ($crate in ($packages | Sort-Object name, version -Unique)) {
     $terms = if ($crate.license) { $crate.license } else { "see $($crate.repository)" }
     $files = @(Get-ChildItem (Split-Path $crate.manifest_path) -File | Where-Object { $_.Name -match '^(LICEN[CS]E|COPYING|NOTICE)' })
-    # The GUI embeds this crate's fonts, whose licences (OFL, Ubuntu Font Licence, MIT) sit beside them.
+    # The GUI embeds this crate's fonts: Hack (MIT and Bitstream Vera), Ubuntu Light (Ubuntu Font
+    # Licence), Noto Emoji (OFL) and emoji-icon-font (MIT). Their licences sit beside them.
     if ($crate.name -eq 'epaint_default_fonts') {
-        $fonts = @(Get-ChildItem (Join-Path (Split-Path $crate.manifest_path) 'fonts') -File -Filter '*.txt')
-        if ($fonts.Count -lt 4) { throw "missing font licences in $($crate.manifest_path)" }
-        $files += $fonts
+        $fonts = Join-Path (Split-Path $crate.manifest_path) 'fonts'
+        foreach ($name in 'Hack-Regular.txt', 'UFL.txt', 'OFL.txt', 'emoji-icon-font-mit-license.txt') {
+            if (-not (Test-Path (Join-Path $fonts $name))) { throw "missing font licence $name in $fonts" }
+        }
+        $files += @(Get-ChildItem $fonts -File -Filter '*.txt')
     }
     $where = if ($files) { " (rust\$($crate.name)-$($crate.version)\)" } else { ' (no licence file in the crate)' }
     $crates += "$($crate.name) $($crate.version): $terms$where"

@@ -12,7 +12,7 @@ cd steamvr-oculus-touch
 scripts/check.sh
 ```
 
-`scripts/check.sh` runs the Python release and installer tests, rustfmt, Clippy, the Rust tests, the native Meson tests and the driver contract tests, then repeats the socket tests with a long `TMPDIR`. On Linux it also audits the tests that abort on purpose. CI runs it with Rust 1.85.0 and stable. If you changed `gui/`, also run `cargo fmt --manifest-path gui/Cargo.toml -- --check`, `cargo clippy --manifest-path gui/Cargo.toml --locked --all-targets -- -D warnings` and `cargo test --manifest-path gui/Cargo.toml --locked` (Rust 1.95+). For Windows builds, see [building on Windows](docs/building-windows.md).
+`scripts/check.sh` runs the Python release and installer tests, rustfmt, Clippy, the Rust tests, the native Meson tests and the driver contract tests, then repeats the socket tests with a long `TMPDIR`. On Linux it also audits the tests that abort on purpose. CI runs it with Rust 1.85.0 and stable. Besides the packages in [the setup guide](docs/setup.md), the native tests need the undefined behavior sanitizer runtime (`libubsan` on Fedora; GCC ships it on Debian, Ubuntu and Arch). If you changed `gui/`, also run `cargo fmt --manifest-path gui/Cargo.toml -- --check`, `cargo clippy --manifest-path gui/Cargo.toml --locked --all-targets -- -D warnings` and `cargo test --manifest-path gui/Cargo.toml --locked` (Rust 1.95+). For Windows builds, see [building on Windows](docs/building-windows.md).
 
 ## Tests
 

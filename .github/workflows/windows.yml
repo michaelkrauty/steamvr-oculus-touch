@@ -172,7 +172,9 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain for this job
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -201,6 +203,17 @@ jobs:
       - name: Test the GUI
         if: matrix.rust == 'stable' && needs.changes.outputs.gui == 'true'
         run: cargo test --manifest-path gui/Cargo.toml --locked
+      - name: Save the Cargo cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            gui/target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       # Hosted, disposable runner only: a generated ROOT node, never a USB device. This
       # validates SetupAPI's real inbox-driver binding path, not USB transfers or UAC UI.
       - name: Inbox WinUSB driver binding without hardware
@@ -224,21 +237,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache LLVM 22
+      # Cache the verified installer, not the multi-GB install; tags only restore.
+      - name: Restore the LLVM 22 installer
         id: llvm-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}\llvm-22
-          key: windows-llvm-22.1.8
-      - name: Install LLVM 22
+          path: ${{ runner.temp }}\llvm-installer.exe
+          key: windows-llvm-installer-22.1.8
+      - name: Download the LLVM 22 installer
         if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: Invoke-WebRequest 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe' -OutFile (Join-Path $env:RUNNER_TEMP 'llvm-installer.exe')
+      - name: Install LLVM 22
         run: |
           $installer = Join-Path $env:RUNNER_TEMP 'llvm-installer.exe'
           $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22'
-          Invoke-WebRequest 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe' -OutFile $installer
           if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c') { throw 'LLVM installer checksum mismatch' }
           $process = Start-Process -FilePath $installer -ArgumentList '/S', "/D=$llvm" -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "LLVM installer exit $($process.ExitCode)" }
+      - name: Save the LLVM 22 installer
+        if: steps.llvm-cache.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\llvm-installer.exe
+          key: windows-llvm-installer-22.1.8
       - name: Configure LLVM 22 and meson
         run: |
           $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22'
@@ -248,7 +269,9 @@ jobs:
           "LIBCLANG_PATH=$llvm\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "$llvm\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           python -m pip install --disable-pip-version-check "meson==1.8.2" "ninja==1.11.1.4"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -268,6 +291,16 @@ jobs:
         run: cargo run --locked --no-default-features --example driver_contract -- build-driver\driver\test_daemon_contract.exe
       - name: Native clock publication and pose contract
         run: cargo run --locked --no-default-features --example native_clock_pose -- build-driver\driver\test_native_clock_pose.exe
+      - name: Save the Cargo cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   engine:
     # Full Windows native engine + release bundle built in parallel on hosted windows-2025 runners.
@@ -288,21 +321,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache LLVM 22
+      # Cache the verified installer, not the multi-GB install; tags only restore.
+      - name: Restore the LLVM 22 installer
         id: llvm-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}\llvm-22
-          key: windows-llvm-22.1.8
-      - name: Install LLVM 22
+          path: ${{ runner.temp }}\llvm-installer.exe
+          key: windows-llvm-installer-22.1.8
+      - name: Download the LLVM 22 installer
         if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: Invoke-WebRequest 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe' -OutFile (Join-Path $env:RUNNER_TEMP 'llvm-installer.exe')
+      - name: Install LLVM 22
         run: |
           $installer = Join-Path $env:RUNNER_TEMP 'llvm-installer.exe'
           $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22'
-          Invoke-WebRequest 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe' -OutFile $installer
           if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c') { throw 'LLVM installer checksum mismatch' }
           $process = Start-Process -FilePath $installer -ArgumentList '/S', "/D=$llvm" -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "LLVM installer exit $($process.ExitCode)" }
+      - name: Save the LLVM 22 installer
+        if: steps.llvm-cache.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\llvm-installer.exe
+          key: windows-llvm-installer-22.1.8
       - name: Configure LLVM 22, meson and Rust
         run: |
           $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22'
@@ -313,9 +354,9 @@ jobs:
           "$llvm\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           python -m pip install --disable-pip-version-check "meson==1.8.2" "ninja==1.11.1.4"
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy
-      - name: Cache vcpkg dependencies
+      - name: Restore vcpkg dependencies
         id: vcpkg-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vcpkg_installed
           key: windows-vcpkg-x64-${{ hashFiles('vcpkg.json', 'windows/triplets/**') }}
@@ -331,7 +372,15 @@ jobs:
           }
           & "$vcpkgRoot\vcpkg.exe" install --x-manifest-root=. --overlay-triplets=windows\triplets --triplet x64-windows-cv1touch --x-install-root=vcpkg_installed
           if ($LASTEXITCODE -ne 0) { throw "vcpkg install exit $LASTEXITCODE" }
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Save vcpkg dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vcpkg_installed
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+      - name: Restore the Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -367,6 +416,17 @@ jobs:
       - name: Bundle
         if: matrix.rust == 'stable'
         run: powershell -NoProfile -ExecutionPolicy Bypass -File windows\bundle.ps1 -Target target -Out target\bundle
+      - name: Save the Cargo cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            gui/target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.rust == 'stable'
         with:
