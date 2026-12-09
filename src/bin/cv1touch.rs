@@ -86,6 +86,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("status", "status [--shm NAME] | status --json"),
     ("input-test", "input-test"),
     ("tilt", "tilt [DEGREES]"),
+    ("sleep", "sleep [controllers SECONDS|never | sensors fast|deep|off | deep MINUTES|never]   (when idle controllers and sensors sleep)"),
     ("pin-base-station", "pin-base-station [on|off]   (SteamVR starts tracking the headset from a base station headset alignment measured; on by default)"),
     ("report", "report [--out PATH] [--json] [--no-open]   (one file with the logs and settings, for someone helping you)"),
     ("stop", "stop   (stops the daemon, and its supervisor, and waits until they have ended)"),
@@ -143,6 +144,7 @@ fn user_help() -> String {
          \x20 cv1touch status        show the sensors and controllers, updated live\n\
          \x20 cv1touch input-test    check the buttons, triggers and sticks while SteamVR runs\n\
          \x20 cv1touch tilt [DEGREES]  show or set controller tilt for games that hold things at the wrong angle\n\
+         \x20 cv1touch sleep         show or set when idle controllers and sensors sleep\n\
          \x20 cv1touch report        save the logs and settings in one file, for someone helping you\n\
          \x20 cv1touch stop          stop the cv1touch background daemon\n\
          {sensors}\n\
@@ -1268,6 +1270,9 @@ fn status_board(shm_name: &str) -> i32 {
         }
         if !sensor_note.is_empty() {
             push_line(&mut frame, &sensor_note);
+        }
+        if let Some(note) = complete.as_ref().and_then(status::video_suspended_note) {
+            push_line(&mut frame, &note);
         }
         if !stream_note.is_empty() {
             push_line(&mut frame, &stream_note);
@@ -8140,6 +8145,8 @@ fn main() {
         ["universe-watch", on @ ("on" | "off")] => send(&format!("universe-watch {on}")),
         ["tilt"] => send("tilt"),
         ["tilt", deg] => send(&format!("tilt {deg}")),
+        ["sleep"] => send("sleep"),
+        ["sleep", what, value] => send(&format!("sleep {what} {value}")),
         ["pin-base-station"] => pin_base_station(None),
         ["pin-base-station", "on"] => pin_base_station(Some(true)),
         ["pin-base-station", "off"] => pin_base_station(Some(false)),
@@ -8342,6 +8349,7 @@ mod tests {
             "status",
             "input-test",
             "tilt",
+            "sleep",
             "report",
             "stop",
         ] {

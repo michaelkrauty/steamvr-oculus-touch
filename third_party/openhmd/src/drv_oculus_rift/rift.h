@@ -373,7 +373,8 @@ struct rift_touch_controller_s {
 		uint64_t short_ns; /* when the short value last reached the hand */
 		uint64_t win_start, clean_ns; /* message-rate windows of the selected stream */
 		uint32_t win_count, clean_count;
-		uint32_t normal; /* the timeout the controllers normally use */
+		uint32_t target; /* the configured timeout the hand last confirmed */
+		uint64_t verified_ns; /* when it last did */
 		uint8_t seq, step; /* sequence running and its command kind */
 		bool pending, got_success;
 		uint32_t value, reads[2];

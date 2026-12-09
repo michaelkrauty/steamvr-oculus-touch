@@ -578,13 +578,18 @@ static void update_pending_calibration(rift_hmd_t *hmd)
 }
 
 /* All controllers of one hand answer in the same radio slot, so two awake at once jam each
- * other, and a controller set down keeps sending until its idle timeout (normally 60 s) ends.
+ * other, and a controller set down keeps sending until its idle timeout ends. Each hand gets
+ * the configured timeout (controller_idle_timeout_s) when it wakes or the setting changes.
  * While two are awake the hand's idle timeout is shortened so the set-down one dozes soon; the
- * one in use gets the normal value back afterwards, and every wake checks it no longer holds
- * the short one. The idle-timeout command and its meaning are described in the FreeTouch
- * project's dongle firmware documentation. */
+ * one in use gets the configured value back afterwards. The timeout lives in controller RAM
+ * and 0 sleeps at once, so "never" is the longest value, delivered again while the controller
+ * stays awake so its idle timer restarts. The idle-timeout command and its meaning are
+ * described in the FreeTouch project's dongle firmware documentation. */
 #define IDLE_SHORT_S 1u /* the set-down controller dozes about a second after it stops moving */
-#define IDLE_NORMAL_S 60u /* the firmware default, until a different one has been read */
+#define IDLE_DEFAULT_S 60u /* the firmware default, which a controller resets to without power */
+#define IDLE_NEVER_S 86400u /* the configured "never": a day, refreshed while the context runs */
+#define IDLE_REFRESH_NS 1800000000000ull /* how often "never" is delivered again */
+#define IDLE_CLOSE_NS 40000000ull /* time per hand to restore the default at close */
 #define IDLE_OTHER_AWAKE_NS 1000000000ull /* a controller sends continuously while awake ... */
 #define IDLE_OTHER_SPAN_NS 50000000ull /* ... and a dozing one sends a lone message now and then */
 #define IDLE_SETTLE_NS 3200000000ull /* a motionless controller dozes 1.7 s plus the timeout after a write */
@@ -861,17 +866,25 @@ static void touch_stream_ages(rift_touch_controller_t *engine, uint64_t now, uin
 	*other_span = other.host_ns > other.since_ns ? other.host_ns - other.since_ns : 0;
 }
 
-/* Delivers the short or the normal idle timeout to the hand and reads it back; see the
+static uint32_t idle_target(rift_hmd_t *hmd)
+{
+	uint32_t configured = __atomic_load_n(&hmd->ctx->cv1touch_config.controller_idle_timeout_s, __ATOMIC_RELAXED);
+	return configured ? OHMD_CLAMP(configured, 5u, IDLE_NEVER_S) : IDLE_NEVER_S;
+}
+
+/* Delivers the short or the configured idle timeout to the hand and reads it back; see the
  * constants above. One command at a time, resumed across updates like haptics. */
 static void check_idle_timeout(rift_hmd_t *hmd, uint64_t now, rift_touch_controller_t *touch)
 {
 	if (!hmd->ctx->cv1touch_config.manage_idle_timeout)
 		return;
 	const char *hand = touch->base.id == 1 ? "Right" : "Left";
-	const uint32_t normal = touch->idle.normal ? touch->idle.normal : IDLE_NORMAL_S;
+	const uint32_t target = idle_target(hmd);
 	uint64_t sel_age, other_age, other_span;
 	int ret;
 
+	if (target != touch->idle.target)
+		touch->idle.verify = true;
 	if (!touch->idle.pending) {
 		if (now < touch->idle.next_ns)
 			return;
@@ -882,15 +895,19 @@ static void check_idle_timeout(rift_hmd_t *hmd, uint64_t now, rift_touch_control
 			const uint64_t since_short = now - touch->idle.short_ns;
 			const bool clean = touch->idle.clean_count >= IDLE_CLEAN_MSGS &&
 			        now - touch->idle.clean_ns < IDLE_WINDOW_NS + IDLE_LIVE_NS;
+			const bool refresh = target == IDLE_NEVER_S && !touch->idle.short_outstanding &&
+			        now - touch->idle.verified_ns >= IDLE_REFRESH_NS;
 			if (two_awake && (!touch->idle.short_outstanding || since_short >= IDLE_RESEND_NS)) {
 				touch->idle.seq = IDLE_SEQ_SHORTEN;
 				touch->idle.value = IDLE_SHORT_S;
 				touch->idle.step = IDLE_STEP_WRITE;
-			} else if (!two_awake && touch->idle.verify && sel_age < IDLE_LIVE_NS &&
+			} else if (!two_awake && (touch->idle.verify || refresh) && sel_age < IDLE_LIVE_NS &&
 			    (!touch->idle.short_outstanding || (since_short >= IDLE_SETTLE_NS &&
 			     (clean || other_age >= IDLE_GIVE_UP_NS)))) {
+				/* A refresh writes first, then verifies like a wake */
 				touch->idle.seq = IDLE_SEQ_VERIFY;
-				touch->idle.step = IDLE_STEP_READ;
+				touch->idle.step = refresh ? IDLE_STEP_WRITE : IDLE_STEP_READ;
+				touch->idle.value = target;
 				touch->idle.read_idx = 0;
 				touch->idle.rounds = 0;
 			} else {
@@ -961,31 +978,64 @@ static void check_idle_timeout(rift_hmd_t *hmd, uint64_t now, rift_touch_control
 	if (++touch->idle.read_idx < 2)
 		return;
 	const uint32_t a = touch->idle.reads[0], b = touch->idle.reads[1];
-	if (a == IDLE_SHORT_S || b == IDLE_SHORT_S) {
-		touch->idle.found_short = true;
+	if (a != target || b != target) {
+		touch->idle.found_short |= a == IDLE_SHORT_S || b == IDLE_SHORT_S;
 		if (touch->idle.rounds++ < 3) {
 			touch->idle.step = IDLE_STEP_WRITE;
-			touch->idle.value = normal;
+			touch->idle.value = target;
 			touch->idle.got_success = false;
 			touch->idle.fails = 0;
 			return;
 		}
 		if (!touch->idle.warned)
-			LOGW("%s controller: could not give this hand's controllers their normal %u s "
-			     "before falling asleep; trying again", hand, normal);
+			LOGW("%s controller: could not give this hand's controllers their %u s before "
+			     "falling asleep; trying again", hand, target);
 		touch->idle.warned = true;
 		touch->idle.seq = IDLE_SEQ_NONE;
 		touch->idle.next_ns = now + IDLE_RESEND_NS;
 		return;
 	}
-	if (a == b && a >= 5 && a <= 86400)
-		touch->idle.normal = a;
 	if (touch->idle.logged || touch->idle.found_short)
 		LOGI("%s controller: controllers of this hand again stay awake for %u s after they stop moving",
-		     hand, touch->idle.normal ? touch->idle.normal : IDLE_NORMAL_S);
+		     hand, target);
+	touch->idle.target = target;
+	touch->idle.verified_ns = now;
 	touch->idle.verify = touch->idle.short_outstanding = false;
 	touch->idle.logged = touch->idle.found_short = touch->idle.warned = false;
 	touch->idle.seq = IDLE_SEQ_NONE;
+}
+
+/* Close: a hand heard just now that was kept awake longer than the firmware default gets the
+ * default back, so it sleeps normally once the context is gone. Bounded and best effort: a
+ * controller asleep or out of range keeps the longer value until its battery is pulled. */
+static void restore_idle_timeouts(rift_hmd_t *hmd)
+{
+	if (!hmd->ctx->cv1touch_config.manage_idle_timeout || idle_target(hmd) <= IDLE_DEFAULT_S)
+		return;
+	rift_hmd_radio_state *radio = &hmd->radio;
+	for (int i = 0; i < 2; i++) {
+		rift_touch_controller_t *touch = &hmd->touch_dev[i];
+		const uint64_t start = ohmd_monotonic_get(hmd->ctx);
+		if (touch->cv1touch_last_active_ns == 0 || start < touch->cv1touch_last_active_ns ||
+		    start - touch->cv1touch_last_active_ns >= IDLE_OTHER_AWAKE_NS)
+			continue;
+		/* Whatever command is running is not needed any more */
+		if (radio->cur_read_cmd != RIFT_RADIO_CMD_NONE) {
+			radio->ops->abandon_command(radio);
+			radio->device_in_progress = -1;
+			radio->cur_read_cmd = RIFT_RADIO_CMD_NONE;
+		}
+		int ret;
+		while ((ret = rift_touch_set_idle_timeout(hmd->ctx, radio, touch->device_num, IDLE_DEFAULT_S)) ==
+		       -EINPROGRESS || ret == -EBUSY) {
+			if (ohmd_monotonic_get(hmd->ctx) - start >= IDLE_CLOSE_NS)
+				break;
+			ohmd_sleep(0.002);
+		}
+		if (ret != 0)
+			LOGW("%s controller: could not restore its %u s idle timeout before closing",
+			     touch->base.id == 1 ? "Right" : "Left", IDLE_DEFAULT_S);
+	}
 }
 
 /* Keep-alive and haptics: what an update sends before it reads anything. */
@@ -1845,9 +1895,16 @@ cleanup:
 
 static void close_hmd(rift_hmd_t *hmd)
 {
+	if (hmd->radio_handle)
+		restore_idle_timeouts(hmd);
 	if (hmd->tracker_ctx)
 		rift_tracker_free(hmd->tracker_ctx);
 	if (hmd->radio_handle) {
+		/* CV1: display, audio and LEDs off now, not when the keep-alive runs out */
+		unsigned char buf[FEATURE_BUFFER_SIZE];
+		int size = encode_enable_components(buf, false, false, false);
+		if (send_feature_report(hmd, buf, size) == -1)
+			LOGW("could not turn the headset off");
 		rift_hmd_radio_clear(&hmd->radio);
 		hid_close(hmd->radio_handle);
 	}
@@ -2450,6 +2507,41 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_poll_sensor_adds(ohmd_device *d
 		return -1;
 	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
 	return hmd->tracker_ctx ? rift_tracker_poll_sensor_adds(hmd->tracker_ctx, out, max) : 0;
+}
+
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_set_video_state(ohmd_device *device, int state)
+{
+	if (device == NULL || device->getf != getf || state < OHMD_CV1TOUCH_VIDEO_ACTIVE ||
+	    state > OHMD_CV1TOUCH_VIDEO_SUSPENDED)
+		return -1;
+	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
+	return hmd->tracker_ctx ? rift_tracker_set_video_state(hmd->tracker_ctx, state) : 0;
+}
+
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_poll_video_state(ohmd_device *device, int *out_failed)
+{
+	if (out_failed)
+		*out_failed = 0;
+	if (device == NULL || device->getf != getf)
+		return -1;
+	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
+	return hmd->tracker_ctx ? rift_tracker_poll_video_state(hmd->tracker_ctx, out_failed) : 0;
+}
+
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_video_state(ohmd_device *device)
+{
+	if (device == NULL || device->getf != getf)
+		return -1;
+	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
+	return hmd->tracker_ctx ? rift_tracker_get_video_state(hmd->tracker_ctx) : OHMD_CV1TOUCH_VIDEO_ACTIVE;
+}
+
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_has_video_viewers(ohmd_device *device)
+{
+	if (device == NULL || device->getf != getf)
+		return -1;
+	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
+	return hmd->tracker_ctx && rift_tracker_has_video_viewers(hmd->tracker_ctx) ? 1 : 0;
 }
 
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_release_sensor(ohmd_device *device, const char *serial)

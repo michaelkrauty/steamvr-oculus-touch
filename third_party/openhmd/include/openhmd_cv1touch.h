@@ -20,7 +20,8 @@ typedef struct ohmd_cv1touch_sensor_pose {
 	float pos[3];                      /* metres */
 } ohmd_cv1touch_sensor_pose;
 
-/* Zero-initialised by ohmd_ctx_create(); every field's zero value is the cv1touch default. */
+/* Set by ohmd_ctx_create() to the cv1touch defaults: every field zero except
+ * controller_idle_timeout_s. */
 typedef struct ohmd_cv1touch_config {
 	/* > 0: each update blocks up to this many ms for the next controller radio report, so a
 	 * dedicated update thread wakes as soon as controller data lands. 0: upstream polling. */
@@ -37,6 +38,9 @@ typedef struct ohmd_cv1touch_config {
 	ohmd_cv1touch_sensor_pose fixed_poses[8];
 	/* Shorten the controllers' idle timeout while two controllers of one hand are awake, and restore it. */
 	bool manage_idle_timeout;
+	/* With manage_idle_timeout: seconds a motionless controller stays awake (5..86400), or 0 to
+	 * keep it awake while the context runs. ohmd_ctx_create() sets the firmware default, 60. */
+	uint32_t controller_idle_timeout_s;
 } ohmd_cv1touch_config;
 
 typedef struct ohmd_cv1touch_controller {
@@ -212,6 +216,9 @@ typedef void (*ohmd_cv1touch_sensor_attachment_cb)(void *user, const char *seria
 	ohmd_cv1touch_sensor_attachment *out);
 
 OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_configure(ohmd_context *ctx, const ohmd_cv1touch_config *config);
+/* Replaces controller_idle_timeout_s while devices run (0, or 5..86400 seconds); the radio delivers
+ * it to each controller as it is next heard. Returns 0, or -1 on invalid arguments. Any thread. */
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_set_controller_idle_timeout(ohmd_context *ctx, uint32_t seconds);
 /* Complete lists, copied transactionally into the context. Call before opening devices.
  * Overrides the legacy inline eight-entry lists. Serials must be unique within each list,
  * 1..31 ASCII alphanumeric characters; poses must be finite with unit quaternions.
@@ -393,6 +400,42 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_poll_sensor_adds(ohmd_device *d
  * ohmd_cv1touch_forget_sensor_stream. Idempotent. Returns 0, or -1 on invalid arguments. Engine
  * thread only. */
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_release_sensor(ohmd_device *device, const char *serial);
+/* Idle sensor video states (ohmd_cv1touch_set_video_state). */
+typedef enum ohmd_cv1touch_video_state {
+	/* Streaming. */
+	OHMD_CV1TOUCH_VIDEO_ACTIVE = 0,
+	/* Fast sleep: the image sensor is in soft standby (PLL and trigger input off) and every
+	 * transfer is cancelled and reaped, while the interface keeps its streaming alternate setting.
+	 * Waking takes about 50 ms. A sensor whose standby fails is suspended instead. */
+	OHMD_CV1TOUCH_VIDEO_STANDBY = 1,
+	/* Deep sleep: every transfer is cancelled and reaped and the interface returns to alternate
+	 * setting 0, which frees its USB bandwidth and powers the bridge down. Waking takes about a
+	 * second of USB setup. */
+	OHMD_CV1TOUCH_VIDEO_SUSPENDED = 2,
+} ohmd_cv1touch_video_state;
+/* Has the `cv1t-sensors` worker bring every roster sensor's video to `state`, while the devices
+ * stay open, calibrated and in the roster and the headset radio keeps running. Waking restarts
+ * every sensor that is not retired, concurrently, with one serial retry of each failed full
+ * start; each sensor's frames count from its own restart on. Never blocks on USB: the engine
+ * thread only queues the request. A request made while the worker is still applying another runs
+ * once that one ends, so the last request always wins. A sensor added while asleep joins
+ * suspended. Returns 0 when the sensors already are in that state, 1 while the worker may not
+ * have reached it yet, or -1 on invalid arguments or when the worker cannot start (nothing
+ * changes). Engine thread only. */
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_set_video_state(ohmd_device *device, int state);
+/* Settles ohmd_cv1touch_set_video_state: returns 1 while the worker may not have reached the
+ * requested state, 0 once it has, or -1 on invalid arguments. The call that settles a wake
+ * records each sensor's stream and releases every sensor that is still asleep, as
+ * ohmd_cv1touch_release_sensor does, with its first attempt's error in its last-start record, for
+ * the owner to add again; it stores how many in *out_failed (0 on every other call) when non-NULL.
+ * Engine thread only, once per engine pass while a transition is pending. */
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_poll_video_state(ohmd_device *device, int *out_failed);
+/* The state last requested (an ohmd_cv1touch_video_state), or -1 on invalid arguments. Engine
+ * thread only. */
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_video_state(ohmd_device *device);
+/* 1 when any open, non-retired sensor has an external debug video viewer connected, 0 otherwise,
+ * or -1 on invalid arguments. Engine thread only. */
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_has_video_viewers(ohmd_device *device);
 /* Gives the sensor pose->serial names the camera -> world pose it tracks with from now on, as its
  * fixed pose at start did; applied by the sensor's own analysis thread before its next frame.
  * Returns 0, or -1 when no such sensor is open. */

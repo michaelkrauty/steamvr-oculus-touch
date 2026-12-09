@@ -441,6 +441,15 @@ fn with_sources(
             .is_some_and(|(&a, &b)| b.advanced_from(a))
         {
             detail.push(format!("{serial} is active"));
+        } else if status::sensor_asleep(current, serial) {
+            // Asleep, it sends no video that could prove it is still plugged in.
+            match &connected {
+                Ok(_) => detail.push(format!("{serial} is asleep (controllers idle)")),
+                Err(error) => {
+                    unverified = true;
+                    detail.push(format!("{serial} is asleep (controllers idle); its USB connection couldn't be checked: {error}"));
+                }
+            }
         } else if let Some(notice) = sensor_waiting(current, serial) {
             explained.insert(serial.clone());
             detail.push(match notice {
@@ -715,6 +724,54 @@ mod tests {
                 "{detail}"
             );
         }
+    }
+
+    #[test]
+    fn suspended_video_is_asleep_but_an_unplugged_sensor_still_fails() {
+        let expected = cameras(&["CAMERA1", "CAMERA2"]);
+        let mut asleep = snapshot(&[("CAMERA1", 40), ("CAMERA2", 50)]);
+        asleep["video_suspended"] = json!(true);
+        for sensor in asleep["sensors"].as_array_mut().unwrap() {
+            sensor["video_suspended"] = json!(true);
+        }
+        let (ok, detail) = check(Some(&expected), Some(&asleep), Some(&asleep), Ok(&expected));
+        assert!(ok, "{detail}");
+        assert!(
+            detail.contains("CAMERA1 is asleep (controllers idle)")
+                && detail.contains("CAMERA2 is asleep")
+                && !detail.contains("video"),
+            "{detail}"
+        );
+        // The OS USB listing beats the daemon's suspended state.
+        let connected = cameras(&["CAMERA1"]);
+        let (ok, detail) = check(
+            Some(&expected),
+            Some(&asleep),
+            Some(&asleep),
+            Ok(&connected),
+        );
+        assert!(
+            !ok && detail.contains("CAMERA2 isn't connected"),
+            "{detail}"
+        );
+        // Without a USB listing, an asleep sensor's presence is not verified.
+        let (ok, detail) = check(
+            Some(&expected),
+            Some(&asleep),
+            Some(&asleep),
+            Err("no access"),
+        );
+        assert!(
+            !ok && detail.contains("couldn't be checked: no access"),
+            "{detail}"
+        );
+        // A sensor the daemon did not mark asleep is judged on its video as before.
+        asleep["sensors"][1]["video_suspended"] = json!(null);
+        let (ok, detail) = check(Some(&expected), Some(&asleep), Some(&asleep), Ok(&expected));
+        assert!(
+            !ok && detail.contains("CAMERA2 is connected but sending no video"),
+            "{detail}"
+        );
     }
 
     #[test]

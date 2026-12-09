@@ -246,3 +246,18 @@ int rift_sensor_ar0134_init(libusb_device_handle *devh, bool usb2_mode)
 
 	return 0;
 }
+
+int rift_sensor_ar0134_set_standby(libusb_device_handle *devh, bool standby)
+{
+	/* Reset register: bit 11 forces the PLL on, bit 8 enables the trigger input, bit 2 (stream)
+	 * stays clear; init leaves 0x19d8. */
+	return ar0134_write_reg(devh, 0x301a, standby ? 0x10d8 : 0x19d8);
+}
+
+int rift_sensor_ar0134_free_run(libusb_device_handle *devh)
+{
+	/* Power-on default: streaming on, external trigger off. Used before clearing alt 0 from
+	 * standby so the eSP770U bridge sees a frame boundary and finishes SET_INTERFACE in ~40 ms
+	 * instead of stalling for ~1 s waiting for one. */
+	return ar0134_write_reg(devh, 0x301a, 0x10dc);
+}

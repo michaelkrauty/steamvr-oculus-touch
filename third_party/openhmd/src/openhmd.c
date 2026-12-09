@@ -27,6 +27,7 @@ OHMD_APIENTRYDLL ohmd_context* OHMD_APIENTRY ohmd_ctx_create(void)
 	}
 
 	ohmd_monotonic_init(ctx);
+	ctx->cv1touch_config.controller_idle_timeout_s = 60;
 
 #if DRIVER_OCULUS_RIFT
 	ctx->drivers[ctx->num_drivers++] = ohmd_create_oculus_rift_drv(ctx);
@@ -735,6 +736,14 @@ ohmd_status ohmd_require_version(int major, int minor, int patch)
 OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_configure(ohmd_context *ctx, const ohmd_cv1touch_config *config)
 {
 	ctx->cv1touch_config = *config;
+}
+
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_set_controller_idle_timeout(ohmd_context *ctx, uint32_t seconds)
+{
+	if (!ctx || (seconds > 0 && seconds < 5) || seconds > 86400)
+		return -1;
+	__atomic_store_n(&ctx->cv1touch_config.controller_idle_timeout_s, seconds, __ATOMIC_RELAXED);
+	return 0;
 }
 
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_configure_sensors(ohmd_context *ctx,

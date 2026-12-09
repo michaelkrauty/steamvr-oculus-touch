@@ -490,6 +490,40 @@ fn hotplug_note(pending: &[&serde_json::Value], value: &serde_json::Value) -> Op
     (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
+/// Whether the daemon suspended sensor video because the controllers and everything else that
+/// uses it are idle.
+pub fn video_suspended(value: &serde_json::Value) -> bool {
+    value["video_suspended"] == true
+}
+
+/// Whether sensor `serial` is connected and asleep with the daemon's sensor video suspended.
+/// The daemon does not mark a sensor it knows is unplugged, and a known stream fault is not
+/// excused by sleep.
+pub fn sensor_asleep(value: &serde_json::Value, serial: &str) -> bool {
+    video_suspended(value)
+        && value["sensors"].as_array().is_some_and(|sensors| {
+            sensors.iter().any(|s| {
+                s["video_suspended"] == true
+                    && s.get("stream_health").is_none()
+                    && s["serial"]
+                        .as_str()
+                        .is_some_and(|found| same_sensor(found, serial))
+            })
+        })
+}
+
+/// The board line while sensor video is asleep, fast or deep (`video_sleep_state`).
+pub fn video_suspended_note(value: &serde_json::Value) -> Option<String> {
+    video_suspended(value).then(|| {
+        let how = match value["video_sleep_state"].as_str() {
+            Some("deep") => "deep sleep, ",
+            Some("fast") => "fast sleep, ",
+            _ => "",
+        };
+        format!("sensors asleep ({how}controllers idle): video resumes when a controller wakes")
+    })
+}
+
 /// Live stream health warnings for open sensors (`stream_health` / `stream_detail` on each
 /// sensor in status JSON), excluding any sensor whose reason the same surface already gave.
 pub fn sensor_stream_health_note(
@@ -892,6 +926,27 @@ mod tests {
         invalid = value;
         invalid["sensors"][64]["fixes"] = serde_json::json!([1]);
         assert!(sensors_from_status(&invalid).is_err());
+    }
+
+    #[test]
+    fn only_marked_sensors_are_asleep_while_video_is_suspended() {
+        let mut v = serde_json::json!({"video_suspended": true, "sensors": [
+            {"serial": "AAA", "video_suspended": true}, {"serial": "BBB"}]});
+        assert!(sensor_asleep(&v, "aaa"));
+        assert!(!sensor_asleep(&v, "BBB"));
+        assert!(!sensor_asleep(&v, "CCC"));
+        v["sensors"][0]["stream_health"] = serde_json::json!("wedged");
+        assert!(!sensor_asleep(&v, "AAA"), "a known fault stays visible");
+        v["sensors"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("stream_health");
+        assert!(video_suspended_note(&v).is_some_and(|n| n.contains("asleep")));
+        v["video_sleep_state"] = serde_json::json!("deep");
+        assert!(video_suspended_note(&v).is_some_and(|n| n.contains("(deep sleep, ")));
+        v["video_suspended"] = serde_json::json!(false);
+        assert!(!sensor_asleep(&v, "AAA"));
+        assert_eq!(video_suspended_note(&v), None);
     }
 
     #[test]

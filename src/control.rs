@@ -55,6 +55,8 @@ pub enum Command {
     /// Degrees the controllers are shown pitched from their tracked pose, positive with the
     /// forward end up (None shows it).
     Tilt(Option<f64>),
+    /// When idle controllers and sensors sleep (`sleep`; None shows it).
+    Sleep(Option<SleepChange>),
     /// Whether the SteamVR driver keeps SteamVR starting from a measured base station
     /// (`settings::Settings::pin_base_station`; None shows it).
     PinBaseStation(Option<bool>),
@@ -80,6 +82,40 @@ pub enum Command {
 
 /// The longest press one `inject` makes, ms.
 pub const INJECT_MAX_MS: u32 = 2000;
+
+/// One `sleep` change.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SleepChange {
+    /// Seconds a motionless controller stays awake, 0 for always.
+    Controllers(u32),
+    Sensors(crate::settings::SensorSleepMode),
+    /// Minutes in fast sleep before deep sleep, 0 for never.
+    DeepMinutes(u32),
+}
+
+pub const SLEEP_USAGE: &str =
+    "usage: sleep [controllers SECONDS|never | sensors fast|deep|off | deep MINUTES|never]";
+
+fn parse_sleep(what: &str, value: &str) -> Result<SleepChange, String> {
+    use crate::settings;
+    let count = |range_error: fn(u32) -> Option<String>| match value {
+        "never" => Ok(0),
+        v => {
+            let n = v
+                .parse::<u32>()
+                .map_err(|_| range_error(u32::MAX).unwrap())?;
+            range_error(n).map_or(Ok(n), Err)
+        }
+    };
+    match what {
+        "controllers" => count(settings::controller_sleep_error).map(SleepChange::Controllers),
+        "deep" => count(settings::deep_sleep_error).map(SleepChange::DeepMinutes),
+        "sensors" => settings::SensorSleepMode::parse(value)
+            .map(SleepChange::Sensors)
+            .ok_or_else(|| "sensor sleep must be fast, deep or off".into()),
+        _ => Err(SLEEP_USAGE.into()),
+    }
+}
 
 /// What an `inject` presses: buttons (each with its touch, as a finger on it gives), the trigger
 /// and grip held at 1.0.
@@ -347,6 +383,9 @@ pub fn parse(line: &str) -> Result<Command, String> {
                 )
             }),
         ["tilt", ..] => Err("usage: tilt [DEGREES]".into()),
+        ["sleep"] => Ok(Command::Sleep(None)),
+        ["sleep", what, value] => parse_sleep(what, value).map(|c| Command::Sleep(Some(c))),
+        ["sleep", ..] => Err(SLEEP_USAGE.into()),
         ["pin-base-station"] => Ok(Command::PinBaseStation(None)),
         ["pin-base-station", "on"] => Ok(Command::PinBaseStation(Some(true))),
         ["pin-base-station", "off"] => Ok(Command::PinBaseStation(Some(false))),
@@ -962,6 +1001,55 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert!(parse(&format!("preview {}", "A".repeat(32))).is_err());
+    }
+
+    #[test]
+    fn parse_sleep_changes() {
+        use crate::settings::SensorSleepMode;
+        let sleep = |c| Ok(Command::Sleep(Some(c)));
+        assert_eq!(parse("sleep"), Ok(Command::Sleep(None)));
+        assert_eq!(
+            parse("sleep controllers 120"),
+            sleep(SleepChange::Controllers(120))
+        );
+        assert_eq!(
+            parse("sleep controllers 0"),
+            sleep(SleepChange::Controllers(0))
+        );
+        assert_eq!(
+            parse("sleep controllers never"),
+            sleep(SleepChange::Controllers(0))
+        );
+        assert_eq!(
+            parse("sleep sensors deep"),
+            sleep(SleepChange::Sensors(SensorSleepMode::Deep))
+        );
+        assert_eq!(parse("sleep deep 0"), sleep(SleepChange::DeepMinutes(0)));
+        assert_eq!(
+            parse("sleep deep never"),
+            sleep(SleepChange::DeepMinutes(0))
+        );
+        assert_eq!(
+            parse("sleep deep 1440"),
+            sleep(SleepChange::DeepMinutes(1440))
+        );
+        for bad in [
+            "sleep controllers 4",
+            "sleep controllers 86401",
+            "sleep controllers x",
+        ] {
+            assert_eq!(
+                parse(bad),
+                Err("controller sleep must be 0 (never) or 5 to 86400 seconds".into())
+            );
+        }
+        assert!(parse("sleep deep 1441")
+            .unwrap_err()
+            .starts_with("deep sleep"));
+        assert!(parse("sleep sensors slow").is_err());
+        for bad in ["sleep controllers", "sleep lamps 5", "sleep deep 1 2"] {
+            assert_eq!(parse(bad), Err(SLEEP_USAGE.into()), "{bad}");
+        }
     }
 
     #[test]

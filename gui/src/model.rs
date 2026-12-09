@@ -380,7 +380,8 @@ pub fn inactive_sensors(status: &Value) -> Vec<PendingSensorRow<'_>> {
     rows
 }
 
-/// A sensor's state: a short label, what it means, and its level.
+/// A sensor's state: a short label, what it means, and its level. A sensor the daemon reports
+/// asleep (`video_suspended`: video stopped while the controllers are idle) is healthy.
 pub fn sensor(
     value: &Value,
     rate: Option<f64>,
@@ -423,6 +424,11 @@ pub fn sensor(
             ("Not placed", "Not placed in the room yet.", Level::Warning)
         }
         _ if value["placed"].as_u64() != Some(1) => ("Unknown", "Placement unknown.", Level::Quiet),
+        _ if value["video_suspended"] == true => (
+            "Asleep",
+            "Asleep (controllers idle); video resumes when a controller wakes.",
+            Level::Good,
+        ),
         _ if rate == Some(0.0) => (
             "No video",
             "No frames received in the last interval.",
@@ -540,6 +546,16 @@ mod tests {
             (rows[0].serial, rows[0].label, rows[0].level),
             ("TEST0002", "Unplugged", Level::Warning)
         );
+    }
+
+    /// A placed sensor the daemon reports asleep is healthy, but stream faults still show.
+    #[test]
+    fn suspended_sensors_are_asleep_and_healthy() {
+        let mut v = json!({"serial": "A", "placed": 1, "video_suspended": true});
+        assert_eq!(sensor(&v, Some(0.0), Some(0.0)).0, "Asleep");
+        assert_eq!(sensor(&v, None, None).2, Level::Good);
+        v["stream_health"] = json!("wedged");
+        assert_eq!(sensor(&v, Some(0.0), None).0, "Replug");
     }
 
     /// Never heard from also suggests pairing; asleep is no fault.

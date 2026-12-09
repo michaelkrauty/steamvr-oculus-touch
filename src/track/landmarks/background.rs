@@ -401,6 +401,19 @@ impl BackgroundMonitor {
         }
     }
 
+    /// Suspends window timing while sensor video is intentionally off: discards any partial
+    /// in-progress window without disturbing existing alerts, offsets, or completed work, so
+    /// each sensor starts a fresh window once video resumes.
+    pub fn pause(&mut self) {
+        for s in &mut self.sensors {
+            s.start = None;
+            s.samples.clear();
+            s.overflow = false;
+            s.far = 0;
+            s.far_dropped = false;
+        }
+    }
+
     /// Watch `serial` again, from `host_ns`, against its original reference: the sensor was
     /// unplugged (`forget`) and is back where it stood. A result from before cannot publish.
     pub fn resume(&mut self, serial: &str, host_ns: u64) {

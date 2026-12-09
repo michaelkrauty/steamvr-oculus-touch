@@ -2,12 +2,12 @@
 // Copyright 2026 michaelkrauty
 
 //! Settings changed while the daemon runs that outlast it: the pitch the controllers are shown
-//! with (`cv1touch tilt`), and whether SteamVR is kept starting from a measured base station
-//! (`pin_base_station`, set by hand; the daemon reads it again when the file changes). The
-//! daemon saves them on every change and reads them when it starts; without a usable file it
-//! goes on with the defaults. Fields of older versions (the prediction percents and the latency
-//! adjustment) are ignored; the position percent is still written, as 100, because 0.4.3 and
-//! earlier refuse a file without it.
+//! with (`cv1touch tilt`), when idle controllers and sensors sleep (`cv1touch sleep`), and
+//! whether SteamVR is kept starting from a measured base station (`pin_base_station`, set by
+//! hand). The daemon saves them on every change, reads them when it starts and again when the
+//! file changes; without a usable file it goes on with the defaults. Fields of older versions
+//! (the prediction percents and the latency adjustment) are ignored; the position percent is
+//! still written, as 100, because 0.4.3 and earlier refuse a file without it.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,99 @@ pub struct Settings {
     /// registration measured (`base_pin`); left out when on.
     #[serde(default = "on", skip_serializing_if = "is_on")]
     pub pin_base_station: bool,
+    /// Seconds a motionless controller stays awake before it sleeps, or 0 to keep it awake
+    /// (`cv1touch sleep controllers`); 0 or within `CONTROLLER_SLEEP_S`. Left out when 60.
+    #[serde(
+        default = "default_controller_sleep",
+        skip_serializing_if = "is_default_controller_sleep"
+    )]
+    pub controller_sleep_timeout_s: u32,
+    /// How sensor video sleeps while nothing uses it (`cv1touch sleep sensors`); left out when
+    /// fast.
+    #[serde(default, skip_serializing_if = "SensorSleepMode::is_fast")]
+    pub sensor_sleep_mode: SensorSleepMode,
+    /// In fast mode, minutes asleep before the sensors step down to deep sleep, or 0 to stay in
+    /// fast sleep (`cv1touch sleep deep`); at most `MAX_DEEP_SLEEP_MINUTES`. Left out when 10.
+    #[serde(
+        default = "default_deep_sleep_minutes",
+        skip_serializing_if = "is_default_deep_sleep_minutes"
+    )]
+    pub sensor_deep_sleep_minutes: u32,
+}
+
+/// How sensor video sleeps while the controllers and everything else that uses it are idle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SensorSleepMode {
+    /// Image sensors in standby, waking in about 50 ms; deep sleep after
+    /// `sensor_deep_sleep_minutes`.
+    #[default]
+    Fast,
+    /// Video stopped and its USB bandwidth freed at once, waking in about a second.
+    Deep,
+    /// Video never sleeps.
+    Off,
+}
+
+impl SensorSleepMode {
+    fn is_fast(&self) -> bool {
+        *self == SensorSleepMode::Fast
+    }
+
+    /// The name in settings, status and `cv1touch sleep`.
+    pub fn name(self) -> &'static str {
+        match self {
+            SensorSleepMode::Fast => "fast",
+            SensorSleepMode::Deep => "deep",
+            SensorSleepMode::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Fast, Self::Deep, Self::Off]
+            .into_iter()
+            .find(|m| m.name() == s)
+    }
+}
+
+/// Controller sleep timeouts accepted besides 0, seconds. Shorter ones are refused because the
+/// engine uses 1 s itself while two controllers of one hand are awake.
+pub const CONTROLLER_SLEEP_S: std::ops::RangeInclusive<u32> = 5..=86400;
+
+/// The longest wait before deep sleep, minutes.
+pub const MAX_DEEP_SLEEP_MINUTES: u32 = 1440;
+
+fn default_controller_sleep() -> u32 {
+    60
+}
+
+fn is_default_controller_sleep(v: &u32) -> bool {
+    *v == default_controller_sleep()
+}
+
+fn default_deep_sleep_minutes() -> u32 {
+    10
+}
+
+fn is_default_deep_sleep_minutes(v: &u32) -> bool {
+    *v == default_deep_sleep_minutes()
+}
+
+/// Why `seconds` is not a controller sleep timeout, if it is not.
+pub fn controller_sleep_error(seconds: u32) -> Option<String> {
+    (seconds != 0 && !CONTROLLER_SLEEP_S.contains(&seconds)).then(|| {
+        format!(
+            "controller sleep must be 0 (never) or {} to {} seconds",
+            CONTROLLER_SLEEP_S.start(),
+            CONTROLLER_SLEEP_S.end()
+        )
+    })
+}
+
+/// Why `minutes` is not a deep sleep delay, if it is not.
+pub fn deep_sleep_error(minutes: u32) -> Option<String> {
+    (minutes > MAX_DEEP_SLEEP_MINUTES)
+        .then(|| format!("deep sleep must be 0 (never) to {MAX_DEEP_SLEEP_MINUTES} minutes"))
 }
 
 fn full_prediction() -> u32 {
@@ -68,6 +161,9 @@ impl Default for Settings {
             prediction_percent: full_prediction(),
             tilt_deg: None,
             pin_base_station: true,
+            controller_sleep_timeout_s: default_controller_sleep(),
+            sensor_sleep_mode: SensorSleepMode::Fast,
+            sensor_deep_sleep_minutes: default_deep_sleep_minutes(),
         }
     }
 }
@@ -112,6 +208,11 @@ pub fn load(path: &Path) -> Result<Settings, String> {
             "{}: a tilt outside +-{MAX_TILT_DEG} degrees",
             path.display()
         ));
+    }
+    if let Some(e) = controller_sleep_error(s.controller_sleep_timeout_s)
+        .or_else(|| deep_sleep_error(s.sensor_deep_sleep_minutes))
+    {
+        return Err(format!("{}: {e}", path.display()));
     }
     Ok(s)
 }
@@ -205,10 +306,44 @@ mod tests {
             "not json",
             r#"{"format":"something-else","version":1}"#,
             r#"{"format":"cv1touch-settings","version":1,"tilt_deg":46}"#,
+            r#"{"format":"cv1touch-settings","version":1,"controller_sleep_timeout_s":4}"#,
+            r#"{"format":"cv1touch-settings","version":1,"controller_sleep_timeout_s":86401}"#,
+            r#"{"format":"cv1touch-settings","version":1,"sensor_deep_sleep_minutes":1441}"#,
+            r#"{"format":"cv1touch-settings","version":1,"sensor_sleep_mode":"slow"}"#,
         ] {
             std::fs::write(&path, text).unwrap();
             assert!(load(&path).is_err(), "{text}");
         }
+    }
+
+    /// Sleep settings load back, are left out at their defaults, and accept their bounds.
+    #[test]
+    fn sleep_settings_round_trip_and_default_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config/settings.json");
+        save(&path, &Settings::default()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("sleep"), "{text}");
+        let defaults = load(&path).unwrap();
+        assert_eq!(defaults.controller_sleep_timeout_s, 60);
+        assert_eq!(defaults.sensor_sleep_mode, SensorSleepMode::Fast);
+        assert_eq!(defaults.sensor_deep_sleep_minutes, 10);
+        for (seconds, mode, minutes) in [
+            (0, SensorSleepMode::Deep, 0),
+            (5, SensorSleepMode::Off, 1440),
+            (86400, SensorSleepMode::Fast, 1),
+        ] {
+            let s = Settings {
+                controller_sleep_timeout_s: seconds,
+                sensor_sleep_mode: mode,
+                sensor_deep_sleep_minutes: minutes,
+                ..Settings::default()
+            };
+            save(&path, &s).unwrap();
+            assert_eq!(load(&path), Ok(s));
+        }
+        assert_eq!(SensorSleepMode::parse("deep"), Some(SensorSleepMode::Deep));
+        assert_eq!(SensorSleepMode::parse("Deep"), None);
     }
 
     /// The tilt (`cv1touch tilt`) is kept with its sign and left out when none.

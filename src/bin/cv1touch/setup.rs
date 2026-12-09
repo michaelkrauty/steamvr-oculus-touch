@@ -381,10 +381,11 @@ fn sensors_streaming(first: Option<&Value>, second: Option<&Value>) -> bool {
     let new_video = status::board_frame_counters(b);
     new.iter().all(|sensor| {
         let serial = status::sensor_identity(&shm::serial_str(sensor));
-        old_video
-            .get(&serial)
-            .zip(new_video.get(&serial))
-            .is_some_and(|(&prev, &curr)| curr.advanced_from(prev))
+        status::sensor_asleep(b, &serial)
+            || old_video
+                .get(&serial)
+                .zip(new_video.get(&serial))
+                .is_some_and(|(&prev, &curr)| curr.advanced_from(prev))
     })
 }
 
@@ -2696,6 +2697,15 @@ mod tests {
         };
         assert!(sensors_streaming(Some(&legacy(10)), Some(&legacy(25))));
         assert!(!sensors_streaming(Some(&legacy(10)), Some(&legacy(10))));
+        // Suspended video while the controllers are idle is healthy, only for marked sensors.
+        let mut asleep = snap(2, 100, 100);
+        asleep["video_suspended"] = serde_json::json!(true);
+        asleep["sensors"][0]["video_suspended"] = serde_json::json!(true);
+        assert!(!sensors_streaming(Some(&asleep), Some(&asleep)));
+        asleep["sensors"][1]["video_suspended"] = serde_json::json!(true);
+        assert!(sensors_streaming(Some(&asleep), Some(&asleep)));
+        asleep["sensors"][1]["stream_health"] = serde_json::json!("wedged");
+        assert!(!sensors_streaming(Some(&asleep), Some(&asleep)));
     }
 
     /// Controllers never heard from are also told to pair; ones heard before only to wake.

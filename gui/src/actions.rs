@@ -332,13 +332,13 @@ fn unsaved(line: &str) -> Option<&str> {
     Some(line[start..].trim_end().trim_end_matches(')'))
 }
 
-/// The daemon's reply to `tilt DEGREES`.
-pub fn parse_tilt(reply: &str) -> Result<(), String> {
+/// The daemon's reply to a setting command such as `tilt DEGREES`; `what` names the setting.
+fn parse_setting(reply: &str, what: &str) -> Result<(), String> {
     let reply = reply.trim();
     match reply.strip_prefix("ok ") {
         Some(line) => match unsaved(line) {
             Some(error) => Err(format!(
-                "The angle applies now, but it could not be saved: {error}"
+                "The {what} applies now, but it could not be saved: {error}"
             )),
             None => Ok(()),
         },
@@ -346,17 +346,91 @@ pub fn parse_tilt(reply: &str) -> Result<(), String> {
     }
 }
 
-/// Sets the controller angle through the running daemon, which saves it.
-pub fn set_tilt(deg: f64) -> Result<(), String> {
-    match crate::preview_client::request_once(&format!("tilt {deg:.1}\n")) {
-        Ok(reply) => parse_tilt(&reply),
-        Err(PreviewError::DaemonStopped) => {
-            Err("The daemon isn't running: start it to change the angle.".into())
-        }
+/// Changes a setting through the running daemon, which saves it.
+fn set_setting(line: &str, what: &str) -> Result<(), String> {
+    match crate::preview_client::request_once(&format!("{line}\n")) {
+        Ok(reply) => parse_setting(&reply, what),
+        Err(PreviewError::DaemonStopped) => Err(format!(
+            "The daemon isn't running: start it to change the {what}."
+        )),
         Err(PreviewError::UnsupportedDaemon) => Err(TOO_OLD.into()),
         Err(PreviewError::Other(error)) => Err(error),
     }
 }
+
+/// Sets the controller angle.
+pub fn set_tilt(deg: f64) -> Result<(), String> {
+    set_setting(&format!("tilt {deg:.1}"), "angle")
+}
+
+/// How the sensors sleep while the controllers do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SensorSleep {
+    Fast,
+    Deep,
+    Off,
+}
+
+impl SensorSleep {
+    pub const ALL: [Self; 3] = [Self::Fast, Self::Deep, Self::Off];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Deep => "deep",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// The sleep settings, as the daemon's status and the saved settings name them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sleep {
+    /// Seconds without input before the controllers sleep; 0 never.
+    pub controllers: u32,
+    pub sensors: SensorSleep,
+    /// Minutes of fast sleep before deep sleep; 0 never.
+    pub deep_minutes: u32,
+}
+
+impl Sleep {
+    /// Reads `value`, taking the daemon's defaults for what it lacks.
+    pub fn read(value: &Value) -> Self {
+        let num = |key: &str, default| {
+            value[key]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(default)
+        };
+        Self {
+            controllers: num("controller_sleep_timeout_s", 60),
+            sensors: SensorSleep::ALL
+                .into_iter()
+                .find(|mode| value["sensor_sleep_mode"] == mode.name())
+                .unwrap_or(SensorSleep::Fast),
+            deep_minutes: num("sensor_deep_sleep_minutes", 10),
+        }
+    }
+
+    /// The daemon command that changes `self` into `to`, if they differ.
+    pub fn command(self, to: Self) -> Option<String> {
+        if to.controllers != self.controllers {
+            Some(format!("sleep controllers {}", to.controllers))
+        } else if to.sensors != self.sensors {
+            Some(format!("sleep sensors {}", to.sensors.name()))
+        } else if to.deep_minutes != self.deep_minutes {
+            Some(format!("sleep deep {}", to.deep_minutes))
+        } else {
+            None
+        }
+    }
+}
+
+/// Sends a `sleep` command.
+pub fn set_sleep(line: &str) -> Result<(), String> {
+    set_setting(line, "sleep setting")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,18 +512,80 @@ mod tests {
     #[test]
     fn tilt_replies_report_what_applied() {
         assert_eq!(
-            parse_tilt("ok tilt: the controllers are shown as tracked (no tilt)\n"),
+            parse_setting(
+                "ok tilt: the controllers are shown as tracked (no tilt)\n",
+                "angle"
+            ),
             Ok(())
         );
-        assert!(
-            parse_tilt("ok tilt: pitched 5.0 deg up (not saved: read-only)\n")
-                .unwrap_err()
-                .ends_with("read-only")
-        );
+        assert!(parse_setting(
+            "ok tilt: pitched 5.0 deg up (not saved: read-only)\n",
+            "angle"
+        )
+        .unwrap_err()
+        .ends_with("read-only"));
         assert_eq!(
-            parse_tilt("err tilt must be a number of degrees within +-45\n"),
+            parse_setting(
+                "err tilt must be a number of degrees within +-45\n",
+                "angle"
+            ),
             Err("tilt must be a number of degrees within +-45".to_owned())
         );
+    }
+
+    #[test]
+    fn sleep_replies_and_commands() {
+        assert_eq!(
+            parse_setting("ok sleep: controllers sleep after 60 s\n", "sleep setting"),
+            Ok(())
+        );
+        assert!(parse_setting(
+            "ok sleep: sensors off (not saved: read-only)\n",
+            "sleep setting"
+        )
+        .unwrap_err()
+        .starts_with("The sleep setting applies now"));
+        assert_eq!(
+            parse_setting("err sleep deep takes 0..=1440 minutes\n", "sleep setting"),
+            Err("sleep deep takes 0..=1440 minutes".to_owned())
+        );
+        let default = Sleep::read(&Value::Null);
+        assert_eq!(
+            default,
+            Sleep {
+                controllers: 60,
+                sensors: SensorSleep::Fast,
+                deep_minutes: 10
+            }
+        );
+        let saved = Sleep::read(&serde_json::json!({"controller_sleep_timeout_s": 0,
+            "sensor_sleep_mode": "off", "sensor_deep_sleep_minutes": 1440}));
+        assert_eq!(saved.command(saved), None);
+        for (to, line) in [
+            (
+                Sleep {
+                    controllers: 0,
+                    ..default
+                },
+                "sleep controllers 0",
+            ),
+            (
+                Sleep {
+                    sensors: SensorSleep::Deep,
+                    ..default
+                },
+                "sleep sensors deep",
+            ),
+            (
+                Sleep {
+                    deep_minutes: 0,
+                    ..default
+                },
+                "sleep deep 0",
+            ),
+        ] {
+            assert_eq!(default.command(to).as_deref(), Some(line));
+        }
     }
 
     #[test]

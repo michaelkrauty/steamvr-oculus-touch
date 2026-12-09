@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use cv1touch::base_pin;
 use cv1touch::control::{self, Command};
-use cv1touch::engine::{self, Blob, Engine, EngineOptions, EngineSink};
+use cv1touch::engine::{self, Blob, Engine, EngineOptions, EngineSink, VideoState};
 use cv1touch::flight::{self, FlightRecorder};
 use cv1touch::flight_writer;
 use cv1touch::frame_queue::FrameQueue;
@@ -388,6 +388,20 @@ struct Daemon {
     /// Both radio-published hands are settled in standby (disconnected, no gap, no pending bridge),
     /// so HMD clock samples must not wake `cv1t-radio` at idle.
     radio_hands_asleep: AtomicBool,
+    /// The radio thread is placing or inspecting a sensor, which needs its video.
+    sensors_reposing: AtomicBool,
+    /// Sensor video is suspended while everything is idle (`VideoIdle`).
+    video_suspended: AtomicBool,
+    /// Incremented each time sensor video enters the suspended state, so the radio thread
+    /// pauses landmark windows even if video suspended and resumed while it slept.
+    video_suspend_gen: std::sync::atomic::AtomicU64,
+    /// Until when the stall detector leaves sensors alone: suspended video, then a grace
+    /// period after it resumes.
+    video_exempt_until: std::sync::atomic::AtomicU64,
+    /// The sleep sensor video is in or going to is deep rather than fast, for status.
+    video_sleep_deep: AtomicBool,
+    /// When idle controllers and sensors sleep (`cv1touch sleep`), applied live.
+    sleep: Mutex<Sleep>,
     /// Input injection for automated tests.
     inject: Injection,
     inputs: Mutex<InputRuntime>,
@@ -861,6 +875,8 @@ struct LandmarkWatch {
     missing: std::collections::BTreeMap<String, u32>,
     /// Whether a window was published since the base stations were last checked.
     fresh: bool,
+    /// Last `Daemon::video_suspend_gen` paused for, so suspended video never ages a window.
+    suspend_gen: u64,
 }
 
 impl LandmarkWatch {
@@ -888,6 +904,7 @@ impl LandmarkWatch {
                     alerts: Default::default(),
                     missing: Default::default(),
                     fresh: false,
+                    suspend_gen: 0,
                 })
             }
             Ok(_) => None,
@@ -994,7 +1011,22 @@ impl LandmarkWatch {
         // clock in poll(), after overdue windows have been advanced.
     }
 
+    /// Pauses landmark window timing while sensor video is suspended, or after a
+    /// suspend/resume cycle that ran while the radio thread slept.
+    fn sync_video_suspend(&mut self, d: &Daemon) -> bool {
+        let suspended = d.video_suspended.load(Ordering::Acquire);
+        let suspend_gen = d.video_suspend_gen.load(Ordering::Acquire);
+        if suspended || self.suspend_gen != suspend_gen {
+            self.suspend_gen = suspend_gen;
+            self.monitor.pause();
+        }
+        suspended
+    }
+
     fn poll(&mut self, d: &Daemon, now: u64) {
+        if self.sync_video_suspend(d) {
+            return;
+        }
         let alerts = &mut self.alerts;
         let missing = &mut self.missing;
         let fresh = &mut self.fresh;
@@ -1311,6 +1343,7 @@ fn engine_unavailable(d: &Daemon, now: u64) {
         d.engine_stopped_ns.store(now, Ordering::Relaxed);
     }
     d.engine_offline.store(true, Ordering::Release);
+    d.video_suspended.store(false, Ordering::Release);
     clear_engine_snapshot(d);
     publish_unavailable(d, now);
 }
@@ -1835,11 +1868,49 @@ fn tilt_deg(d: &Daemon) -> f64 {
 /// The settings as they are now: what every change saves, so that none drops another.
 fn current_settings(d: &Daemon) -> settings::Settings {
     let tilt_mdeg = d.tilt_mdeg.load(Ordering::Acquire);
+    let sleep = *d.sleep.lock().unwrap();
     settings::Settings {
         tilt_deg: (tilt_mdeg != 0).then(|| tilt_mdeg as f64 / 1000.0),
         pin_base_station: d.base_pin.lock().unwrap().watch.enabled,
+        controller_sleep_timeout_s: sleep.controllers_s,
+        sensor_sleep_mode: sleep.sensors,
+        sensor_deep_sleep_minutes: sleep.deep_minutes,
         ..settings::Settings::default()
     }
+}
+
+/// When idle controllers and sensors sleep (`settings::Settings`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sleep {
+    controllers_s: u32,
+    sensors: settings::SensorSleepMode,
+    deep_minutes: u32,
+}
+
+impl From<&settings::Settings> for Sleep {
+    fn from(s: &settings::Settings) -> Self {
+        Sleep {
+            controllers_s: s.controller_sleep_timeout_s,
+            sensors: s.sensor_sleep_mode,
+            deep_minutes: s.sensor_deep_sleep_minutes,
+        }
+    }
+}
+
+/// The `sleep` reply: all three settings in words.
+fn sleep_text(s: Sleep) -> String {
+    use settings::SensorSleepMode as Mode;
+    let controllers = match s.controllers_s {
+        0 => "controllers never sleep".to_string(),
+        n => format!("controllers sleep after {n} s without moving"),
+    };
+    let sensors = match (s.sensors, s.deep_minutes) {
+        (Mode::Off, _) => "sensors never sleep".to_string(),
+        (Mode::Deep, _) => "idle sensors go to deep sleep at once".to_string(),
+        (Mode::Fast, 0) => "idle sensors use fast sleep and never deep sleep".to_string(),
+        (Mode::Fast, n) => format!("idle sensors use fast sleep, then deep sleep after {n} min"),
+    };
+    format!("{controllers}; {sensors}")
 }
 
 /// Saves the settings as they are now; the reply's note when that fails.
@@ -2707,13 +2778,16 @@ fn universe_watch(d: Arc<Daemon>) {
                 }
             }
         }
-        // pinning turned on or off in the settings file
+        // pinning or sleep changed in the settings file
         let at = modified(&d.settings_path);
         if at != settings_at {
             settings_at = at;
             match settings::load(&d.settings_path) {
-                Ok(s) => d.base_pin.lock().unwrap().watch.enabled = s.pin_base_station,
-                Err(e) => log!("settings: {e}; base-station pinning left as it was"),
+                Ok(s) => {
+                    d.base_pin.lock().unwrap().watch.enabled = s.pin_base_station;
+                    *d.sleep.lock().unwrap() = Sleep::from(&s);
+                }
+                Err(e) => log!("settings: {e}; base-station pinning and sleep left as they were"),
             }
         }
         if d.registration_reload.swap(false, Ordering::AcqRel) {
@@ -3450,7 +3524,8 @@ fn engine_main(d: Arc<Daemon>) {
     let mut last_err = String::new();
     let mut reopening_since = None;
     while !d.quit.load(Ordering::Acquire) {
-        let (opts, revision) = requested_engine_options(&d);
+        let (mut opts, revision) = requested_engine_options(&d);
+        opts.controller_idle_timeout_s = d.sleep.lock().unwrap().controllers_s;
         // disarms the teardown pass only after the engine and its native context are destroyed
         let pass = WorkerPass::new(&d.worker_busy, ENGINE_WORKER);
         // opening waits on native sensor starts, and the first update finishes initializing
@@ -3683,7 +3758,7 @@ fn engine_session(
             })
         });
         with_repose_writer(scope, d, &link, || {
-            engine_loop(d, e, &link, radio.is_some(), revision)
+            engine_loop(d, e, &link, radio.is_some(), revision, opts)
         });
         drop(stop);
         finish_engine_run(d, reopening_since, || {
@@ -3780,6 +3855,179 @@ fn reconcile_engine_sensors(
     }
 }
 
+/// How long resumed video has to deliver frames before the stall detector judges it again.
+const VIDEO_RESUME_GRACE_NS: u64 = 5_000_000_000;
+
+/// Whether anything needs sensor video now: a controller that is not settled in standby (awake,
+/// or held through a radio gap until `ride_through_ns`, or not yet published since the engine
+/// opened), a sensor being placed or inspected, a recording running or starting, a preview
+/// client, or a mode other than calibrated tracking (setup capture, placement).
+fn video_wanted(d: &Daemon, started: u64, now: u64) -> bool {
+    all_sensor_images_wanted(d, started, now)
+        || d.sensors_reposing.load(Ordering::Acquire)
+        || d.rec.has_session()
+        || !d
+            .hand_settled_standby
+            .iter()
+            .all(|settled| settled.load(Ordering::Acquire))
+}
+
+/// What `VideoIdle` asks of the engine; a trait so tests can hold a transition open.
+trait VideoControl {
+    fn set_video_state(&self, state: VideoState) -> Result<bool, String>;
+    fn poll_video_state(&self) -> Option<u32>;
+    fn video_state(&self) -> VideoState;
+}
+
+impl VideoControl for Engine {
+    fn set_video_state(&self, state: VideoState) -> Result<bool, String> {
+        Engine::set_video_state(self, state)
+    }
+    fn poll_video_state(&self) -> Option<u32> {
+        Engine::poll_video_state(self)
+    }
+    fn video_state(&self) -> VideoState {
+        Engine::video_state(self)
+    }
+}
+
+/// Engine thread: sensor video sleeps as soon as nothing wants it, fast or deep as the settings
+/// say, and wakes as soon as anything does. The sensor worker applies each change, so the engine
+/// loop never waits for its USB I/O; meanwhile, and while asleep, the stall detector leaves the
+/// sensors alone.
+#[derive(Default)]
+struct VideoIdle {
+    /// A change the sensor worker may not have finished.
+    pending: bool,
+    /// The last request failed; logged once until one succeeds.
+    refused: bool,
+    /// When nothing last started wanting video, for the step down from fast to deep sleep.
+    idle_since: Option<u64>,
+    /// Deep sleep was asked for since then: the sensor worker leaves deep-sleeping sensors
+    /// there for a fast sleep request, so it is not asked for again until video is wanted.
+    deep: bool,
+}
+
+impl VideoIdle {
+    /// The video state for now: active while anything wants video or sleep is off, otherwise
+    /// deep sleep in deep mode, and in fast mode fast sleep until it has lasted the minutes the
+    /// settings give; once deep, deep until video is wanted.
+    fn target(&mut self, sleep: Sleep, wanted: bool, now: u64) -> VideoState {
+        use settings::SensorSleepMode as Mode;
+        if wanted || sleep.sensors == Mode::Off {
+            self.idle_since = None;
+            self.deep = false;
+            return VideoState::Active;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        let deep_ns = u64::from(sleep.deep_minutes) * 60_000_000_000;
+        self.deep |=
+            sleep.sensors == Mode::Deep || (deep_ns != 0 && now.saturating_sub(since) >= deep_ns);
+        if self.deep {
+            VideoState::Suspended
+        } else {
+            VideoState::Standby
+        }
+    }
+
+    /// Asks for `target` and settles what the worker has finished, updating what status and the
+    /// stall detector see. Some, with the number of sensors a settled wake released, when the
+    /// sensors should be published again now. Does nothing once the daemon is quitting, which
+    /// clears what keeps the sensors asleep.
+    fn step(
+        &mut self,
+        d: &Daemon,
+        e: &impl VideoControl,
+        target: VideoState,
+        now: u64,
+    ) -> Option<u32> {
+        if d.quit.load(Ordering::Acquire) {
+            return None;
+        }
+        if e.video_state() != target {
+            match e.set_video_state(target) {
+                Ok(pending) => {
+                    self.pending |= pending;
+                    self.refused = false;
+                }
+                Err(err) if !std::mem::replace(&mut self.refused, true) => {
+                    log!("sensor video: {err}")
+                }
+                Err(_) => {}
+            }
+        }
+        let mut settled = None;
+        if self.pending {
+            settled = e.poll_video_state();
+            self.pending = settled.is_none();
+        }
+        let state = e.video_state();
+        let asleep = state != VideoState::Active || self.pending;
+        if state != VideoState::Active {
+            d.video_sleep_deep
+                .store(state == VideoState::Suspended, Ordering::Release);
+        }
+        let was_asleep = d.video_suspended.swap(asleep, Ordering::AcqRel);
+        if asleep {
+            d.video_exempt_until.store(u64::MAX, Ordering::Release);
+            if !was_asleep {
+                d.video_suspend_gen.fetch_add(1, Ordering::Release);
+            }
+        } else if was_asleep {
+            d.video_exempt_until.store(
+                shm::now_ns().max(now) + VIDEO_RESUME_GRACE_NS,
+                Ordering::Release,
+            );
+        }
+        match settled {
+            Some(_) if state == VideoState::Standby => {
+                log!("controllers asleep: sensor video in fast sleep")
+            }
+            Some(_) if state == VideoState::Suspended => {
+                log!("controllers asleep: sensor video in deep sleep")
+            }
+            Some(0) => log!("sensor video resumed"),
+            Some(n) => log!(
+                "sensor video resumed; {n} sensor(s) failed to restart and will be added again"
+            ),
+            None => {}
+        }
+        (settled.is_some() || asleep != was_asleep).then(|| settled.unwrap_or(0))
+    }
+}
+
+/// Sensors the engine released because their video did not resume: the monitor still has
+/// them in use, so schedule them for a live re-add as a stalled stream is.
+fn requeue_unresumed(d: &Daemon, roster: &[String], now: u64) {
+    let retirements: Vec<_> = {
+        let mut watch = d.sensor_watch.lock().unwrap();
+        let gone: Vec<String> = watch
+            .present_attachments()
+            .into_keys()
+            .filter(|serial| {
+                watch.in_use(serial)
+                    && !roster
+                        .iter()
+                        .any(|r| cv1touch::status::same_sensor(r, serial))
+            })
+            .collect();
+        gone.iter()
+            .filter_map(|serial| {
+                // An attachment not ready now is handed back as unplugged, so it is not kept in
+                // use and is added again once it is ready.
+                let change = watch
+                    .recover_stream(serial, sensor_hotplug::STALL_BACKOFF_NS[0], now)
+                    .or_else(|| watch.native_gone(serial))?;
+                retire_sensor_state(d, &watch, &change);
+                Some(decide_retirements(d, &change.unplugged))
+            })
+            .collect()
+    };
+    for retire in retirements {
+        retire_native_sensors(retire);
+    }
+}
+
 /// Check open sensors' live video counters for stalls or wedged bridges. Returns true if any
 /// sensor was retired for recovery so the engine loop releases it right away.
 fn check_sensor_stalls(
@@ -3797,7 +4045,11 @@ fn check_sensor_stalls(
         let present = watch.present_attachments();
         let samples: Vec<sensor_hotplug::StreamSample> = video
             .iter()
-            .filter(|v| watch.in_use(&v.serial) && watch.admitted(&v.serial))
+            .filter(|v| {
+                watch.in_use(&v.serial)
+                    && watch.admitted(&v.serial)
+                    && now >= d.video_exempt_until.load(Ordering::Acquire)
+            })
             .map(|v| {
                 let id = cv1touch::status::sensor_identity(&v.serial);
                 let q = quality_by_id.get(&id).copied();
@@ -6956,7 +7208,14 @@ fn engine_view_changed(prev: Option<&engine::Controller>, next: &engine::Control
 /// the tracker relies on, the headset, haptics), each controller's engine view for the radio
 /// thread, and the hands the radio thread does not publish (no tracker body, or no radio thread),
 /// from OpenHMD. Returns when the engine is to close.
-fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, session_revision: u64) {
+fn engine_loop(
+    d: &Daemon,
+    e: &mut Engine,
+    link: &RadioLink,
+    radio: bool,
+    session_revision: u64,
+    opts: &EngineOptions,
+) {
     let mut live_sensors = LiveSensorState::default();
     let mut holds = HoldStats::default();
     let mut bodies = BodyFinder::default();
@@ -6970,6 +7229,11 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, sessio
     // under the startup budget `engine_main` armed before opening.
     let mut opening = true;
     let pass = WorkerPass::new(&d.worker_busy, ENGINE_WORKER);
+    let mut video_idle = VideoIdle::default();
+    let mut video_started = 0u64;
+    let mut controller_sleep = opts.controller_idle_timeout_s;
+    d.video_suspended.store(false, Ordering::Release);
+    d.video_exempt_until.store(0, Ordering::Release);
     while !d.quit.load(Ordering::Acquire) {
         if !opening {
             pass.begin(shm::now_ns());
@@ -7137,6 +7401,28 @@ fn engine_loop(d: &Daemon, e: &mut Engine, link: &RadioLink, radio: bool, sessio
         if service_sensors(d, &*e, radio, &mut live_sensors, now) {
             // publish the engine's sensors now
             next_sensors = 0;
+        }
+        if !opening {
+            if video_started == 0 {
+                video_started = now;
+            }
+            let sleep = *d.sleep.lock().unwrap();
+            if sleep.controllers_s != controller_sleep {
+                controller_sleep = sleep.controllers_s;
+                if let Err(err) = e.set_controller_idle_timeout(controller_sleep) {
+                    log!("controller sleep: {err}");
+                }
+            }
+            let wanted = !radio || video_wanted(d, video_started, now) || e.has_video_viewers();
+            let target = video_idle.target(sleep, wanted, now);
+            if let Some(released) = video_idle.step(d, &*e, target, now) {
+                if released > 0 {
+                    let roster: Vec<String> =
+                        e.sensors().iter().map(engine::sensor_serial).collect();
+                    requeue_unresumed(d, &roster, now);
+                }
+                next_sensors = 0;
+            }
         }
         if now >= next_sensors {
             check_thread_priorities(d, now);
@@ -8100,7 +8386,11 @@ fn radio_main(
                     pipe,
                     &mut sensors.reposing,
                     sensors.watch,
-                    |_, _| (),
+                    |_, watch| {
+                        if let Some(w) = watch.as_mut() {
+                            w.sync_video_suspend(d);
+                        }
+                    },
                 );
                 let identities = d.track_identities.lock().unwrap().take();
                 for (serial, evidence) in identities {
@@ -8154,6 +8444,8 @@ fn radio_main(
                         && own.bridge_pending_since[h] == 0
                 });
                 d.radio_hands_asleep.store(all_asleep, Ordering::Release);
+                d.sensors_reposing
+                    .store(sensors.reposing.repose_busy(), Ordering::Release);
                 let recording = d.rec.active();
                 for h in [HAND_LEFT, HAND_RIGHT] {
                     // only hands our tracker publishes, and only while fits keep coming: a track no second
@@ -9764,7 +10056,12 @@ fn status_json(d: &Daemon) -> String {
             opts.ignore_sensors.clone(),
         )
     };
-    let hotplug = hotplug_status(&d.sensor_watch.lock().unwrap());
+    let video_suspended = d.video_suspended.load(Ordering::Acquire);
+    let sleep = *d.sleep.lock().unwrap();
+    let (hotplug, detached) = {
+        let watch = d.sensor_watch.lock().unwrap();
+        (hotplug_status(&watch), watch.detached().clone())
+    };
     let hands = [HAND_LEFT, HAND_RIGHT].map(|h| d.shm.hand(h).unwrap_or_default());
     let (sensors, sensor_streams, sensor_video, sensor_video_quality) = {
         let sensors = d.sensors.lock().unwrap();
@@ -9874,6 +10171,14 @@ fn status_json(d: &Daemon) -> String {
                 entry["stream_health"] = serde_json::json!(state);
                 entry["stream_detail"] = serde_json::json!(detail);
             }
+            // An unplugged sensor's retained object is not asleep.
+            if video_suspended
+                && !detached
+                    .iter()
+                    .any(|s| cv1touch::status::same_sensor(s, &serial))
+            {
+                entry["video_suspended"] = serde_json::json!(true);
+            }
             entry
         })
         .collect();
@@ -9883,7 +10188,7 @@ fn status_json(d: &Daemon) -> String {
     queue["pending_frames_dropped"] =
         serde_json::json!(d.pending_frames_dropped.load(Ordering::Relaxed));
     format!(
-        "ok {{\"generation\":{},\"shm\":{},\"tracker\":\"{:?}\",\"mode\":\"{}\",\"tilt_deg\":{},\"pin_base_station\":{},\"engine_ready\":{},\"rift\":{},\"calibration_error\":{},\"input_calibration\":{},\"alignment\":{{\"registration\":{},\"render\":[{},{}],\"universe\":{},\"unmeasured_base\":{},\"headset\":{},\"base_pin\":{}}},\"recording_scoped_stop\":true,\"recording_durable_stop\":true,\"recording_status\":{},\"recording\":{},\"recorded\":{},\"dropped\":{},\"write_errors\":{},\"hands\":[{}],\"sensors\":{},\"sensors_unsure\":{},\"sensor_pair_unsure\":{},\"moved_base_stations\":{},\"sensor_hotplug\":{},\"sensor_frames_received\":true,\"sensor_video_quality\":true,\"sensor_total\":{},\"sensor_shm_count\":{},\"sensor_shm_truncated\":{},\"camera_queue\":{},\"ignored_sensors\":{},\"calibrated_sensors\":{},\"sensor_streams\":{},\"priority\":{},\"memory_lock\":{}}}",
+        "ok {{\"generation\":{},\"shm\":{},\"tracker\":\"{:?}\",\"mode\":\"{}\",\"tilt_deg\":{},\"pin_base_station\":{},\"engine_ready\":{},\"rift\":{},\"calibration_error\":{},\"input_calibration\":{},\"alignment\":{{\"registration\":{},\"render\":[{},{}],\"universe\":{},\"unmeasured_base\":{},\"headset\":{},\"base_pin\":{}}},\"recording_scoped_stop\":true,\"recording_durable_stop\":true,\"recording_status\":{},\"recording\":{},\"recorded\":{},\"dropped\":{},\"write_errors\":{},\"hands\":[{}],\"sensors\":{},\"video_suspended\":{},\"video_sleep_state\":\"{}\",\"controller_sleep_timeout_s\":{},\"sensor_sleep_mode\":\"{}\",\"sensor_deep_sleep_minutes\":{},\"sensors_unsure\":{},\"sensor_pair_unsure\":{},\"moved_base_stations\":{},\"sensor_hotplug\":{},\"sensor_frames_received\":true,\"sensor_video_quality\":true,\"sensor_total\":{},\"sensor_shm_count\":{},\"sensor_shm_truncated\":{},\"camera_queue\":{},\"ignored_sensors\":{},\"calibrated_sensors\":{},\"sensor_streams\":{},\"priority\":{},\"memory_lock\":{}}}",
         d.shm.generation(),
         serde_json::to_string(d.shm.name()).unwrap(),
         d.tracker,
@@ -9908,6 +10213,15 @@ fn status_json(d: &Daemon) -> String {
         st.write_errors,
         hands_json.join(","),
         serde_json::to_string(&sensors_json).unwrap(),
+        video_suspended,
+        match (video_suspended, d.video_sleep_deep.load(Ordering::Acquire)) {
+            (false, _) => "active",
+            (true, false) => "fast",
+            (true, true) => "deep",
+        },
+        sleep.controllers_s,
+        sleep.sensors.name(),
+        sleep.deep_minutes,
         d.sensors_unsure.load(Ordering::Relaxed),
         d.pair_unsure.lock().unwrap().as_ref().map_or_else(
             || "null".to_string(),
@@ -10163,6 +10477,24 @@ fn handle(d: &Daemon, line: &str) -> String {
                 republish_settings(d);
             }
             format!("ok tilt: {}{unsaved}", tilt_text(tilt_deg(d)))
+        }
+        Ok(Command::Sleep(change)) => {
+            let mut unsaved = String::new();
+            if let Some(change) = change {
+                {
+                    let mut sleep = d.sleep.lock().unwrap();
+                    match change {
+                        control::SleepChange::Controllers(n) => sleep.controllers_s = n,
+                        control::SleepChange::Sensors(m) => sleep.sensors = m,
+                        control::SleepChange::DeepMinutes(n) => sleep.deep_minutes = n,
+                    }
+                }
+                unsaved = save_settings(d);
+            }
+            format!(
+                "ok sleep: {}{unsaved}",
+                sleep_text(*d.sleep.lock().unwrap())
+            )
         }
         Ok(Command::PinBaseStation(v)) => {
             let mut unsaved = String::new();
@@ -11379,6 +11711,12 @@ fn main() {
         radio_on: AtomicBool::new(false),
         hmd_clock: Mutex::new(HmdClockCoalescer::default()),
         radio_hands_asleep: AtomicBool::new(false),
+        sensors_reposing: AtomicBool::new(false),
+        video_suspended: AtomicBool::new(false),
+        video_suspend_gen: std::sync::atomic::AtomicU64::new(0),
+        video_exempt_until: std::sync::atomic::AtomicU64::new(0),
+        video_sleep_deep: AtomicBool::new(false),
+        sleep: Mutex::new(Sleep::from(&settings)),
         inject: Injection::default(),
         inputs: Mutex::new(inputs),
         hands: [
@@ -11648,6 +11986,7 @@ mod tests {
             alerts: Default::default(),
             missing: Default::default(),
             fresh: false,
+            suspend_gen: 0,
         };
         for (window, shift) in [0.7, 0.0, 0.9, 1.1].into_iter().enumerate() {
             let window = window as u64;
@@ -11737,6 +12076,7 @@ mod tests {
                 alerts: Default::default(),
                 missing: Default::default(),
                 fresh: false,
+                suspend_gen: 0,
             };
             let alert = watch.alerts.entry("A".into()).or_default();
             alert.update(Some((1.2, 2)));
@@ -11810,6 +12150,7 @@ mod tests {
             alerts: Default::default(),
             missing: Default::default(),
             fresh: false,
+            suspend_gen: 0,
         };
         let alert = watch.alerts.entry("A".into()).or_default();
         alert.update(Some((1.2, 1)));
@@ -12425,6 +12766,318 @@ mod tests {
         assert!(join_within(thread::spawn(|| {}), Duration::from_secs(5)));
     }
 
+    /// The engine side of `VideoIdle`: the sensor worker reaches each requested state only once
+    /// the test calls `finish`.
+    #[derive(Default)]
+    struct FakeVideo {
+        state: std::cell::Cell<VideoState>,
+        pending: std::cell::Cell<bool>,
+        released: std::cell::Cell<u32>,
+        requests: std::cell::Cell<u32>,
+    }
+
+    impl FakeVideo {
+        fn finish(&self) {
+            self.pending.set(false);
+        }
+    }
+
+    impl VideoControl for FakeVideo {
+        fn set_video_state(&self, state: VideoState) -> Result<bool, String> {
+            if state != self.state.replace(state) {
+                self.pending.set(true);
+                self.requests.set(self.requests.get() + 1);
+            }
+            Ok(self.pending.get())
+        }
+        fn poll_video_state(&self) -> Option<u32> {
+            (!self.pending.get()).then(|| self.released.take())
+        }
+        fn video_state(&self) -> VideoState {
+            self.state.get()
+        }
+    }
+
+    #[test]
+    fn video_idle_never_waits_for_the_sensor_worker() {
+        let d = status_daemon();
+        let e = FakeVideo::default();
+        let mut v = VideoIdle::default();
+        let exempt = |d: &Daemon| d.video_exempt_until.load(Ordering::Acquire);
+        assert_eq!(v.step(&d, &e, VideoState::Active, 1), None);
+        assert_eq!(e.requests.get(), 0);
+
+        // Idle: suspended at once, without a timer; status and the stall detector see it
+        // before the worker has stopped anything.
+        assert_eq!(v.step(&d, &e, VideoState::Suspended, 2), Some(0));
+        assert!(d.video_suspended.load(Ordering::Acquire));
+        assert_eq!(exempt(&d), u64::MAX);
+        assert_eq!(d.video_suspend_gen.load(Ordering::Acquire), 1);
+        assert_eq!(v.step(&d, &e, VideoState::Suspended, 3), None);
+        assert_eq!(e.requests.get(), 1, "one request while it is applied");
+
+        // A controller wakes before the suspend finished: the resume is asked for at once, and
+        // video counts as suspended until the worker has restarted it.
+        assert_eq!(v.step(&d, &e, VideoState::Active, 4), None);
+        assert_eq!(e.requests.get(), 2);
+        assert_eq!(e.video_state(), VideoState::Active);
+        e.finish();
+        assert_eq!(v.step(&d, &e, VideoState::Active, 5), Some(0));
+        assert!(!d.video_suspended.load(Ordering::Acquire));
+        assert!(exempt(&d) >= 5 + VIDEO_RESUME_GRACE_NS && exempt(&d) != u64::MAX);
+        assert_eq!(v.step(&d, &e, VideoState::Active, 6), None);
+
+        // Controllers sleep again during a resume: suspended once it ends, never left running.
+        assert_eq!(v.step(&d, &e, VideoState::Suspended, 7), Some(0));
+        e.finish();
+        assert_eq!(v.step(&d, &e, VideoState::Suspended, 8), Some(0));
+        assert_eq!(v.step(&d, &e, VideoState::Active, 9), None);
+        assert_eq!(v.step(&d, &e, VideoState::Suspended, 10), None);
+        assert_eq!(exempt(&d), u64::MAX);
+        e.finish();
+        assert_eq!(v.step(&d, &e, VideoState::Suspended, 11), Some(0));
+        assert!(
+            e.video_state() == VideoState::Suspended && d.video_suspended.load(Ordering::Acquire)
+        );
+        assert_eq!(d.video_suspend_gen.load(Ordering::Acquire), 2);
+
+        // A resume that released sensors reports them once, for a re-add.
+        e.released.set(2);
+        assert_eq!(v.step(&d, &e, VideoState::Active, 12), None);
+        e.finish();
+        assert_eq!(v.step(&d, &e, VideoState::Active, 13), Some(2));
+        assert_eq!(v.step(&d, &e, VideoState::Active, 14), None);
+        assert_eq!(e.requests.get(), 6);
+    }
+
+    /// The target follows the sensor sleep settings, and changes to them apply on the next pass.
+    #[test]
+    fn video_target_follows_the_sleep_settings() {
+        use settings::SensorSleepMode as Mode;
+        const MIN: u64 = 60_000_000_000;
+        let fast = Sleep::from(&settings::Settings::default());
+        let deep = Sleep {
+            sensors: Mode::Deep,
+            ..fast
+        };
+        let off = Sleep {
+            sensors: Mode::Off,
+            ..fast
+        };
+        let mut v = VideoIdle::default();
+        assert_eq!(v.target(fast, true, 1), VideoState::Active);
+        assert_eq!(v.target(fast, false, 2), VideoState::Standby);
+        let five = Sleep {
+            deep_minutes: 5,
+            ..fast
+        };
+        let never = Sleep {
+            deep_minutes: 0,
+            ..fast
+        };
+        // a changed step down applies on the very next pass
+        assert_eq!(v.target(never, false, 2 + 10 * MIN), VideoState::Standby);
+        assert_eq!(v.target(fast, false, 2 + 10 * MIN - 1), VideoState::Standby);
+        assert_eq!(v.target(five, false, 2 + 5 * MIN), VideoState::Suspended);
+        // once deep, it stays deep until video is wanted or sleep is off
+        assert_eq!(v.target(never, false, 2 + 6 * MIN), VideoState::Suspended);
+        assert_eq!(v.target(off, false, 3 + 10 * MIN), VideoState::Active);
+        assert_eq!(v.target(fast, false, 4 + 10 * MIN), VideoState::Standby);
+        assert_eq!(v.target(deep, false, 4 + 10 * MIN), VideoState::Suspended);
+        // wanted video restarts the fast sleep clock
+        assert_eq!(v.target(deep, true, 5 + 10 * MIN), VideoState::Active);
+        assert_eq!(v.target(fast, false, 20 * MIN), VideoState::Standby);
+        assert_eq!(v.target(fast, false, 30 * MIN - 1), VideoState::Standby);
+        assert_eq!(v.target(fast, false, 30 * MIN), VideoState::Suspended);
+    }
+
+    /// Fast sleep steps down to deep sleep while the stall detector stays off, status shows
+    /// which, and only a settled wake starts the grace period.
+    #[test]
+    fn video_idle_steps_from_fast_to_deep_sleep() {
+        let d = status_daemon();
+        let e = FakeVideo::default();
+        let mut v = VideoIdle::default();
+        let exempt = |d: &Daemon| d.video_exempt_until.load(Ordering::Acquire);
+        let state = |d: &Daemon| -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(status_json(d).strip_prefix("ok ").unwrap())
+                .unwrap()["video_sleep_state"]
+                .clone()
+        };
+        assert_eq!(state(&d), "active");
+        assert_eq!(v.step(&d, &e, VideoState::Standby, 1), Some(0));
+        assert_eq!(exempt(&d), u64::MAX);
+        assert_eq!(state(&d), "fast");
+        e.finish();
+        assert_eq!(v.step(&d, &e, VideoState::Standby, 2), Some(0));
+        assert_eq!(v.step(&d, &e, VideoState::Suspended, 3), None);
+        assert_eq!(exempt(&d), u64::MAX);
+        assert_eq!(state(&d), "deep");
+        e.finish();
+        assert_eq!(v.step(&d, &e, VideoState::Suspended, 4), Some(0));
+        assert!(d.video_suspended.load(Ordering::Acquire));
+        assert_eq!(d.video_suspend_gen.load(Ordering::Acquire), 1);
+        assert_eq!(v.step(&d, &e, VideoState::Active, 5), None);
+        assert_eq!(exempt(&d), u64::MAX, "waking");
+        e.finish();
+        assert_eq!(v.step(&d, &e, VideoState::Active, 6), Some(0));
+        assert!(exempt(&d) >= 6 + VIDEO_RESUME_GRACE_NS && exempt(&d) != u64::MAX);
+        assert_eq!(state(&d), "active");
+    }
+
+    /// Quitting clears what keeps the controllers settled; sleeping video is not woken for it.
+    #[test]
+    fn video_idle_does_not_wake_sensors_while_quitting() {
+        let d = status_daemon();
+        let e = FakeVideo::default();
+        let mut v = VideoIdle::default();
+        v.step(&d, &e, VideoState::Suspended, 1);
+        e.finish();
+        v.step(&d, &e, VideoState::Suspended, 2);
+        d.quit.store(true, Ordering::Release);
+        assert_eq!(v.step(&d, &e, VideoState::Active, 3), None);
+        assert_eq!(e.video_state(), VideoState::Suspended);
+        assert_eq!(e.requests.get(), 1);
+    }
+
+    #[test]
+    fn video_is_wanted_until_everything_is_idle() {
+        let d = status_daemon();
+        let timeout = HandConfig::default().connect_timeout_ns;
+        let started = 1_000_000_000u64;
+        let idle_now = started + timeout;
+        *d.mode.lock().unwrap() = "calibrated".into();
+        // Until both hands are published settled in standby, video stays wanted.
+        assert!(video_wanted(&d, started, idle_now));
+        d.hand_settled_standby[HAND_LEFT].store(true, Ordering::Release);
+        assert!(video_wanted(&d, started, idle_now));
+        d.hand_settled_standby[HAND_RIGHT].store(true, Ordering::Release);
+        assert!(video_wanted(&d, started, started + timeout - 1));
+        assert!(!video_wanted(&d, started, idle_now));
+        d.sensors_reposing.store(true, Ordering::Release);
+        assert!(
+            video_wanted(&d, started, idle_now),
+            "placing or inspecting a sensor"
+        );
+        d.sensors_reposing.store(false, Ordering::Release);
+        // a recording command waiting for the engine does not take the recorder's session
+        let pending = d.record_command.lock().unwrap();
+        assert!(
+            !video_wanted(&d, started, idle_now),
+            "probing never takes the command lock"
+        );
+        drop(pending);
+        *d.mode.lock().unwrap() = "capture".into();
+        assert!(video_wanted(&d, started, idle_now), "setup capture");
+        *d.mode.lock().unwrap() = "calibrated".into();
+        assert!(!video_wanted(&d, started, idle_now));
+    }
+
+    /// An engine opened with both controllers off publishes them in standby at once, so video
+    /// suspends right after startup instead of after a timer.
+    #[test]
+    fn video_suspends_after_startup_with_controllers_asleep() {
+        let d = status_daemon();
+        *d.mode.lock().unwrap() = "calibrated".into();
+        let started = 1_000_000_000u64;
+        let now = started + HandConfig::default().connect_timeout_ns;
+        assert!(video_wanted(&d, started, now), "nothing published yet");
+        for h in [HAND_LEFT, HAND_RIGHT] {
+            publish_hand_state(&d, h, &engine::Controller::default(), || now, None);
+        }
+        assert!(!video_wanted(&d, started, now));
+        let e = FakeVideo::default();
+        assert_eq!(
+            VideoIdle::default().step(&d, &e, VideoState::Suspended, now),
+            Some(0)
+        );
+        assert_eq!(e.video_state(), VideoState::Suspended);
+    }
+
+    /// Suspending sensor video pauses landmark windows so idle time does not wipe shifts or
+    /// raise missing-landmark notices, even if video suspended and resumed while radio slept.
+    #[test]
+    fn suspended_video_pauses_landmark_windows() {
+        let d = status_daemon();
+        let reference = [100.0, 500.0].map(|x| track::landmarks::Landmark {
+            serial: "A".into(),
+            x,
+            y: 300.0,
+            seen: 0.1,
+        });
+        let mut watch = LandmarkWatch {
+            monitor: track::landmarks::BackgroundMonitor::new(
+                reference.into(),
+                LANDMARK_WINDOW_NS,
+                20,
+            )
+            .unwrap(),
+            alerts: Default::default(),
+            missing: Default::default(),
+            fresh: false,
+            suspend_gen: 0,
+        };
+        d.landmark_shifts
+            .lock()
+            .unwrap()
+            .insert("A".into(), (0.05, 0.0, 2, 1));
+        watch.monitor.frame(
+            "A",
+            1,
+            [
+                nalgebra::Vector2::new(100.0, 300.0),
+                nalgebra::Vector2::new(500.0, 300.0),
+            ],
+        );
+
+        // Video suspends for five minutes: polling does not close empty windows or clear shifts.
+        d.video_suspend_gen.fetch_add(1, Ordering::Release);
+        d.video_suspended.store(true, Ordering::Release);
+        for minute in 1..=5u64 {
+            watch.poll(&d, 1 + minute * LANDMARK_WINDOW_NS);
+        }
+        assert!(watch.missing.is_empty());
+        assert!(d.landmark_shifts.lock().unwrap().contains_key("A"));
+
+        // Video resumes: polling starts a fresh window rather than closing an empty one.
+        d.video_suspended.store(false, Ordering::Release);
+        let resume_at = 1 + 6 * LANDMARK_WINDOW_NS;
+        watch.poll(&d, resume_at);
+        assert!(watch.missing.is_empty());
+        assert!(d.landmark_shifts.lock().unwrap().contains_key("A"));
+
+        // A second suspend+resume cycle finishes before the radio thread ever wakes up.
+        d.video_suspend_gen.fetch_add(1, Ordering::Release);
+        let wake_at = resume_at + 10 * LANDMARK_WINDOW_NS;
+        watch.poll(&d, wake_at);
+        assert!(watch.missing.is_empty());
+        assert!(d.landmark_shifts.lock().unwrap().contains_key("A"));
+    }
+
+    #[test]
+    fn status_reports_suspended_video_for_each_sensor() {
+        let d = status_daemon();
+        let mut sensors = vec![SensorStatus::default(), SensorStatus::default()];
+        shm::set_serial(&mut sensors[0], "SENSORALPHA");
+        shm::set_serial(&mut sensors[1], "SENSORBRAVO");
+        *d.sensors.lock().unwrap() = sensors;
+        let status = |d: &Daemon| -> serde_json::Value {
+            serde_json::from_str(status_json(d).strip_prefix("ok ").unwrap()).unwrap()
+        };
+        let v = status(&d);
+        assert_eq!(v["video_suspended"], false);
+        assert!(v["sensors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s.get("video_suspended").is_none()));
+        d.video_suspended.store(true, Ordering::Release);
+        let v = status(&d);
+        assert_eq!(v["video_suspended"], true);
+        assert!(cv1touch::status::sensor_asleep(&v, "sensoralpha"));
+        assert!(cv1touch::status::sensor_asleep(&v, "SENSORBRAVO"));
+    }
+
     #[test]
     fn a_stalled_teardown_fails_the_daemon() {
         let failed = AtomicU8::new(0);
@@ -12595,6 +13248,7 @@ mod tests {
             alerts: Default::default(),
             missing: Default::default(),
             fresh: false,
+            suspend_gen: 0,
         });
         // Declared after the watch, so a failed assertion releases analysis before the join.
         struct Release(Option<mpsc::Sender<()>>);
@@ -13617,6 +14271,7 @@ mod tests {
             alerts: Default::default(),
             missing: Default::default(),
             fresh: false,
+            suspend_gen: 0,
         };
         watch.alerts.insert("camera1".into(), Default::default());
         watch.missing.insert("camera1".into(), 1);
@@ -13818,6 +14473,12 @@ mod tests {
             radio_on: AtomicBool::new(false),
             hmd_clock: Mutex::new(HmdClockCoalescer::default()),
             radio_hands_asleep: AtomicBool::new(false),
+            sensors_reposing: AtomicBool::new(false),
+            video_suspended: AtomicBool::new(false),
+            video_suspend_gen: std::sync::atomic::AtomicU64::new(0),
+            video_exempt_until: std::sync::atomic::AtomicU64::new(0),
+            video_sleep_deep: AtomicBool::new(false),
+            sleep: Mutex::new(Sleep::from(&settings::Settings::default())),
             inject: Injection::default(),
             inputs: Mutex::new(Default::default()),
             hands: [
@@ -17091,6 +17752,7 @@ mod tests {
             alerts: Default::default(),
             missing: Default::default(),
             fresh: false,
+            suspend_gen: 0,
         });
         check(&sensors, true);
     }
@@ -18395,6 +19057,7 @@ mod tests {
                 alerts: Default::default(),
                 missing: Default::default(),
                 fresh: false,
+                suspend_gen: 0,
             });
             let mut pipe = Pipeline::new(pipeline::Options::default());
             let mut sensors = radio_sensors(&mut watch);
@@ -18775,6 +19438,60 @@ mod tests {
         assert!(!auto_fit_wanted(&auto, "left", "aa", Some("rr")));
         assert!(!auto_fit_wanted(&auto, "left", "aa", None));
         assert!(auto_fit_wanted(&auto, "left", "aa", Some("ss")));
+    }
+
+    /// `sleep` shows and changes the three sleep settings, saves them beside the tilt, and
+    /// status reports the live values.
+    #[test]
+    fn sleep_settings_are_changed_saved_and_reported() {
+        let d = status_daemon();
+        assert_eq!(
+            handle(&d, "sleep"),
+            "ok sleep: controllers sleep after 60 s without moving; idle sensors use fast sleep, \
+             then deep sleep after 10 min"
+        );
+        handle(&d, "tilt 3");
+        assert_eq!(
+            handle(&d, "sleep controllers 120"),
+            "ok sleep: controllers sleep after 120 s without moving; idle sensors use fast sleep, \
+             then deep sleep after 10 min"
+        );
+        assert_eq!(
+            handle(&d, "sleep deep 0"),
+            "ok sleep: controllers sleep after 120 s without moving; idle sensors use fast sleep \
+             and never deep sleep"
+        );
+        assert_eq!(
+            handle(&d, "sleep sensors deep"),
+            "ok sleep: controllers sleep after 120 s without moving; idle sensors go to deep \
+             sleep at once"
+        );
+        assert_eq!(
+            handle(&d, "sleep controllers 0"),
+            "ok sleep: controllers never sleep; idle sensors go to deep sleep at once"
+        );
+        assert_eq!(
+            handle(&d, "sleep sensors off"),
+            "ok sleep: controllers never sleep; sensors never sleep"
+        );
+        assert!(handle(&d, "sleep controllers 3").starts_with("err controller sleep"));
+        let s = settings::load(&d.settings_path).unwrap();
+        assert_eq!(
+            (
+                s.controller_sleep_timeout_s,
+                s.sensor_sleep_mode,
+                s.sensor_deep_sleep_minutes,
+                s.tilt_deg
+            ),
+            (0, settings::SensorSleepMode::Off, 0, Some(3.0))
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(status_json(&d).strip_prefix("ok ").unwrap()).unwrap();
+        assert_eq!(v["controller_sleep_timeout_s"], 0);
+        assert_eq!(v["sensor_sleep_mode"], "off");
+        assert_eq!(v["sensor_deep_sleep_minutes"], 0);
+        assert_eq!(v["video_sleep_state"], "active");
+        let _ = std::fs::remove_dir_all(d.settings_path.parent().unwrap());
     }
 
     #[test]
@@ -29787,6 +30504,110 @@ mod tests {
         assert_eq!(d.shm.hand(HAND_LEFT).unwrap().sample_host_ns, exp2);
     }
 
+    /// Two sensors open in a live daemon, as the stall tests start.
+    fn two_live_sensors(d: &Daemon) -> (FakeLive<'_>, LiveSensorState, String, String) {
+        let a = live_sensor("SENSORALPHA", 7);
+        let b = live_sensor("SENSORBRAVO", 8);
+        let fake = FakeLive::new(d);
+        let mut state = LiveSensorState::default();
+        poll_sensors(d, 1, Ok(vec![a.clone(), b.clone()]));
+        poll_sensors(
+            d,
+            1 + sensor_hotplug::DEBOUNCE_NS,
+            Ok(vec![a.clone(), b.clone()]),
+        );
+        service_sensors(d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.finish(&a.serial, &a.attachment, engine::AddOutcome::Started, 0);
+        fake.finish(&b.serial, &b.attachment, engine::AddOutcome::Started, 0);
+        service_sensors(d, &fake, true, &mut state, 2 * sensor_hotplug::DEBOUNCE_NS);
+        fake.asked.lock().unwrap().clear();
+        fake.asked_reset.lock().unwrap().clear();
+        fake.released.lock().unwrap().clear();
+        let mut sensors = vec![SensorStatus::default(), SensorStatus::default()];
+        shm::set_serial(&mut sensors[0], &a.serial);
+        shm::set_serial(&mut sensors[1], &b.serial);
+        *d.sensors.lock().unwrap() = sensors;
+        (fake, state, a.serial, b.serial)
+    }
+
+    /// A sensor whose video failed to resume, which the engine released, is added again after
+    /// the stall backoff without a replug; the sensor that resumed is left alone.
+    #[test]
+    fn a_sensor_that_failed_to_resume_is_added_again() {
+        let d = live_daemon(vec![]);
+        let (fake, mut state, a, b) = two_live_sensors(&d);
+        let t = 10 * sensor_hotplug::DEBOUNCE_NS;
+        requeue_unresumed(&d, std::slice::from_ref(&b), t);
+        service_sensors(&d, &fake, true, &mut state, t);
+        assert_eq!(*fake.released.lock().unwrap(), vec![a.clone()]);
+        assert!(fake.asked.lock().unwrap().is_empty(), "waiting backoff");
+        service_sensors(
+            &d,
+            &fake,
+            true,
+            &mut state,
+            t + sensor_hotplug::STALL_BACKOFF_NS[0],
+        );
+        let asked = fake.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, a);
+        // nothing to do when every sensor resumed
+        drop(asked);
+        let d = live_daemon(vec![]);
+        let (fake, mut state, a, b) = two_live_sensors(&d);
+        requeue_unresumed(&d, &[a, b], t);
+        service_sensors(&d, &fake, true, &mut state, t);
+        assert!(fake.released.lock().unwrap().is_empty());
+    }
+
+    /// A failed resume while USB access is not ready does not leave the sensor in use forever.
+    #[test]
+    fn a_failed_resume_of_an_unready_sensor_releases_it() {
+        let d = live_daemon(vec![]);
+        let (_fake, _state, a, b) = two_live_sensors(&d);
+        let t = 10 * sensor_hotplug::DEBOUNCE_NS;
+        let mut alpha = live_sensor("SENSORALPHA", 7);
+        alpha.ready = false;
+        let bravo = live_sensor("SENSORBRAVO", 8);
+        poll_sensors(&d, t, Ok(vec![alpha.clone(), bravo.clone()]));
+        poll_sensors(&d, t + sensor_hotplug::DEBOUNCE_NS, Ok(vec![alpha, bravo]));
+        assert!(d.sensor_watch.lock().unwrap().in_use(&a));
+        requeue_unresumed(
+            &d,
+            std::slice::from_ref(&b),
+            t + sensor_hotplug::DEBOUNCE_NS,
+        );
+        let watch = d.sensor_watch.lock().unwrap();
+        assert!(!watch.in_use(&a));
+        assert!(watch.in_use(&b));
+    }
+
+    /// While video is suspended, status marks connected sensors asleep but not one the USB
+    /// watcher saw unplugged, and the mark goes with the engine.
+    #[test]
+    fn an_unplugged_sensor_is_not_reported_asleep() {
+        let d = live_daemon(vec![]);
+        let (_fake, _state, a, b) = two_live_sensors(&d);
+        d.video_suspended.store(true, Ordering::Release);
+        let status = |d: &Daemon| -> serde_json::Value {
+            serde_json::from_str(status_json(d).strip_prefix("ok ").unwrap()).unwrap()
+        };
+        assert!(cv1touch::status::sensor_asleep(&status(&d), &a));
+        let t = 10 * sensor_hotplug::DEBOUNCE_NS;
+        let bravo = live_sensor("SENSORBRAVO", 8);
+        poll_sensors(&d, t, Ok(vec![bravo.clone()]));
+        poll_sensors(&d, t + sensor_hotplug::DEBOUNCE_NS, Ok(vec![bravo]));
+        let v = status(&d);
+        assert!(
+            d.sensor_watch.lock().unwrap().detached().contains(&a),
+            "{v}"
+        );
+        assert!(!cv1touch::status::sensor_asleep(&v, &a), "{v}");
+        assert!(cv1touch::status::sensor_asleep(&v, &b), "{v}");
+        engine_unavailable(&d, t);
+        assert_eq!(status(&d)["video_suspended"], false);
+    }
+
     /// A sensor sending only damaged images is released and re-added with its calibrated pose
     /// while healthy peers stay untouched, and `status_json` only emits `stream_health` when set.
     #[test]
@@ -29858,6 +30679,19 @@ mod tests {
             .all(|s| s.get("stream_health").is_none()));
 
         let t0 = 10 * sensor_hotplug::DEBOUNCE_NS;
+        // Suspended video, and its grace period after resuming, never counts as a stall.
+        let trigger_t = t0 + sensor_hotplug::STALL_GRACE_NS + sensor_hotplug::STALL_WINDOW_NS;
+        d.video_exempt_until.store(trigger_t + 1, Ordering::Release);
+        for (t, (a_drop, b)) in [
+            (t0, (0, 0)),
+            (t0 + 2_000_000_000, (100, 100)),
+            (t0 + sensor_hotplug::STALL_GRACE_NS, (260, 260)),
+            (trigger_t, (416, 416)),
+        ] {
+            let (v, q) = snap(0, a_drop, b);
+            assert!(!check_sensor_stalls(&d, &v, &q, t));
+        }
+        d.video_exempt_until.store(0, Ordering::Release);
         let (v0, q0) = snap(0, 0, 0);
         assert!(!check_sensor_stalls(&d, &v0, &q0, t0));
         let (v1, q1) = snap(0, 100, 100);
@@ -30293,6 +31127,66 @@ mod tests {
         let mut bat = base;
         bat.battery = 84;
         assert!(engine_view_changed(Some(&base), &bat));
+    }
+
+    /// A controller held through a radio gap keeps video wanted far beyond the connect timeout:
+    /// only both hands settled in standby, past `ride_through_ns`, let it suspend, and a hand
+    /// that wakes wants it again at once.
+    #[test]
+    fn video_is_kept_through_a_radio_gap_and_suspends_once_both_hands_settle() {
+        let d = status_daemon();
+        *d.mode.lock().unwrap() = "calibrated".into();
+        let link = RadioLink::default();
+        for h in [HAND_LEFT, HAND_RIGHT] {
+            link.hands.request(h);
+            assert!(!link.hands.engine_publishes(h));
+        }
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let mut own = RadioHands::default();
+        let mut watch = None;
+        let mut sensors = radio_sensors(&mut watch);
+        let t0 = 10_000_000_000u64;
+        let live = reopen_controller(t0);
+        *link.engine_view.lock().unwrap() = [Some(live), Some(live)];
+        for h in [HAND_LEFT, HAND_RIGHT] {
+            own.newest[h] = Some(live);
+            own.last_publish[h] = t0;
+            publish_radio_state(&d, &mut sensors, &mut pipe, h, &live, || t0, |_| {});
+        }
+        assert!(video_wanted(&d, 0, t0));
+        let gaps = [
+            HandConfig::default().connect_timeout_ns,
+            2_000_000_000,
+            9_900_000_000,
+        ];
+        for gap_ns in gaps {
+            let t = t0 + gap_ns;
+            refresh_radio_hands(&d, &link, &mut own, &mut pipe, &mut sensors, || t, |_| {});
+            assert!(video_wanted(&d, 0, t), "{gap_ns} ns into a radio gap");
+        }
+        let t_settled = t0 + HandConfig::default().ride_through_ns + 500_000_000;
+        refresh_radio_hands(
+            &d,
+            &link,
+            &mut own,
+            &mut pipe,
+            &mut sensors,
+            || t_settled,
+            |_| {},
+        );
+        assert!(!video_wanted(&d, 0, t_settled));
+
+        let woke = reopen_controller(t_settled + 1);
+        publish_radio_state(
+            &d,
+            &mut sensors,
+            &mut pipe,
+            HAND_LEFT,
+            &woke,
+            || t_settled + 1,
+            |_| {},
+        );
+        assert!(video_wanted(&d, 0, t_settled + 1));
     }
 
     #[test]

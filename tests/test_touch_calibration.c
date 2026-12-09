@@ -148,6 +148,7 @@ static uint64_t fake_time;
 static int tracker_creations, imu_updates;
 uint64_t ohmd_monotonic_get(ohmd_context *ctx) { (void)ctx; return fake_time; }
 uint64_t ohmd_monotonic_per_sec(ohmd_context *ctx) { (void)ctx; return 1000000000; }
+void ohmd_sleep(double seconds) { fake_time += (uint64_t)(seconds * 1e9); }
 ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx) { (void)ctx; return (ohmd_mutex *)(uintptr_t)1; }
 void ohmd_destroy_mutex(ohmd_mutex *mutex) { (void)mutex; }
 void ohmd_lock_mutex(ohmd_mutex *mutex) { (void)mutex; }
@@ -2284,6 +2285,7 @@ static void idle_fixture(rift_hmd_t *hmd, ohmd_context *ctx, bool on)
 {
 	retry_fixture(hmd, ctx);
 	ctx->cv1touch_config.manage_idle_timeout = on;
+	ctx->cv1touch_config.controller_idle_timeout_s = 60;
 	hmd->radio.device_in_progress = -1;
 	hmd->handle = (hid_device *)(uintptr_t)1;
 	hmd->sensor_config.keep_alive_interval = 60000;
@@ -2326,14 +2328,80 @@ static void idle_switch_off_sends_nothing(void)
 	CHECK(idle_count == 0 && hmd.touch_dev[0].idle.seq == 0);
 	clear_retry_fixture(&hmd);
 }
-static void idle_wake_reads_twice_and_remembers_the_normal_value(void)
+static void idle_wake_reads_twice_and_keeps_the_configured_value(void)
 {
 	ohmd_context ctx = {0}; rift_hmd_t hmd;
 	idle_fixture(&hmd, &ctx, true);
+	ctx.cv1touch_config.controller_idle_timeout_s = 90;
 	idle_value = 90;
 	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
 	CHECK(strcmp(idle_trace(0), "r90 r90") == 0);
-	CHECK(!hmd.touch_dev[0].idle.verify && hmd.touch_dev[0].idle.normal == 90);
+	CHECK(!hmd.touch_dev[0].idle.verify && hmd.touch_dev[0].idle.target == 90);
+	clear_retry_fixture(&hmd);
+}
+/* A custom timeout replaces what the controller holds, and a change reaches the awake hand. */
+static void idle_custom_timeout_is_delivered_and_follows_changes(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_applies = 1;
+	__atomic_store_n(&ctx.cv1touch_config.controller_idle_timeout_s, 300, __ATOMIC_RELAXED);
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r60 r60 w300 w300 r300 r300") == 0 && idle_value == 300);
+	CHECK(strstr(diagnostics, "stay awake for 300 s") == NULL); /* nothing to report: no overlap */
+	idle_run(&hmd, 11 * S, 12 * S, 2 * MS, false);
+	CHECK(idle_count == 6);
+	__atomic_store_n(&ctx.cv1touch_config.controller_idle_timeout_s, 120, __ATOMIC_RELAXED);
+	idle_run(&hmd, 12 * S, 13 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(6), "r300 r300 w120 w120 r120 r120") == 0 && idle_value == 120);
+	/* back to the default: close leaves it alone */
+	__atomic_store_n(&ctx.cv1touch_config.controller_idle_timeout_s, 60, __ATOMIC_RELAXED);
+	idle_run(&hmd, 13 * S, 14 * S, 2 * MS, false);
+	CHECK(idle_value == 60 && idle_count == 18);
+	restore_idle_timeouts(&hmd);
+	CHECK(idle_count == 18);
+	clear_retry_fixture(&hmd);
+}
+/* "Never" gives the hand the longest timeout when it wakes, delivers it again every 30 minutes while the
+ * controller stays awake alone, restores it after an overlap, and gives the hand the firmware
+ * default back at close. */
+static void idle_never_is_refreshed_and_restored_to_the_default_at_close(void)
+{
+	ohmd_context ctx = {0}; rift_hmd_t hmd;
+	idle_fixture(&hmd, &ctx, true);
+	idle_applies = 1;
+	ctx.cv1touch_config.controller_idle_timeout_s = 0;
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r60 r60 w86400 w86400 r86400 r86400") == 0 && idle_value == 86400);
+	const uint64_t delivered = idle_log[5].t;
+	idle_run(&hmd, 11 * S, 1809 * S, 500 * MS, false);
+	CHECK(idle_count == 6);
+	idle_run(&hmd, 1809 * S, 1812 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(6), "w86400 w86400 r86400 r86400") == 0);
+	CHECK(idle_log[6].t >= delivered + 1800 * S && idle_log[6].t < delivered + 1800 * S + 10 * MS);
+
+	/* two awake: shortened, never refreshed meanwhile; alone again: the longest value back */
+	idle_run(&hmd, 1812 * S, 1813 * S, 2 * MS, true);
+	CHECK(strcmp(idle_trace(10), "w1 w1") == 0 && idle_value == 1);
+	idle_run(&hmd, 1813 * S, 1817 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(10), "w1 w1 r1 r1 w86400 w86400 r86400 r86400") == 0 && idle_value == 86400);
+	CHECK(strstr(diagnostics, "again stay awake for 86400 s") != NULL);
+
+	/* close: one quick write of the default to the hand heard just now, none to the other */
+	idle_run(&hmd, 1817 * S, 1818 * S, 2 * MS, false);
+	const int before = idle_count;
+	hmd.touch_dev[1].cv1touch_last_active_ns = fake_time - 5 * S;
+	restore_idle_timeouts(&hmd);
+	CHECK(strcmp(idle_trace(before), "w60") == 0 && idle_value == 60);
+	/* a radio still draining an abandoned command costs the close at most the bound */
+	hmd.touch_dev[0].cv1touch_last_active_ns = fake_time;
+	hmd.radio.discard_reply = true;
+	hmd.radio.drain_next_poll = fake_time + S;
+	const uint64_t closing = fake_time;
+	restore_idle_timeouts(&hmd);
+	CHECK(fake_time - closing >= IDLE_CLOSE_NS && fake_time - closing <= IDLE_CLOSE_NS + 2 * MS);
+	CHECK(idle_count == before + 1);
+	hmd.radio.discard_reply = false;
 	clear_retry_fixture(&hmd);
 }
 static void idle_overlap_shortens_twice_every_five_seconds(void)
@@ -2414,6 +2482,7 @@ static void idle_commands_wait_for_haptics_and_calibration(void)
 	ohmd_context ctx = {0}; rift_hmd_t hmd;
 	pulse_fixture(&hmd, &ctx);
 	ctx.cv1touch_config.manage_idle_timeout = true;
+	ctx.cv1touch_config.controller_idle_timeout_s = 60;
 	idle_model = 1;
 	rift_touch_controller_t *touch = &hmd.touch_dev[0];
 	pulses[0].delay = 20 * MS;
@@ -2466,16 +2535,15 @@ static void idle_wake_with_the_short_value_restores_it(void)
 	CHECK(strcmp(idle_trace(0), "r1 r1 w60 w60 r60 r60") == 0 && !hmd.touch_dev[0].idle.verify);
 	clear_retry_fixture(&hmd);
 }
-static void idle_implausible_values_are_ignored(void)
+static void idle_other_values_are_replaced(void)
 {
 	ohmd_context ctx = {0}; rift_hmd_t hmd;
 	idle_fixture(&hmd, &ctx, true);
-	idle_value = 0;
-	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	idle_applies = 1;
 	idle_value = 0x00101bf0;
-	idle_run(&hmd, 13 * S, 14 * S, 2 * MS, false);
-	CHECK(strcmp(idle_trace(0), "r0 r0 r1055728 r1055728") == 0);
-	CHECK(hmd.touch_dev[0].idle.normal == 0 && !hmd.touch_dev[0].idle.verify);
+	idle_run(&hmd, 10 * S, 11 * S, 2 * MS, false);
+	CHECK(strcmp(idle_trace(0), "r1055728 r1055728 w60 w60 r60 r60") == 0);
+	CHECK(hmd.touch_dev[0].idle.target == 60 && !hmd.touch_dev[0].idle.verify);
 	clear_retry_fixture(&hmd);
 }
 static void idle_without_the_ops_stays_quiet(void)
@@ -2500,7 +2568,9 @@ static void idle_without_the_ops_stays_quiet(void)
 static void idle_timeout_management(void)
 {
 	idle_switch_off_sends_nothing();
-	idle_wake_reads_twice_and_remembers_the_normal_value();
+	idle_wake_reads_twice_and_keeps_the_configured_value();
+	idle_custom_timeout_is_delivered_and_follows_changes();
+	idle_never_is_refreshed_and_restored_to_the_default_at_close();
 	idle_overlap_shortens_twice_every_five_seconds();
 	idle_a_lone_message_of_another_controller_changes_nothing();
 	idle_short_write_is_repeated_until_it_reaches_the_hand();
@@ -2508,7 +2578,7 @@ static void idle_timeout_management(void)
 	idle_restore_stops_when_the_other_wakes();
 	idle_commands_wait_for_haptics_and_calibration();
 	idle_wake_with_the_short_value_restores_it();
-	idle_implausible_values_are_ignored();
+	idle_other_values_are_replaced();
 	idle_without_the_ops_stays_quiet();
 	idle_model = 0;
 }

@@ -136,5 +136,17 @@ void rift_sensor_pause_for_model_swap (rift_sensor_ctx *ctx, int device_id);
 void rift_sensor_update_device_model_parked (rift_sensor_ctx *ctx, rift_tracked_device *device);
 void rift_sensor_resume_after_model_swap (rift_sensor_ctx *ctx);
 bool rift_sensor_start(rift_sensor_ctx *sensor);
+/* Video sleep and wake, on the sensor worker outside tracker/sensor locks; the device stays
+ * open and calibrated. rift_sensor_stop suspends video from any state: its USB transfers are
+ * reaped and its interface leaves the streaming alternate setting. rift_sensor_standby puts
+ * streaming video in standby, or suspends it when it cannot, returning false. rift_sensor_wake
+ * brings standby video back, or suspends it when it cannot, returning false; rift_sensor_start
+ * then restarts it. */
+void rift_sensor_stop(rift_sensor_ctx *sensor);
+bool rift_sensor_standby(rift_sensor_ctx *sensor);
+bool rift_sensor_wake(rift_sensor_ctx *sensor);
+/* The ohmd_cv1touch_video_state the last transition reached. Any thread. */
+int rift_sensor_video_state(rift_sensor_ctx *sensor);
+bool rift_sensor_has_video_viewers(rift_sensor_ctx *sensor);
 
 #endif

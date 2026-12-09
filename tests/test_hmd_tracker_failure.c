@@ -9,8 +9,13 @@
 #include "packet.c"
 #include "openhmd.c"
 
-static int handles, tracker_calls, radio_clears, calibration_clears;
+static int handles, tracker_calls, radio_clears, calibration_clears, headset_offs;
 double ohmd_get_tick(void) { return 0; }
+uint64_t ohmd_monotonic_get(ohmd_context *ctx) { (void)ctx; return 1000000000000ull; }
+void ohmd_sleep(double seconds) { (void)seconds; CHECK(false); }
+/* No controller was heard: close restores no idle timeout */
+int rift_touch_set_idle_timeout(ohmd_context *ctx, rift_hmd_radio_state *radio, int device_id, uint32_t seconds)
+{ (void)ctx; (void)radio; (void)device_id; (void)seconds; CHECK(false); return -1; }
 ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx) { (void)ctx; return (ohmd_mutex *)(uintptr_t)1; }
 void ohmd_destroy_mutex(ohmd_mutex *mutex) { (void)mutex; }
 void ohmd_lock_mutex(ohmd_mutex *mutex) { (void)mutex; }
@@ -60,6 +65,11 @@ int hid_set_nonblocking(hid_device *handle, int nonblock) {
 }
 int hid_send_feature_report(hid_device *handle, const unsigned char *data, size_t length) {
     CHECK(handle && data);
+    /* close turns the headset off while its handle is still open */
+    if (data[0] == RIFT_CMD_ENABLE_COMPONENTS && data[3] == 0) {
+        CHECK(handles == 2);
+        headset_offs++;
+    }
     return (int)length;
 }
 int hid_get_feature_report(hid_device *handle, unsigned char *data, size_t length) {
@@ -83,6 +93,7 @@ rift_tracker_ctx *fake_tracker_new(ohmd_context *ctx, const uint8_t address[5]) 
 
 int main(void) {
     ohmd_context ctx = {0};
+    ctx.cv1touch_config.manage_idle_timeout = true;
     ohmd_driver driver = {.ctx = &ctx};
     ohmd_device_desc desc = {.revision = REV_CV1};
     snprintf(desc.path, sizeof desc.path, "TEST_HMD");
@@ -93,7 +104,7 @@ int main(void) {
         CHECK(strstr(ctx.error_msg, "tracker") != NULL);
     }
     CHECK(tracker_calls == 2);
-    CHECK(radio_clears == 2 && calibration_clears == 4);
+    CHECK(radio_clears == 2 && calibration_clears == 4 && headset_offs == 2);
     puts("test_hmd_tracker_failure: ok");
     return 0;
 }

@@ -42,6 +42,10 @@ struct rift_sensor_device_funcs {
 	void (*request_stop) (rift_sensor_device *device);
 	/* Engine thread only, outside tracker/sensor locks. */
 	void (*retry) (rift_sensor_device *device, uint64_t now_ns);
+	/* Fast sleep (true) of a started stream, keeping its streaming alternate setting, or waking
+	 * from it (false). False when that failed or the device has no fast sleep; stop then
+	 * suspends the stream from whatever state it was left in. */
+	bool (*standby) (rift_sensor_device *device, bool standby);
 };
 
 struct rift_sensor_device {
@@ -69,6 +73,7 @@ struct rift_sensor_device {
 #define rift_sensor_device_request_stop(d) (d)->funcs->request_stop((d))
 #define rift_sensor_device_retry(d, now) (d)->funcs->retry((d), (now))
 #define rift_sensor_device_stop_video(d) (d)->funcs->stop((d))
+#define rift_sensor_device_standby(d, on) (d)->funcs->standby((d), (on))
 #define rift_sensor_device_free(d) (d)->funcs->free((d))
 
 #endif

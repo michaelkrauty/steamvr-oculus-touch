@@ -44,6 +44,7 @@ static void *test_realloc(void *p, size_t n) {
 #define rift_sensor_serial_no fake_sensor_serial
 #define rift_sensor_retire fake_sensor_retire
 #define rift_sensor_retired fake_sensor_retired
+#define rift_sensor_accept_frames_from fake_sensor_accept
 #include "rift-tracker.c"
 #include "test_util.h"
 
@@ -61,6 +62,9 @@ struct fake_sensor {
   ohmd_cv1touch_sensor_attachment attachment;
   int pin_fd;
 };
+/* Sensors found at open count every frame */
+void fake_sensor_accept(rift_sensor_ctx *sensor, uint64_t ns) { (void)sensor; (void)ns; CHECK(false); }
+uint64_t ohmd_monotonic_get(ohmd_context *ctx) { (void)ctx; CHECK(false); return 0; }
 int fake_usb_init(libusb_context **ctx) {
   *ctx = (void *)1;
   return 0;
