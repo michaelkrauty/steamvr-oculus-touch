@@ -727,6 +727,7 @@ impl Redactor {
         for (serial_upper, alias) in &self.serials {
             s = replace_serial(&s, serial_upper, alias);
         }
+        s = redact_radio_addresses(&s);
         s = redact_network_addresses(&s);
         s
     }
@@ -1582,6 +1583,42 @@ fn parse_ipv6_at(bytes: &[u8], start: usize) -> Option<usize> {
     Some(total_end)
 }
 
+/// Redacts headset radio addresses logged as `Radio address 0x<hex>` (case-insensitive).
+fn redact_radio_addresses(input: &str) -> String {
+    const PREFIX: &[u8] = b"radio address ";
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + PREFIX.len() + 10 <= bytes.len()
+            && bytes[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let hex_prefix = i + PREFIX.len();
+            if bytes[hex_prefix] == b'0' && matches!(bytes[hex_prefix + 1], b'x' | b'X') {
+                let start = hex_prefix + 2;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                let digits = end - start;
+                if (8..=16).contains(&digits)
+                    && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+                {
+                    out.push_str(&input[i..hex_prefix]);
+                    out.push_str("<RADIO-ADDRESS>");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn redact_network_addresses(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -2420,6 +2457,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn radio_addresses_in_logs_are_redacted() {
+        let mut summary = String::from("ok");
+        let mut files = vec![(
+            "logs/journal.txt".to_string(),
+            b"Dec 08 16:46:52 box cv1touchd[1]: Opened Rift Sensor 0 w/ Serial WMTD300A000001. Connecting to Radio address 0x0123456789\n".to_vec(),
+            SystemTime::UNIX_EPOCH,
+        )];
+        redact_report(&mut summary, &mut files, &[], &[]);
+        let text = String::from_utf8(files[0].1.clone()).unwrap();
+        assert!(!text.contains("0123456789"), "{text}");
+        assert!(!text.contains("WMTD300A000001"), "{text}");
+        assert!(
+            text.contains("Connecting to Radio address <RADIO-ADDRESS>"),
+            "{text}"
+        );
+        assert!(text.contains("Serial SENSOR-1."), "{text}");
+    }
     #[test]
     fn the_newest_setup_logs_are_picked() {
         let tmp = tempfile::tempdir().unwrap();
