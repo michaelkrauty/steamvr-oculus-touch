@@ -4,6 +4,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ## Unreleased
 
+## [0.9.0](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.9.0) - 2026-12-09
+
 ### Added
 
 - `cv1touch report` also includes setup logs, base-station layouts, controller render offsets, the last pairing record, seven days of the daemon's journal and component versions.
