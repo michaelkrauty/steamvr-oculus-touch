@@ -13,7 +13,6 @@
 #include "sensor/uvc.c"
 #include "test_util.h"
 
-int esp570_setup_unknown_3(libusb_device_handle *devh) { (void)devh; return 0; }
 int rift_sensor_esp770u_init_regs(libusb_device_handle *devh) { (void)devh; return 0; }
 int rift_sensor_esp770u_init_jpeg(libusb_device_handle *devh) { (void)devh; return 0; }
 

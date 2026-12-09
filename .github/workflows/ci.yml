@@ -122,7 +122,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config meson ninja-build clang libclang-dev libhidapi-dev libusb-1.0-0-dev libjpeg-dev libpipewire-0.3-dev libspa-0.2-dev
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config meson ninja-build clang libclang-dev libhidapi-dev libusb-1.0-0-dev libjpeg-dev
       - name: Install Rust toolchain for this job
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -191,7 +191,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the packages the setup guide lists
-        run: dnf -y install gcc-c++ libstdc++-static cargo meson ninja-build clang hidapi-devel libusb1-devel libjpeg-turbo-devel pipewire-devel libubsan python3 procps-ng
+        run: dnf -y install gcc-c++ libstdc++-static cargo meson ninja-build clang hidapi-devel libusb1-devel libjpeg-turbo-devel libubsan python3 procps-ng
       - name: Build and run the native tests
         run: |
           cargo build --locked --release

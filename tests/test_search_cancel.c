@@ -69,10 +69,9 @@ uint64_t ohmd_monotonic_get(ohmd_context *ctx)
 }
 
 static int fusion_updates, label_updates, starts;
-bool rift_tracked_device_model_pose_update(rift_tracked_device *dev, uint64_t now, uint64_t captured,
-    rift_tracker_exposure_info *info, rift_pose_metrics *score, posef *pose, const char *source)
+bool rift_tracked_device_model_pose_update(rift_tracked_device *dev, rift_tracker_exposure_info *info, rift_pose_metrics *score, posef *pose, const char *source)
 {
-    (void)dev; (void)now; (void)captured; (void)info; (void)score; (void)pose; (void)source;
+    (void)dev; (void)info; (void)score; (void)pose; (void)source;
     fusion_updates++;
     return dev->id == awake_device;
 }

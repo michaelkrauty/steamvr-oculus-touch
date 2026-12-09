@@ -2,13 +2,14 @@
  * OpenHMD - Free and Open Source API and drivers for immersive technology.
  * Copyright (C) 2013 Fredrik Hultin.
  * Copyright (C) 2013 Jakob Bornecrantz.
- * Distributed under the Boost 1.0 licence, see LICENSE for full text.
+ * Distributed under the Boost 1.0 licence, see third_party/openhmd/LICENSE for full text.
  */
 
 /* Unit Tests - Main */
 
 #include <string.h>
-#include "tests.h"
+#include "test_openhmd_math.h"
+#include "omath.c"
 
 bool float_eq(float a, float b, float t)
 {
@@ -41,10 +42,6 @@ int main()
 	Test(test_oposef_inverse);
 	Test(test_oposef_apply);
 
-	printf("high level tests\n");
-	Test(test_highlevel_open_close_device);
-	Test(test_highlevel_open_close_many_devices);
-	printf("\n");
 
 	printf("all a-ok\n");
 	return 0;

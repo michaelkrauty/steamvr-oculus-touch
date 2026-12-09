@@ -30,9 +30,9 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 uint64_t test_now(ohmd_context *ctx) { (void)ctx; return 1; }
 void ohmd_lock_mutex(ohmd_mutex *m) { CHECK(pthread_mutex_lock((void *)m) == 0); }
 void ohmd_unlock_mutex(ohmd_mutex *m) { CHECK(pthread_mutex_unlock((void *)m) == 0); }
-bool test_pose_update(rift_tracked_device *d, uint64_t t, uint64_t f,
+bool test_pose_update(rift_tracked_device *d,
     rift_tracker_exposure_info *e, rift_pose_metrics *s, posef *p, const char *src) {
-  (void)d; (void)t; (void)f; (void)e; (void)s; (void)p; (void)src;
+  (void)d; (void)e; (void)s; (void)p; (void)src;
   if (check_commit_lock) CHECK(pthread_mutex_trylock(&lock) == EBUSY);
   poses++;
   return false;

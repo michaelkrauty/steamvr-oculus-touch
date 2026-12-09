@@ -6,7 +6,6 @@
 #define rift_sensor_uvc_get_cur fake_get_cur
 #define rift_sensor_uvc_set_cur fake_set_cur
 #include "sensor/esp770u.c"
-#include "sensor/esp570.c"
 #include "rift-sensor-usb.c"
 #undef rift_sensor_uvc_get_cur
 #undef rift_sensor_uvc_set_cur

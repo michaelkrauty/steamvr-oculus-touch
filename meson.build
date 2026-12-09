@@ -22,11 +22,6 @@ threads_dep = dependency('threads')
 # On Windows the engine is opt-in (-Dengine=enabled), from the vcpkg manifest's dependencies.
 if not windows or get_option('engine').enabled()
   engine_options = [
-    'drivers=rift',
-    'examples=[]',
-    'tests=false',
-    # PipeWire video of every sensor (raw and annotated); it costs nothing until a viewer connects
-    'debugging_mode=true',
     'default_library=shared',
   ]
   if windows

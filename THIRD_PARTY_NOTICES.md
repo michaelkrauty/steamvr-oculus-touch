@@ -10,10 +10,9 @@ The root Apache 2.0 license covers original SteamVR Oculus Touch code and local 
 | OpenCV adapted code | [opencv/opencv](https://github.com/opencv/opencv): camera formulas from 5.1.0, pose solver from 4.12.0, modified; authorship and original notices retained in the source headers | [Apache-2.0](third_party/openhmd/LICENSE-OpenCV); the [pose source header](third_party/openhmd/src/drv_oculus_rift/rift-sensor-pose.c) also retains the original BSD 3-Clause conditions and disclaimer |
 | LambdaTwist headers | Bundled by that OpenHMD revision; retained authorship in each header | Boost option of GPL-2.0-or-later/Boost dual license |
 | nxjson | Bundled by OpenHMD; Copyright 2018 Yaroslav Stavnichiy | [MIT](third_party/licenses/nxjson-MIT.txt); small UTF-8 encoder independently replaced |
-| miniz | Bundled by OpenHMD; authors and history in source | [Unlicense](third_party/licenses/miniz-Unlicense.txt); original dedication retained in source |
 | OpenVR SDK headers | [ValveSoftware/openvr](https://github.com/ValveSoftware/openvr), pinned revision documented [here](third_party/openvr/PROVENANCE.md) | [BSD 3-Clause](third_party/openvr/LICENSE), Copyright Valve Corporation |
 
-The unused upstream GStreamer plugin and 3Glasses driver are not distributed in this snapshot. OpenHMD files bearing both LGPL and Boost alternatives are used under Boost, with their original notices intact.
+Unused upstream OpenHMD drivers and components, including its GStreamer plugin, are not distributed in this snapshot. OpenHMD files bearing both LGPL and Boost alternatives are used under Boost, with their original notices intact.
 
 Controller pairing (`src/pairing.rs`) is a Rust port of the CV1 radio pairing sequence and report layouts from [pH5/ouvrt](https://github.com/pH5/ouvrt) (`src/rift-radio.c`, `src/rift-hid-reports.h`; Copyright 2015-2016 Philipp Zabel), which offers them under LGPL-2.1-or-later or the [Boost Software License 1.0](third_party/openhmd/LICENSE); they are used under Boost.
 
@@ -37,7 +36,7 @@ Local OpenHMD cache writes use a consistent negative-error convention, publish a
 
 The camera model in `third_party/openhmd/src/drv_oculus_rift/rift-sensor-camera.c` adapts projection and undistortion formulas from OpenCV 5.1.0 (cross-checked against 4.12.0), under Apache-2.0. Its upstream license is in `third_party/openhmd/LICENSE-OpenCV` and its retained notices are in the source header. This code is modified to use plain C, normalised quaternions and the engine's float boundaries without OpenCV containers or allocations. The pose solver in `rift-sensor-pose.c` adapts OpenCV 4.12's `solvePnPRansac` with its EPnP and P3P solvers, singular value decomposition and iterative refinement, and retains the relevant source notices in that file.
 
-Rust dependency versions and checksums are pinned in `Cargo.lock`. Their license metadata is available from Cargo/their package sources: libc (MIT/Apache-2.0), miniz_oxide (MIT/Zlib/Apache-2.0), nalgebra (BSD-3-Clause), serde/serde_json (MIT/Apache-2.0), bindgen (BSD-3-Clause), sha2 (MIT/Apache-2.0), and their transitive dependencies. These packages are not vendored here. Native system dependencies include hidapi, libusb, JPEG, and optionally PipeWire/SPA; their upstream licenses continue to apply. Distributing a prebuilt bundle requires reviewing the licenses of every included library, not merely this source repository.
+Rust dependency versions and checksums are pinned in `Cargo.lock`. Their license metadata is available from Cargo/their package sources: libc (MIT/Apache-2.0), miniz_oxide (MIT/Zlib/Apache-2.0), nalgebra (BSD-3-Clause), serde/serde_json (MIT/Apache-2.0), bindgen (BSD-3-Clause), sha2 (MIT/Apache-2.0), and their transitive dependencies. These packages are not vendored here. Native system dependencies include hidapi, libusb, and JPEG; their upstream licenses continue to apply. Distributing a prebuilt bundle requires reviewing the licenses of every included library, not merely this source repository.
 
 ## Windows bundle
 

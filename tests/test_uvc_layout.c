@@ -76,10 +76,8 @@ int main(void)
 {
 	check_layout(1280 * 960, 16384, false, false, 20, 8);
 	check_layout(1280 * 960, 2048, true, false, 16, 16);
-	check_layout(752 * 480, 3060, false, false, 8, 30);
 	check_layout(1280 * 960, 16384, false, true, 5, 32);
 	check_layout(1280 * 960, 2048, true, true, 8, 32);
-	check_layout(752 * 480, 3060, false, true, 8, 32);
 
 	const struct uvc_transfer_layout_step linux_raw[] = {
 		{5, 32, true},
@@ -93,11 +91,6 @@ int main(void)
 		{16, 16, false},
 	};
 	check_steps(1280 * 960, 2048, true, false, 2, linux_compressed, 512 * 1024);
-
-	const struct uvc_transfer_layout_step linux_dk2[] = {
-		{8, 30, false},
-	};
-	check_steps(752 * 480, 3060, false, false, 1, linux_dk2, 8 * 30 * 3060);
 
 	const struct uvc_transfer_layout_step linux_small_compressed[] = {
 		{8, 32, false},
@@ -113,11 +106,6 @@ int main(void)
 		{8, 32, false},
 	};
 	check_steps(1280 * 960, 2048, true, true, 1, win_compressed, 512 * 1024);
-
-	const struct uvc_transfer_layout_step win_dk2[] = {
-		{8, 32, false},
-	};
-	check_steps(752 * 480, 3060, false, true, 1, win_dk2, 8 * 32 * 3060);
 
 	check_packet_timestamps();
 	puts("test_uvc_layout: ok");

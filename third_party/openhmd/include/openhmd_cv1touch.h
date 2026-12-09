@@ -278,11 +278,7 @@ __attribute__((noreturn))
 #endif
 OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_abort(void);
 
-/* The engine logs to its C runtime's stdout, fully buffered when that is a pipe or a file. This
- * turns the buffering off, so each line goes out as it is written and none is lost when the
- * process ends abruptly. For Windows, where the library carries its own C runtime: elsewhere the
- * process's stdout is the engine's too. */
-OHMD_APIENTRYDLL void OHMD_APIENTRY ohmd_cv1touch_unbuffer_log(void);
+
 
 /* A decoder for radio reports read through a second handle on the radio's hidraw node (each reader
  * gets every report), for a thread of the daemon's own: it decodes on its own copy of each
@@ -433,18 +429,11 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_poll_video_state(ohmd_device *d
 /* The state last requested (an ohmd_cv1touch_video_state), or -1 on invalid arguments. Engine
  * thread only. */
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_video_state(ohmd_device *device);
-/* 1 when any open, non-retired sensor has an external debug video viewer connected, 0 otherwise,
- * or -1 on invalid arguments. Engine thread only. */
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_has_video_viewers(ohmd_device *device);
 /* Gives the sensor pose->serial names the camera -> world pose it tracks with from now on, as its
  * fixed pose at start did; applied by the sensor's own analysis thread before its next frame.
  * Returns 0, or -1 when no such sensor is open. */
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_set_sensor_pose(ohmd_device *device, const ohmd_cv1touch_sensor_pose *pose);
-/* Takes the open sensor serial's camera -> world pose away: it then labels the blobs of every
- * device in every frame (the long search, as a sensor with no pose yet does) and tracks with
- * nothing, until ohmd_cv1touch_set_sensor_pose gives it a pose again. Returns 0, or -1 when no
- * such sensor is open. */
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_clear_sensor_pose(ohmd_device *device, const char *serial);
+
 /* Inspect only device_mask (1 << device id), keeping the calibrated pose and the other
  * devices' fast tracking. Inspected devices export validated labels without fusing poses.
  * timeout_ns bounds search cooperatively; restoring a pose cancels and drains its old work. */

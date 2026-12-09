@@ -10,7 +10,6 @@
 
 #include "../../openhmdi.h"
 
-#include "esp570.h"
 #include "esp770u.h"
 #include "uvc.h"
 #include "uvc-layout.h"
@@ -687,12 +686,6 @@ static int uvc_commit_stream(struct rift_sensor_uvc_stream *stream)
 	};
 
 	switch (stream->product_id) {
-	case DK2_PID:
-		control.dwFrameInterval = __cpu_to_le32(166666);
-		control.dwMaxVideoFrameSize = __cpu_to_le32(752 * 480);
-		control.dwMaxPayloadTransferSize = __cpu_to_le32(3000);
-		esp570_setup_unknown_3(stream->devh);
-		break;
 	case CV1_PID:
 		if (stream->usb2_mode) {
 			/* JPEG mode for USB 2 connection */
@@ -788,15 +781,6 @@ int rift_sensor_uvc_stream_setup (ohmd_context* ohmd_ctx,
 
 
 	switch (desc->idProduct) {
-	case DK2_PID:
-		stream->stride = 752;
-		stream->width = 752;
-		stream->height = 480;
-		stream->format = OHMD_VIDEO_FRAME_FORMAT_GRAY8;
-
-		packet_size = 3060;
-		alt_setting = 7;
-		break;
 	case CV1_PID:
 		if (is_usb2) {
 			/* JPEG mode for USB 2 connection */

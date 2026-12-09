@@ -203,47 +203,6 @@ static void decode_sample(const unsigned char* buffer, int32_t* smp)
 	smp[2] = z >> 11;
 }
 
-bool decode_tracker_sensor_msg_dk1(pkt_tracker_sensor* msg, const unsigned char* buffer, int size)
-{
-	if(!(size == 62 || size == 64)){
-		LOGE("invalid packet size (expected 62 or 64 but got %d)", size);
-		return false;
-	}
-
-	SKIP_CMD;
-	msg->num_samples = READ8;
-	msg->total_sample_count = 0; /* No sample count in DK1 */
-	msg->timestamp = READ16;
-	msg->timestamp *= 1000; // DK1 timestamps are in milliseconds
-	buffer += 2; /* Skip unused last_command_id */
-	msg->temperature = READ16;
-
-	msg->num_samples = OHMD_MIN(msg->num_samples, 3);
-	for(int i = 0; i < msg->num_samples; i++){
-		decode_sample(buffer, msg->samples[i].accel);
-		buffer += 8;
-
-		decode_sample(buffer, msg->samples[i].gyro);
-		buffer += 8;
-	}
-
-	// Skip empty samples
-	buffer += (3 - msg->num_samples) * 16;
-	for(int i = 0; i < 3; i++){
-		msg->mag[i] = READ16;
-	}
-
-	// positional tracking data and frame data - do these exist on DK1?
-	msg->frame_count = 0;
-	msg->frame_timestamp = 0;
-	msg->frame_id = 0;
-	msg->led_pattern_phase = 0;
-	msg->exposure_count = 0;
-	msg->exposure_timestamp = 0;
-
-	return true;
-}
-
 bool decode_tracker_sensor_msg_dk2(pkt_tracker_sensor* msg, const unsigned char* buffer, int size)
 {
 	if(!(size == 64)){
@@ -417,14 +376,6 @@ int encode_tracking_config(unsigned char* buffer, const pkt_tracking_config* tra
 	WRITE8 (tracking->duty_cycle);
 
 	return 13;
-}
-
-int encode_dk1_keep_alive(unsigned char* buffer, const pkt_keep_alive* keep_alive)
-{
-	WRITE8(RIFT_CMD_DK1_KEEP_ALIVE);
-	WRITE16(keep_alive->command_id);
-	WRITE16(keep_alive->keep_alive_interval);
-	return 5; // keep alive packet size
 }
 
 int encode_dk2_keep_alive(unsigned char* buffer, const pkt_keep_alive* keep_alive)

@@ -31,7 +31,6 @@
 
 #define UDEV_WIKI_URL "https://github.com/OpenHMD/OpenHMD/wiki/Udev-rules-list"
 #define OCULUS_VR_INC_ID 0x2833
-#define SAMSUNG_ELECTRONICS_CO_ID 0x04e8
 #define RIFT_CV1_PID 0x0031
 
 #define TICK_LEN (1000000 / 1000) // 1000 Hz ticks, in uS
@@ -43,11 +42,7 @@
 #define SETFLAG(_s, _flag, _val) (_s) = ((_s) & ~(_flag)) | ((_val) ? (_flag) : 0)
 
 typedef enum {
-	REV_DK1,
-	REV_DK2,
-	REV_CV1,
-
-	REV_GEARVR_GEN1
+	REV_CV1
 } rift_revision;
 
 struct rift_hmd_s {
@@ -217,13 +212,9 @@ static void set_coordinate_frame(rift_hmd_t* priv, rift_coordinate_frame coordfr
 
 static void handle_tracker_sensor_msg(rift_hmd_t* priv, uint64_t local_ts, unsigned char* buffer, int size)
 {
-	if (buffer[0] == RIFT_IRQ_SENSORS_DK1
-	  && !decode_tracker_sensor_msg_dk1(&priv->sensor, buffer, size)){
+	if (!decode_tracker_sensor_msg_dk2(&priv->sensor, buffer, size)) {
 		LOGE("couldn't decode tracker sensor message");
-	}
-	else if (buffer[0] == RIFT_IRQ_SENSORS_DK2 /* DK2 and CV1 variant */
-	  && !decode_tracker_sensor_msg_dk2(&priv->sensor, buffer, size)){
-		LOGE("couldn't decode tracker sensor message");
+		return;
 	}
 
 	pkt_tracker_sensor* s = &priv->sensor;
@@ -739,11 +730,7 @@ static void rift_send_keepalive(rift_hmd_t *priv)
 
 	// send keep alive message
 	pkt_keep_alive keep_alive = { 0, priv->sensor_config.keep_alive_interval };
-	int ka_size;
-	if (priv->revision == REV_DK1)
-		ka_size = encode_dk1_keep_alive(buffer, &keep_alive);
-	else
-		ka_size = encode_dk2_keep_alive(buffer, &keep_alive);
+	int ka_size = encode_dk2_keep_alive(buffer, &keep_alive);
 	if (send_feature_report(priv, buffer, ka_size) == -1)
 		LOGW("error sending keepalive");
 }
@@ -1144,7 +1131,7 @@ static void update_hmd(rift_hmd_t *priv)
 			break;
 		} else if(size > 0) {
 			// currently the only message type the hardware supports (I think)
-			if(buffer[0] == RIFT_IRQ_SENSORS_DK1 || buffer[0] == RIFT_IRQ_SENSORS_DK2) {
+			if(buffer[0] == RIFT_IRQ_SENSORS_DK2) {
 				if (priv->ctx->cv1touch_report_cb)
 					priv->ctx->cv1touch_report_cb(priv->ctx->cv1touch_report_user, OHMD_CV1TOUCH_REPORT_HMD, ts, buffer, size);
 				handle_tracker_sensor_msg(priv, ts, buffer, size);
@@ -1741,11 +1728,6 @@ static rift_hmd_t *open_hmd(ohmd_driver* driver, ohmd_device_desc* desc)
 		/* Read the radio ID for CV1 to enable camera sensor sync */
 		priv->radio.ops->get_address(&priv->radio, priv->radio_address);
 	}
-	else if (desc->revision == REV_DK2)
-	{
-		rift_send_tracking_config (priv, false, RIFT_TRACKING_EXPOSURE_US_DK2,
-				RIFT_TRACKING_PERIOD_US_DK2);
-	}
 
 	/* The LED model is only needed to track the headset optically. */
 	if (driver->ctx->cv1touch_config.hmd_tracking && rift_get_led_info (priv) < 0) {
@@ -1806,24 +1788,11 @@ static rift_hmd_t *open_hmd(ohmd_driver* driver, ohmd_device_desc* desc)
 	}
 
 	//setup generic distortion coeffs, from hand-calibration
-	switch (desc->revision) {
-		case REV_DK2:
-			ohmd_set_universal_distortion_k(&(hmd_dev->base.properties), 0.247, -0.145, 0.103, 0.795);
-			ohmd_set_universal_aberration_k(&(hmd_dev->base.properties), 0.985, 1.000, 1.015);
-			break;
-		case REV_DK1:
-			ohmd_set_universal_distortion_k(&(hmd_dev->base.properties), 1.003, -1.005, 0.403, 0.599);
-			ohmd_set_universal_aberration_k(&(hmd_dev->base.properties), 0.985, 1.000, 1.015);
-			break;
-		case REV_CV1:
-			ohmd_set_universal_distortion_k(&(hmd_dev->base.properties), 0.269, -0.25, 0.178, 0.803);
-			ohmd_set_universal_aberration_k(&(hmd_dev->base.properties), 0.9992107, 1.0, 1.0120361);
-			/* CV1 reports IPD, but not lens center, at least not anywhere I could find, so use the manually measured value of 0.054 */
-			priv->display_info.lens_separation = 0.054;
-			hmd_dev->base.properties.lens_sep = priv->display_info.lens_separation;
-		default:
-			break;
-	}
+	ohmd_set_universal_distortion_k(&(hmd_dev->base.properties), 0.269, -0.25, 0.178, 0.803);
+	ohmd_set_universal_aberration_k(&(hmd_dev->base.properties), 0.9992107, 1.0, 1.0120361);
+	/* CV1 reports IPD but not lens center; use the manually measured value. */
+	priv->display_info.lens_separation = 0.054;
+	hmd_dev->base.properties.lens_sep = priv->display_info.lens_separation;
 
 	// calculate projection eye projection matrices from the device properties
 	//ohmd_calc_default_proj_matrices(&hmd_dev->base.properties);
@@ -1999,19 +1968,15 @@ static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
 	return &dev->base;
 }
 
-#define RIFT_ID_COUNT 5
+#define RIFT_ID_COUNT 1
 
 static void get_device_list(ohmd_driver* driver, ohmd_device_list* list)
 {
 	// enumerate HID devices and add any Rifts found to the device list
 
 	rift_devices rd[RIFT_ID_COUNT] = {
-		{ "Rift (DK1)", OCULUS_VR_INC_ID, 0x0001,	-1, REV_DK1 },
-		{ "Rift (DK2)", OCULUS_VR_INC_ID, 0x0021,	-1, REV_DK2 },
-		{ "Rift (DK2)", OCULUS_VR_INC_ID, 0x2021,	-1, REV_DK2 },
 		{ "Rift (CV1)", OCULUS_VR_INC_ID, RIFT_CV1_PID,	 0, REV_CV1 },
 
-		{ "GearVR (Gen1)", SAMSUNG_ELECTRONICS_CO_ID, 0xa500,	 0, REV_GEARVR_GEN1 },
 	};
 
 	for(int i = 0; i < RIFT_ID_COUNT; i++){
@@ -2022,8 +1987,6 @@ static void get_device_list(ohmd_driver* driver, ohmd_device_list* list)
 			continue;
 
 		while (cur_dev) {
-			// We need to check the manufacturer because other companies (eg: VR-Tek)
-			// are reusing the Oculus DK1 USB ID for their own HMDs
 			if(ohmd_wstring_match(cur_dev->manufacturer_string, L"Oculus VR, Inc.") &&
 			   (rd[i].iface == -1 || cur_dev->interface_number == rd[i].iface)) {
 				int id = 0;
@@ -2449,16 +2412,6 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_forget_sensor_stream(ohmd_devic
 	return 0;
 }
 
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_clear_sensor_pose(ohmd_device *device, const char *serial)
-{
-	if (device == NULL || device->getf != getf || serial == NULL)
-		return -1;
-	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
-	if (hmd->tracker_ctx == NULL)
-		return -1;
-	return rift_tracker_clear_sensor_pose(hmd->tracker_ctx, serial, 0, 0);
-}
-
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_inspect_sensor(ohmd_device *device, const char *serial, uint32_t device_mask, uint64_t timeout_ns)
 {
 	if (device == NULL || device->getf != getf || serial == NULL || timeout_ns == 0 || !(device_mask & 0x6) || (device_mask & ~0x6u))
@@ -2534,14 +2487,6 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_video_state(ohmd_device *de
 		return -1;
 	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
 	return hmd->tracker_ctx ? rift_tracker_get_video_state(hmd->tracker_ctx) : OHMD_CV1TOUCH_VIDEO_ACTIVE;
-}
-
-OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_has_video_viewers(ohmd_device *device)
-{
-	if (device == NULL || device->getf != getf)
-		return -1;
-	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
-	return hmd->tracker_ctx && rift_tracker_has_video_viewers(hmd->tracker_ctx) ? 1 : 0;
 }
 
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_release_sensor(ohmd_device *device, const char *serial)

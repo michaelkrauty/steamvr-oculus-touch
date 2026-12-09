@@ -7,6 +7,12 @@ test_engine_api = executable('test_engine_api', 'test_engine_api.c', dependencie
 test('engine_api', test_engine_api)
 # Unity build of the engine's blob extraction (meson forbids grabbing subproject sources directly)
 rift_dir = meson.project_source_root() / 'third_party' / 'openhmd'
+# Upstream OpenHMD math tests, built against the private math implementation.
+test_openhmd_math = executable('test_openhmd_math',
+  'test_openhmd_math_main.c', 'test_openhmd_math_vec.c', 'test_openhmd_math_quat.c',
+  'test_openhmd_math_mat4x4.c', 'test_openhmd_math_pose.c',
+  c_args: ['-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include')], link_args: libm)
+test('openhmd_math', test_openhmd_math)
 test_daemon_log = executable('test_daemon_log', 'test_daemon_log.c',
   c_args: ['-DOHMD_NONBLOCK_LOG', '-DOHMD_STATIC', '-I' + (rift_dir / 'include')],
   dependencies: [dependency('libusb-1.0')])
@@ -245,15 +251,6 @@ test_radio_activity = executable('test_radio_activity', 'test_radio_activity.c',
   c_args: ['-I' + (rift_dir / 'src' / 'drv_oculus_rift'), '-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include'), '-ffunction-sections', '-fdata-sections'],
   dependencies: [dependency('hidapi-hidraw')], link_args: ['-Wl,--gc-sections', '-lm'])
 test('radio_activity', test_radio_activity)
-
-# Optional diagnostic streams must also unwind allocation/connection failures.
-test_pw_dep = dependency('libpipewire-0.3', required: false)
-if test_pw_dep.found()
-  test_pipewire_lifetime = executable('test_pipewire_lifetime', 'test_pipewire_lifetime.c',
-    c_args: ['-DHAVE_PIPEWIRE=1', '-I' + (rift_dir / 'src' / 'drv_oculus_rift'), '-I' + (rift_dir / 'src'), '-I' + (rift_dir / 'include'), '-ffunction-sections', '-fdata-sections'],
-    dependencies: [test_pw_dep, threads_dep], link_args: ['-Wl,--gc-sections'])
-  test('pipewire_lifetime', test_pipewire_lifetime)
-endif
 
 # Calibration parsing and file-read failures release owned buffers, without real HID or files.
 test_touch_calibration = executable('test_touch_calibration', 'test_touch_calibration.c',

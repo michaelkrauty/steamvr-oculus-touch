@@ -15,10 +15,7 @@
 #endif
 
 #include "rift-sensor-blobwatch.h"
-#include "rift-sensor-flicker.h"
 #include "../log.h"
-
-struct leds;
 
 #include <stdio.h>
 
@@ -101,7 +98,6 @@ struct blobwatch {
 	int width;
 	int height;
 	bool debug;
-	bool flicker_enable;
 
 	blobservation observations[NUM_FRAMES_HISTORY];
 
@@ -114,11 +110,6 @@ void blobwatch_reset_history(blobwatch *bw)
 {
 	/* Observation buffers still belong to their consumers. Only forget the association. */
 	bw->last_observation = NULL;
-}
-
-void blobwatch_set_flicker(blobwatch *bw, bool enable)
-{
-	bw->flicker_enable = enable;
 }
 
 /*
@@ -139,7 +130,6 @@ blobwatch *blobwatch_new(uint8_t threshold)
 	bw->threshold = threshold;
 	bw->last_observation = NULL;
 	bw->debug = true;
-	bw->flicker_enable = false;
 
 	INIT_QUEUE(&bw->observation_q);
 	/* Push all observations into the available queue */
@@ -210,10 +200,7 @@ static inline void store_blob(struct extent *e, int index, int end_y, struct blo
 	b->area = e->area;
 	b->age = 0;
 	b->track_index = -1;
-	b->pattern = 0;
 	b->pattern_age = 0;
-	b->pattern_prev_phase = -1;
-	memset (b->pattern_bits, 0, sizeof (b->pattern_bits));
 	b->prev_led_id = b->led_id = LED_INVALID_ID;
 }
 
@@ -436,10 +423,7 @@ void copy_matching_blob(struct blob *to, struct blob* from) {
 	to->blob_id = from->blob_id;
 	to->vx = to->x - from->x;
 	to->vy = to->y - from->y;
-	memcpy (to->pattern_bits, from->pattern_bits, sizeof (from->pattern_bits));
-	to->pattern = from->pattern;
 	to->pattern_age = from->pattern_age;
-	to->pattern_prev_phase = from->pattern_prev_phase;
 	to->led_id = from->led_id;
 	to->age = from->age + 1;
 }
@@ -460,6 +444,10 @@ void blobwatch_process(blobwatch *bw, uint8_t *frame,
 	int closest_last_ob[MAX_BLOBS_PER_FRAME]; // index of ob that is closest to each last_ob
 	int closest_last_ob_distsq[MAX_BLOBS_PER_FRAME]; // distsq of ob that is closest to each last_ob
 	int i, j;
+
+	(void)led_pattern_phase;
+	(void)leds;
+	(void)num_leds;
 
 	bw->width = width;
 	bw->height = height;
@@ -596,12 +584,6 @@ void blobwatch_process(blobwatch *bw, uint8_t *frame,
 	}
 #endif
 
-	if (bw->flicker_enable) {
-		/* Identify blobs by their blinking pattern */
-		rift_sensor_flicker_process(ob->blobs, ob->num_blobs, led_pattern_phase,
-				leds, num_leds);
-	}
-
 	/* Return observed blobs */
 	if (output)
 		*output = ob;
@@ -661,14 +643,12 @@ void blobwatch_update_labels(blobwatch *bw, blobservation *ob, int device_id)
 
 	if (last_ob == NULL || last_ob == ob) {
 		/* No label transfers needed, increment the ID age */
-		if (!bw->flicker_enable) {
-			for (i = 0; i < ob->num_blobs; i++) {
-				struct blob *b = ob->blobs + i;
-				if (b->led_id != LED_INVALID_ID && b->led_id == b->prev_led_id)
-					b->pattern_age++;
-				else
-					b->pattern_age = 0;
-			}
+		for (i = 0; i < ob->num_blobs; i++) {
+			struct blob *b = ob->blobs + i;
+			if (b->led_id != LED_INVALID_ID && b->led_id == b->prev_led_id)
+				b->pattern_age++;
+			else
+				b->pattern_age = 0;
 		}
 		return;
 	}
@@ -695,12 +675,10 @@ void blobwatch_update_labels(blobwatch *bw, blobservation *ob, int device_id)
 					b->blob_id, b->led_id);
 				new_b->led_id = b->led_id;
 
-				if (!bw->flicker_enable) {
-					if (new_b->led_id == new_b->prev_led_id)
-						new_b->pattern_age++;
-					else
-						new_b->pattern_age = 0;
-				}
+				if (new_b->led_id == new_b->prev_led_id)
+					new_b->pattern_age++;
+				else
+					new_b->pattern_age = 0;
 			}
 		}
 	}

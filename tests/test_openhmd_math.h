@@ -2,7 +2,7 @@
  * OpenHMD - Free and Open Source API and drivers for immersive technology.
  * Copyright (C) 2013 Fredrik Hultin.
  * Copyright (C) 2013 Jakob Bornecrantz.
- * Distributed under the Boost 1.0 licence, see LICENSE for full text.
+ * Distributed under the Boost 1.0 licence, see third_party/openhmd/LICENSE for full text.
  */
 
 /* Unit Tests - Internal Interface */
@@ -14,7 +14,8 @@
 #include <stdbool.h>
 #include <math.h>
 
-#include "openhmdi.h"
+#include <stdlib.h>
+#include "omath.h"
 
 #define TAssert(_v) if(!(_v)){ printf("\ntest failed: %s @ %s:%d\n", __func__, __FILE__, __LINE__); exit(1); }
 
@@ -49,8 +50,5 @@ void test_oposef_init();
 void test_oposef_inverse();
 void test_oposef_apply();
 
-// high-level tests
-void test_highlevel_open_close_device();
-void test_highlevel_open_close_many_devices();
 
 #endif

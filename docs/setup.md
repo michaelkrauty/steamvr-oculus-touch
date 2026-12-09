@@ -9,19 +9,19 @@ You need Rust 1.95 or newer for the default install with the desktop app (or Rus
 Debian or Ubuntu:
 
 ```sh
-sudo apt install build-essential pkg-config meson ninja-build clang libclang-dev libhidapi-dev libusb-1.0-0-dev libjpeg-dev libpipewire-0.3-dev libspa-0.2-dev python3 procps
+sudo apt install build-essential pkg-config meson ninja-build clang libclang-dev libhidapi-dev libusb-1.0-0-dev libjpeg-dev python3 procps
 ```
 
 Arch Linux:
 
 ```sh
-sudo pacman -S --needed base-devel rust meson ninja clang hidapi libusb libjpeg-turbo pipewire python procps-ng
+sudo pacman -S --needed base-devel rust meson ninja clang hidapi libusb libjpeg-turbo python procps-ng
 ```
 
 Fedora:
 
 ```sh
-sudo dnf install gcc-c++ libstdc++-static cargo meson ninja-build clang hidapi-devel libusb1-devel libjpeg-turbo-devel pipewire-devel libubsan python3 procps-ng
+sudo dnf install gcc-c++ libstdc++-static cargo meson ninja-build clang hidapi-devel libusb1-devel libjpeg-turbo-devel libubsan python3 procps-ng
 ```
 
 CI builds on Ubuntu 24.04 and Fedora 44. Native libraries are linked dynamically, so build on the system you run it on. Cargo needs internet access to fetch the locked crates.
@@ -224,6 +224,6 @@ python3 scripts/install.py --uninstall
 
 This unregisters the driver, removes the service and the files the installer owns, and removes the driver's base-station setting from SteamVR. It keeps calibration, tracking logs, changed files and `activateMultipleDrivers`. Remove the udev rule by hand if nothing else needs it.
 
-## Sensor viewer
+## Sensor views
 
-Open **Sensor views** in **cv1touch** (or run `cv1touch-gui --sensors`) for live infrared views with blob labels; no extra dependencies needed. For a standalone viewer without the desktop app, `tools/sensor-view` (`--annotated` labels the blobs) needs GStreamer: `gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-x` on Debian or Ubuntu, or `gst-plugin-pipewire gst-plugins-base gst-plugins-good` on Arch.
+Open **Sensor views** in **cv1touch** (or run `cv1touch-gui --sensors`) for live infrared views with blob labels.

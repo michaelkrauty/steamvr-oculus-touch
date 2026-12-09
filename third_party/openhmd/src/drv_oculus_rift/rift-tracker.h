@@ -81,13 +81,12 @@ int rift_tracker_release_sensor(rift_tracker_ctx *ctx, const char *serial);
 int rift_tracker_set_video_state(rift_tracker_ctx *ctx, int state);
 int rift_tracker_poll_video_state(rift_tracker_ctx *ctx, int *out_failed);
 int rift_tracker_get_video_state(rift_tracker_ctx *ctx);
-bool rift_tracker_has_video_viewers(rift_tracker_ctx *ctx);
 int rift_tracker_clear_sensor_pose(rift_tracker_ctx *ctx, const char *serial, uint64_t timeout_ns, uint32_t inspection_mask);
 int rift_tracker_sensor_pose_applied(rift_tracker_ctx *ctx, const char *serial);
 
 bool rift_tracked_device_get_latest_exposure_info_pose (rift_tracked_device *dev, rift_tracked_device_exposure_info *dev_info);
 
-bool rift_tracked_device_model_pose_update(rift_tracked_device *dev_base, uint64_t local_ts, uint64_t frame_start_local_ts, rift_tracker_exposure_info *exposure_info, rift_pose_metrics *score, posef *pose, const char *source);
+bool rift_tracked_device_model_pose_update(rift_tracked_device *dev_base, rift_tracker_exposure_info *exposure_info, rift_pose_metrics *score, posef *pose, const char *source);
 void rift_tracked_device_frame_release (rift_tracked_device *dev_base, rift_tracker_exposure_info *info);
 
 #endif
