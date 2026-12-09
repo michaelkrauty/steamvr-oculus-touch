@@ -220,6 +220,19 @@ pub fn plan(snapshot: &Snapshot, checkpoint: &Checkpoint) -> Vec<StageReport> {
     })
     .collect()
 }
+/// The stages a person goes through, of `plan`'s: a full Sensor positions solve also levels the
+/// floor and fits the controller model from the same recording, so Floor level and Controller
+/// model are steps of their own only once Sensor positions is done and they are not.
+pub fn steps(mut reports: Vec<StageReport>) -> Vec<StageReport> {
+    let camera_done = reports
+        .iter()
+        .any(|r| r.stage == Stage::Camera && r.state == State::Ready);
+    reports.retain(|r| {
+        !matches!(r.stage, Stage::Gravity | Stage::Render)
+            || (camera_done && r.state != State::Ready)
+    });
+    reports
+}
 /// Explicit visual verification of existing artifacts. Does not alter artifacts.
 pub fn adopt(stage: Stage, snapshot: &Snapshot, checkpoint: &mut Checkpoint) -> Result<(), String> {
     if checkpoint.version != 1 {
@@ -624,6 +637,34 @@ mod tests {
                 (Registration, Unknown)
             ]
         );
+    }
+    /// Floor level and Controller model come with Sensor positions: they are steps of their own
+    /// only once it is done and they are not.
+    #[test]
+    fn floor_and_model_are_steps_only_after_sensor_positions() {
+        use Stage::*;
+        let steps_of = |s: &Snapshot, c: &Checkpoint| -> Vec<Stage> {
+            steps(plan(s, c)).into_iter().map(|r| r.stage).collect()
+        };
+        let mut s = snapshot();
+        let mut c = Checkpoint::default();
+        assert_eq!(steps_of(&s, &c), [Camera, Inputs, Registration]);
+        s.camera = Artifact::Valid(hash('a'));
+        adopt(Camera, &s, &mut c).unwrap();
+        assert_eq!(
+            steps_of(&s, &c),
+            [Camera, Gravity, Render, Inputs, Registration]
+        );
+        adopt(Gravity, &s, &mut c).unwrap();
+        s.render = Artifact::Valid(hash('c'));
+        adopt(Render, &s, &mut c).unwrap();
+        assert_eq!(steps_of(&s, &c), [Camera, Inputs, Registration]);
+        // redone alone, as `--redo floor` asks
+        begin_stage(Gravity, &mut c);
+        assert_eq!(steps_of(&s, &c), [Camera, Gravity, Inputs, Registration]);
+        // Sensor positions to do again takes both along
+        begin_stage(Camera, &mut c);
+        assert_eq!(steps_of(&s, &c), [Camera, Inputs, Registration]);
     }
     fn complete() -> (Snapshot, Checkpoint) {
         let mut s = snapshot();

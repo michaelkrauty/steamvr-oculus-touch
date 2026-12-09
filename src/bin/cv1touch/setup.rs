@@ -480,7 +480,7 @@ fn print_report(inspection: &Inspection, checkpoint: &Checkpoint, json: bool) ->
         let views = check_views(inspection);
         println!("{}", ui::checks(&views, inspection.sensors.len(), &g));
         if !ui::daemon_down(&views) {
-            println!("\n{}", ui::checklist(&stages, &g));
+            println!("\n{}", ui::checklist(&setup::steps(stages), &g));
         }
     }
     ready
@@ -749,18 +749,15 @@ fn timed_capture_prompt(stage: Stage, events_mode: bool) -> String {
     }
 }
 
-fn headset_start_prompt(quick: bool, events_mode: bool) -> &'static str {
-    if !events_mode {
-        return instructions(Stage::Registration, quick);
-    }
-    if quick {
+fn headset_start_prompt(events_mode: bool) -> &'static str {
+    if events_mode {
         "Put on the headset and press A on the right controller to start the 10-second countdown. During it, hold both controllers firmly against the headset."
     } else {
-        "Put on the headset and press A on the right controller to start the 10-second countdown. During it, press both controllers firmly against the headset's sides."
+        REGISTRATION_PREPARATION
     }
 }
 
-const CAMERA_MOTION: &str = "This works out where each of your Rift sensors is in the room. The sensors find their places by\nwatching the lights in the controllers' rings, and moments when two sensors see a controller at\nonce matter most. For 60 seconds, until the double beep, slowly wave both controllers around\nthe whole play area: high and low, close to each sensor and far from it, turning your wrists so\nthe rings face every way.";
+const CAMERA_MOTION: &str = "This works out where each of your Rift sensors is in the room. The sensors find their places by\nwatching the lights in the controllers' rings, and moments when two sensors see a controller at\nonce matter most. For 60 seconds, until the double beep, slowly wave both controllers around\nthe whole play area: high and low, close to each sensor and far from it, turning your wrists so\nthe rings face every way. The same wave also levels the floor and lines up the controller you\nsee in VR with the real one.";
 
 const GRAVITY_MOTION: &str = "This finds which way is down, so the floor in VR is level. For 30 seconds, until the double beep,\nwave both controllers around the play area, turning your wrists so the rings face every way where\nthe sensors can see them.";
 
@@ -1174,29 +1171,6 @@ impl ButtonEdges {
 const REGISTRATION_PREPARATION: &str =
     "Headset alignment: this lines up the controllers' tracking with the headset's, so in VR the
 controllers appear exactly where your hands are. You'll wear the headset and hold both
-controllers against it while you turn around and move your head, for about a minute.
-Read all of this now: you won't see this screen with the headset on.
-  1. Put on the headset (SteamVR running).
-  2. Press A on the right controller with your thumb. You'll feel a 10-second countdown via
-     controller haptic pulses, one a second. Nothing is logged yet.
-  3. During the countdown, press the real controllers firmly against the outside of the
-     headset: the left controller against the left side, the right controller against the
-     right side. Keep your hands off the controllers' rings and the headset's tracking sensors.
-     From the end of the countdown until the end, the controllers must not slide or twist on
-     the headset: if one does, the calibration fails and you start this step again.
-  4. Two quick pulses: logging starts. Slowly turn your whole body around on the spot:
-     two full circles to your left, then two to your right, 5 to 10 seconds per circle.
-     Keep turning until you feel a single pulse.
-  5. Then look up and down, and tilt your head toward each shoulder, as far as is comfortable,
-     a few times each, until you feel one long pulse: done. Take off the headset.
-If you feel three quick pulses instead, logging stopped early (a controller slid on the
-headset, you pressed B, or something else went wrong): take off the headset and read this
-screen. To cancel at any time, take a controller off the headset and press B on the right
-controller. What you see in the headset during this step doesn't matter.";
-
-const QUICK_PREPARATION: &str =
-    "Quick headset alignment: this lines up the controllers' tracking with the headset's again, so
-in VR the controllers appear exactly where your hands are. You'll wear the headset and hold both
 controllers against it while you move your head, for about 15 seconds.
 Read all of this now: you won't see this screen with the headset on.
   1. Put on the headset (SteamVR running).
@@ -1214,9 +1188,8 @@ Read all of this now: you won't see this screen with the headset on.
      up and tilt your head further.
 If you feel three quick pulses instead, logging stopped early (a controller slid on the
 headset, you pressed B, or something else went wrong): take off the headset and read this
-screen. If the result is refused, the next try is the full alignment, about a minute long.
-To cancel at any time, take a controller off the headset and press B on the right controller.
-What you see in the headset during this step doesn't matter.";
+screen. To cancel at any time, take a controller off the headset and press B on the right
+controller. What you see in the headset during this step doesn't matter.";
 
 /// The controllers' raw inputs, with the daemon, its camera world and sensor placement checked
 /// unchanged since `before`; the samples themselves are not judged here.
@@ -1440,8 +1413,6 @@ fn registration_countdown(before: &Inspection) -> Result<(), String> {
 pub(super) static SLIP_CHECK: AtomicBool = AtomicBool::new(true);
 /// Set when the last headset alignment stopped because a controller slipped.
 static SLIPPED: AtomicBool = AtomicBool::new(false);
-/// `setup --redo headset --quick`: the short headset alignment, until a fit of it is refused.
-pub(super) static QUICK: AtomicBool = AtomicBool::new(false);
 /// `setup --events`: the guide for a program to show (`events`).
 pub(super) static EVENTS: AtomicBool = AtomicBool::new(false);
 
@@ -1475,11 +1446,11 @@ struct RegistrationFeedback<'a> {
 }
 
 impl<'a> RegistrationFeedback<'a> {
-    fn new(before: &'a Inspection, slip_check: bool, quick: bool) -> Self {
+    fn new(before: &'a Inspection, slip_check: bool) -> Self {
         Self {
             before,
             edges: ButtonEdges::new(shm::now_ns()),
-            capture: HeadsetCapture::new(slip_check, quick),
+            capture: HeadsetCapture::new(slip_check),
             error: None,
         }
     }
@@ -1511,7 +1482,6 @@ impl<'a> RegistrationFeedback<'a> {
                 "the {} controller slid on the headset (it turned {deg:.0}°); your previous calibration is unchanged",
                 ["left", "right"][hand]
             )),
-            Cue::Turned => registration_buzz(1, 0.25, 160., 0.65).map(|()| false),
             Cue::Done => Ok(true),
             Cue::Recording => Ok(false),
         }
@@ -1542,11 +1512,7 @@ impl CaptureFeedback for RegistrationFeedback<'_> {
         self.noted(result)
     }
     fn timed_out(&mut self) -> Result<(), String> {
-        // a quick alignment that ran out of time needs the full one's longer movements
-        let result = Err(refused(
-            Stage::Registration,
-            timeout_reason(&self.capture.progress()),
-        ));
+        let result = Err(timeout_reason(&self.capture.progress()));
         self.noted(result)
     }
     fn metrics(&self) -> Value {
@@ -1671,16 +1637,6 @@ fn headset_tracking(
     }
     // a headset SteamVR tracks without base stations (Rift S, Quest) has none to measure
     Ok(hmd.tracking_system == "lighthouse")
-}
-
-/// The error for a fit that was refused; after a quick headset alignment, the next try is the
-/// full one, which moves the head further and longer.
-fn refused(stage: Stage, failure: String) -> String {
-    if stage == Stage::Registration && QUICK.swap(false, Ordering::Relaxed) {
-        format!("{failure}; the next try is the full headset alignment, about a minute")
-    } else {
-        failure
-    }
 }
 
 fn run_stage(
@@ -1822,7 +1778,6 @@ fn run_stage(
             log.quiet(|| fit_render(Some(&rec)))
         }
         Stage::Registration => {
-            let quick = QUICK.load(Ordering::Relaxed);
             // the station this recording will measure, as SteamVR's log names it now
             let reg = align::load_registration(&align::registration_path()).ok();
             let mut steamvr = steamvr_log::Watch::new(&steamvr_log::server_log());
@@ -1846,7 +1801,7 @@ fn run_stage(
                         |hand, button, name| wait_preparation_press(inspection, hand, button, name),
                         |hand| registration_haptic(hand, 0.12, 80., 0.35),
                     )?;
-                    button_prompt("headset_start", headset_start_prompt(quick, events::on()));
+                    button_prompt("headset_start", headset_start_prompt(events::on()));
                     wait_preparation_press(
                         inspection,
                         HAND_RIGHT,
@@ -1880,18 +1835,11 @@ fn run_stage(
                     if !events::on() {
                         print!("\r                            \r");
                     }
-                    let mut feedback = RegistrationFeedback::new(
-                        inspection,
-                        SLIP_CHECK.load(Ordering::Relaxed),
-                        quick,
-                    );
+                    let mut feedback =
+                        RegistrationFeedback::new(inspection, SLIP_CHECK.load(Ordering::Relaxed));
                     let captured = capture_free_named_with_feedback(
-                        if quick { 60 } else { 150 },
-                        if quick {
-                            "Logging: look down and up, tilt your head, then look over each shoulder, until the long pulse. To cancel, take a controller off the headset and press B."
-                        } else {
-                            "Logging: two circles left, two right; after the single pulse, look up and down and tilt your head until the long pulse. To cancel, take a controller off the headset and press B."
-                        },
+                        60,
+                        "Logging: look down and up, tilt your head, then look over each shoulder, until the long pulse. To cancel, take a controller off the headset and press B.",
                         false,
                         Some(&base),
                         Some(&mut feedback),
@@ -1912,7 +1860,7 @@ fn run_stage(
             verify_capture(inspection)?;
             solving("Aligning controllers with the headset");
             let writer = Writer {
-                stage: if quick { "quick" } else { "full" },
+                stage: "quick",
                 say: &|line| log.say(line),
             };
             let code = log.quiet(|| {
@@ -1942,14 +1890,20 @@ fn run_stage(
         return Err("interrupted; your previous calibration is unchanged".into());
     }
     if code != 0 {
-        return Err(refused(
-            stage,
-            log.failure("the calibration failed; your previous calibration is unchanged"),
-        ));
+        return Err(log.failure("the calibration failed; your previous calibration is unchanged"));
     }
     if matches!(stage, Stage::Camera | Stage::Gravity) {
         wait_reload(inspection, "calibrated")?;
     }
+    // the room wave also recorded both controllers' LED models, which with SteamVR's meshes on
+    // disk is all the controller model fit needs; a fit that fails leaves it a step of its own
+    let model_fitted = stage == Stage::Camera
+        && !preserve
+        && matches!(inspection.snapshot.render_sources, Artifact::Valid(_))
+        && {
+            solving("Fitting the controller model");
+            log.quiet(|| fit_render(Some(&recordings[0]))) == 0
+        };
     let mut next = inspect(checkpoint);
     verify_fitted_dependencies(stage, inspection, &next)?;
     for path in &recordings {
@@ -1975,7 +1929,16 @@ fn run_stage(
         let accepted = accepted_camera_sha256
             .as_deref()
             .ok_or("the new sensor calibration could not be read back; try again")?;
-        setup::record_full_camera_success(&next.snapshot, checkpoint, accepted, recordings)?;
+        setup::record_full_camera_success(
+            &next.snapshot,
+            checkpoint,
+            accepted,
+            recordings.clone(),
+        )?;
+        if model_fitted && verify_fitted_dependencies(Stage::Render, inspection, &next).is_ok() {
+            // a fit the checks refuse leaves Controller model to do on its own
+            let _ = setup::record_success(Stage::Render, &next.snapshot, checkpoint, recordings);
+        }
         if registration_carried
             .is_some_and(|written| next.snapshot.registration == Artifact::Valid(written))
             && setup::carry_registration(&inspection.snapshot, &next.snapshot, &old, checkpoint)?
@@ -2025,12 +1988,11 @@ fn can_keep(report: &setup::StageReport, inspection: &Inspection) -> bool {
 }
 
 /// What a stage asks of the person, as the guide shows it before the stage's first prompt.
-fn instructions(stage: Stage, quick: bool) -> &'static str {
+fn instructions(stage: Stage) -> &'static str {
     match stage {
         Stage::Camera => CAMERA_MOTION,
         Stage::Gravity => GRAVITY_MOTION,
         Stage::Render => RENDER_WAKE,
-        Stage::Registration if quick => QUICK_PREPARATION,
         Stage::Registration => REGISTRATION_PREPARATION,
         Stage::Inputs => INPUTS_GUIDE,
     }
@@ -2039,11 +2001,9 @@ fn instructions(stage: Stage, quick: bool) -> &'static str {
 /// What the event guide does to the system, so that a test can stand in for it.
 trait Rig {
     fn inspect(&mut self, checkpoint: &Checkpoint) -> Inspection;
-    /// Runs a stage; `quick`: the short headset alignment, which a refused fit turns off.
     fn run(
         &mut self,
         stage: Stage,
-        quick: &mut bool,
         inspection: &Inspection,
         checkpoint: &mut Checkpoint,
     ) -> Result<(), String>;
@@ -2065,14 +2025,10 @@ impl Rig for Live {
     fn run(
         &mut self,
         stage: Stage,
-        quick: &mut bool,
         inspection: &Inspection,
         checkpoint: &mut Checkpoint,
     ) -> Result<(), String> {
-        QUICK.store(*quick, Ordering::Relaxed);
-        let result = run_stage(stage, inspection, checkpoint);
-        *quick = QUICK.load(Ordering::Relaxed);
-        result
+        run_stage(stage, inspection, checkpoint)
     }
     fn slipped(&mut self) -> bool {
         SLIPPED.swap(false, Ordering::Relaxed)
@@ -2092,6 +2048,7 @@ impl Rig for Live {
 /// the window needs to offer each stage. Whether setup is complete, too.
 fn state_event(inspection: &Inspection, checkpoint: &Checkpoint) -> (bool, Value) {
     let (ready, reports, report) = report_json(inspection, checkpoint);
+    let reports = setup::steps(reports);
     let views = check_views(inspection);
     let checks_pass = ui::checks_pass(&views);
     let stages: Vec<Value> = reports
@@ -2108,7 +2065,6 @@ fn state_event(inspection: &Inspection, checkpoint: &Checkpoint) -> (bool, Value
                     && r.state != State::Blocked
                     && !inspection.snapshot.blocked.contains_key(&r.stage),
                 "can_keep": can_keep(r, inspection),
-                "quick_available": r.stage == Stage::Registration,
             })
         })
         .collect();
@@ -2179,7 +2135,7 @@ fn drive_events(
     checkpoint: &mut Checkpoint,
     redo: Option<Stage>,
 ) -> Result<bool, String> {
-    let mut next = redo.map(|stage| (stage, QUICK.load(Ordering::Relaxed)));
+    let mut next = redo;
     loop {
         let inspection = rig.inspect(checkpoint);
         let (ready, state) = state_event(&inspection, checkpoint);
@@ -2187,7 +2143,7 @@ fn drive_events(
         if interrupted() {
             return Ok(ready);
         }
-        let (stage, quick) = match next.take() {
+        let stage = match next.take() {
             Some(run) => run,
             None if redo.is_some() => return Ok(ready),
             None => {
@@ -2212,14 +2168,14 @@ fn drive_events(
                             .into_iter()
                             .find(|r| r.state != State::Ready);
                         match first {
-                            Some(r) => (r.stage, false),
+                            Some(r) => r.stage,
                             None => {
                                 events::rejected("go", "every stage is done");
                                 continue;
                             }
                         }
                     }
-                    Some(events::Command::Run(stage, quick)) => (stage, quick),
+                    Some(events::Command::Run(stage)) => stage,
                     Some(events::Command::Keep(stage)) => {
                         let report = reports(&inspection, checkpoint)
                             .into_iter()
@@ -2241,17 +2197,16 @@ fn drive_events(
                 }
             }
         };
-        let mut quick = quick && stage == Stage::Registration;
         let id = events::stage_id(stage);
         let current = rig.inspect(checkpoint);
         let result = match not_ready(stage, &current, checkpoint) {
             Some(reason) => Err(reason),
             None => {
                 events::emit(serde_json::json!({"event": "stage_start", "stage": id,
-                    "title": ui::stage_name(stage), "quick": quick,
-                    "instructions": instructions(stage, quick)}));
+                    "title": ui::stage_name(stage),
+                    "instructions": instructions(stage)}));
                 events::set_stage(Some(stage));
-                let result = rig.run(stage, &mut quick, &current, checkpoint);
+                let result = rig.run(stage, &current, checkpoint);
                 events::set_stage(None);
                 result
             }
@@ -2287,9 +2242,9 @@ fn drive_events(
                     None => return Ok(false),
                     Some(events::Command::Unwatched) => {
                         rig.unwatch();
-                        next = Some((stage, quick));
+                        next = Some(stage);
                     }
-                    Some(events::Command::Retry) => next = Some((stage, quick)),
+                    Some(events::Command::Retry) => next = Some(stage),
                     _ => {}
                 }
             }
@@ -2508,7 +2463,7 @@ pub(super) fn run(check_only: bool, json: bool, redo: Option<Stage>) -> i32 {
             } else if !ui::checks_pass(&views) {
                 println!("{}", ui::still_failing(&views, inspection.sensors.len()));
             }
-            let stage_reports = reports(&inspection, &checkpoint);
+            let stage_reports = setup::steps(reports(&inspection, &checkpoint));
             let unloaded = inspection
                 .checks
                 .iter()
@@ -2762,7 +2717,7 @@ mod tests {
     struct FakeRig {
         inspection: fn() -> Inspection,
         results: std::collections::VecDeque<Result<(), String>>,
-        runs: Vec<(Stage, bool)>,
+        runs: Vec<Stage>,
         looks: usize,
         slipped: bool,
         unwatched: bool,
@@ -2795,14 +2750,8 @@ mod tests {
             }
             inspection
         }
-        fn run(
-            &mut self,
-            stage: Stage,
-            quick: &mut bool,
-            _: &Inspection,
-            _: &mut Checkpoint,
-        ) -> Result<(), String> {
-            self.runs.push((stage, *quick));
+        fn run(&mut self, stage: Stage, _: &Inspection, _: &mut Checkpoint) -> Result<(), String> {
+            self.runs.push(stage);
             events::status("running");
             let result = self.results.pop_front().expect("a result for every run");
             if result.as_ref().is_err_and(|e| e == "wait for a stop") {
@@ -2815,8 +2764,6 @@ mod tests {
             }
             self.slipped = result.as_ref().is_err_and(|e| e.contains("slid"));
             self.calibrated |= stage == Stage::Camera && result.is_ok();
-            // a refused quick alignment is followed by the full one
-            *quick &= result.is_ok();
             result
         }
         fn slipped(&mut self) -> bool {
@@ -2885,11 +2832,7 @@ mod tests {
         assert_eq!(ready, Ok(false));
         assert_eq!(
             rig.runs,
-            [
-                (Stage::Camera, false),
-                (Stage::Registration, true),
-                (Stage::Registration, false)
-            ]
+            [Stage::Camera, Stage::Registration, Stage::Registration]
         );
         assert!(rig.unwatched);
         let events = sink.events();
@@ -2929,7 +2872,8 @@ mod tests {
         let state = &events[0];
         let stages = state["stages"].as_array().unwrap();
         let ids: Vec<&str> = stages.iter().map(|s| s["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["sensors", "floor", "model", "buttons", "headset"]);
+        // Floor level and Controller model come with Sensor positions
+        assert_eq!(ids, ["sensors", "buttons", "headset"]);
         assert_eq!(state["ready"], false);
         assert_eq!(state["next"], "sensors");
         assert_eq!(state["daemon_running"], true);
@@ -2937,10 +2881,8 @@ mod tests {
         assert_eq!(stages[0]["state"], "missing");
         assert_eq!(stages[0]["title"], "Sensor positions");
         assert_eq!(stages[0]["can_run"], true);
-        assert_eq!(stages[1]["state"], "blocked");
-        assert_eq!(stages[1]["can_run"], false);
-        assert_eq!(stages[4]["quick_available"], true);
-        assert_eq!(stages[0]["quick_available"], false);
+        assert_eq!(stages[2]["state"], "blocked");
+        assert_eq!(stages[2]["can_run"], false);
         let floor = &events[5];
         assert_eq!(floor["error"], "finish Sensor positions first");
         assert_eq!(floor["slipped"], false);
@@ -2949,9 +2891,8 @@ mod tests {
             serde_json::json!(["retry", "skip", "quit"])
         );
         let start = &events[14];
-        assert_eq!(start["quick"], true);
         assert_eq!(start["title"], "Headset alignment");
-        assert_eq!(start["instructions"], QUICK_PREPARATION);
+        assert_eq!(start["instructions"], REGISTRATION_PREPARATION);
         assert_eq!(events[15]["stage"], "headset", "events in a stage name it");
         assert_eq!(events[16]["error"], slid);
         assert_eq!(events[16]["slipped"], true);
@@ -2960,10 +2901,6 @@ mod tests {
             serde_json::json!(["retry", "unwatched", "skip", "quit"])
         );
         assert_eq!(events[18]["stages"][0]["state"], "unknown");
-        assert_eq!(
-            events[19]["quick"], false,
-            "the full alignment follows a refusal"
-        );
         assert_eq!(events[21]["summary"], "done");
         assert_eq!(events[24]["command"], "keep model");
         assert_eq!(events[27]["command"], "retry", "not at the stage list");
@@ -3006,7 +2943,7 @@ mod tests {
         let mut rig = FakeRig::new(saved, &[Ok(())]);
         let ready = drive_events(&mut rig, &mut Checkpoint::default(), Some(Stage::Inputs));
         events::end();
-        assert_eq!(rig.runs, [(Stage::Inputs, false)]);
+        assert_eq!(rig.runs, [Stage::Inputs]);
         assert_eq!(
             kinds(&sink.events()),
             [
@@ -3042,7 +2979,7 @@ mod tests {
             ]
         );
         assert_eq!(events[0]["stages"][0]["can_keep"], true);
-        assert_eq!(events[0]["stages"][3]["can_keep"], false);
+        assert_eq!(events[0]["stages"][1]["can_keep"], false);
         assert_eq!(events[5]["summary"], "kept");
         assert!(checkpoint.completed.contains_key(&Stage::Camera));
         assert_eq!(rig.persisted, 1);
@@ -3334,48 +3271,6 @@ mod tests {
     }
 
     #[test]
-    fn headset_instructions_say_everything_before_the_headset_goes_on() {
-        // once the headset is on the screen is out of sight: what to hold, when, how to move,
-        // what each pulse means and why, and how it ends must all be read beforehand, in plain
-        // words for someone who has never calibrated anything
-        for needed in [
-            "won't see this screen",
-            "in VR the controllers appear exactly where your hands are",
-            "real controllers",
-            "the headset's tracking sensors",
-            "the calibration fails",
-            "10-second countdown via controller haptic pulses",
-            "Nothing is logged yet",
-            "Two quick pulses: logging starts",
-            "two full circles to your left, then two to your right",
-            "seconds per circle",
-            "single pulse",
-            "look up and down",
-            "tilt your head toward each shoulder",
-            "one long pulse: done",
-            "three quick pulses",
-            "To cancel at any time, take a controller off the headset and press B",
-            "What you see in the headset during this step doesn't matter",
-        ] {
-            assert!(
-                one_line(REGISTRATION_PREPARATION).contains(needed),
-                "{needed}"
-            );
-        }
-        // jargon, and asking for stillness nothing here measures
-        for vague in ["fit", "settle", "grip", "still", "buzz"] {
-            assert!(!REGISTRATION_PREPARATION.contains(vague), "{vague}");
-        }
-        assert!(!countdown_line(3).contains("still"));
-        assert_eq!(countdown_line(3), "\r  logging starts in  3 s ");
-        // it finishes by itself: pressing anything while holding the controllers to the
-        // headset risks moving them
-        assert!(!REGISTRATION_PREPARATION.contains("to finish"));
-        // its cues are the controllers' haptics: buzzes; beeps are the speakers
-        assert!(!REGISTRATION_PREPARATION.contains("beep"));
-    }
-
-    #[test]
     fn pruning_keeps_the_newest_capture_per_stage_and_the_newest_logs() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -3468,7 +3363,7 @@ mod tests {
             seconds: 0.0,
             turn_left_deg: 0.0,
             turn_right_deg: 0.0,
-            needed_deg: 720.0,
+            needed_deg: 90.0,
             pitch_deg: None,
             roll_deg: None,
             nod_needed_deg: 15.0,
@@ -3476,10 +3371,10 @@ mod tests {
         let reason = timeout_reason;
         assert!(reason(&progress).contains("never tracked the headset"));
         progress.pairs = 100;
-        progress.turn_left_deg = 720.0;
-        progress.turn_right_deg = 300.0;
-        assert!(reason(&progress).contains("300° to the right"));
-        progress.turn_right_deg = 720.0;
+        progress.turn_left_deg = 120.0;
+        progress.turn_right_deg = 40.0;
+        assert!(reason(&progress).contains("40° to the right"));
+        progress.turn_right_deg = 120.0;
         progress.pitch_deg = Some((-20.0, 20.0));
         progress.roll_deg = Some((-5.0, 20.0));
         assert!(reason(&progress).contains("tilt your head"));
@@ -3537,9 +3432,7 @@ mod tests {
         // and the controllers go on during the countdown
         for text in [
             one_line(REGISTRATION_PREPARATION),
-            one_line(QUICK_PREPARATION),
-            headset_start_prompt(false, true).to_string(),
-            headset_start_prompt(true, true).to_string(),
+            headset_start_prompt(true).to_string(),
         ] {
             let a = text
                 .find("press A")
@@ -3553,8 +3446,11 @@ mod tests {
     }
 
     #[test]
-    fn the_quick_headset_instructions_say_everything_before_the_headset_goes_on() {
-        let text = one_line(QUICK_PREPARATION);
+    fn headset_instructions_say_everything_before_the_headset_goes_on() {
+        // once the headset is on the screen is out of sight: what to hold, when, how to move,
+        // what each pulse means and why, and how it ends must all be read beforehand, in plain
+        // words for someone who has never calibrated anything
+        let text = one_line(REGISTRATION_PREPARATION);
         for needed in [
             "won't see this screen",
             "in VR the controllers appear exactly where your hands are",
@@ -3571,7 +3467,6 @@ mod tests {
             "one long pulse: done",
             "If no long pulse comes, look further down and up and tilt your head further",
             "three quick pulses",
-            "If the result is refused, the next try is the full alignment",
             "To cancel at any time, take a controller off the headset and press B",
             "What you see in the headset during this step doesn't matter",
         ] {
@@ -3587,8 +3482,10 @@ mod tests {
             "to finish",
             "circle",
         ] {
-            assert!(!QUICK_PREPARATION.contains(vague), "{vague}");
+            assert!(!REGISTRATION_PREPARATION.contains(vague), "{vague}");
         }
+        assert!(!countdown_line(3).contains("still"));
+        assert_eq!(countdown_line(3), "\r  logging starts in  3 s ");
     }
 
     #[test]
@@ -3611,19 +3508,6 @@ mod tests {
         let second = text.find("more solver output\n");
         assert!(first.is_some() && first < second, "{text}");
         assert!(!text.contains("moves the controllers"), "{text}");
-    }
-
-    #[test]
-    fn a_refused_quick_alignment_makes_the_next_try_the_full_one() {
-        QUICK.store(true, Ordering::Relaxed);
-        assert_eq!(refused(Stage::Render, "no".into()), "no");
-        assert!(QUICK.load(Ordering::Relaxed), "another stage leaves it");
-        assert_eq!(
-            refused(Stage::Registration, "no".into()),
-            "no; the next try is the full headset alignment, about a minute"
-        );
-        assert!(!QUICK.load(Ordering::Relaxed));
-        assert_eq!(refused(Stage::Registration, "no".into()), "no");
     }
 
     #[test]
@@ -4114,9 +3998,7 @@ mod tests {
     fn event_mode_prompts_and_status_do_not_duplicate_stage_instructions() {
         let sink = events::tests::scripted(&[]);
         emit_inputs_guide();
-        for quick in [false, true] {
-            button_prompt("headset_start", headset_start_prompt(quick, events::on()));
-        }
+        button_prompt("headset_start", headset_start_prompt(events::on()));
         let emitted = sink.events();
         events::end();
 
@@ -4129,19 +4011,17 @@ mod tests {
             .filter(|e| e["event"] == "prompt" && e["id"] == "headset_start")
             .filter_map(|e| e["message"].as_str())
             .collect();
-        assert_eq!(headset_prompts.len(), 2);
-        for (prompt, quick) in headset_prompts.iter().zip([false, true]) {
-            let full = instructions(Stage::Registration, quick);
-            assert!(
-                !prompt.contains(full),
-                "duplicated full instructions: {prompt}"
-            );
-            let first_line = full.lines().next().unwrap();
-            assert!(
-                !prompt.contains(first_line),
-                "duplicated instruction header: {prompt}"
-            );
-        }
+        assert_eq!(headset_prompts.len(), 1);
+        let full = instructions(Stage::Registration);
+        assert!(
+            !headset_prompts[0].contains(full),
+            "duplicated full instructions: {headset_prompts:?}"
+        );
+        let first_line = full.lines().next().unwrap();
+        assert!(
+            !headset_prompts[0].contains(first_line),
+            "duplicated instruction header: {headset_prompts:?}"
+        );
         for (stage, full) in [
             (Stage::Camera, CAMERA_MOTION),
             (Stage::Gravity, GRAVITY_MOTION),
@@ -4158,7 +4038,6 @@ mod tests {
         for step in CalStep::ALL {
             assert!(!INPUT_GATE_EVENTS_PROMPT.contains(step.guided()));
         }
-        assert_eq!(headset_start_prompt(false, false), REGISTRATION_PREPARATION);
-        assert_eq!(headset_start_prompt(true, false), QUICK_PREPARATION);
+        assert_eq!(headset_start_prompt(false), REGISTRATION_PREPARATION);
     }
 }

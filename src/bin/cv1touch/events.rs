@@ -202,8 +202,8 @@ pub(super) fn discard() {
 pub(super) enum Command {
     /// Start what the prompt offers; at the stage list, the next stage to do.
     Go,
-    /// Run this stage (`quick`: the short headset alignment).
-    Run(Stage, bool),
+    /// Run this stage.
+    Run(Stage),
     /// Keep a stage's result saved earlier, as it is.
     Keep(Stage),
     /// Look at the checks and stages again.
@@ -225,8 +225,9 @@ pub(super) fn parse(line: &str) -> Result<Command, String> {
     };
     match words.as_slice() {
         ["go"] => Ok(Command::Go),
-        ["run", name] => stage(name).map(|s| Command::Run(s, false)),
-        ["run", "headset", "quick"] => Ok(Command::Run(Stage::Registration, true)),
+        ["run", name] => stage(name).map(Command::Run),
+        // what earlier versions called the short headset alignment, now the only one
+        ["run", "headset", "quick"] => Ok(Command::Run(Stage::Registration)),
         ["run", _, "quick"] => Err("quick goes with headset".into()),
         ["keep", name] => stage(name).map(Command::Keep),
         ["recheck"] => Ok(Command::Recheck),
@@ -234,7 +235,7 @@ pub(super) fn parse(line: &str) -> Result<Command, String> {
         ["unwatched"] => Ok(Command::Unwatched),
         ["skip"] => Ok(Command::Skip),
         ["finish"] => Ok(Command::Finish),
-        _ => Err("unknown command: go, run STAGE [quick], keep STAGE, recheck, retry, unwatched, skip, finish, quit".into()),
+        _ => Err("unknown command: go, run STAGE, keep STAGE, recheck, retry, unwatched, skip, finish, quit".into()),
     }
 }
 
@@ -357,20 +358,14 @@ pub(super) mod tests {
     #[test]
     fn commands_parse() {
         assert_eq!(parse("go\n"), Ok(Command::Go));
-        assert_eq!(parse("run sensors"), Ok(Command::Run(Stage::Camera, false)));
-        assert_eq!(
-            parse(" run  floor "),
-            Ok(Command::Run(Stage::Gravity, false))
-        );
-        assert_eq!(parse("run model"), Ok(Command::Run(Stage::Render, false)));
-        assert_eq!(parse("run buttons"), Ok(Command::Run(Stage::Inputs, false)));
-        assert_eq!(
-            parse("run headset"),
-            Ok(Command::Run(Stage::Registration, false))
-        );
+        assert_eq!(parse("run sensors"), Ok(Command::Run(Stage::Camera)));
+        assert_eq!(parse(" run  floor "), Ok(Command::Run(Stage::Gravity)));
+        assert_eq!(parse("run model"), Ok(Command::Run(Stage::Render)));
+        assert_eq!(parse("run buttons"), Ok(Command::Run(Stage::Inputs)));
+        assert_eq!(parse("run headset"), Ok(Command::Run(Stage::Registration)));
         assert_eq!(
             parse("run headset quick"),
-            Ok(Command::Run(Stage::Registration, true))
+            Ok(Command::Run(Stage::Registration))
         );
         assert_eq!(parse("keep model"), Ok(Command::Keep(Stage::Render)));
         assert_eq!(parse("recheck"), Ok(Command::Recheck));

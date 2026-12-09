@@ -81,7 +81,7 @@ fn backup_note(backup: &Option<PathBuf>) -> String {
 /// Every command by its first word, with its usage. `cv1touch help expert`
 /// lists them all and `cv1touch COMMAND --help` shows one command's lines.
 const COMMANDS: &[(&str, &str)] = &[
-    ("setup", "setup [--events] [--no-slip-check] [--redo sensors|floor|model|buttons|headset [--quick]] | setup --check [--json]"),
+    ("setup", "setup [--events] [--no-slip-check] [--redo sensors|floor|model|buttons|headset] | setup --check [--json]"),
     ("doctor", "doctor [--json]"),
     ("status", "status [--shm NAME] | status --json"),
     ("input-test", "input-test"),
@@ -7807,16 +7807,8 @@ fn main() {
             if args.iter().any(|a| a == "--no-slip-check") {
                 guided_setup::SLIP_CHECK.store(false, Ordering::Relaxed);
             }
-            let quick = flags.contains(&"--quick");
+            // --quick named the short headset alignment, now the only one
             match cv1touch::setup::Stage::from_redo_name(stage) {
-                Some(s @ cv1touch::setup::Stage::Registration) => {
-                    guided_setup::QUICK.store(quick, Ordering::Relaxed);
-                    guided_setup::run(false, false, Some(s))
-                }
-                Some(_) if quick => {
-                    eprintln!("cv1touch: --quick goes with --redo headset");
-                    2
-                }
                 Some(s) => guided_setup::run(false, false, Some(s)),
                 None => {
                     eprintln!("cv1touch: --redo takes sensors, floor, model, buttons or headset");

@@ -352,24 +352,22 @@ impl RigidWatch {
     }
 }
 
-/// Turning (degrees, each way) and nodding/tilting (degrees of range) a capture needs: two full
-/// turns each way less some slack, and a clear nod and tilt, each at least half the range to
-/// each side of level (a nod up and a nod down; a tilt toward each shoulder).
-pub const TURN_DEG: f64 = 660.0;
+/// Turning (degrees, each way) and nodding/tilting (degrees of range) a capture needs: a look
+/// over each shoulder, and a clear nod and tilt, each at least half the range to each side of
+/// level (a nod up and a nod down; a tilt toward each shoulder). Together they turn the headset
+/// about all three axes, which the fit needs; it needs no more turning than that.
+pub const TURN_DEG: f64 = 90.0;
 pub const NOD_DEG: f64 = 30.0;
-/// The quick capture's turn each way: a look over each shoulder. With the nod and tilt it turns
-/// the headset about all three axes, which the fit needs; it needs no more turning than that.
-pub const QUICK_TURN_DEG: f64 = 90.0;
 /// The shortest capture that can end. The fit takes 500 pairs of headset and controller poses
 /// (one in ten of a controller's published motion samples), which come at 41 to 46 a second in
 /// recorded headset captures, so 11 to 12 s held; the stretch it finds as held loses a little at
 /// each end, and the shortest piece of those captures it accepted was 12.2 s long.
 pub const MIN_CAPTURE_NS: u64 = 15_000_000_000;
-/// How often the quick capture takes the headset's rotation for the fit's rotation test: the
+/// How often the capture takes the headset's rotation for the fit's rotation test: the
 /// fit's pairs are one in ten of a controller's published motion samples, which come at 41 to 46
 /// a second in recorded headset captures.
 const PAIR_NS: u64 = 23_000_000;
-/// How often the quick capture runs the fit's rotation test once its other targets are met.
+/// How often the capture runs the fit's rotation test once its other targets are met.
 const TEST_NS: u64 = 250_000_000;
 
 /// The rotations a headset capture has given the fit so far, and whether the fit's rotation test
@@ -447,9 +445,8 @@ fn turns() -> RelativeTurns {
 }
 
 /// How far the headset has turned each way and nodded and tilted (SteamVR: +Y up, -Z forward).
+#[derive(Default)]
 pub struct TurnCoverage {
-    /// How far (degrees) to turn each way.
-    turn_deg: f64,
     yaw: Option<f64>,
     left_deg: f64,
     right_deg: f64,
@@ -469,17 +466,6 @@ fn widen(range: &mut Option<(f64, f64)>, v: f64) {
 }
 
 impl TurnCoverage {
-    pub fn new(turn_deg: f64) -> TurnCoverage {
-        TurnCoverage {
-            turn_deg,
-            yaw: None,
-            left_deg: 0.0,
-            right_deg: 0.0,
-            pitch: None,
-            roll: None,
-        }
-    }
-
     pub fn push(&mut self, hmd: UnitQuaternion<f64>) {
         let forward = hmd * Vector3::new(0.0, 0.0, -1.0);
         let right = hmd * Vector3::x();
@@ -505,12 +491,11 @@ impl TurnCoverage {
         self.yaw = Some(yaw);
     }
 
-    pub fn turns_done(&self) -> bool {
-        self.left_deg >= self.turn_deg && self.right_deg >= self.turn_deg
-    }
-
     pub fn done(&self) -> bool {
-        self.turns_done() && both_ways(self.pitch) && both_ways(self.roll)
+        self.left_deg >= TURN_DEG
+            && self.right_deg >= TURN_DEG
+            && both_ways(self.pitch)
+            && both_ways(self.roll)
     }
 }
 
@@ -519,8 +504,6 @@ impl TurnCoverage {
 pub enum Cue {
     /// Keep going.
     Recording,
-    /// Turned enough: now nod and tilt. Given once.
-    Turned,
     /// Turned, nodded and tilted enough: the capture can stop.
     Done,
     /// The controller in this hand shifted against the headset by this many degrees.
@@ -532,11 +515,10 @@ pub enum Cue {
 pub struct HeadsetCapture {
     watch: Option<[RigidWatch; 2]>,
     coverage: TurnCoverage,
-    /// The quick capture's rotations, for the fit's rotation test.
-    fit: Option<FitRotations>,
+    /// The rotations so far, for the fit's rotation test.
+    fit: FitRotations,
     /// The first and the latest sample's time.
     span_ns: Option<(u64, u64)>,
-    turned: bool,
     slipped: Option<(usize, f64)>,
     /// The instants pushed so far.
     pairs: usize,
@@ -561,15 +543,14 @@ pub struct Progress {
 }
 
 impl HeadsetCapture {
-    /// `quick`: a look over each shoulder for the turns, given in any order, so no cue between
-    /// them and the nods; the fit's own rotation test decides when the nods and tilts are enough.
-    pub fn new(slip_check: bool, quick: bool) -> HeadsetCapture {
+    /// The turns, nods and tilts come in any order, so there is no cue between them; the fit's
+    /// own rotation test decides when they are enough.
+    pub fn new(slip_check: bool) -> HeadsetCapture {
         HeadsetCapture {
             watch: slip_check.then(Default::default),
-            coverage: TurnCoverage::new(if quick { QUICK_TURN_DEG } else { TURN_DEG }),
-            fit: quick.then(FitRotations::new),
+            coverage: TurnCoverage::default(),
+            fit: FitRotations::new(),
             span_ns: None,
-            turned: quick,
             slipped: None,
             pairs: 0,
         }
@@ -584,7 +565,7 @@ impl HeadsetCapture {
             }),
             turn_left_deg: c.left_deg,
             turn_right_deg: c.right_deg,
-            needed_deg: c.turn_deg,
+            needed_deg: TURN_DEG,
             pitch_deg: c.pitch,
             roll_deg: c.roll,
             nod_needed_deg: NOD_DEG / 2.0,
@@ -601,9 +582,7 @@ impl HeadsetCapture {
         self.coverage.push(hmd);
         self.pairs += 1;
         self.span_ns = Some((self.span_ns.map_or(t_ns, |s| s.0), t_ns));
-        if let Some(fit) = self.fit.as_mut() {
-            fit.push(t_ns, hmd);
-        }
+        self.fit.push(t_ns, hmd);
         let Some(watch) = self.watch.as_mut() else {
             return;
         };
@@ -615,8 +594,7 @@ impl HeadsetCapture {
     }
 
     /// The cue for now: a slip first, then done (once no shift is pending, the capture is long
-    /// enough for the fit and, quick, turned enough for the fit's rotation test), then (once)
-    /// turned.
+    /// enough for the fit and turned enough for the fit's rotation test).
     pub fn cue(&mut self) -> Cue {
         if let Some((hand, deg)) = self.slipped {
             return Cue::Slipped(hand, deg);
@@ -625,16 +603,8 @@ impl HeadsetCapture {
         let long_enough = self
             .span_ns
             .is_some_and(|(first, last)| last.saturating_sub(first) >= MIN_CAPTURE_NS);
-        if self.coverage.done()
-            && !unsettled
-            && long_enough
-            && self.fit.as_mut().is_none_or(FitRotations::pass)
-        {
+        if self.coverage.done() && !unsettled && long_enough && self.fit.pass() {
             return Cue::Done;
-        }
-        if !self.turned && self.coverage.turns_done() {
-            self.turned = true;
-            return Cue::Turned;
         }
         Cue::Recording
     }
@@ -684,7 +654,7 @@ mod tests {
     #[test]
     fn one_sided_nods_or_tilts_do_not_finish_the_capture() {
         for (one_sided_nod, sign) in [(true, 1.0), (true, -1.0), (false, 1.0), (false, -1.0)] {
-            let mut c = TurnCoverage::new(TURN_DEG);
+            let mut c = TurnCoverage::default();
             let turning = 720.0 / 45.0;
             let mut t = 0.0;
             while t < 2.0 * turning + 20.0 {
@@ -704,11 +674,11 @@ mod tests {
                 c.push(hmd);
                 t += 0.01;
             }
-            assert!(c.turns_done());
+            assert!(c.left_deg >= TURN_DEG && c.right_deg >= TURN_DEG);
             assert!(!c.done(), "one_sided_nod {one_sided_nod} sign {sign}");
         }
         // both ways each: done
-        let mut c = TurnCoverage::new(TURN_DEG);
+        let mut c = TurnCoverage::default();
         let mut t = 0.0;
         while t < 2.0 * 720.0 / 45.0 + 20.0 {
             c.push(head_with(t, 45.0, 0.0, 20.0));
@@ -888,19 +858,9 @@ mod tests {
         assert!((right(&wxyz(&q)) * wxyz(&p) - wxyz(&(p * q))).norm() < 1e-12);
     }
 
-    /// The cues a capture of `secs` gives, with when, for a controller pair slipping by
-    /// `slip(t)` (left, right).
-    fn cues(
-        slip_check: bool,
-        secs: f64,
-        slip: impl Fn(f64) -> [UnitQuaternion<f64>; 2],
-    ) -> Vec<(f64, Cue)> {
-        cues_of(false, head, slip_check, secs, slip)
-    }
-
-    /// As `cues`, for the head's motion `head` in a full or quick capture.
+    /// The cues a capture of `secs` of the head's motion `head` gives, with when, for a
+    /// controller pair slipping by `slip(t)` (left, right).
     fn cues_of(
-        quick: bool,
         head: impl Fn(f64) -> UnitQuaternion<f64>,
         slip_check: bool,
         secs: f64,
@@ -911,7 +871,7 @@ mod tests {
             rot(Vector3::new(1.0, 0.2, 0.5), 70.0),
             rot(Vector3::new(-1.0, 0.3, 0.5), 80.0),
         ];
-        let mut capture = HeadsetCapture::new(slip_check, quick);
+        let mut capture = HeadsetCapture::new(slip_check);
         let mut out = Vec::new();
         let mut i = 0u64;
         while (i as f64) / 500.0 < secs {
@@ -944,74 +904,37 @@ mod tests {
     /// The progress shown while recording counts the poses and follows the turns and nods.
     #[test]
     fn progress_follows_the_head() {
-        for (quick, needed) in [(false, TURN_DEG), (true, QUICK_TURN_DEG)] {
-            let mut capture = HeadsetCapture::new(false, quick);
-            assert_eq!(capture.progress().pairs, 0);
-            assert_eq!(capture.progress().pitch_deg, None);
-            // 90 degrees to the left over 3 s, looking 20 degrees down
-            for i in 0..=1500u64 {
-                let t = i as f64 / 500.0;
-                let hmd = rot(Vector3::y(), 30.0 * t) * rot(Vector3::x(), -20.0);
-                capture.push(i * 2_000_000, hmd, [None; 2]);
-            }
-            let p = capture.progress();
-            assert_eq!(p.pairs, 1501);
-            assert!((p.seconds - 3.0).abs() < 1e-9, "{p:?}");
-            assert!((p.turn_left_deg - 90.0).abs() < 0.1, "{p:?}");
-            assert!(p.turn_right_deg < 0.1, "{p:?}");
-            assert_eq!(p.needed_deg, needed);
-            let (low, high) = p.pitch_deg.unwrap();
-            assert!(
-                (low + 20.0).abs() < 0.1 && (high + 20.0).abs() < 0.1,
-                "{p:?}"
-            );
-            assert_eq!(p.nod_needed_deg, NOD_DEG / 2.0);
+        let mut capture = HeadsetCapture::new(false);
+        assert_eq!(capture.progress().pairs, 0);
+        assert_eq!(capture.progress().pitch_deg, None);
+        // 90 degrees to the left over 3 s, looking 20 degrees down
+        for i in 0..=1500u64 {
+            let t = i as f64 / 500.0;
+            let hmd = rot(Vector3::y(), 30.0 * t) * rot(Vector3::x(), -20.0);
+            capture.push(i * 2_000_000, hmd, [None; 2]);
         }
-    }
-
-    #[test]
-    fn a_capture_cues_once_when_turned_and_again_when_done() {
-        let id = UnitQuaternion::identity();
-        let got = cues(true, 48.0, |_| [id, id]);
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert_eq!(got[0].1, Cue::Turned);
-        assert!((30.0..32.5).contains(&got[0].0), "{got:?}");
-        assert_eq!(got[1].1, Cue::Done);
-        assert!((32.0..36.0).contains(&got[1].0), "{got:?}");
-    }
-
-    #[test]
-    fn a_capture_names_the_controller_that_slipped() {
-        let id = UnitQuaternion::identity();
-        let slip = |t: f64| {
-            [
-                id,
-                if t >= 10.0 {
-                    rot(Vector3::z(), 6.0)
-                } else {
-                    id
-                },
-            ]
-        };
-        let got = cues(true, 48.0, slip);
-        let (t, cue) = *got.last().unwrap();
+        let p = capture.progress();
+        assert_eq!(p.pairs, 1501);
+        assert!((p.seconds - 3.0).abs() < 1e-9, "{p:?}");
+        assert!((p.turn_left_deg - 90.0).abs() < 0.1, "{p:?}");
+        assert!(p.turn_right_deg < 0.1, "{p:?}");
+        assert_eq!(p.needed_deg, TURN_DEG);
+        let (low, high) = p.pitch_deg.unwrap();
         assert!(
-            matches!(cue, Cue::Slipped(1, deg) if deg > SLIP_DEG),
-            "{got:?}"
+            (low + 20.0).abs() < 0.1 && (high + 20.0).abs() < 0.1,
+            "{p:?}"
         );
-        assert!((10.0..12.0).contains(&t), "{got:?}");
-        // without the check, the same capture runs to the end
-        let got = cues(false, 48.0, slip);
-        assert_eq!(got.last().unwrap().1, Cue::Done, "{got:?}");
+        assert_eq!(p.nod_needed_deg, NOD_DEG / 2.0);
     }
 
     #[test]
     fn a_slip_just_before_the_finish_is_still_reported() {
         let id = UnitQuaternion::identity();
-        let (done, _) = *cues(true, 48.0, |_| [id, id]).last().unwrap();
+        let calm = |t: f64| quick_head(t / 2.4, 1.0);
+        let (done, _) = *cues_of(calm, true, 30.0, |_| [id, id]).last().unwrap();
         let at = done - 0.2;
         let slip = move |t: f64| [id, if t >= at { rot(Vector3::x(), 6.0) } else { id }];
-        let got = cues(true, 48.0, slip);
+        let got = cues_of(calm, true, 30.0, slip);
         assert!(
             matches!(got.last().unwrap().1, Cue::Slipped(1, _)),
             "{got:?}"
@@ -1019,30 +942,27 @@ mod tests {
     }
 
     #[test]
-    fn coverage_needs_two_turns_each_way_then_a_nod_and_a_tilt() {
-        let mut c = TurnCoverage::new(TURN_DEG);
+    fn coverage_needs_a_nod_a_tilt_and_a_look_over_each_shoulder() {
+        let mut c = TurnCoverage::default();
         let mut t = 0.0;
-        while t < 16.0 {
-            c.push(head(t));
+        while t < 4.0 {
+            c.push(quick_head(t, 1.0));
             t += 0.01;
         }
-        assert!(c.left_deg > 700.0 && c.right_deg < 10.0 && !c.turns_done());
-        while t < 32.0 {
-            c.push(head(t));
+        assert!(!c.done(), "nodded and tilted, not yet turned");
+        while t < 5.5 {
+            c.push(quick_head(t, 1.0));
             t += 0.01;
         }
-        assert!(
-            c.turns_done() && !c.done(),
-            "turned, not yet nodded and tilted"
-        );
-        while t < 40.0 {
-            c.push(head(t));
+        assert!(!c.done(), "looked over the left shoulder only");
+        while t < 10.0 {
+            c.push(quick_head(t, 1.0));
             t += 0.01;
         }
         assert!(c.done());
     }
 
-    /// The quick capture's motion, `speed` times as fast as a calm one: looking down and up and
+    /// The capture's motion, `speed` times as fast as a calm one: looking down and up and
     /// tilting toward each shoulder by `deg` degrees (4 s), then looking over each shoulder, 100
     /// degrees each way (6 s), then still.
     fn quick_head_by(t: f64, speed: f64, deg: f64) -> UnitQuaternion<f64> {
@@ -1089,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_capture_ends_only_on_rotations_the_fit_accepts() {
+    fn a_capture_ends_only_on_rotations_the_fit_accepts() {
         let id = UnitQuaternion::identity();
         // nods and tilts of 16 or 20 degrees, a second each way, turn the fit's chain of
         // relative rotations of 20 degrees about the vertical only
@@ -1101,7 +1021,7 @@ mod tests {
             (30.0, 2.0, true),
         ] {
             let head = move |t: f64| quick_head_by(t, speed, deg);
-            let got = cues_of(true, head, true, 60.0, |_| [id, id]);
+            let got = cues_of(head, true, 60.0, |_| [id, id]);
             if ends {
                 let &(t, cue) = got.last().unwrap();
                 assert_eq!(cue, Cue::Done, "{deg} deg at {speed}: {got:?}");
@@ -1121,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_capture_needs_the_rotations_within_one_window_of_the_fits_search() {
+    fn a_capture_needs_the_rotations_within_one_window_of_the_fits_search() {
         let id = UnitQuaternion::identity();
         // a small nod and tilt, the looks over each shoulder, and only half a minute later a
         // deep nod: the whole capture turns about two axes, no 25 s of it does
@@ -1143,11 +1063,11 @@ mod tests {
                 * rot(Vector3::z(), swing(1.0, 16.0))
         };
         assert!(fit_rotation_test(head, 60.0).is_err());
-        assert!(cues_of(true, head, true, 60.0, |_| [id, id]).is_empty());
+        assert!(cues_of(head, true, 60.0, |_| [id, id]).is_empty());
     }
 
     #[test]
-    fn a_quick_capture_needs_the_rotations_over_the_whole_capture() {
+    fn a_capture_needs_the_rotations_over_the_whole_capture() {
         let id = UnitQuaternion::identity();
         // looking over each shoulder again and again for 40 s, then nodding and tilting: the
         // last 25 s turn about all three axes, the whole capture about the vertical almost only
@@ -1159,11 +1079,11 @@ mod tests {
             }
         };
         assert!(fit_rotation_test(head, 60.0).is_err());
-        assert!(cues_of(true, head, true, 60.0, |_| [id, id]).is_empty());
+        assert!(cues_of(head, true, 60.0, |_| [id, id]).is_empty());
     }
 
     #[test]
-    fn a_quick_capture_ends_soon_after_the_fit_would_accept_it() {
+    fn a_capture_ends_soon_after_the_fit_would_accept_it() {
         let id = UnitQuaternion::identity();
         // nods and tilts too small and brisk for the fit, then at 20 s a deeper nod
         let head = |t: f64| {
@@ -1179,7 +1099,7 @@ mod tests {
             .find(|&t| t > 60.0 || fit_rotation_test(head, t).is_ok())
             .unwrap();
         assert!((20.0..22.0).contains(&accepted), "{accepted}");
-        let got = cues_of(true, head, true, 60.0, |_| [id, id]);
+        let got = cues_of(head, true, 60.0, |_| [id, id]);
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].1, Cue::Done);
         assert!(
@@ -1190,21 +1110,15 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_capture_ends_after_a_nod_a_tilt_and_a_look_over_each_shoulder() {
+    fn a_capture_ends_after_a_nod_a_tilt_and_a_look_over_each_shoulder() {
         let id = UnitQuaternion::identity();
         // calm: done once the second look ends, with no cue between the nods and the turns
-        let calm = cues_of(true, |t| quick_head(t / 2.4, 1.0), true, 30.0, |_| [id, id]);
+        let calm = cues_of(|t| quick_head(t / 2.4, 1.0), true, 30.0, |_| [id, id]);
         assert_eq!(calm.len(), 1, "{calm:?}");
         assert_eq!(calm[0].1, Cue::Done);
         assert!((16.3..16.9).contains(&calm[0].0), "{calm:?}");
         // brisk and deeper: the motion is over in 5 s, but the fit needs longer
-        let brisk = cues_of(
-            true,
-            |t| quick_head_by(t, 2.0, 30.0),
-            true,
-            30.0,
-            |_| [id, id],
-        );
+        let brisk = cues_of(|t| quick_head_by(t, 2.0, 30.0), true, 30.0, |_| [id, id]);
         assert_eq!(brisk.len(), 1, "{brisk:?}");
         assert_eq!(brisk[0].1, Cue::Done);
         let min_s = MIN_CAPTURE_NS as f64 * 1e-9;
@@ -1212,22 +1126,23 @@ mod tests {
             (min_s - 0.01..min_s + 0.1).contains(&brisk[0].0),
             "{brisk:?}"
         );
-        // the full capture asks two turns each way of the same motion: it keeps recording
-        assert!(cues_of(false, |t| quick_head(t, 1.0), true, 30.0, |_| [id, id]).is_empty());
-        // without the looks over the shoulders the quick capture does not end either
+        // without the looks over the shoulders the capture does not end
         let nods_only = |t: f64| quick_head(t.min(4.0), 1.0);
-        assert!(cues_of(true, nods_only, true, 30.0, |_| [id, id]).is_empty());
+        assert!(cues_of(nods_only, true, 30.0, |_| [id, id]).is_empty());
     }
 
     #[test]
-    fn a_quick_capture_names_the_controller_that_slipped() {
+    fn a_capture_names_the_controller_that_slipped() {
         let id = UnitQuaternion::identity();
         let slip = |t: f64| [if t >= 6.0 { rot(Vector3::x(), 6.0) } else { id }, id];
-        let got = cues_of(true, |t| quick_head(t / 1.4, 1.0), true, 30.0, slip);
+        let got = cues_of(|t| quick_head(t / 1.4, 1.0), true, 30.0, slip);
         assert!(
             matches!(got.last().unwrap().1, Cue::Slipped(0, _)),
             "{got:?}"
         );
+        // without the check, the same slip goes unnoticed and a calm capture runs to the end
+        let got = cues_of(|t| quick_head(t / 2.4, 1.0), false, 30.0, slip);
+        assert_eq!(got.last().unwrap().1, Cue::Done, "{got:?}");
     }
 
     #[test]
@@ -1266,7 +1181,7 @@ mod tests {
             assert!((20.0..22.0).contains(&t), "lag={lag_s}: caught at {t} s");
             assert!(deg > SLIP_DEG, "lag={lag_s}: deg={deg}");
         }
-        // Quick capture under +60 ms wireless lag: no false slip when held, real slip still caught.
+        // The capture's own motion under +60 ms wireless lag: no false slip when held, real slip still caught.
         let run_quick = |slip: &dyn Fn(f64) -> UnitQuaternion<f64>| {
             let mut w = RigidWatch::new();
             let mut i = 0u64;

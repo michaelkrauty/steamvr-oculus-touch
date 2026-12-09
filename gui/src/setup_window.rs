@@ -397,7 +397,11 @@ fn menu(ui: &mut Ui, guide: &Guide, starting_daemon: bool, action: &mut Option<S
                 ui.label(RichText::new(format!("{}  {}", i + 1, stage.title)).strong());
                 ui.label(weak(&stage.minutes));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let run = if stage.state == "ready" { "Redo" } else { "Run" };
+                    let run = if stage.state == "ready" {
+                        "Redo"
+                    } else {
+                        "Run"
+                    };
                     let tip = if stage.can_run {
                         format!("Run {} now.", stage.title)
                     } else {
@@ -411,19 +415,12 @@ fn menu(ui: &mut Ui, guide: &Guide, starting_daemon: bool, action: &mut Option<S
                     {
                         *action = Some(SetupAction::Send(format!("run {}", stage.id)));
                     }
-                    if stage.quick_available
-                        && stage.can_run
-                        && ui
-                            .button("Quick (15 s)")
-                            .on_hover_text("The short alignment: about 15 seconds of turning, with the controllers held to the headset. If it is not good enough, the full one follows.")
-                            .clicked()
-                    {
-                        *action = Some(SetupAction::Send(format!("run {} quick", stage.id)));
-                    }
                     if stage.can_keep
                         && ui
                             .button("Keep saved")
-                            .on_hover_text("Keep the result saved earlier instead of doing this stage again.")
+                            .on_hover_text(
+                                "Keep the result saved earlier instead of doing this stage again.",
+                            )
                             .clicked()
                     {
                         *action = Some(SetupAction::Send(format!("keep {}", stage.id)));
@@ -469,12 +466,7 @@ fn stage_view(ui: &mut Ui, guide: &Guide, live: Option<&Hands>) {
         .unwrap_or_else(|| id.to_owned());
     let prompt = guide.prompt.as_ref().filter(|p| p.id != "menu");
     card(ui, |ui| {
-        ui.horizontal(|ui| {
-            title(ui, &title_text);
-            if guide.stage.as_ref().is_some_and(|s| s.quick) {
-                ui.label(weak("quick"));
-            }
-        });
+        title(ui, &title_text);
         if let Some(start) = &guide.stage {
             ui.label(unwrap(&start.instructions));
         }
@@ -1057,7 +1049,6 @@ mod tests {
             minutes: String::new(),
             can_run: true,
             can_keep: false,
-            quick_available: false,
         };
         let mut guide = Guide {
             done: Some((false, None)),
