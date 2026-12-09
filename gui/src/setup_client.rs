@@ -65,21 +65,15 @@ impl Stage {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub stage: Option<Stage>,
-    /// The short headset alignment.
-    pub quick: bool,
 }
 
 impl Request {
     pub fn stage(stage: Stage) -> Self {
-        Self {
-            stage: Some(stage),
-            quick: false,
-        }
+        Self { stage: Some(stage) }
     }
 
-    pub const QUICK_HEADSET: Self = Self {
+    pub const HEADSET: Self = Self {
         stage: Some(Stage::Headset),
-        quick: true,
     };
 
     /// The options after `--setup` that ask for it.
@@ -87,9 +81,6 @@ impl Request {
         let mut args = vec!["--setup"];
         if let Some(stage) = self.stage {
             args.extend(["--stage", stage.id()]);
-        }
-        if self.quick {
-            args.push("--quick");
         }
         args
     }
@@ -100,16 +91,16 @@ impl Request {
         if let Some(stage) = self.stage {
             args.extend(["--redo", stage.id()]);
         }
-        if self.quick {
-            args.push("--quick");
-        }
         args
     }
 
     /// The options that follow `--setup`.
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut request = Self::default();
-        let mut args = args.iter().map(String::as_str);
+        let mut args = args
+            .iter()
+            .map(String::as_str)
+            .filter(|arg| *arg != "--quick");
         while let Some(arg) = args.next() {
             match arg {
                 "--stage" if request.stage.is_none() => {
@@ -119,12 +110,8 @@ impl Request {
                             .ok_or("--stage takes sensors, floor, model, buttons or headset")?,
                     )
                 }
-                "--quick" if !request.quick => request.quick = true,
                 other => return Err(format!("unknown or repeated setup option {other}")),
             }
-        }
-        if request.quick && request.stage != Some(Stage::Headset) {
-            return Err("--quick goes with --stage headset".into());
         }
         Ok(request)
     }
@@ -147,7 +134,6 @@ pub struct StageInfo {
     pub minutes: String,
     pub can_run: bool,
     pub can_keep: bool,
-    pub quick_available: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -192,7 +178,6 @@ pub struct Progress {
 pub struct StageStart {
     pub stage: String,
     pub title: String,
-    pub quick: bool,
     pub instructions: String,
 }
 
@@ -283,7 +268,6 @@ pub fn parse_event(line: &str) -> Result<Option<Event>, String> {
                     minutes: text(s, "minutes").unwrap_or_default(),
                     can_run: flag(s, "can_run")?,
                     can_keep: flag(s, "can_keep")?,
-                    quick_available: flag(s, "quick_available")?,
                 })
             })?,
             next: v["next"].as_str().map(str::to_owned),
@@ -302,7 +286,6 @@ pub fn parse_event(line: &str) -> Result<Option<Event>, String> {
         "stage_start" => Event::StageStart(StageStart {
             stage: text(&v, "stage")?,
             title: text(&v, "title")?,
-            quick: v["quick"] == true,
             instructions: text(&v, "instructions")?,
         }),
         "status" => Event::Status {
@@ -680,17 +663,17 @@ pub(crate) mod tests {
     use super::*;
 
     /// A look at a setup with one stage done, two to do, one to check and one waiting.
-    pub const STATE: &str = r#"{"event":"state","ready":false,"checks":[{"name":"daemon","ok":true,"detail":"cv1touchd is running"},{"name":"sensor_streams","ok":true,"detail":""},{"name":"controllers_awake","ok":false,"detail":"a controller is asleep or out of range: press a button on each controller"},{"name":"idle","ok":true,"detail":"no other guide or tracking log is running"}],"stages":[{"id":"sensors","title":"Sensor positions","state":"ready","summary":"done","reason":"saved configuration matches its saved dependencies","minutes":"~2 min","can_run":true,"can_keep":false,"quick_available":false},{"id":"floor","title":"Floor level","state":"stale","summary":"needs redoing (the sensors moved)","reason":"dependency changed","minutes":"~2 min","can_run":true,"can_keep":true,"quick_available":false},{"id":"model","title":"Controller model","state":"missing","summary":"not done","reason":"artifact is missing","minutes":"~1 min","can_run":true,"can_keep":false,"quick_available":false},{"id":"buttons","title":"Buttons and sticks","state":"unknown","summary":"saved earlier, not verified","reason":"no saved dependencies","minutes":"~1 min","can_run":true,"can_keep":false,"quick_available":false},{"id":"headset","title":"Headset alignment","state":"blocked","summary":"waiting: press a button on each controller","reason":"press a button on each controller; artifact is missing","minutes":"~3 min","can_run":false,"can_keep":false,"quick_available":true}],"next":"floor","sensors":3,"daemon_running":true,"moved":{"left_out":[],"settling":["Sensor 2 moved and is being placed again by itself."]}}"#;
+    pub const STATE: &str = r#"{"event":"state","ready":false,"checks":[{"name":"daemon","ok":true,"detail":"cv1touchd is running"},{"name":"sensor_streams","ok":true,"detail":""},{"name":"controllers_awake","ok":false,"detail":"a controller is asleep or out of range: press a button on each controller"},{"name":"idle","ok":true,"detail":"no other guide or tracking log is running"}],"stages":[{"id":"sensors","title":"Sensor positions","state":"ready","summary":"done","reason":"saved configuration matches its saved dependencies","minutes":"~2 min","can_run":true,"can_keep":false},{"id":"floor","title":"Floor level","state":"stale","summary":"needs redoing (the sensors moved)","reason":"dependency changed","minutes":"~2 min","can_run":true,"can_keep":true},{"id":"model","title":"Controller model","state":"missing","summary":"not done","reason":"artifact is missing","minutes":"~1 min","can_run":true,"can_keep":false},{"id":"buttons","title":"Buttons and sticks","state":"unknown","summary":"saved earlier, not verified","reason":"no saved dependencies","minutes":"~1 min","can_run":true,"can_keep":false},{"id":"headset","title":"Headset alignment","state":"blocked","summary":"waiting: press a button on each controller","reason":"press a button on each controller; artifact is missing","minutes":"~1 min","can_run":false,"can_keep":false}],"next":"floor","sensors":3,"daemon_running":true,"moved":{"left_out":[],"settling":["Sensor 2 moved and is being placed again by itself."]}}"#;
     pub const MENU: &str = r#"{"event":"prompt","id":"menu","stage":null,"message":"Choose a stage.","choices":["go","run","keep","recheck","quit"],"accepts_controller_button":false}"#;
-    pub const SENSORS_START: &str = r#"{"event":"stage_start","stage":"sensors","title":"Sensor positions","quick":false,"instructions":"This works out where each of your Rift sensors is. Hold both controllers and walk\nslowly around the play area for a minute, so that every sensor sees them.\n\nKeep the controllers awake: press a button now and then."}"#;
+    pub const SENSORS_START: &str = r#"{"event":"stage_start","stage":"sensors","title":"Sensor positions","instructions":"This works out where each of your Rift sensors is. Hold both controllers and walk\nslowly around the play area for a minute, so that every sensor sees them.\n\nKeep the controllers awake: press a button now and then."}"#;
     pub const START: &str = r#"{"event":"prompt","id":"start","stage":"sensors","message":"Stand where the sensors can see you.\nPress A on the right controller (or Enter) to start.","choices":["go","quit"],"accepts_controller_button":true}"#;
     pub const CAPTURE: &str = r#"{"event":"progress","stage":"sensors","phase":"capture","elapsed_s":24.4,"total_s":60.0,"detail":"","metrics":{}}"#;
     pub const STATUS: &str = r#"{"event":"status","stage":"sensors","message":"Walk slowly around the play area with both controllers."}"#;
-    pub const HEADSET_START: &str = r#"{"event":"stage_start","stage":"headset","title":"Headset alignment","quick":false,"instructions":"This lines up the controllers with SteamVR's headset tracking. Hold both\ncontrollers against the headset and wear it."}"#;
+    pub const HEADSET_START: &str = r#"{"event":"stage_start","stage":"headset","title":"Headset alignment","instructions":"This lines up the controllers with SteamVR's headset tracking. Hold both\ncontrollers against the headset and wear it."}"#;
     pub const HEADSET_PROMPT: &str = r#"{"event":"prompt","id":"headset_start","stage":"headset","message":"Put on the headset with both controllers held to it.\nPress A on the right controller to start.","choices":["quit"],"accepts_controller_button":true}"#;
     pub const COUNTDOWN: &str = r#"{"event":"progress","stage":"headset","phase":"countdown","elapsed_s":3.0,"total_s":10.0,"detail":"","metrics":{"remaining_s":7}}"#;
-    pub const HEADSET_CAPTURE: &str = r#"{"event":"progress","stage":"headset","phase":"capture","elapsed_s":18.7,"total_s":150.0,"detail":"","metrics":{"pairs":812,"seconds":18.7,"turn_left_deg":512.3,"turn_right_deg":95.0,"needed_deg":660.0,"pitch_deg":[-22.1,18.4],"roll_deg":[-9.0,12.5],"nod_needed_deg":15.0}}"#;
-    pub const BUTTONS_START: &str = r#"{"event":"stage_start","stage":"buttons","title":"Buttons and sticks","quick":false,"instructions":"This measures your triggers, grips and sticks.\nFollow each step; it measures by itself once both hands are in position."}"#;
+    pub const HEADSET_CAPTURE: &str = r#"{"event":"progress","stage":"headset","phase":"capture","elapsed_s":18.7,"total_s":60.0,"detail":"","metrics":{"pairs":812,"seconds":18.7,"turn_left_deg":72.3,"turn_right_deg":95.0,"needed_deg":90.0,"pitch_deg":[-22.1,18.4],"roll_deg":[-9.0,12.5],"nod_needed_deg":15.0}}"#;
+    pub const BUTTONS_START: &str = r#"{"event":"stage_start","stage":"buttons","title":"Buttons and sticks","instructions":"This measures your triggers, grips and sticks.\nFollow each step; it measures by itself once both hands are in position."}"#;
     pub const BUTTONS_STEP: &str = r#"{"event":"status","stage":"buttons","message":"  2/4 Pull both triggers all the way and hold them there until the double beep."}"#;
     pub const TRIGGERS: &str = r#"{"event":"prompt","id":"triggers","stage":"buttons","message":"Pull both triggers all the way and hold them there.","choices":["go","quit"],"accepts_controller_button":false}"#;
     pub const INPUTS: &str = r#"{"event":"progress","stage":"buttons","phase":"inputs","elapsed_s":null,"total_s":null,"detail":"triggers","metrics":{"left":{"connected":true,"trigger":0.62,"grip":0.0,"stick":[0.01,-0.03]},"right":{"connected":true,"trigger":0.91,"grip":0.05,"stick":[0.4,0.55]},"in_position":false}}"#;
@@ -727,7 +710,7 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             ["ready", "stale", "missing", "unknown", "blocked"]
         );
-        assert!(state.stages[4].quick_available && !state.stages[4].can_run);
+        assert!(!state.stages[4].can_run);
         assert!(state.stages[1].can_keep);
         assert_eq!(state.checks[2].name, "controllers_awake");
         assert!(!state.checks[2].ok);
@@ -744,7 +727,7 @@ pub(crate) mod tests {
         ));
         assert!(matches!(
             parse_event(HEADSET_START).unwrap(),
-            Some(Event::StageStart(StageStart { quick: false, .. }))
+            Some(Event::StageStart(StageStart { .. }))
         ));
         assert_eq!(
             parse_event(STATUS).unwrap(),
@@ -758,7 +741,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             (capture.elapsed_s, capture.total_s),
-            (Some(18.7), Some(150.0))
+            (Some(18.7), Some(60.0))
         );
         assert_eq!(capture.metrics["pitch_deg"][0], -22.1);
         let Some(Event::Progress(solve)) = parse_event(SOLVE).unwrap() else {
@@ -834,15 +817,26 @@ pub(crate) mod tests {
     fn requests_map_to_window_and_cli_arguments() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(Request::parse(&[]).unwrap(), Request::default());
-        let quick = Request::parse(&args(&["--stage", "headset", "--quick"])).unwrap();
-        assert_eq!(quick, Request::QUICK_HEADSET);
+        for options in [
+            &["--stage", "headset", "--quick"][..],
+            &["--quick", "--stage", "headset", "--quick"],
+            &["--stage", "--quick", "headset"],
+        ] {
+            let headset = Request::parse(&args(options)).unwrap();
+            assert_eq!(headset, Request::HEADSET);
+            assert_eq!(
+                headset.cli_args(),
+                ["setup", "--events", "--redo", "headset"]
+            );
+            assert_eq!(headset.gui_args(), ["--setup", "--stage", "headset"]);
+        }
         assert_eq!(
-            quick.cli_args(),
-            ["setup", "--events", "--redo", "headset", "--quick"]
+            Request::parse(&args(&["--quick"])).unwrap(),
+            Request::default()
         );
         assert_eq!(
-            quick.gui_args(),
-            ["--setup", "--stage", "headset", "--quick"]
+            Request::parse(&args(&["--stage", "floor", "--quick"])).unwrap(),
+            Request::stage(Stage::Floor)
         );
         assert_eq!(
             Request::stage(Stage::Buttons).cli_args(),
@@ -850,9 +844,7 @@ pub(crate) mod tests {
         );
         assert_eq!(Request::default().cli_args(), ["setup", "--events"]);
         for bad in [
-            &["--quick"][..],
-            &["--stage", "floor", "--quick"],
-            &["--stage", "nothing"],
+            &["--stage", "nothing"][..],
             &["--stage"],
             &["--stage", "floor", "--stage", "model"],
             &["--bogus"],

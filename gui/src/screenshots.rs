@@ -1091,8 +1091,7 @@ fn setup_scenes() -> Vec<(
                 "Recheck",
                 "Close",
             ],
-            // The headset cannot run now, so its quick alignment is not offered.
-            &["Quick (15 s)", "Cancel"],
+            &["Cancel"],
         ),
         (
             "setup-start-prompt",
@@ -1134,10 +1133,10 @@ fn setup_scenes() -> Vec<(
             guide(&[STATE, MENU, HEADSET_START, COUNTDOWN, HEADSET_CAPTURE]),
             &[
                 "Motion progress",
-                "512° of 660°",
-                "95° of 660°",
+                "72° of 90°",
+                "95° of 90°",
                 "22° of 15°",
-                "812 poses over 18.7 s · stops by itself within 131 s",
+                "812 poses over 18.7 s · stops by itself within 41 s",
                 "Finish early",
                 "Cancel",
             ],

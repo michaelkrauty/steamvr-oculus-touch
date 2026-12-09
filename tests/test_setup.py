@@ -466,11 +466,11 @@ class SetupTests(unittest.TestCase):
         checkpoint = journal.read_bytes()
         for answers in ["\n", "q\n", "x\n\n"]:
             output = self.terminal_guide(answers)
-            self.assertIn("Sensor positions    done   1: redo (~2 min, then Headset alignment ~3 min if a sensor moved)", output)
-            self.assertIn("Headset alignment   done   5: redo (~3 min)", output)
+            self.assertIn("Sensor positions    done   1: redo (~2 min, then Headset alignment ~1 min if a sensor moved)", output)
+            self.assertIn("Headset alignment   done   3: redo (~1 min)", output)
             self.assertIn("Saved setup is complete", output)
             # a wrong key repeats what can be typed
-            self.assertEqual(output.count("1-5: redo that stage   Enter: finish"), 1 + answers.startswith("x"))
+            self.assertEqual(output.count("1-3: redo that stage   Enter: finish"), 1 + answers.startswith("x"))
             self.assertEqual(journal.read_bytes(), checkpoint)
         self.assertEqual({p: p.read_bytes() for p in directory.iterdir()}, before)
         self.assertTrue(set(self.commands) <= {"status", "inputs"}, self.commands)
@@ -486,7 +486,8 @@ class SetupTests(unittest.TestCase):
         journal = self.root / "state/cv1touch/setup.json"
         checkpoint = journal.read_bytes()
         prompt = lambda output: [line for line in output.splitlines() if "q: quit" in line][-1]
-        for number, name in enumerate(["sensors", "floor", "model", "buttons", "headset"], 1):
+        # Floor level and Controller model come with Sensor positions: only --redo offers them alone
+        for number, name in enumerate(["sensors", "buttons", "headset"], 1):
             chosen = self.terminal_guide(f"{number}\nq\n", expected_code=1)
             redo = self.terminal_guide("q\n", expected_code=1, args=("--redo", name))
             self.assertEqual(prompt(chosen), prompt(redo), name)

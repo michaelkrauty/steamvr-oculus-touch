@@ -32,10 +32,9 @@ Options:
   --window             Open the status window only
   --sensors            Open the live sensor views only
   --pair               Pair Touch controllers
-  --setup [--stage STAGE [--quick]]
+  --setup [--stage STAGE]
                        Open the guided setup, or one stage of it: sensors, floor,
-                       model, buttons or headset (--quick: the short headset
-                       alignment)
+                       model, buttons or headset
   --install-desktop    Add the desktop entry and icons for your user (Linux)
   --uninstall-desktop  Remove them again
   --quit               Close the windows and the tray icon (cv1touchd keeps running)

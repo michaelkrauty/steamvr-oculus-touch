@@ -107,25 +107,23 @@ cv1touch setup
 
 In the terminal, press Enter to start each stage or `q` to quit; with your hands full, A on the right controller starts steps in both the desktop app and the terminal. Timed steps start with one haptic pulse and beep and end with two. Setup remembers finished stages in `~/.local/state/cv1touch/setup.json`, so running it again continues where you left off. It never pairs controllers, changes firmware or permissions, or restarts services.
 
-1. **Sensor positions** (60 s): slowly wave both controllers around the whole play area, high and low, near and far from each sensor, turning your wrists so the rings face every way. Views shared by two sensors matter most. A good result also levels the floor.
-2. **Floor level** (only if the previous stage did not level it, 30 s): wave both controllers around the play area, turning your wrists so the rings face every way where the sensors can see them.
-3. **Controller model** (5 s): keep both controllers awake. This lines up the controller drawn in VR with the real one.
-4. **Buttons and sticks**: release everything, pull both triggers fully, squeeze both grips fully, then circle both sticks against their edges. See [input calibration](input-calibration.md).
-5. **Headset alignment**: needs SteamVR running with your headset tracking. The guide checks the buttons and haptics first, then explains the whole procedure, since you will not see the screen:
+1. **Sensor positions** (60 s): slowly wave both controllers around the whole play area, high and low, near and far from each sensor, turning your wrists so the rings face every way. Views shared by two sensors matter most. The same recording also levels the floor and lines up the controller drawn in VR with the real one.
+2. **Buttons and sticks**: release everything, pull both triggers fully, squeeze both grips fully, then circle both sticks against their edges. See [input calibration](input-calibration.md).
+3. **Headset alignment** (about 15 s of head movement): needs SteamVR running with your headset tracking. The guide checks the buttons and haptics first, then explains the whole procedure, since you will not see the screen:
    1. Put on the headset and press A on the right controller. A 10-second countdown of pulses follows; nothing is logged yet.
-   2. During the countdown, press the controllers firmly against the headset's sides, left on the left, right on the right, without covering its sensors or cameras. From the end of the countdown, keep them from sliding or twisting.
-   3. After two quick pulses, slowly turn on the spot: two full circles to the left, then two to the right, 5 to 10 s per circle.
-   4. After one pulse, look up and down and tilt your head toward each shoulder a few times.
-   5. One long pulse ends logging. To cancel at any time, take a controller off the headset and press B on the right controller.
+   2. During the countdown, press the controllers firmly against the headset, anywhere on it (one on each side is easiest), without covering its sensors or cameras. From the end of the countdown, keep them from sliding or twisting.
+   3. After two quick pulses, look down and up, tilt your head toward each shoulder, then look over your left shoulder and over your right shoulder, as far as is comfortable.
+   4. One long pulse ends logging; if it does not come, look further down and up and tilt your head further. To cancel at any time, take a controller off the headset and press B on the right controller.
 
    If a controller turns on the headset by more than about 3 degrees, logging stops with three pulses and the guide offers to try again. `cv1touch setup --no-slip-check` turns that check off.
+
+**Floor level** and **Controller model** show up as steps of their own only when Sensor positions could not do them, for example when SteamVR's controller models were missing: Floor level is 30 s of waving both controllers where the sensors see them, and Controller model is 5 s of keeping both controllers awake.
 
 Other forms:
 
 - `cv1touch setup --check` lists each stage's state without starting anything (`--json` for scripts).
 - `cv1touch setup --events` runs the same guide for a graphical front end: one JSON object per line on standard output and line commands such as `run sensors` or `quit` on standard input.
-- `cv1touch setup --redo STAGE` redoes `sensors`, `floor`, `model`, `buttons` or `headset`. Once setup is complete, plain `cv1touch setup` also offers each stage by number. Redoing Sensor positions keeps Headset alignment when the sensors are where they were; if one moved, Headset alignment is needed again.
-- `cv1touch setup --redo headset --quick` is a 15-second alignment for a new headset or when the headset's tracking has moved: press A, hold the controllers anywhere on the headset during the countdown, then look down and up, tilt toward each shoulder and look over each shoulder.
+- `cv1touch setup --redo STAGE` redoes `sensors`, `floor`, `model`, `buttons` or `headset`; `floor` and `model` redo just that part of Sensor positions. Once setup is complete, plain `cv1touch setup` also offers Sensor positions, Buttons and sticks and Headset alignment by number. Redoing Sensor positions keeps Headset alignment when the sensors are where they were; if one moved, Headset alignment is needed again. Redo Headset alignment for a new headset or when the headset's tracking has moved. The `--quick` option of earlier versions is still accepted and changes nothing.
 
 A stage saved before you used the guide shows as "saved earlier, not verified". Choose **Keep saved** (or press `k` in the terminal) only if tracking already looks right; otherwise redo it.
 
@@ -135,7 +133,7 @@ Headset alignment measures the base station SteamVR tracks the headset from. Whe
 
 Any headset that works in SteamVR can be used, including Quest over Steam Link, Virtual Desktop or ALVR, Rift S, PSVR2 and Windows Mixed Reality. Keep the headset's own controllers asleep or out of the way while playing with CV1 Touch, and avoid covering the headset's tracking sensors while holding Touch controllers against it during alignment.
 
-Because there are no fixed base stations, cv1touch follows the headset's live SteamVR universe ID so the controllers stay visible if the headset starts a new tracking space (for example after a boundary reset or a new wireless session). If the tracking space changed, `cv1touch doctor`, `cv1touch status` and `cv1touch-gui` warn you so you can run the 15-second quick alignment if your hands appear offset.
+Because there are no fixed base stations, cv1touch follows the headset's live SteamVR universe ID so the controllers stay visible if the headset starts a new tracking space (for example after a boundary reset or a new wireless session). If the tracking space changed, `cv1touch doctor`, `cv1touch status` and `cv1touch-gui` warn you so you can redo Headset alignment (about 15 seconds) if your hands appear offset.
 
 On Quest, use SteamVR's seated or standing recenter rather than the headset's own recenter button when possible; in Virtual Desktop, enabling **Stage Tracking** keeps the play space anchored across sessions.
 

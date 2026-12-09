@@ -54,7 +54,7 @@ pub(super) fn stage_minutes(stage: Stage) -> &'static str {
         Stage::Gravity => "~1 min",
         Stage::Render => "~1 min",
         Stage::Inputs => "~1 min",
-        Stage::Registration => "~3 min",
+        Stage::Registration => "~1 min",
     }
 }
 
@@ -589,11 +589,11 @@ mod tests {
         .collect();
         assert_eq!(
             redo_menu(&done, &Glyphs::for_terminal(false)),
-            "  ✓ Sensor positions    done   1: redo (~2 min, then Headset alignment ~3 min if a sensor moved)\n  \
+            "  ✓ Sensor positions    done   1: redo (~2 min, then Headset alignment ~1 min if a sensor moved)\n  \
              ✓ Floor level         done   2: redo (~1 min)\n  \
              ✓ Controller model    done   3: redo (~1 min)\n  \
              ✓ Buttons and sticks  done   4: redo (~1 min)\n  \
-             ✓ Headset alignment   done   5: redo (~3 min)"
+             ✓ Headset alignment   done   5: redo (~1 min)"
         );
         assert_eq!(redo_prompt(5), "1-5: redo that stage   Enter: finish");
         assert_eq!(redo_choice("1", &done), Some(Stage::Camera));
@@ -712,7 +712,7 @@ mod tests {
         );
         assert_eq!(
             stage_prompt(Stage::Registration, false),
-            "Headset alignment (~3 min). Enter: start   q: quit"
+            "Headset alignment (~1 min). Enter: start   q: quit"
         );
         assert_eq!(
             stage_prompt(Stage::Camera, true),

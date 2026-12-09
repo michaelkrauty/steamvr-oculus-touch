@@ -145,7 +145,7 @@ pub(super) fn tab(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
                 ("Pair controllers…", Action::Pair, "Pair Touch controllers to your headset."),
                 (
                     "Align controllers to headset (15 s)…",
-                    Action::Setup(Request::QUICK_HEADSET),
+                    Action::Setup(Request::HEADSET),
                     "Wear the headset and hold both controllers to it for about 15 seconds to align the controllers with SteamVR's headset tracking.",
                 ),
                 (

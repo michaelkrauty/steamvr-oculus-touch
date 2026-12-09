@@ -526,7 +526,8 @@ mod tests {
         let state = guide.state.unwrap();
         assert!(!state.daemon_running && !state.ready);
         assert!(state.checks.iter().any(|c| c.name == "daemon" && !c.ok));
-        assert_eq!(state.stages.len(), 5);
+        // Floor level and Controller model come with Sensor positions
+        assert_eq!(state.stages.len(), 3);
         assert!(setup.send("run nothing"));
         wait(&setup, &|g| g.rejected.is_some());
         assert!(setup.send("quit"));

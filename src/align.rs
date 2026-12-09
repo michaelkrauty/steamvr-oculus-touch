@@ -688,8 +688,8 @@ pub fn layouts_path() -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlignmentRecord {
     pub unix_s: u64,
-    /// "full" or "quick" (the headset stage of `cv1touch setup`), or "register"
-    /// (`cv1touch register`).
+    /// "quick" (the headset stage of `cv1touch setup`; earlier versions also wrote "full"), or
+    /// "register" (`cv1touch register`).
     pub stage: String,
     /// The headset's serial, tracking system and universe id as SteamVR gave them.
     pub reference: String,

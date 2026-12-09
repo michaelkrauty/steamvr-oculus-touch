@@ -162,7 +162,7 @@ impl Fix {
             Self::StartDaemon => Action::Service(ServiceAction::Start),
             Self::FinishWindowsSetup => Action::FinishSetup,
             Self::OpenSetup => Action::Setup(Request::default()),
-            Self::LineUpHeadset => Action::Setup(Request::QUICK_HEADSET),
+            Self::LineUpHeadset => Action::Setup(Request::HEADSET),
             Self::CalibrateSensors => Action::Setup(Request::stage(Stage::Sensors)),
         }
     }
@@ -1695,10 +1695,7 @@ mod tests {
         let mut snap = healthy();
         snap.status.as_mut().unwrap()["alignment"]["unmeasured_base"] = json!("LHB-TEST0002");
         assert_eq!(fix(&snap, false), Some(Fix::LineUpHeadset));
-        assert_eq!(
-            Fix::LineUpHeadset.action(),
-            Action::Setup(Request::QUICK_HEADSET)
-        );
+        assert_eq!(Fix::LineUpHeadset.action(), Action::Setup(Request::HEADSET));
         for sensor in [
             json!({"serial": "a", "placed": 1, "pose": {"state": "given_up"}}),
             json!({"serial": "a", "placed": 0, "pose": null}),
