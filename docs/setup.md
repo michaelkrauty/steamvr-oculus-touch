@@ -52,7 +52,7 @@ Then restart the computer. Both files are needed: a user service cannot exceed t
 
 ## Install
 
-Start SteamVR once so it writes where it is installed, quit it, then run `python3 scripts/install.py` from a clone of the `v0.8.4` tag or an extracted [v0.8.4 source archive](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.8.4). It installs:
+Start SteamVR once so it writes where it is installed, quit it, then run `python3 scripts/install.py` from a clone of the `v0.9.0` tag or an extracted [v0.9.0 source archive](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.9.0). It installs:
 
 | Location | Contents |
 | --- | --- |
@@ -204,7 +204,7 @@ Quit SteamVR, select the release, and run the installer again:
 
 ```sh
 git fetch origin --tags
-git checkout --detach v0.8.4
+git checkout --detach v0.9.0
 python3 scripts/install.py
 ```
 
