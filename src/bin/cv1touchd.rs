@@ -40,7 +40,9 @@ use cv1touch::track::exposure;
 use cv1touch::track::pipeline::{self, Pipeline, Stamped};
 use cv1touch::track::repose;
 use cv1touch::track::tracker::Stats;
-use cv1touch::{align, calib, ffi, input_calibration, modes, settings, setup, supervise, track};
+use cv1touch::{
+    align, calib, ffi, input_calibration, modes, radios, settings, setup, supervise, track,
+};
 
 #[path = "cv1touchd/log.rs"]
 mod daemon_log;
@@ -368,6 +370,11 @@ struct Daemon {
     dongle_error: Mutex<Option<String>>,
     /// When the controller radios on USB were last listed, and which were: headset, dongle.
     radio_detected: Mutex<Option<(std::time::Instant, [bool; 2])>>,
+    /// Which controllers are paired to which radio (`radios.json`), reloaded at every engine
+    /// open. Its radio addresses and controller IDs are never reported.
+    radio_registry: Mutex<radios::RadioRegistry>,
+    /// The open engine's radio address, for `radio_registry`; None without an engine.
+    active_radio_addr: Mutex<Option<[u8; 5]>>,
     /// The base-station pin (see `BasePin`).
     base_pin: Mutex<BasePin>,
     /// Held while the alignment is published, so that the tilt published is the newest (see
@@ -3686,9 +3693,19 @@ fn engine_main(d: Arc<Daemon>) {
         // opening waits on native sensor starts, and the first update finishes initializing
         pass.begin_startup(shm::now_ns());
         let mode = radio_mode(&d);
-        let dongle = choose_dongle(&d, mode, &mut probe);
+        // pairings `cv1touch pair` saved meanwhile count from this open
+        *d.radio_registry.lock().unwrap() = radios::load(&radios::default_path());
+        let choice = choose_dongle(&d, mode, &mut probe, false);
         let opened = open_engine(&d, &mut last_err, || {
-            Engine::open(&opts, d.clone(), dongle?)
+            let open = |dongle: Option<Arc<dongle::Dongle>>| {
+                if dongle.is_none() {
+                    *d.dongle_timing.lock().unwrap() = None;
+                }
+                Engine::open(&opts, d.clone(), dongle)
+            };
+            open_with_fallback(choice?, open, || {
+                choose_dongle(&d, mode, &mut probe, true).ok()?.dongle
+            })
         });
         let Some(e) = opened else {
             pass.idle();
@@ -3730,18 +3747,83 @@ const WAITING_FOR_DONGLE: &str = "waiting for a FreeTouch dongle (radio is set t
 /// DTR. A port that could not be opened is tried again on every pass.
 const REFUSAL_KEPT: std::time::Duration = Duration::from_secs(30);
 
-/// What `choose_dongle` last logged, and the ports it is leaving alone for now (`REFUSAL_KEPT`),
-/// with when and why they were refused.
+/// What `choose_dongle` last logged, first and when retried after the headset would not open,
+/// and the ports it is leaving alone for now (`REFUSAL_KEPT`), with when and why they were
+/// refused.
 #[derive(Default)]
 struct DongleProbe {
-    last_note: String,
+    last_note: [String; 2],
     refused: std::collections::HashMap<PathBuf, (std::time::Instant, String)>,
 }
 
-/// The FreeTouch dongle the engine is to open, or None for the headset's radio. In auto mode a
-/// plugged-in headset is the radio, and a dongle beside it is left closed; set to the headset, a
-/// dongle is always left closed, and set to the dongle, it is opened beside a headset too.
-/// Otherwise the first port on the dongle's USB ID that names itself FreeTouch and then sends a
+/// Which radio the engine opens on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RadioPick {
+    Headset,
+    Dongle,
+}
+
+/// In auto mode with both a Rift headset and a FreeTouch dongle on USB (`headset`, `dongle`), the
+/// radio tried first, the other being tried when the engine will not open on it: the dongle when
+/// only dongles have controllers paired to them (`paired`: headsets', dongles',
+/// `RadioRegistry::paired_kinds`), else the headset. None otherwise: there is no other radio to
+/// try, or the radio is set to one.
+fn auto_first(
+    mode: settings::RadioMode,
+    headset: bool,
+    dongle: bool,
+    paired: (bool, bool),
+) -> Option<RadioPick> {
+    (mode == settings::RadioMode::Auto && headset && dongle).then_some(if !paired.0 && paired.1 {
+        RadioPick::Dongle
+    } else {
+        RadioPick::Headset
+    })
+}
+
+/// The radio for an engine open: the FreeTouch dongle opened, or None for the headset, and
+/// whether the other radio is tried when the engine will not open on it (`auto_first`).
+struct RadioChoice<D> {
+    dongle: Option<D>,
+    fallback: bool,
+}
+
+/// Opens the engine on `choice` (`open`), and when it will not and `choice.fallback` allows, on
+/// the other radio: the headset after the dongle, or after the headset the dongle `retry` opens,
+/// if one does. Both errors when neither opens.
+fn open_with_fallback<D, E>(
+    choice: RadioChoice<D>,
+    mut open: impl FnMut(Option<D>) -> Result<E, String>,
+    retry: impl FnOnce() -> Option<D>,
+) -> Result<E, String> {
+    let on_dongle = choice.dongle.is_some();
+    let err = match open(choice.dongle) {
+        Ok(e) => return Ok(e),
+        Err(err) if !choice.fallback => return Err(err),
+        Err(err) => err,
+    };
+    let (first, second) = if on_dongle {
+        (("FreeTouch dongle", "Rift headset"), None)
+    } else {
+        match retry() {
+            Some(dongle) => (("Rift headset", "FreeTouch dongle"), Some(dongle)),
+            None => return Err(err),
+        }
+    };
+    let e = open(second).map_err(|e| format!("{err}; {e}"))?;
+    log!(
+        "the engine would not open on the {}, so the {} is the controllers' radio: {err}",
+        first.0,
+        first.1
+    );
+    Ok(e)
+}
+
+/// The FreeTouch dongle the engine is to open, or None for the headset's radio, and whether the
+/// other is tried should the engine not open on it. In auto mode a plugged-in headset is the
+/// radio and a dongle beside it is left closed, unless only dongles have controllers paired to
+/// them (`auto_first`), or the headset would not open (`retry`); set to the headset, a dongle is
+/// always left closed, and set to the dongle, it is opened beside a headset too. Otherwise the first port on the dongle's USB ID that names itself FreeTouch and then sends a
 /// FreeTouch identity of a usable firmware (`dongle::identify`) is used; nothing is written to
 /// any other. What it finds is logged when it changes, naming no port; the radios on USB and why
 /// a dongle was not opened go to `status`. An error, for the engine's open, when no radio is
@@ -3751,7 +3833,8 @@ fn choose_dongle(
     d: &Arc<Daemon>,
     mode: settings::RadioMode,
     probe: &mut DongleProbe,
-) -> Result<Option<Arc<dongle::Dongle>>, String> {
+    retry: bool,
+) -> Result<RadioChoice<Arc<dongle::Dongle>>, String> {
     let ports = platform::serial::ports(dongle::VENDOR, dongle::PRODUCT).unwrap_or_default();
     let headset = hid::headset_interface(0).is_some() || hid::headset_interface(1).is_some();
     let named = ports.iter().any(|p| dongle::named_freetouch(&p.name));
@@ -3759,8 +3842,15 @@ fn choose_dongle(
     probe.refused.retain(|path, (at, _)| {
         at.elapsed() < REFUSAL_KEPT && ports.iter().any(|p| p.path == *path)
     });
-    let (tries, mut notes) =
-        dongle_candidates(mode, mode == settings::RadioMode::Auto && headset, &ports);
+    let first = if retry {
+        Some(RadioPick::Dongle)
+    } else {
+        let paired = d.radio_registry.lock().unwrap().paired_kinds();
+        auto_first(mode, headset, named, paired)
+    };
+    let headset_first =
+        mode == settings::RadioMode::Auto && headset && first != Some(RadioPick::Dongle);
+    let (tries, mut notes) = dongle_candidates(mode, headset_first, &ports);
     let mut found = None;
     let mut refusals: Vec<String> = Vec::new();
     for port in tries {
@@ -3795,17 +3885,24 @@ fn choose_dongle(
             .map(|why| format!("a port that names itself a FreeTouch dongle is not used: {why}")),
     );
     let note = notes.join("; ");
-    if note != probe.last_note {
+    let last_note = &mut probe.last_note[usize::from(retry)];
+    if note != *last_note {
         if !note.is_empty() {
             log!("{note}");
         }
-        probe.last_note = note;
+        *last_note = note;
     }
     let error = (found.is_none() && !refusals.is_empty()).then(|| refusals.join("; "));
     *d.dongle_error.lock().unwrap() = error.clone();
     match found {
-        Some(found) => Ok(Some(found)),
-        None => without_dongle(mode, headset, error).map(|()| None),
+        Some(found) => Ok(RadioChoice {
+            dongle: Some(found),
+            fallback: first.is_some() && !retry,
+        }),
+        None => without_dongle(mode, headset, error).map(|()| RadioChoice {
+            dongle: None,
+            fallback: first == Some(RadioPick::Headset),
+        }),
     }
 }
 
@@ -3858,8 +3955,8 @@ fn dongle_note(firmware: u32) -> String {
 }
 
 /// The ports on the dongle's USB ID worth opening, in order, and what is said about the others,
-/// naming no port. None when the radio is set to the headset, or in auto mode while a headset is
-/// plugged in (`headset`): it is the radio, and the dongle is left alone.
+/// naming no port. None when the radio is set to the headset, or in auto mode while a plugged-in
+/// headset is tried first (`headset`): it is the radio, and the dongle is left alone.
 fn dongle_candidates(
     mode: settings::RadioMode,
     headset: bool,
@@ -3899,7 +3996,8 @@ fn radio_status(e: &Engine) -> serde_json::Value {
 const RADIO_DETECTED_KEPT: std::time::Duration = Duration::from_secs(2);
 
 /// The radio for `status`: the open engine's (`kind`, null without one), the saved mode and
-/// `CV1TOUCH_RADIO`'s, the radios on USB (`detected`: "headset", "dongle"), why a dongle was not
+/// `CV1TOUCH_RADIO`'s, the radios on USB (`detected`: "headset", "dongle"), the kinds with
+/// controllers paired to them (`paired_radios`, the same names), why a dongle was not
 /// opened (`dongle_error`), and with a dongle its counts and exposure timing
 /// (`exposure::Report`, which `cv1touch report` carries). No port path or chip ID.
 fn radio_json(d: &Daemon) -> serde_json::Value {
@@ -3934,6 +4032,12 @@ fn radio_json(d: &Daemon) -> serde_json::Value {
         .filter_map(|(kind, on)| on.then_some(kind))
         .collect();
     r.insert("detected".into(), detected.into());
+    let (headset, dongle) = d.radio_registry.lock().unwrap().paired_kinds();
+    let paired: Vec<&str> = [("headset", headset), ("dongle", dongle)]
+        .into_iter()
+        .filter_map(|(kind, paired)| paired.then_some(kind))
+        .collect();
+    r.insert("paired_radios".into(), paired.into());
     r.insert(
         "dongle_error".into(),
         d.dongle_error.lock().unwrap().clone().into(),
@@ -4089,6 +4193,29 @@ fn begin_engine_session(d: &Daemon) {
 }
 
 /// One open engine, including setup and the radio scope, borrows its owner's native resources.
+/// Notes that controller `id` answers on `hand` of the open engine's radio (`radios.json`),
+/// saved from another thread when that changes, so the engine thread never waits on the disk.
+fn record_radio_controller(d: &Daemon, kind: radios::RadioKind, hand: usize, id: &str) {
+    let Some(addr) = *d.active_radio_addr.lock().unwrap() else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_secs());
+    let record = move |r: &mut radios::RadioRegistry, id: &str| {
+        r.record_observed(&addr, kind, hand, id, now)
+    };
+    if !record(&mut d.radio_registry.lock().unwrap(), id) {
+        return;
+    }
+    let id = id.to_owned();
+    std::thread::spawn(move || {
+        if let Err(e) = radios::update_file(&radios::default_path(), |r| record(r, &id)) {
+            log!("cannot save which controllers are paired to the radio: {e}");
+        }
+    });
+}
+
 fn engine_session(
     d: &Daemon,
     opts: &EngineOptions,
@@ -4108,6 +4235,7 @@ fn engine_session(
     begin_engine_session(d);
     *d.radio.lock().unwrap() = Some(radio_status(e));
     *d.dongle.lock().unwrap() = e.dongle().cloned();
+    *d.active_radio_addr.lock().unwrap() = e.radio_address();
     log!("engine running with {} sensor(s)", e.sensors().len());
     let _usb_priority = UsbPriority(d);
     make_usb_thread_high_priority(d);
@@ -4213,6 +4341,7 @@ fn engine_session(
     });
     *d.radio.lock().unwrap() = None;
     *d.dongle.lock().unwrap() = None;
+    *d.active_radio_addr.lock().unwrap() = None;
     *d.dongle_timing.lock().unwrap() = None;
     end_engine_sensors(d);
     deliver_pending_biases(&link, |u| d.save_biases(u));
@@ -7763,6 +7892,12 @@ fn engine_loop(
                             .collect();
                         schedule_render_offset_for_hand(d, h, id_str, &leds);
                     }
+                    let kind = if e.dongle().is_some() {
+                        radios::RadioKind::Freetouch
+                    } else {
+                        radios::RadioKind::Headset
+                    };
+                    record_radio_controller(d, kind, h, id_str);
                     last_identity_gen[h] = cal_gen;
                 }
             }
@@ -10582,17 +10717,27 @@ fn status_json(d: &Daemon) -> String {
         let now = shm::now_ns();
         [2, 3].map(|session| dongle.as_ref()?.newest(session, now, 1_000_000_000))
     };
+    // a calibrated controller answers its radio; else one known paired to the open radio
+    let paired = {
+        let addr = *d.active_radio_addr.lock().unwrap();
+        let registry = d.radio_registry.lock().unwrap();
+        [HAND_LEFT, HAND_RIGHT].map(|h| {
+            hands[h].flags & ffi::CV1T_FLAG_CALIBRATED != 0
+                || addr.is_some_and(|addr| registry.is_hand_paired(&addr, h))
+        })
+    };
     let hands_json: Vec<String> = hands
         .iter()
+        .zip(paired)
         .zip(["left", "right"])
         .zip(shared.track_stats.iter())
         .zip(radio_lost)
         .zip(heard)
-        .map(|((((s, name), ts), radio_lost), heard)| {
+        .map(|(((((s, paired), name), ts), radio_lost), heard)| {
             let t = ts.stats;
             let tracking = ts.tracking;
             format!(
-                "{{\"hand\":\"{name}\",\"flags\":{},\"radio_lost_percent\":{},\"slot\":{},\"rssi_dbm\":{},\"battery_percent\":{},\"tracker\":{{\"tracking\":{tracking},\"frames\":{},\"updates\":{},\"not_visible\":{},\"too_few\":{},\"rejected\":{},\"acquisitions\":{},\"good\":{},\"searched\":{},\"unconfirmed\":{},\"refused\":{},\"out_of_order\":{},\"wrong_locks\":{},\"accel_bias\":{},\"verified_accel_bias\":{}}}}}",
+                "{{\"hand\":\"{name}\",\"flags\":{},\"paired\":{paired},\"radio_lost_percent\":{},\"slot\":{},\"rssi_dbm\":{},\"battery_percent\":{},\"tracker\":{{\"tracking\":{tracking},\"frames\":{},\"updates\":{},\"not_visible\":{},\"too_few\":{},\"rejected\":{},\"acquisitions\":{},\"good\":{},\"searched\":{},\"unconfirmed\":{},\"refused\":{},\"out_of_order\":{},\"wrong_locks\":{},\"accel_bias\":{},\"verified_accel_bias\":{}}}}}",
                 s.flags,
                 serde_json::json!(radio_lost),
                 serde_json::json!(heard.map(|(slot, _)| slot)),
@@ -12223,6 +12368,8 @@ fn main() {
         dongle: Mutex::new(None),
         dongle_error: Mutex::new(None),
         radio_detected: Mutex::new(None),
+        radio_registry: Mutex::new(radios::load(&radios::default_path())),
+        active_radio_addr: Mutex::new(None),
         base_pin: Mutex::new(BasePin {
             watch: base_pin::Watch::new(settings.pin_base_station),
             ..Default::default()
@@ -14745,6 +14892,40 @@ mod tests {
         );
     }
 
+    /// Each hand says whether it is known paired to the open radio, or calibrated; the radio
+    /// names the kinds with paired controllers and no address or controller ID.
+    #[test]
+    fn status_reports_pairing_without_addresses() {
+        let d = status_daemon();
+        let status = |d: &Daemon| -> serde_json::Value {
+            serde_json::from_str(status_json(d).strip_prefix("ok ").unwrap()).unwrap()
+        };
+        let value = status(&d);
+        assert_eq!(value["hands"][0]["paired"], false);
+        assert_eq!(value["hands"][1]["paired"], false);
+        assert_eq!(value["radio"]["paired_radios"], serde_json::json!([]));
+        let addr = [0x12, 0x34, 0x56, 0x78, 0x9a];
+        d.radio_registry.lock().unwrap().record_observed(
+            &addr,
+            radios::RadioKind::Freetouch,
+            HAND_RIGHT,
+            "0123456789abcdef0123456789abcdef",
+            1,
+        );
+        // known, but not on the open radio: there is none
+        assert_eq!(status(&d)["hands"][1]["paired"], false);
+        *d.active_radio_addr.lock().unwrap() = Some(addr);
+        let value = status(&d);
+        assert_eq!(value["hands"][0]["paired"], false);
+        assert_eq!(value["hands"][1]["paired"], true);
+        assert_eq!(
+            value["radio"]["paired_radios"],
+            serde_json::json!(["dongle"])
+        );
+        let text = status_json(&d);
+        assert!(!text.contains("123456789a") && !text.contains("0123456789abcdef"));
+    }
+
     #[test]
     fn status_reports_each_hands_published_battery_or_null() {
         let d = status_daemon();
@@ -14991,6 +15172,8 @@ mod tests {
             dongle: Mutex::new(None),
             dongle_error: Mutex::new(None),
             radio_detected: Mutex::new(None),
+            radio_registry: Mutex::new(radios::RadioRegistry::default()),
+            active_radio_addr: Mutex::new(None),
             base_pin: Mutex::new(BasePin::default()),
             alignment_publish: Mutex::new(()),
             settings_path: std::env::temp_dir()
@@ -28474,6 +28657,101 @@ mod tests {
         assert!(dongle_note(dongle::KNOWN_FIRMWARE + 1).contains("newer than the 3.2"));
     }
 
+    /// Automatic tries the headset first beside a dongle unless only dongles have controllers
+    /// paired to them; with one radio on USB, or set to one, there is nothing to fall back to.
+    #[test]
+    fn automatic_picks_the_radio_the_controllers_are_paired_to() {
+        use settings::RadioMode::{Auto, Dongle, Headset};
+        let all = [(false, false), (true, false), (false, true), (true, true)];
+        for paired in all {
+            // headset only, dongle only, neither
+            assert_eq!(auto_first(Auto, true, false, paired), None);
+            assert_eq!(auto_first(Auto, false, true, paired), None);
+            assert_eq!(auto_first(Auto, false, false, paired), None);
+            // set to one radio, never the other
+            for mode in [Headset, Dongle] {
+                assert_eq!(auto_first(mode, true, true, paired), None);
+            }
+        }
+        // both on USB
+        assert_eq!(
+            auto_first(Auto, true, true, (false, true)),
+            Some(RadioPick::Dongle)
+        );
+        for paired in [(false, false), (true, false), (true, true)] {
+            assert_eq!(
+                auto_first(Auto, true, true, paired),
+                Some(RadioPick::Headset)
+            );
+        }
+        // dongle first: its ports are tried beside the headset
+        let ports = [platform::serial::Candidate {
+            path: "/dev/ttyACM0".into(),
+            name: "FreeTouch dongle".into(),
+        }];
+        assert_eq!(dongle_candidates(Auto, false, &ports).0, [&ports[0]]);
+        assert!(dongle_candidates(Auto, true, &ports).0.is_empty());
+    }
+
+    /// In Automatic with both radios on USB, the other is tried when the engine will not open on
+    /// the first; set to one radio, it is never.
+    #[test]
+    fn automatic_falls_back_to_the_other_radio() {
+        let choice = |dongle: Option<&'static str>, fallback| RadioChoice { dongle, fallback };
+        // opens on the dongle named, or the headset for None, unless it is in `fails`
+        let opener = |fails: &'static [Option<&'static str>]| {
+            move |dongle: Option<&'static str>| {
+                let radio = dongle.unwrap_or("headset");
+                if fails.contains(&dongle) {
+                    Err(format!("{radio} would not open"))
+                } else {
+                    Ok(radio)
+                }
+            }
+        };
+        // headset first fails: the dongle retry opens
+        let open = opener(&[None]);
+        assert_eq!(
+            open_with_fallback(choice(None, true), open, || Some("dongle")),
+            Ok("dongle")
+        );
+        // no dongle to retry: the headset's error
+        let open = opener(&[None]);
+        assert_eq!(
+            open_with_fallback(choice(None, true), open, || None),
+            Err("headset would not open".to_owned())
+        );
+        // dongle first fails: the headset opens
+        let open = opener(&[Some("dongle")]);
+        assert_eq!(
+            open_with_fallback(choice(Some("dongle"), true), open, || unreachable!()),
+            Ok("headset")
+        );
+        // both fail: both errors
+        let open = opener(&[None, Some("dongle")]);
+        assert_eq!(
+            open_with_fallback(choice(Some("dongle"), true), open, || unreachable!()),
+            Err("dongle would not open; headset would not open".to_owned())
+        );
+        // set to one radio (no fallback): never the other
+        let open = opener(&[None, Some("dongle")]);
+        assert_eq!(
+            open_with_fallback(choice(None, false), open, || unreachable!()),
+            Err("headset would not open".to_owned())
+        );
+        let open = opener(&[Some("dongle")]);
+        assert_eq!(
+            open_with_fallback(choice(Some("dongle"), false), open, || unreachable!()),
+            Err("dongle would not open".to_owned())
+        );
+        // the first opens: nothing else is tried
+        let open = opener(&[]);
+        assert_eq!(
+            open_with_fallback(choice(None, true), open, || unreachable!()),
+            Ok("headset")
+        );
+    }
+
     /// A FreeTouch dongle's link that hands out the bytes put in its inbox.
     #[derive(Default, Clone)]
     struct FakeDongle {
@@ -28577,7 +28855,7 @@ mod tests {
         assert_eq!(
             radio(&d),
             serde_json::json!({"kind": null, "mode": "auto", "mode_override": null,
-                "detected": [], "dongle_error": null})
+                "detected": [], "dongle_error": null, "paired_radios": []})
         );
         // the radios on USB, in order, and why a dongle was not opened
         for (radios, detected) in [

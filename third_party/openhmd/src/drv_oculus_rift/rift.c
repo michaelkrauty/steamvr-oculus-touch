@@ -2563,6 +2563,15 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_video_state(ohmd_device *de
 	return hmd->tracker_ctx ? rift_tracker_get_video_state(hmd->tracker_ctx) : OHMD_CV1TOUCH_VIDEO_ACTIVE;
 }
 
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_radio_address(ohmd_device *device, uint8_t out[5])
+{
+	if (device == NULL || device->getf != getf || out == NULL)
+		return -1;
+	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
+	memcpy(out, hmd->radio_address, 5);
+	return 0;
+}
+
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_release_sensor(ohmd_device *device, const char *serial)
 {
 	if (device == NULL || device->getf != getf || serial == NULL)

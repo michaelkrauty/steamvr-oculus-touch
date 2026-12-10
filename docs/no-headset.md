@@ -22,13 +22,13 @@ On the 5199, hold its button while plugging it in; when the drive `MDBT50QBOOT` 
 
 ## Pair the controllers
 
-Pair each controller with `cv1touch pair` or with **Settings → Pair controllers** in the desktop app (`cv1touch-gui`), as described in [setup](setup.md#pair-controllers). Pairing a controller to the dongle unpairs it from its headset.
+Pair each controller with `cv1touch pair` or with **Settings → Pair controllers** in the desktop app (`cv1touch-gui`), as described in [setup](setup.md#pair-controllers). Pairing a controller to the dongle unpairs it from its headset. cv1touch remembers which controllers are paired to each radio, in `radios.json` in its state directory, and `auto` uses that to choose between them.
 
 ## Choose the radio
 
 `radio` selects which radio cv1touch uses:
 
-- `auto` (default): a CV1 headset if one is plugged in, otherwise the dongle.
+- `auto` (default): whichever radio is plugged in. With both plugged in, the headset, unless the controllers are paired only to the dongle; if the engine will not open on the first, the other is tried.
 - `headset`: only a CV1 headset.
 - `dongle`: only the dongle, even while a CV1 headset is plugged in.
 

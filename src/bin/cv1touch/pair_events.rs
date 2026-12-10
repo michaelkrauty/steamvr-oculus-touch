@@ -166,6 +166,7 @@ fn dongle_events(
             DonglePairing::Paired(found) => {
                 let mut event = json!({"event":"paired", "ok":true});
                 if let Some((hand, slot)) = found {
+                    record_dongle(&dongle.identity.address, hand);
                     event["hand"] = json!(hand);
                     event["slot"] = json!(slot);
                 }
@@ -278,6 +279,7 @@ fn poll(
                             radio_error = Some(error.clone());
                             error
                         })?;
+                        record_headset(&headset, device, address);
                         slots.insert(device.code(), address);
                         paired.insert(key, ());
                         Ok(())

@@ -9,7 +9,60 @@ use super::*;
 use cv1touch::dongle::{self, Dongle};
 use cv1touch::pairing::{self, BootMode, Broadcast, Offer, Record};
 use cv1touch::platform::hid::{self, Device as RadioDevice, FeatureDevice, Waker};
+use cv1touch::radios::{self, RadioKind};
 use cv1touch::settings::{self, RadioMode};
+
+/// Notes in `radios.json` that a controller is paired to `hand` of the radio at `addr`, for the
+/// daemon's Automatic radio. Best effort: pairing never fails on it.
+fn record_paired(addr: &[u8; 5], kind: RadioKind, hand: usize, radio_id: Option<&str>) {
+    let _ = radios::update_file(&radios::default_path(), |r| {
+        r.record_paired(addr, kind, hand, radio_id, unix_now())
+    });
+}
+
+fn device_hand(device: pairing::Device) -> usize {
+    match device {
+        pairing::Device::LeftTouch => cv1touch::shm::HAND_LEFT,
+        pairing::Device::RightTouch => cv1touch::shm::HAND_RIGHT,
+    }
+}
+
+/// A controller (its radio address `controller`) paired to the headset at `addr`.
+fn record_headset(addr: &[u8; 5], device: pairing::Device, controller: u32) {
+    record_paired(
+        addr,
+        RadioKind::Headset,
+        device_hand(device),
+        Some(&format!("{controller:08x}")),
+    );
+}
+
+/// A controller paired to the `hand` ("left", "right") of the FreeTouch dongle at `addr`.
+fn record_dongle(addr: &[u8; 5], hand: &str) {
+    let hand = match hand {
+        "left" => cv1touch::shm::HAND_LEFT,
+        "right" => cv1touch::shm::HAND_RIGHT,
+        _ => return,
+    };
+    record_paired(addr, RadioKind::Freetouch, hand, None);
+}
+
+/// The controllers answering the headset in `record`, as `--check` found them.
+fn record_checked(record: &Record) {
+    let addr: Option<Vec<u8>> = record
+        .headset
+        .split_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).ok())
+        .collect();
+    let Some(addr) = addr.and_then(|a| <[u8; 5]>::try_from(a).ok()) else {
+        return;
+    };
+    for slot in &record.devices {
+        if let Some(info) = &slot.info {
+            record_headset(&addr, slot.device, info.address);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -437,6 +490,7 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
         };
         match dongle_pair(&dongle, None, cancelled, listening)? {
             DonglePairing::Paired(Some((hand, slot))) => {
+                record_dongle(&dongle.identity.address, hand);
                 println!("Paired the {hand} controller (slot {slot}).")
             }
             DonglePairing::Paired(None) => println!("Paired a controller."),
@@ -677,6 +731,9 @@ fn work(mode: Mode, forced: Option<Radio>) -> Result<(), String> {
         }
     }
     let before = read_record(&mut dev)?;
+    if matches!(mode, Mode::Check { .. }) {
+        record_checked(&before);
+    }
     let saved = save(
         &before,
         if matches!(mode, Mode::Check { .. }) {
@@ -763,6 +820,7 @@ fn work(mode: Mode, forced: Option<Radio>) -> Result<(), String> {
                 let dev = guard.0.as_mut().ok_or("the headset is gone")?;
                 pairing::pair(dev, b, headset_address)
                     .map_err(|e| format!("pairing the {} failed: {e}", b.device.name()))?;
+                record_headset(&headset_address, b.device, b.address);
                 println!(
                     "  paired (put another controller in pairing mode, or press Enter when done)"
                 );

@@ -33,6 +33,7 @@ pub mod openxr;
 pub mod pairing;
 pub mod platform;
 pub mod preview;
+pub mod radios;
 pub mod recorder;
 pub mod register;
 pub mod rendermodel;
