@@ -705,8 +705,9 @@ def udev_rule_installed(directories=UDEV_RULE_DIRS):
 
 
 def devices_usable(sysfs=Path("/sys"), dev=Path("/dev"), usable=lambda node: os.access(node, os.R_OK | os.W_OK)):
-    # Whether this user can open every connected Oculus USB device and its HID nodes now, as a
-    # rule other than cv1touch's may allow. False when none is connected: nothing shows it then.
+    # Whether this user can open every connected Oculus USB device and its HID nodes, and every
+    # FreeTouch dongle's serial port, now, as a rule other than cv1touch's may allow. False when
+    # none is connected: nothing shows it then.
     nodes = []
     for device in (sysfs / "bus/usb/devices").glob("*"):
         try:
@@ -715,15 +716,22 @@ def devices_usable(sysfs=Path("/sys"), dev=Path("/dev"), usable=lambda node: os.
                 nodes.append(dev / f"bus/usb/{bus:03d}/{number:03d}")
         except (OSError, ValueError):
             continue
-    for hid in (sysfs / "class/hidraw").glob("hidraw*"):
-        parent = (hid / "device").resolve()
+
+    def usb_attributes(node, *names):
+        parent = (node / "device").resolve()
         while parent != parent.parent and not (parent / "idVendor").is_file():
             parent = parent.parent
         try:
-            if (parent / "idVendor").read_text().strip() == OCULUS_USB_VENDOR:
-                nodes.append(dev / hid.name)
+            return tuple((parent / name).read_text().strip() for name in names)
         except OSError:
-            continue
+            return None
+
+    for hid in (sysfs / "class/hidraw").glob("hidraw*"):
+        if usb_attributes(hid, "idVendor") == (OCULUS_USB_VENDOR,):
+            nodes.append(dev / hid.name)
+    for tty in (sysfs / "class/tty").glob("ttyACM*"):
+        if usb_attributes(tty, "idVendor", "idProduct", "product") == ("cafe", "4001", "FreeTouch dongle"):
+            nodes.append(dev / tty.name)
     return bool(nodes) and all(usable(node) for node in nodes)
 
 
@@ -749,7 +757,7 @@ def next_steps(prefix, no_service, upgrade=False, unit=None, path=None, rule_dir
         ]
     if not (udev_rule_installed(rule_dirs) or usable()):
         rule = ROOT / "udev/70-cv1touch.rules"
-        lines += ["cv1touch needs permission to use the headset and sensors over USB.",
+        lines += ["cv1touch needs permission to use the headset (or FreeTouch dongle) and sensors over USB.",
                   "Run these two commands once (they ask for your password):",
                   f"  sudo install -m 0644 {shlex.quote(str(rule))} /etc/udev/rules.d/70-cv1touch.rules",
                   "  sudo udevadm control --reload-rules",

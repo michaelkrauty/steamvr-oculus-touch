@@ -115,6 +115,7 @@ pub enum Action {
     Tilt(f64),
     /// Change the sleep settings from the first to the second.
     Sleep(actions::Sleep, actions::Sleep),
+    Radio(actions::RadioMode),
     Autostart(bool),
     /// Linux: add or remove the desktop entry and icons.
     Desktop(bool),
@@ -306,6 +307,7 @@ enum Done {
     Finish(Finish),
     Tilt(Result<(), String>),
     Sleep(Result<(), String>),
+    Radio(Result<(), String>),
     Desktop(Result<(), String>),
 }
 
@@ -357,6 +359,13 @@ impl App {
                 Done::Sleep(result) => {
                     if let Err(error) = result {
                         local.sleep = None;
+                        local.message = Some((Level::Bad, error));
+                    }
+                    self.client.poll();
+                }
+                Done::Radio(result) => {
+                    if let Err(error) = result {
+                        local.radio = None;
                         local.message = Some((Level::Bad, error));
                     }
                     self.client.poll();
@@ -519,6 +528,12 @@ impl App {
                     self.local.sleep = Some((to, Instant::now()));
                     self.background(move || actions::set_sleep(&line), Done::Sleep, ctx);
                 }
+                Ok(())
+            }
+            Action::Radio(mode) => {
+                self.local.message = None;
+                self.local.radio = Some((mode, Instant::now()));
+                self.background(move || actions::set_radio_mode(mode), Done::Radio, ctx);
                 Ok(())
             }
             Action::Autostart(on) => {
@@ -782,7 +797,7 @@ pub fn draw(ui: &mut Ui, view: &View, tab: &mut Tab) -> Drawn {
         .snap
         .doctor
         .as_ref()
-        .map(model::problems)
+        .map(|doctor| model::problems(doctor, view.snap.status.as_ref()))
         .unwrap_or_default();
     let mut action = None;
     egui::Panel::top("header")
@@ -1005,6 +1020,9 @@ fn overview_tab(
         alerts.push((Level::Bad, error.message.clone()));
     }
     alerts.extend(problems.iter().cloned());
+    if let Some((name, Some(note))) = snap.status.as_ref().and_then(model::radio_summary) {
+        alerts.push((Level::Warning, format!("{name}: {note}.")));
+    }
     if !alerts.is_empty() {
         let level = alerts[0].0;
         let tint = color(ui, level);
@@ -1206,7 +1224,18 @@ fn short_serial(serial: &str) -> String {
 
 fn sensors_card(ui: &mut Ui, snap: &Snapshot, status: &Value) {
     card(ui, |ui| {
-        title(ui, "Sensors");
+        ui.horizontal(|ui| {
+            title(ui, "Sensors");
+            // The controllers' radio, which also times the sensors with a dongle.
+            if let Some((name, _)) = model::radio_summary(status) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(weak(format!("Controller radio: {name}")))
+                        .on_hover_text(
+                            "The radio the Touch controllers talk to. Choose it in Settings.",
+                        );
+                });
+            }
+        });
         let sensors = status["sensors"].as_array().cloned().unwrap_or_default();
         let inactive = model::inactive_sensors(status);
         if sensors.is_empty() && inactive.is_empty() {
@@ -1593,11 +1622,16 @@ mod tests {
         snap.doctor = Some(
             json!({"checks":[{"name":"headset_usb","ok":false,"detail":"The Rift CV1 headset is not connected. Plug in its USB cable."}]}),
         );
-        let problems = model::problems(snap.doctor.as_ref().unwrap());
+        let problems = model::problems(snap.doctor.as_ref().unwrap(), snap.status.as_ref());
         assert_eq!(
             headline(&snap, &problems),
             ("Headset unplugged", Level::Bad)
         );
+        let status = snap.status.as_mut().unwrap();
+        status["radio"] = json!({"kind": "freetouch", "mode": "auto", "firmware": "3.1"});
+        let problems = model::problems(snap.doctor.as_ref().unwrap(), snap.status.as_ref());
+        assert!(problems.is_empty());
+        assert_ne!(headline(&snap, &problems).0, "Headset unplugged");
     }
 
     /// The size comes from the content rect, so it is known without a viewport inner rect, as on

@@ -5,7 +5,11 @@
 //! with (`cv1touch tilt`), when idle controllers and sensors sleep (`cv1touch sleep`), and
 //! whether SteamVR is kept starting from a measured base station (`pin_base_station`, set by
 //! hand). The daemon saves them on every change, reads them when it starts and again when the
-//! file changes; without a usable file it goes on with the defaults. Fields of older versions
+//! file changes; without a usable file it goes on with the defaults. The exposure offset of
+//! camera tracking timed from a FreeTouch dongle (`dongle_exposure_offset_ns`) is a calibration
+//! the daemon never changes: it writes back whatever the file holds. Which radio the controllers
+//! are reached through (`radio_mode`, `cv1touch radio`) may be overridden for one run by the
+//! `CV1TOUCH_RADIO` environment variable. Fields of older versions
 //! (the prediction percents and the latency adjustment) are ignored; the position percent is
 //! still written, as 100, because 0.4.3 and earlier refuse a file without it.
 
@@ -54,6 +58,68 @@ pub struct Settings {
         skip_serializing_if = "is_default_deep_sleep_minutes"
     )]
     pub sensor_deep_sleep_minutes: u32,
+    /// With a FreeTouch dongle: how much later than the exposure grid anchored to frame arrivals
+    /// (`track::exposure`) the sensors expose and the controllers' IMU samples are stamped, ns.
+    /// Left out at the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dongle_exposure_offset_ns: Option<i64>,
+    /// Which radio reaches the controllers (`cv1touch radio`); left out when auto.
+    #[serde(default, skip_serializing_if = "RadioMode::is_auto")]
+    pub radio_mode: RadioMode,
+}
+
+/// Which radio reaches the controllers: a Rift CV1 headset's or a FreeTouch dongle's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RadioMode {
+    /// The headset when one is plugged in, otherwise a FreeTouch dongle.
+    #[default]
+    Auto,
+    /// Only the headset; a dongle is left alone.
+    Headset,
+    /// Only a FreeTouch dongle, even beside a plugged-in headset.
+    Dongle,
+}
+
+impl RadioMode {
+    pub fn is_auto(&self) -> bool {
+        *self == RadioMode::Auto
+    }
+
+    /// The name in settings, status and `cv1touch radio`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RadioMode::Auto => "auto",
+            RadioMode::Headset => "headset",
+            RadioMode::Dongle => "dongle",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Auto, Self::Headset, Self::Dongle]
+            .into_iter()
+            .find(|m| m.name() == s)
+    }
+}
+
+/// The environment variable that overrides `Settings::radio_mode` for one run.
+pub const RADIO_ENV: &str = "CV1TOUCH_RADIO";
+
+/// The radio mode `CV1TOUCH_RADIO` sets, case-insensitively; None when unset or not a mode
+/// (see `radio_override_error`).
+pub fn radio_mode_override() -> Option<RadioMode> {
+    parse_radio_override(std::env::var(RADIO_ENV).ok().as_deref())
+}
+
+/// Why `CV1TOUCH_RADIO` is ignored, if it is set to something other than a mode.
+pub fn radio_override_error() -> Option<String> {
+    let value = std::env::var(RADIO_ENV).ok()?;
+    (parse_radio_override(Some(&value)).is_none() && !value.trim().is_empty())
+        .then(|| format!("{RADIO_ENV}={value:?} is not auto, headset or dongle: ignored"))
+}
+
+fn parse_radio_override(value: Option<&str>) -> Option<RadioMode> {
+    RadioMode::parse(&value?.trim().to_ascii_lowercase())
 }
 
 /// How sensor video sleeps while the controllers and everything else that uses it are idle.
@@ -151,6 +217,13 @@ impl Settings {
     pub fn tilt_deg(&self) -> f64 {
         self.tilt_deg.unwrap_or(0.0)
     }
+
+    /// The dongle's exposure offset, ns. The default is the headset's, since FreeTouch polls the
+    /// sensors in the headset's layout; a default, not a measurement.
+    pub fn dongle_exposure_offset_ns(&self) -> i64 {
+        self.dongle_exposure_offset_ns
+            .unwrap_or(crate::track::pipeline::DEFAULT_EXPOSURE_OFFSET_NS)
+    }
 }
 
 impl Default for Settings {
@@ -164,6 +237,8 @@ impl Default for Settings {
             controller_sleep_timeout_s: default_controller_sleep(),
             sensor_sleep_mode: SensorSleepMode::Fast,
             sensor_deep_sleep_minutes: default_deep_sleep_minutes(),
+            dongle_exposure_offset_ns: None,
+            radio_mode: RadioMode::Auto,
         }
     }
 }
@@ -384,6 +459,22 @@ mod tests {
         assert_eq!(load(&path), Ok(s));
     }
 
+    /// The dongle's exposure offset is 4 ms unless the file holds one, and written only then.
+    #[test]
+    fn the_dongle_exposure_offset_is_kept_and_4_ms_by_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config/settings.json");
+        save(&path, &Settings::default()).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("dongle"));
+        assert_eq!(load(&path).unwrap().dongle_exposure_offset_ns(), 4_000_000);
+        let s = Settings {
+            dongle_exposure_offset_ns: Some(3_250_000),
+            ..Settings::default()
+        };
+        save(&path, &s).unwrap();
+        assert_eq!(load(&path).unwrap().dongle_exposure_offset_ns(), 3_250_000);
+    }
+
     /// A file from an older version keeps its tilt; its prediction percents and latency
     /// adjustment are ignored, whatever they were, and only the position percent is written
     /// back, as 100, so that 0.4.3 and earlier still load the file.
@@ -413,5 +504,54 @@ mod tests {
             !text.contains("rotation") && !text.contains("latency"),
             "{text}"
         );
+    }
+
+    /// The radio mode is auto unless set, written only when not auto, and named in lowercase;
+    /// `CV1TOUCH_RADIO` overrides it case-insensitively and an unknown value is ignored.
+    #[test]
+    fn the_radio_mode_round_trips_and_is_overridden() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config/settings.json");
+        save(&path, &Settings::default()).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("radio"));
+        assert_eq!(load(&path).unwrap().radio_mode, RadioMode::Auto);
+        for mode in [RadioMode::Headset, RadioMode::Dongle] {
+            let s = Settings {
+                radio_mode: mode,
+                ..Settings::default()
+            };
+            save(&path, &s).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains(&format!("\"radio_mode\": \"{}\"", mode.name())),
+                "{text}"
+            );
+            assert_eq!(load(&path), Ok(s));
+        }
+        std::fs::write(
+            &path,
+            r#"{"format":"cv1touch-settings","version":1,"radio_mode":"usb"}"#,
+        )
+        .unwrap();
+        assert!(load(&path).is_err());
+        for (text, mode) in [
+            ("auto", RadioMode::Auto),
+            ("headset", RadioMode::Headset),
+            ("dongle", RadioMode::Dongle),
+        ] {
+            assert_eq!(RadioMode::parse(text), Some(mode));
+            assert_eq!(mode.name(), text);
+        }
+        assert_eq!(RadioMode::parse("Dongle"), None);
+        assert_eq!(
+            parse_radio_override(Some(" Dongle ")),
+            Some(RadioMode::Dongle)
+        );
+        assert_eq!(
+            parse_radio_override(Some("HEADSET")),
+            Some(RadioMode::Headset)
+        );
+        assert_eq!(parse_radio_override(Some("usb")), None);
+        assert_eq!(parse_radio_override(None), None);
     }
 }

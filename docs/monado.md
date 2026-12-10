@@ -6,7 +6,7 @@ On Linux, CV1 Touch controllers also work with [Monado](https://monado.freedeskt
 
 - Monado with its cv1touch driver (`drv_cv1touch`), as the active OpenXR runtime. Until [Monado MR !3147](https://gitlab.freedesktop.org/monado/monado/-/merge_requests/3147) is merged, build from the [`feat/drv-cv1touch` branch](https://gitlab.freedesktop.org/michaelkrauty/monado/-/tree/feat/drv-cv1touch) (for example, by pointing Envision at `https://gitlab.freedesktop.org/michaelkrauty/monado.git` on branch `feat/drv-cv1touch`).
 - The OpenXR loader (`libopenxr_loader.so.1`, in most distributions' `openxr` package) and `libmonado` (`libmonado.so` or versioned `libmonado.so.25`), which Monado installs.
-- The CV1 headset over USB and the CV1 sensors, as with SteamVR.
+- A CV1 headset over USB or a [FreeTouch dongle](no-headset.md), and the CV1 sensors, as with SteamVR.
 
 ## Install
 

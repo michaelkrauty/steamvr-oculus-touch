@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 michaelkrauty
 
-//! cv1touchd: owns the Rift CV1 headset radio and sensors through the vendored OpenHMD engine and
-//! publishes both Touch controllers' state to shared memory.
+//! cv1touchd: owns the controllers' radio (a Rift CV1 headset or a FreeTouch dongle) and the
+//! sensors through the vendored OpenHMD engine and publishes both Touch controllers' state to
+//! shared memory.
 
 #[cfg(test)]
 #[path = "../../tests/support/socket_dir.rs"]
@@ -24,6 +25,7 @@ use std::time::Duration;
 
 use cv1touch::base_pin;
 use cv1touch::control::{self, Command};
+use cv1touch::dongle;
 use cv1touch::engine::{self, Blob, Engine, EngineOptions, EngineSink, VideoState};
 use cv1touch::flight::{self, FlightRecorder};
 use cv1touch::flight_writer;
@@ -34,6 +36,7 @@ use cv1touch::preview::PreviewHub;
 use cv1touch::recorder::{self, Recorder};
 use cv1touch::sensor_hotplug;
 use cv1touch::shm::{self, ControllerState, SensorStatus, ShmWriter, HAND_LEFT, HAND_RIGHT};
+use cv1touch::track::exposure;
 use cv1touch::track::pipeline::{self, Pipeline, Stamped};
 use cv1touch::track::repose;
 use cv1touch::track::tracker::Stats;
@@ -352,12 +355,27 @@ struct Daemon {
     /// Live non-zero SteamVR headset universe ID while SteamVR reports one, or 0 to use the
     /// registration's saved universe ID.
     live_universe: std::sync::atomic::AtomicU64,
+    /// The open engine's radio for `status` (`radio_status`); None while no engine is open.
+    radio: Mutex<Option<serde_json::Value>>,
+    /// With a FreeTouch dongle as the radio, the exposures timed from its clock; None with the
+    /// headset, whose reports carry them.
+    dongle_timing: Mutex<Option<DongleTiming>>,
+    /// The FreeTouch dongle the open engine reaches the controllers through, for its counts in
+    /// `status` and for controller sleep; None with the headset or without an engine.
+    dongle: Mutex<Option<Arc<dongle::Dongle>>>,
     /// The base-station pin (see `BasePin`).
     base_pin: Mutex<BasePin>,
     /// Held while the alignment is published, so that the tilt published is the newest (see
     /// `publish_alignment`).
     alignment_publish: Mutex<()>,
     settings_path: PathBuf,
+    /// The dongle's exposure offset as the settings file holds it, which every save writes back
+    /// (`settings::Settings::dongle_exposure_offset_ns`).
+    dongle_exposure_offset_ns: Mutex<Option<i64>>,
+    /// The radio mode saved in the settings (`radio`, `settings::Settings::radio_mode`).
+    radio_mode: Mutex<settings::RadioMode>,
+    /// `CV1TOUCH_RADIO` as the daemon started with it, which overrides `radio_mode`.
+    radio_override: Option<settings::RadioMode>,
     /// How far the controllers are shown pitched from their tracked pose, thousandths of a degree
     /// (`tilt` command), turned into the render offsets published; saved in `settings_path` on
     /// every change and read from it at start.
@@ -465,6 +483,74 @@ impl Daemon {
 
     fn wake_radio(&self) {
         self.radio_wake.wake();
+    }
+
+    /// A sample of a FreeTouch dongle's clock: a controller record's poll, or the status record's
+    /// with the exposure period. Both time the exposures, and the newest one not yet announced
+    /// waits for the engine (`DongleTiming::pending`), which takes it after the reports read with
+    /// this sample. The radio clock takes the stamps newer than the newest it has: the two kinds of
+    /// record interleave, and a stamp older than one already taken arrived after it, so it lies
+    /// above the fit's lower envelope. Those go through the coalescer the headset's reports do
+    /// (`HmdClockCoalescer`), and a recording keeps each of them.
+    fn dongle_clock(&self, ts: u64, us: u32, period_us: Option<u32>) {
+        let mut timing = self.dongle_timing.lock().unwrap();
+        let Some(t) = timing.as_mut() else {
+            return;
+        };
+        match period_us {
+            // a period beyond 65 ms is no exposure grid
+            Some(p) => t.exposures.status(us, u16::try_from(p).unwrap_or(0), ts),
+            None => t.exposures.poll(us, ts),
+        }
+        if let Some(e) = t.exposures.latest(ts) {
+            if t.announced.is_none_or(|a| e.count > a) {
+                t.announced = Some(e.count);
+                t.pending = Some(dongle::Exposure {
+                    poll_us: us,
+                    exposure_us: e.stamp_us(),
+                    // the headset's exposure counter is 16 bits too
+                    count: e.count as u16,
+                    host_ns: e.host_ns,
+                });
+            }
+        }
+        if t.newest_us.is_some_and(|n| (us.wrapping_sub(n) as i32) < 0) {
+            return;
+        }
+        t.newest_us = Some(us);
+        drop(timing);
+        if self.rec.active() {
+            self.rec
+                .write(recorder::RADIO_CLOCK, ts, &[&us.to_le_bytes()]);
+        }
+        if self.tracker == TrackerKind::Rust {
+            let sample = self.hmd_clock.lock().unwrap().observe(ts, us);
+            if let Some((host_ns, device_us)) = sample {
+                self.push_hmd_clock_sample(host_ns, device_us);
+            }
+        }
+    }
+
+    /// Sensor video restarted after deep sleep: the dongle's exposure grid is placed afresh on
+    /// the restarted streams.
+    fn restart_exposure_grid(&self) {
+        if let Some(t) = self.dongle_timing.lock().unwrap().as_mut() {
+            t.exposures = exposure::DongleExposures::default();
+            t.announced = None;
+            t.pending = None;
+            log!("camera exposures: sensor video resumed from deep sleep; the exposure grid is placed again");
+        }
+    }
+
+    /// With a dongle, a sensor's frame arrival places the exposure grid (`track::exposure`).
+    fn dongle_frame(&self, info: &engine::FrameInfo) {
+        if let Some(t) = self.dongle_timing.lock().unwrap().as_mut() {
+            let serial = engine::cstr_field(&info.serial);
+            t.exposures.frame(&serial, info.frame_start_host_ns);
+            for a in t.exposures.take_anchors() {
+                log!("{}", anchor_note(&a));
+            }
+        }
     }
 
     /// After `quit` or a sleeper's condition is set: taking the lock orders this after any
@@ -1257,6 +1343,7 @@ impl EngineSink for Daemon {
     }
 
     fn frame(&self, info: &engine::FrameInfo, lifetime: u64, blobs: &[Blob]) {
+        self.dongle_frame(info);
         if self.tracker == TrackerKind::Rust {
             let serial = engine::cstr_field(&info.serial);
             let frame_info = Box::new(*info);
@@ -1758,19 +1845,38 @@ fn new_pipeline(d: &Daemon, opts: &EngineOptions, e: &Engine) -> Option<Pipeline
                 .admitted(&engine::sensor_serial(s))
         })
         .collect();
-    let p = calibrated_pipeline(opts, &sensors);
+    let p = calibrated_pipeline(opts, &sensors, exposure_offset_ns(d, e.dongle().is_some()));
     d.track_in.lock().unwrap().clear();
     d.track_searches.lock().unwrap().clear();
     d.track_identities.lock().unwrap().clear();
     Some(p)
 }
 
+/// The pipeline's exposure offset: with a dongle, whose exposures are timed on its own clock, the
+/// stored offset between its grid and the physical exposure (`Settings::dongle_exposure_offset_ns`)
+/// in place of the headset's.
+fn exposure_offset_ns(d: &Daemon, dongle: bool) -> i64 {
+    if dongle {
+        d.dongle_exposure_offset_ns
+            .lock()
+            .unwrap()
+            .unwrap_or(pipeline::DEFAULT_EXPOSURE_OFFSET_NS)
+    } else {
+        pipeline::DEFAULT_EXPOSURE_OFFSET_NS
+    }
+}
+
 /// A pipeline with the open sensors the calibration has a pose for, registered under the
 /// spelling their frames carry (the calibration may spell the serial in another letter case, as
 /// the native engine allows).
-fn calibrated_pipeline(opts: &EngineOptions, sensors: &[engine::Sensor]) -> Pipeline {
+fn calibrated_pipeline(
+    opts: &EngineOptions,
+    sensors: &[engine::Sensor],
+    exposure_offset_ns: i64,
+) -> Pipeline {
     let mut p = Pipeline::new(pipeline::Options {
         collect_refit: true,
+        exposure_offset_ns,
         ..Default::default()
     });
     for s in sensors {
@@ -1865,7 +1971,9 @@ fn tilt_deg(d: &Daemon) -> f64 {
     d.tilt_mdeg.load(Ordering::Acquire) as f64 / 1000.0
 }
 
-/// The settings as they are now: what every change saves, so that none drops another.
+/// The settings as they are now: what every change saves, so that none drops another. The
+/// dongle's exposure offset is a calibration the daemon never changes: the file's, as last read,
+/// is kept.
 fn current_settings(d: &Daemon) -> settings::Settings {
     let tilt_mdeg = d.tilt_mdeg.load(Ordering::Acquire);
     let sleep = *d.sleep.lock().unwrap();
@@ -1875,8 +1983,50 @@ fn current_settings(d: &Daemon) -> settings::Settings {
         controller_sleep_timeout_s: sleep.controllers_s,
         sensor_sleep_mode: sleep.sensors,
         sensor_deep_sleep_minutes: sleep.deep_minutes,
+        dongle_exposure_offset_ns: *d.dongle_exposure_offset_ns.lock().unwrap(),
+        radio_mode: *d.radio_mode.lock().unwrap(),
         ..settings::Settings::default()
     }
+}
+
+/// Takes what the settings file says now that it changed: pinning, sleep, the dongle's exposure
+/// offset (for the next engine) and the radio mode.
+fn apply_settings(d: &Daemon, s: &settings::Settings) {
+    d.base_pin.lock().unwrap().watch.enabled = s.pin_base_station;
+    *d.sleep.lock().unwrap() = Sleep::from(s);
+    *d.dongle_exposure_offset_ns.lock().unwrap() = s.dongle_exposure_offset_ns;
+    set_radio_mode(d, s.radio_mode);
+}
+
+/// The radio mode in force: `CV1TOUCH_RADIO` over the saved one.
+fn radio_mode(d: &Daemon) -> settings::RadioMode {
+    d.radio_override
+        .unwrap_or_else(|| *d.radio_mode.lock().unwrap())
+}
+
+/// Saves `mode` as the radio mode; when that changes the mode in force, the engine reopens on
+/// the radio it chooses.
+fn set_radio_mode(d: &Daemon, mode: settings::RadioMode) {
+    let was = std::mem::replace(&mut *d.radio_mode.lock().unwrap(), mode);
+    if was == mode {
+        return;
+    }
+    if let Some(forced) = d.radio_override {
+        log!(
+            "radio: set to {}, but {}={} decides while the daemon runs",
+            mode.name(),
+            settings::RADIO_ENV,
+            forced.name()
+        );
+        return;
+    }
+    log!("radio: set to {}; reopening the engine", mode.name());
+    {
+        let _opts = d.opts.lock().unwrap();
+        d.engine_requested.fetch_add(1, Ordering::AcqRel);
+    }
+    d.reopen.store(true, Ordering::Release);
+    d.wake_sleepers();
 }
 
 /// When idle controllers and sensors sleep (`settings::Settings`).
@@ -2778,16 +2928,13 @@ fn universe_watch(d: Arc<Daemon>) {
                 }
             }
         }
-        // pinning or sleep changed in the settings file
+        // pinning, sleep or the radio changed in the settings file
         let at = modified(&d.settings_path);
         if at != settings_at {
             settings_at = at;
             match settings::load(&d.settings_path) {
-                Ok(s) => {
-                    d.base_pin.lock().unwrap().watch.enabled = s.pin_base_station;
-                    *d.sleep.lock().unwrap() = Sleep::from(&s);
-                }
-                Err(e) => log!("settings: {e}; base-station pinning and sleep left as they were"),
+                Ok(s) => apply_settings(&d, &s),
+                Err(e) => log!("settings: {e}; the settings in use are left as they were"),
             }
         }
         if d.registration_reload.swap(false, Ordering::AcqRel) {
@@ -3522,6 +3669,7 @@ fn sensor_watch_main(d: Arc<Daemon>) {
 /// The only thread that touches OpenHMD.
 fn engine_main(d: Arc<Daemon>) {
     let mut last_err = String::new();
+    let mut last_radio = String::new();
     let mut reopening_since = None;
     while !d.quit.load(Ordering::Acquire) {
         let (mut opts, revision) = requested_engine_options(&d);
@@ -3530,9 +3678,19 @@ fn engine_main(d: Arc<Daemon>) {
         let pass = WorkerPass::new(&d.worker_busy, ENGINE_WORKER);
         // opening waits on native sensor starts, and the first update finishes initializing
         pass.begin_startup(shm::now_ns());
-        let Some(e) = open_engine(&d, &mut last_err, || Engine::open(&opts, d.clone())) else {
+        let mode = radio_mode(&d);
+        let dongle = choose_dongle(&d, mode, &mut last_radio);
+        let opened = open_engine(&d, &mut last_err, || match dongle {
+            // set to the dongle, the headset is never opened in its place
+            None if mode == settings::RadioMode::Dongle => Err(WAITING_FOR_DONGLE.to_owned()),
+            dongle => Engine::open(&opts, d.clone(), dongle),
+        });
+        let Some(e) = opened else {
             pass.idle();
-            sleep_interruptible(&d, 1000);
+            // a radio change tries again at once
+            sleep_until(&d, 1000, || {
+                d.engine_requested.load(Ordering::Acquire) != revision
+            });
             continue;
         };
         watch_worker_resources(&d.failed_worker, ENGINE_WORKER, true, e, |e| {
@@ -3559,8 +3717,175 @@ struct RiftState {
     error: Option<String>,
 }
 
+/// Why the engine is not open while the radio is set to the dongle and none is usable.
+const WAITING_FOR_DONGLE: &str = "waiting for a FreeTouch dongle (radio is set to dongle)";
+
+/// The FreeTouch dongle the engine is to open, or None for the headset's radio. In auto mode a
+/// plugged-in headset is the radio, and a dongle beside it is left closed; set to the headset, a
+/// dongle is always left closed, and set to the dongle, it is opened beside a headset too.
+/// Otherwise the first port on the dongle's USB ID that names itself FreeTouch and then sends a
+/// FreeTouch identity of a usable firmware (`dongle::identify`) is used; nothing is written to
+/// any other. What it finds is logged when it changes.
+fn choose_dongle(
+    d: &Arc<Daemon>,
+    mode: settings::RadioMode,
+    last: &mut String,
+) -> Option<Arc<dongle::Dongle>> {
+    let ports = platform::serial::ports(dongle::VENDOR, dongle::PRODUCT).unwrap_or_default();
+    let headset = mode == settings::RadioMode::Auto && hid::headset_interface(1).is_some();
+    let (tries, mut notes) = dongle_candidates(mode, headset, &ports);
+    let mut found = None;
+    for port in tries {
+        let at = port.path.display();
+        *d.dongle_timing.lock().unwrap() = Some(DongleTiming::default());
+        let hooks = dongle::Hooks {
+            clock: Box::new({
+                let d = d.clone();
+                move |ts, us, period| d.dongle_clock(ts, us, period)
+            }),
+            exposure: Box::new({
+                let d = d.clone();
+                move || d.dongle_timing.lock().unwrap().as_mut()?.pending.take()
+            }),
+            log: Box::new(|line| log!("{line}")),
+        };
+        match dongle::Dongle::open(&port.path, hooks) {
+            Ok(found_one) => {
+                let firmware = found_one.identity.firmware;
+                notes.push(format!(
+                    "the controllers' radio is the FreeTouch dongle at {at}, firmware {}{}; camera exposures are timed from its clock",
+                    dongle::firmware_text(firmware),
+                    if firmware > dongle::KNOWN_FIRMWARE {
+                        format!(", newer than the {} this version of cv1touch was made for: if the controllers misbehave, run cv1touch report and attach the file it writes to your bug report", dongle::firmware_text(dongle::KNOWN_FIRMWARE))
+                    } else {
+                        String::new()
+                    }
+                ));
+                found = Some(Arc::new(found_one));
+                break;
+            }
+            Err(e) => notes.push(format!("{at} {e}")),
+        }
+    }
+    if found.is_none() {
+        *d.dongle_timing.lock().unwrap() = None;
+    }
+    let note = notes.join("; ");
+    if note != *last {
+        if !note.is_empty() {
+            log!("{note}");
+        }
+        *last = note;
+    }
+    found
+}
+
+/// The ports on the dongle's USB ID worth opening, in order, and what is said about the others.
+/// None when the radio is set to the headset, or in auto mode while a headset is plugged in
+/// (`headset`): it is the radio, and the dongle is left alone.
+fn dongle_candidates(
+    mode: settings::RadioMode,
+    headset: bool,
+    ports: &[platform::serial::Candidate],
+) -> (Vec<&platform::serial::Candidate>, Vec<String>) {
+    let (named, other): (Vec<_>, Vec<_>) =
+        ports.iter().partition(|p| dongle::named_freetouch(&p.name));
+    let skipped = match mode {
+        settings::RadioMode::Headset => Some("a FreeTouch dongle is plugged in, but the radio is set to headset: the dongle is left alone"),
+        settings::RadioMode::Auto if headset => Some("a FreeTouch dongle is plugged in beside the Rift headset: the headset is the controllers' radio, and the dongle is left alone"),
+        _ => None,
+    };
+    if let Some(note) = skipped {
+        let note = (!named.is_empty()).then(|| note.to_owned());
+        return (Vec::new(), note.into_iter().collect());
+    }
+    let notes = other
+        .iter()
+        .map(|p| format!("{} on the FreeTouch dongle's USB ID calls itself \"{}\", so it is another device: left alone", p.path.display(), p.name))
+        .collect();
+    (named, notes)
+}
+
+/// What `status` says about the engine's radio.
+fn radio_status(e: &Engine) -> serde_json::Value {
+    match e.dongle() {
+        None => serde_json::json!({"kind": "headset"}),
+        Some(dongle) => serde_json::json!({
+            "kind": "freetouch",
+            "firmware": dongle::firmware_text(dongle.identity.firmware),
+            "firmware_newer": dongle.identity.firmware > dongle::KNOWN_FIRMWARE,
+        }),
+    }
+}
+
+/// The radio for `status`: the open engine's (`kind`, null without one), the saved mode and
+/// `CV1TOUCH_RADIO`'s, and with a dongle its counts and exposure timing (`exposure::Report`,
+/// which `cv1touch report` carries). No port path or chip ID.
+fn radio_json(d: &Daemon) -> serde_json::Value {
+    let mut radio = d
+        .radio
+        .lock()
+        .unwrap()
+        .clone()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({"kind": null}));
+    let r = radio.as_object_mut().expect("an object");
+    r.insert("mode".into(), d.radio_mode.lock().unwrap().name().into());
+    r.insert(
+        "mode_override".into(),
+        d.radio_override.map(settings::RadioMode::name).into(),
+    );
+    if r.get("kind").and_then(serde_json::Value::as_str) == Some("freetouch") {
+        let stats = d
+            .dongle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|dongle| dongle.stats())
+            .unwrap_or_default();
+        r.insert("drops".into(), stats.drops.into());
+        r.insert("faults".into(), stats.faults.into());
+        if let Some(t) = d.dongle_timing.lock().unwrap().as_ref() {
+            r.insert(
+                "exposure".into(),
+                serde_json::to_value(t.exposures.report()).unwrap(),
+            );
+        }
+    }
+    radio
+}
+
+/// A FreeTouch dongle's exposure timing (`Daemon::dongle_clock`): the grid, the newest poll
+/// stamp the radio clock took, and the newest exposure announced and the one waiting for the
+/// engine.
+#[derive(Default)]
+struct DongleTiming {
+    exposures: exposure::DongleExposures,
+    newest_us: Option<u32>,
+    announced: Option<u64>,
+    pending: Option<dongle::Exposure>,
+}
+
+/// The log line for a change of the dongle's exposure grid.
+fn anchor_note(a: &exposure::Anchor) -> String {
+    match a.why {
+        exposure::Why::Settled => format!(
+            "camera exposures: the sensors' exposure grid is placed on the FreeTouch dongle's clock (moved {:+.3} ms)",
+            a.moved_ns as f64 / 1e6
+        ),
+        exposure::Why::Wrap => format!(
+            "camera exposures: the sensors' exposure grid stepped {:+.3} ms after the FreeTouch dongle's 32-bit clock wrap",
+            a.moved_ns as f64 / 1e6
+        ),
+        exposure::Why::Jump => format!(
+            "camera exposures: the sensors' exposure grid jumped {:+.3} ms on the FreeTouch dongle's clock and is placed again",
+            a.moved_ns as f64 / 1e6
+        ),
+    }
+}
+
 /// One attempt to open the engine, with the sensors ready now. While it cannot open (the
-/// headset is missing), those sensors wait for the headset rather than for the engine.
+/// radio is missing), those sensors wait for the radio rather than for the engine.
 fn open_engine<E>(
     d: &Daemon,
     last_err: &mut String,
@@ -3598,9 +3923,14 @@ fn finish_engine_open<E>(
                 open: false,
                 error: Some(err.clone()),
             };
+            *d.dongle_timing.lock().unwrap() = None;
             d.sensor_watch.lock().unwrap().open_failed();
             if err != *last_err {
-                log!("waiting for headset: {err}");
+                if err == WAITING_FOR_DONGLE {
+                    log!("{err}");
+                } else {
+                    log!("waiting for the controllers' radio: {err}");
+                }
                 *last_err = err;
             }
             engine_unavailable(d, shm::now_ns());
@@ -3673,6 +4003,8 @@ fn engine_session(
         e.sensor_retirement(),
     );
     begin_engine_session(d);
+    *d.radio.lock().unwrap() = Some(radio_status(e));
+    *d.dongle.lock().unwrap() = e.dongle().cloned();
     log!("engine running with {} sensor(s)", e.sensors().len());
     let _usb_priority = UsbPriority(d);
     make_usb_thread_high_priority(d);
@@ -3726,24 +4058,33 @@ fn engine_session(
         let stop = StopRadio { d, link: &link };
         let radio = start_engine_run(d, revision, reopening_since, || {
             new_pipeline(d, opts, e).and_then(|pipe| {
-                let Some(path) = hid::headset_interface(1) else {
-                    log!("no HID interface for the headset's radio: publishing OpenHMD poses");
-                    return None;
-                };
-                // SAFETY: the decoder goes to the scoped radio thread, joined before the engine closes
-                let (dec, file) = radio_resources(|| unsafe { e.radio_decoder() }, || {
-                    match hid::Device::open(&path) {
-                        Ok(f) => Some(f),
-                        Err(err) => {
-                            log!("cannot read the radio at {}: {err}; publishing OpenHMD poses", path.display());
-                            None
+                let (dec, file, source) = if let Some(dongle) = e.dongle() {
+                    // SAFETY: as below
+                    let (dec, port) = radio_resources(|| unsafe { e.radio_decoder() }, || {
+                        Some(Radio::Dongle(dongle.radio_port()))
+                    })?;
+                    (dec, port, "the FreeTouch dongle".to_owned())
+                } else {
+                    let Some(path) = hid::headset_interface(1) else {
+                        log!("no HID interface for the headset's radio: publishing OpenHMD poses");
+                        return None;
+                    };
+                    // SAFETY: the decoder goes to the scoped radio thread, joined before the engine closes
+                    let (dec, file) = radio_resources(|| unsafe { e.radio_decoder() }, || {
+                        match hid::Device::open(&path) {
+                            Ok(f) => Some(Radio::Headset(f)),
+                            Err(err) => {
+                                log!("cannot read the radio at {}: {err}; publishing OpenHMD poses", path.display());
+                                None
+                            }
                         }
-                    }
-                })?;
+                    })?;
+                    (dec, file, path.display().to_string())
+                };
                 // Opening the HID handle already starts a Windows read: mark a startup panic before
                 // its local handle can wait for cancellation while unwinding.
                 let _startup = WorkerExit { failed: &d.failed_worker, worker: ENGINE_WORKER, panic_only: true };
-                log!("publishing cv1touch tracker poses from the radio thread ({}; OpenHMD acquires only)", path.display());
+                log!("publishing cv1touch tracker poses from the radio thread ({source}; OpenHMD acquires only)");
                 let watch = LandmarkWatch::load();
                 let (d, link) = (d, &link);
                 let job = WorkerResources::starting(&d.failed_worker, ENGINE_WORKER, (dec, file, pipe, watch));
@@ -3767,6 +4108,9 @@ fn engine_session(
             }
         });
     });
+    *d.radio.lock().unwrap() = None;
+    *d.dongle.lock().unwrap() = None;
+    *d.dongle_timing.lock().unwrap() = None;
     end_engine_sensors(d);
     deliver_pending_biases(&link, |u| d.save_biases(u));
 }
@@ -3963,6 +4307,12 @@ impl VideoIdle {
         }
         let state = e.video_state();
         let asleep = state != VideoState::Active || self.pending;
+        if settled.is_some()
+            && state == VideoState::Active
+            && d.video_sleep_deep.load(Ordering::Acquire)
+        {
+            d.restart_exposure_grid();
+        }
         if state != VideoState::Active {
             d.video_sleep_deep
                 .store(state == VideoState::Suspended, Ordering::Release);
@@ -7204,6 +7554,25 @@ fn engine_view_changed(prev: Option<&engine::Controller>, next: &engine::Control
         || !f32_bits_eq(p.imu_gyro, next.imu_gyro)
 }
 
+/// What is said when the radio's reads keep failing and the engine reopens.
+fn io_failing_note(dongle: bool) -> &'static str {
+    if dongle {
+        "FreeTouch dongle I/O failing; reopening"
+    } else {
+        "headset I/O failing; reopening"
+    }
+}
+
+/// With a dongle, whether the controllers may power off when idle follows controller sleep: kept
+/// awake when it is 0 (never), allowed otherwise.
+fn keep_controllers_awake(e: &Engine, controller_sleep_s: u32) {
+    if let Some(dongle) = e.dongle() {
+        if let Err(err) = dongle.set_keep_awake(controller_sleep_s == 0) {
+            log!("controller sleep: the FreeTouch dongle: {err}");
+        }
+    }
+}
+
 /// The engine thread's loop for one open engine: OpenHMD's update (its own filter, the acquisition
 /// the tracker relies on, the headset, haptics), each controller's engine view for the radio
 /// thread, and the hands the radio thread does not publish (no tracker body, or no radio thread),
@@ -7232,6 +7601,7 @@ fn engine_loop(
     let mut video_idle = VideoIdle::default();
     let mut video_started = 0u64;
     let mut controller_sleep = opts.controller_idle_timeout_s;
+    keep_controllers_awake(e, controller_sleep);
     d.video_suspended.store(false, Ordering::Release);
     d.video_exempt_until.store(0, Ordering::Release);
     while !d.quit.load(Ordering::Acquire) {
@@ -7253,7 +7623,7 @@ fn engine_loop(
         if !updated {
             failures += 1;
             if failures >= IO_FAILURES_BEFORE_REOPEN {
-                log!("headset I/O failing; reopening");
+                log!("{}", io_failing_note(e.dongle().is_some()));
                 return;
             }
         } else {
@@ -7412,6 +7782,7 @@ fn engine_loop(
                 if let Err(err) = e.set_controller_idle_timeout(controller_sleep) {
                     log!("controller sleep: {err}");
                 }
+                keep_controllers_awake(e, controller_sleep);
             }
             let wanted = !radio || video_wanted(d, video_started, now);
             let target = video_idle.target(sleep, wanted, now);
@@ -8252,6 +8623,28 @@ fn retire_radio_sensor(
 /// frames one at a time, so a report waits for at most one frame. Runs high-priority
 /// `SCHED_OTHER` (`make_high_priority`) on Linux so it yields fairly to VR render/game threads,
 /// with inherited affinity or the explicit `CV1TOUCH_CPUS` selection.
+/// What the radio thread reads: the headset's radio interface, or the dongle's reports.
+enum Radio {
+    Headset(hid::Device),
+    Dongle(dongle::RadioPort),
+}
+
+impl hid::RadioPort for Radio {
+    fn wait(&mut self, waker: &hid::Waker, timeout: Option<Duration>) -> io::Result<hid::Woke> {
+        match self {
+            Radio::Headset(r) => r.wait(waker, timeout),
+            Radio::Dongle(r) => r.wait(waker, timeout),
+        }
+    }
+
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        match self {
+            Radio::Headset(r) => r.try_read(buf),
+            Radio::Dongle(r) => r.try_read(buf),
+        }
+    }
+}
+
 fn radio_main(
     d: &Daemon,
     link: &RadioLink,
@@ -10188,7 +10581,7 @@ fn status_json(d: &Daemon) -> String {
     queue["pending_frames_dropped"] =
         serde_json::json!(d.pending_frames_dropped.load(Ordering::Relaxed));
     format!(
-        "ok {{\"generation\":{},\"shm\":{},\"tracker\":\"{:?}\",\"mode\":\"{}\",\"tilt_deg\":{},\"pin_base_station\":{},\"engine_ready\":{},\"rift\":{},\"calibration_error\":{},\"input_calibration\":{},\"alignment\":{{\"registration\":{},\"render\":[{},{}],\"universe\":{},\"unmeasured_base\":{},\"headset\":{},\"base_pin\":{}}},\"recording_scoped_stop\":true,\"recording_durable_stop\":true,\"recording_status\":{},\"recording\":{},\"recorded\":{},\"dropped\":{},\"write_errors\":{},\"hands\":[{}],\"sensors\":{},\"video_suspended\":{},\"video_sleep_state\":\"{}\",\"controller_sleep_timeout_s\":{},\"sensor_sleep_mode\":\"{}\",\"sensor_deep_sleep_minutes\":{},\"sensors_unsure\":{},\"sensor_pair_unsure\":{},\"moved_base_stations\":{},\"sensor_hotplug\":{},\"sensor_frames_received\":true,\"sensor_video_quality\":true,\"sensor_total\":{},\"sensor_shm_count\":{},\"sensor_shm_truncated\":{},\"camera_queue\":{},\"ignored_sensors\":{},\"calibrated_sensors\":{},\"sensor_streams\":{},\"priority\":{},\"memory_lock\":{}}}",
+        "ok {{\"generation\":{},\"shm\":{},\"tracker\":\"{:?}\",\"mode\":\"{}\",\"tilt_deg\":{},\"pin_base_station\":{},\"engine_ready\":{},\"rift\":{},\"calibration_error\":{},\"input_calibration\":{},\"alignment\":{{\"registration\":{},\"render\":[{},{}],\"universe\":{},\"unmeasured_base\":{},\"headset\":{},\"base_pin\":{}}},\"recording_scoped_stop\":true,\"recording_durable_stop\":true,\"recording_status\":{},\"recording\":{},\"recorded\":{},\"dropped\":{},\"write_errors\":{},\"hands\":[{}],\"sensors\":{},\"video_suspended\":{},\"video_sleep_state\":\"{}\",\"controller_sleep_timeout_s\":{},\"sensor_sleep_mode\":\"{}\",\"sensor_deep_sleep_minutes\":{},\"sensors_unsure\":{},\"sensor_pair_unsure\":{},\"moved_base_stations\":{},\"sensor_hotplug\":{},\"sensor_frames_received\":true,\"sensor_video_quality\":true,\"sensor_total\":{},\"sensor_shm_count\":{},\"sensor_shm_truncated\":{},\"camera_queue\":{},\"ignored_sensors\":{},\"calibrated_sensors\":{},\"sensor_streams\":{},\"priority\":{},\"memory_lock\":{},\"radio\":{}}}", 
         d.shm.generation(),
         serde_json::to_string(d.shm.name()).unwrap(),
         d.tracker,
@@ -10238,6 +10631,7 @@ fn status_json(d: &Daemon) -> String {
         serde_json::to_string(&sensor_streams).unwrap(),
         priority_json(d),
         serde_json::json!(MEMORY_LOCK.get()),
+        radio_json(d),
     )
 }
 
@@ -10504,6 +10898,10 @@ fn handle(d: &Daemon, line: &str) -> String {
             }
             let on = d.base_pin.lock().unwrap().watch.enabled;
             format!("ok {}{unsaved}", if on { "on" } else { "off" })
+        }
+        Ok(Command::Radio(mode)) => {
+            set_radio_mode(d, mode);
+            format!("ok {}{}", mode.name(), save_settings(d))
         }
         Ok(Command::AlignmentReload) => {
             d.registration_reload.store(true, Ordering::Release);
@@ -11584,6 +11982,22 @@ fn main() {
         log!("settings: {e}; using the defaults");
         settings::Settings::default()
     });
+    if let Some(e) = settings::radio_override_error() {
+        log!("radio: {e}");
+    }
+    let radio_override = settings::radio_mode_override();
+    let radio = radio_override.unwrap_or(settings.radio_mode);
+    if !radio.is_auto() {
+        log!(
+            "radio: set to {}{}",
+            radio.name(),
+            if radio_override.is_some() {
+                format!(" by {}", settings::RADIO_ENV)
+            } else {
+                String::new()
+            }
+        );
+    }
     let start_tilt_deg = start_tilt_mdeg(&settings) as f64 / 1000.0;
     if start_tilt_deg != 0.0 {
         log!(
@@ -11690,12 +12104,18 @@ fn main() {
         rift: Mutex::new(RiftState::default()),
         calibration_error: Mutex::new(calibration_error),
         live_universe: std::sync::atomic::AtomicU64::new(0),
+        radio: Mutex::new(None),
+        dongle_timing: Mutex::new(None),
+        dongle: Mutex::new(None),
         base_pin: Mutex::new(BasePin {
             watch: base_pin::Watch::new(settings.pin_base_station),
             ..Default::default()
         }),
         alignment_publish: Mutex::new(()),
         settings_path,
+        dongle_exposure_offset_ns: Mutex::new(settings.dongle_exposure_offset_ns),
+        radio_mode: Mutex::new(settings.radio_mode),
+        radio_override,
         tilt_mdeg: std::sync::atomic::AtomicI32::new(start_tilt_mdeg(&settings)),
         fitted_render: Mutex::new(fitted_render),
         radio_activity: Default::default(),
@@ -14450,6 +14870,9 @@ mod tests {
             rift: Mutex::new(RiftState::default()),
             calibration_error: Mutex::new(None),
             live_universe: std::sync::atomic::AtomicU64::new(0),
+            radio: Mutex::new(None),
+            dongle_timing: Mutex::new(None),
+            dongle: Mutex::new(None),
             base_pin: Mutex::new(BasePin::default()),
             alignment_publish: Mutex::new(()),
             settings_path: std::env::temp_dir()
@@ -14458,6 +14881,9 @@ mod tests {
                     name.trim_start_matches('/')
                 ))
                 .join("settings.json"),
+            dongle_exposure_offset_ns: Mutex::new(None),
+            radio_mode: Mutex::new(settings::RadioMode::Auto),
+            radio_override: None,
             tilt_mdeg: std::sync::atomic::AtomicI32::new(0),
             fitted_render: Mutex::new(FittedRenderOffsets::default()),
             radio_activity: Default::default(),
@@ -19592,12 +20018,23 @@ mod tests {
             handle(&d, "tilt 50"),
             "err tilt must be a number of degrees within +-45"
         );
+        // the file gains an offset, which the daemon takes when it sees the change
+        let mut kept = settings::load(&d.settings_path).unwrap();
+        kept.dongle_exposure_offset_ns = Some(3_500_000);
+        settings::save(&d.settings_path, &kept).unwrap();
+        apply_settings(&d, &kept);
         handle(&d, "tilt 0");
         assert_eq!(d.shm.alignment().unwrap().render_orient, a.render_orient);
         assert_eq!(d.shm.alignment().unwrap().render_pos, a.render_pos);
         assert_eq!(
-            settings::load(&d.settings_path).map(|s| s.tilt_deg),
-            Ok(None)
+            settings::load(&d.settings_path).map(|s| (s.tilt_deg, s.dongle_exposure_offset_ns)),
+            Ok((None, Some(3_500_000)))
+        );
+        // a dongle's pipeline takes the stored offset, the headset's its own
+        assert_eq!(exposure_offset_ns(&d, true), 3_500_000);
+        assert_eq!(
+            exposure_offset_ns(&d, false),
+            pipeline::DEFAULT_EXPOSURE_OFFSET_NS
         );
         let _ = std::fs::remove_dir_all(d.settings_path.parent().unwrap());
     }
@@ -19733,6 +20170,147 @@ mod tests {
         let _ = std::fs::remove_dir_all(d.settings_path.parent().unwrap());
     }
 
+    /// With a dongle, its controller and status records and the frames' arrivals time the
+    /// exposures: once the grid is placed, the engine is given each exposure once, within a poll of
+    /// when it happened, with its stamp and a count that steps by one; the anchor is logged and the
+    /// grid is in `status`. The radio clock takes only stamps newer than its newest, through the
+    /// coalescer the headset's reports go through.
+    #[test]
+    fn a_dongles_clock_times_the_exposures() {
+        const PERIOD_US: u64 = 19_200;
+        const HOST_FROM_DEVICE_NS: u64 = 7_000_000_000;
+        let d = status_daemon();
+        *d.dongle_timing.lock().unwrap() = Some(DongleTiming::default());
+        let take = || d.dongle_timing.lock().unwrap().as_mut()?.pending.take();
+        // a controller record answering an older poll than the status record before it
+        d.dongle_clock(HOST_FROM_DEVICE_NS + 1_000_000, 900, None);
+        d.dongle_clock(
+            HOST_FROM_DEVICE_NS + 2_000_000,
+            1_000,
+            Some(PERIOD_US as u32),
+        );
+        d.dongle_clock(HOST_FROM_DEVICE_NS + 2_100_000, 960, None);
+        // one coalescer window: nothing is pushed until the engine's update flushes the sample
+        // with the least receive delay
+        assert!(d.track_in.lock().unwrap().take_clocks().is_empty());
+        d.flush_hmd_clock();
+        assert_eq!(
+            d.track_in.lock().unwrap().take_clocks(),
+            [(HOST_FROM_DEVICE_NS + 1_000_000, 900)]
+        );
+
+        // exposures at 5 ms + k * period on the dongle clock; frames arrive 70 to 1070 us later,
+        // records 200 to 1200 us after their poll
+        let mut seed = 1u64;
+        let mut jitter = |span: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % span
+        };
+        // A running recording persists the exact monotonic dongle clock samples for replay.
+        let rec_dir = socket_dir::SocketDir::new();
+        let rec_path = rec_dir.path().join("dongle-clock.rec");
+        d.rec.start(&rec_path, HOST_FROM_DEVICE_NS).unwrap();
+        d.dongle_clock(HOST_FROM_DEVICE_NS + 2_500_000, 1_100, None);
+        d.dongle_clock(HOST_FROM_DEVICE_NS + 2_600_000, 1_050, None);
+        d.dongle_clock(
+            HOST_FROM_DEVICE_NS + 3_000_000,
+            1_200,
+            Some(PERIOD_US as u32),
+        );
+        let rec_stats = d.rec.stop();
+        assert_eq!(rec_stats.dropped, 0);
+        assert_eq!(rec_stats.write_errors, 0);
+        let recorded_clocks: Vec<(u64, u32)> = recorder::Reader::open(&rec_path)
+            .unwrap()
+            .filter(|r| r.rtype == recorder::RADIO_CLOCK)
+            .map(|r| {
+                (
+                    r.host_ns,
+                    recorder::decode_radio_clock(&r.payload).expect("valid RADIO_CLOCK"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            recorded_clocks,
+            [
+                (HOST_FROM_DEVICE_NS + 2_500_000, 1_100),
+                (HOST_FROM_DEVICE_NS + 3_000_000, 1_200),
+            ]
+        );
+
+        let (mut poll_us, mut first, mut last) = (2_000u64, None, None::<dongle::Exposure>);
+        for k in 0..400u64 {
+            let exposure_us = 5_000 + k * PERIOD_US;
+            while poll_us < exposure_us + 1_000 {
+                let host = HOST_FROM_DEVICE_NS + poll_us * 1000 + 200_000 + jitter(1_000_000);
+                let period = (poll_us % 10_000 == 0).then_some(PERIOD_US as u32);
+                d.dongle_clock(host, poll_us as u32, period);
+                if let Some(e) = take() {
+                    // on the true grid, told by the poll it was learnt from, within its delay
+                    let p = PERIOD_US as i64;
+                    let off = (e.exposure_us as i64 - 5_000 + p / 2).rem_euclid(p) - p / 2;
+                    let late = poll_us as i64 - e.exposure_us as i64;
+                    assert_eq!(e.poll_us as u64, poll_us);
+                    assert!(off.abs() < 300, "{off} us off the grid");
+                    assert!((-1_500..3_500).contains(&late), "told {late} us after");
+                    if let Some(l) = last {
+                        assert_eq!(e.count, l.count.wrapping_add(1), "once each, in order");
+                    }
+                    first.get_or_insert(k);
+                    last = Some(e);
+                }
+                poll_us += 2_000;
+            }
+            let arrival = HOST_FROM_DEVICE_NS + exposure_us * 1000 + 70_000 + jitter(1_000_000);
+            d.frame(
+                &engine::FrameInfo {
+                    serial: serial_field("C"),
+                    frame_start_host_ns: arrival,
+                    ..Default::default()
+                },
+                1,
+                &[],
+            );
+        }
+        assert!(first.is_some_and(|k| k <= 200), "{first:?}");
+        let last = last.unwrap();
+        assert_eq!(
+            u64::from(last.count),
+            ((1u64 << 32) + u64::from(last.exposure_us)) / PERIOD_US % 65536
+        );
+        // every anchor went to the log
+        let mut timing = d.dongle_timing.lock().unwrap();
+        let t = timing.as_mut().unwrap();
+        assert!(t.exposures.take_anchors().is_empty() && t.exposures.report().anchors >= 1);
+        drop(timing);
+
+        *d.radio.lock().unwrap() = Some(serde_json::json!({"kind": "freetouch"}));
+        let status: serde_json::Value =
+            serde_json::from_str(status_json(&d).strip_prefix("ok ").unwrap()).unwrap();
+        assert_eq!(status["radio"]["exposure"]["period_us"], PERIOD_US);
+        assert!(status["radio"]["exposure"]["anchors"].as_u64() >= Some(1));
+
+        // a headset radio never carries a dongle's exposure report
+        *d.radio.lock().unwrap() = Some(serde_json::json!({"kind": "headset"}));
+        let headset_status: serde_json::Value =
+            serde_json::from_str(status_json(&d).strip_prefix("ok ").unwrap()).unwrap();
+        assert!(headset_status["radio"].get("exposure").is_none());
+
+        // a failed engine open clears any dongle timing chosen for that attempt
+        let mut last_err = String::new();
+        assert!(finish_engine_open::<()>(&d, &mut last_err, Err("nope".into())).is_none());
+        assert!(d.dongle_timing.lock().unwrap().is_none());
+    }
+
+    /// The radio whose reads keep failing is the one named.
+    #[test]
+    fn failing_io_names_the_radio() {
+        assert!(io_failing_note(true).starts_with("FreeTouch dongle I/O failing"));
+        assert!(io_failing_note(false).starts_with("headset I/O failing"));
+    }
+
     /// A source note stays within a page: the beginning and the end are kept.
     #[test]
     fn a_source_note_is_kept_to_a_page() {
@@ -19783,7 +20361,11 @@ mod tests {
             cy: 480.0,
             ..Default::default()
         };
-        let mut p = calibrated_pipeline(&opts, &[sensor("CAMERA1"), sensor("CAMERA10")]);
+        let mut p = calibrated_pipeline(
+            &opts,
+            &[sensor("CAMERA1"), sensor("CAMERA10")],
+            pipeline::DEFAULT_EXPOSURE_OFFSET_NS,
+        );
         assert!(
             p.camera_id("CAMERA1").is_some(),
             "registered as the device spells it"
@@ -27703,6 +28285,154 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(status_json(&d).strip_prefix("ok ").unwrap()).unwrap();
         assert_eq!(value["sensor_streams"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_headset_is_the_radio_and_only_freetouch_ports_are_tried() {
+        let port = |path: &str, name: &str| platform::serial::Candidate {
+            path: path.into(),
+            name: name.into(),
+        };
+        let ports = [
+            port("/dev/ttyACM0", "TinyUSB Device"),
+            port("/dev/ttyACM1", "FreeTouch dongle"),
+        ];
+        use settings::RadioMode::{Auto, Dongle, Headset};
+        let (tries, notes) = dongle_candidates(Auto, false, &ports);
+        assert_eq!(tries, [&ports[1]]);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("/dev/ttyACM0") && notes[0].contains("left alone"));
+        // in auto mode, with a headset plugged in, no port is opened
+        let (tries, notes) = dongle_candidates(Auto, true, &ports);
+        assert!(tries.is_empty());
+        assert!(notes[0].contains("the headset is the controllers' radio"));
+        assert!(dongle_candidates(Auto, true, &ports[..1]).1.is_empty());
+        // set to the headset, a dongle is never opened
+        for headset in [false, true] {
+            let (tries, notes) = dongle_candidates(Headset, headset, &ports);
+            assert!(tries.is_empty());
+            assert!(
+                notes[0].contains("the radio is set to headset"),
+                "{notes:?}"
+            );
+            assert!(dongle_candidates(Headset, headset, &ports[..1])
+                .1
+                .is_empty());
+        }
+        // set to the dongle, it is tried beside a headset too
+        for headset in [false, true] {
+            let (tries, notes) = dongle_candidates(Dongle, headset, &ports);
+            assert_eq!(tries, [&ports[1]]);
+            assert!(notes[0].contains("/dev/ttyACM0"));
+            assert!(dongle_candidates(Dongle, headset, &ports[..1]).0.is_empty());
+        }
+    }
+
+    /// `radio` saves the mode and, when it changes, reopens the engine; `status` always carries
+    /// the radio as an object with the mode, and a dongle's counts without its port.
+    #[test]
+    fn the_radio_mode_is_saved_reopens_the_engine_and_is_in_status() {
+        let d = status_daemon();
+        let radio = |d: &Daemon| -> serde_json::Value {
+            let status: serde_json::Value =
+                serde_json::from_str(status_json(d).strip_prefix("ok ").unwrap()).unwrap();
+            status["radio"].clone()
+        };
+        assert_eq!(
+            radio(&d),
+            serde_json::json!({"kind": null, "mode": "auto", "mode_override": null})
+        );
+        assert_eq!(radio_mode(&d), settings::RadioMode::Auto);
+        let revision = d.engine_requested.load(Ordering::Acquire);
+        assert_eq!(handle(&d, "radio dongle"), "ok dongle");
+        assert_eq!(d.engine_requested.load(Ordering::Acquire), revision + 1);
+        assert!(d.reopen.swap(false, Ordering::AcqRel));
+        assert_eq!(radio_mode(&d), settings::RadioMode::Dongle);
+        assert_eq!(
+            settings::load(&d.settings_path).map(|s| s.radio_mode),
+            Ok(settings::RadioMode::Dongle)
+        );
+        // the same mode again, or the file the daemon wrote, changes nothing
+        assert_eq!(handle(&d, "radio dongle"), "ok dongle");
+        apply_settings(&d, &settings::load(&d.settings_path).unwrap());
+        assert_eq!(d.engine_requested.load(Ordering::Acquire), revision + 1);
+        assert!(!d.reopen.load(Ordering::Acquire));
+        // a file changed by hand reopens it
+        let mut s = settings::load(&d.settings_path).unwrap();
+        s.radio_mode = settings::RadioMode::Headset;
+        apply_settings(&d, &s);
+        assert_eq!(d.engine_requested.load(Ordering::Acquire), revision + 2);
+        assert!(handle(&d, "radio usb").starts_with("err usage: radio"));
+
+        *d.radio.lock().unwrap() = Some(serde_json::json!({
+            "kind": "freetouch", "firmware": "3.1", "firmware_newer": false,
+        }));
+        let r = radio(&d);
+        assert_eq!(r["kind"], "freetouch");
+        assert_eq!(r["mode"], "headset");
+        assert_eq!(
+            (r["drops"].as_u64(), r["faults"].as_u64()),
+            (Some(0), Some(0))
+        );
+        assert!(r.get("exposure").is_none(), "no timing, no exposure report");
+        let text = r.to_string();
+        assert!(!text.contains("/dev/") && !text.contains("tty"), "{text}");
+        let _ = std::fs::remove_dir_all(d.settings_path.parent().unwrap());
+    }
+
+    /// Set to the dongle, with none usable, the engine does not open on the headset: status says
+    /// what it waits for.
+    #[test]
+    fn set_to_the_dongle_the_engine_waits_for_one() {
+        let d = status_daemon();
+        let mut last_err = String::new();
+        assert!(
+            finish_engine_open::<()>(&d, &mut last_err, Err(WAITING_FOR_DONGLE.into())).is_none()
+        );
+        assert_eq!(
+            d.rift.lock().unwrap().error.as_deref(),
+            Some("waiting for a FreeTouch dongle (radio is set to dongle)")
+        );
+    }
+
+    /// Sensor video waking from deep sleep restarts its streams: the dongle's exposure grid is
+    /// placed again. A wake from fast sleep leaves it.
+    #[test]
+    fn a_wake_from_deep_sleep_places_the_dongles_exposure_grid_again() {
+        let d = status_daemon();
+        let e = FakeVideo::default();
+        let mut v = VideoIdle::default();
+        *d.dongle_timing.lock().unwrap() = Some(DongleTiming {
+            newest_us: Some(5),
+            announced: Some(7),
+            pending: Some(dongle::Exposure {
+                poll_us: 1,
+                exposure_us: 1,
+                count: 7,
+                host_ns: 1,
+            }),
+            ..Default::default()
+        });
+        let mut at = 0;
+        let mut settle = |state| {
+            at += 1;
+            v.step(&d, &e, state, at);
+            e.finish();
+            at += 1;
+            v.step(&d, &e, state, at);
+        };
+        settle(VideoState::Standby);
+        settle(VideoState::Active);
+        let announced = |d: &Daemon| d.dongle_timing.lock().unwrap().as_ref().unwrap().announced;
+        assert_eq!(announced(&d), Some(7));
+        settle(VideoState::Suspended);
+        assert_eq!(announced(&d), Some(7));
+        settle(VideoState::Active);
+        let timing = d.dongle_timing.lock().unwrap();
+        let t = timing.as_ref().unwrap();
+        assert!(t.announced.is_none() && t.pending.is_none());
+        // the radio clock's filter is not the sensors'
+        assert_eq!(t.newest_us, Some(5));
     }
 
     #[test]

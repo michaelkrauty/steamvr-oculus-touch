@@ -1,7 +1,7 @@
 # Architecture
 
 ```text
-CV1 headset radio / USB sensors
+CV1 headset or FreeTouch dongle radio / USB sensors
           │
           ▼
 Modified OpenHMD engine (C, third_party/openhmd)
@@ -20,8 +20,9 @@ SteamVR driver (C++, driver/)
   poses, inputs, touch, battery, haptics
 ```
 
-- **Engine.** Opens the headset's radio and the sensors, reads IMU samples and factory calibration from the controllers, captures sensor frames and finds the LED blobs in them. The changes to upstream OpenHMD are listed in [its vendor notes](../third_party/openhmd/CV1TOUCH-VENDOR.md).
+- **Engine.** Opens the CV1 headset's radio and the sensors, reads IMU samples and factory calibration from the controllers, captures sensor frames and finds the LED blobs in them. The changes to upstream OpenHMD are listed in [its vendor notes](../third_party/openhmd/CV1TOUCH-VENDOR.md).
 - **Daemon.** `cv1touchd` matches blobs to the controllers' LEDs, fuses them with the IMU in an error-state Kalman filter (`src/track`), and publishes poses. It runs outside SteamVR so device reconnects and tracking work never stall SteamVR's server.
+- **FreeTouch dongle.** In place of the CV1 headset's radio, the daemon can use a [FreeTouch dongle](no-headset.md). `src/freetouch.rs` implements the dongle's serial protocol, `src/dongle.rs` finds the dongle, runs it on its own thread and serves its radio reports, calibration reads, haptics and pairing, and `src/track/exposure.rs` times the sensors' camera exposures from the dongle's 32-bit clock, since the dongle sends no exposure stamps.
 - **Driver.** A thin SteamVR driver that reads the shared memory and sends haptics and base-station reports back over the control socket.
 - **Tool.** `cv1touch` runs setup, calibration, diagnostics and offline replay, talking to the daemon over the control socket.
 - **Desktop app.** `cv1touch-gui` (`gui/`) provides the system tray icon, status window, guided setup, pairing UI and live sensor views. It polls the daemon via `cv1touch` and the control socket's `preview` command.
@@ -78,6 +79,6 @@ cv1touchd --supervise [OPTIONS]
 
 - The systemd service runs `cv1touchd` directly. `--supervise` runs it as a child that is restarted after a failure, with its output in a log file; the Windows install uses this.
 - `CV1TOUCH_CPUS=2,4-6` restricts the daemon to those CPUs; by default it inherits the process's CPUs. On Linux it raises the priority of its radio and USB threads (nice -15 and -10), directly if its limits allow it or through rtkit, and asks again if the priority is lost. It locks its memory only if `RLIMIT_MEMLOCK` is unlimited. See [Priority limits](setup.md#priority-limits-optional).
-- `settings.json` in the configuration folder holds `tilt_deg` (set by `cv1touch tilt`) and `pin_base_station`.
+- `settings.json` in the configuration folder holds `tilt_deg` (set by `cv1touch tilt`), `pin_base_station` and `radio_mode` (set by `cv1touch radio`; `CV1TOUCH_RADIO` overrides it).
 - `cv1touch test-inject on` allows synthetic input (`cv1touch inject`) for ten minutes, for automated tests. It reaches whatever application has focus.
 - `cv1touch status --json` gives the full state: hands, every sensor with its frame and drop counters, startup and hot-plug status, logging status, thread priority (`priority`) and whether memory is locked (`memory_lock`).

@@ -313,6 +313,11 @@ bool rift_tracker_images_unwanted(rift_tracker_ctx *ctx)
 	(void)ctx;
 	return false;
 }
+void rift_tracker_take_radio_exposure(rift_tracker_ctx *ctx, const ohmd_cv1touch_radio *radio)
+{
+	(void)ctx; (void)radio;
+	CHECK(false);
+}
 static void reset(enum cache_case failure, ohmd_context *ctx)
 {
 	scenario = failure;

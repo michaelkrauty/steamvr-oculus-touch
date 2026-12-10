@@ -9,7 +9,7 @@ A Rust daemon tracks the controllers from the CV1 sensors and the controllers' I
 ## What you need
 
 - Oculus Rift CV1 Touch controllers. Rift S and Quest controllers are unsupported.
-- An Oculus Rift CV1 headset. Only the USB connection is needed (the headset serves as the transceiver for the controllers, so no HDMI connection is necessary).
+- An Oculus Rift CV1 headset (USB only, no HDMI needed) or a [FreeTouch USB dongle](docs/no-headset.md) to serve as the controllers' radio.
 - Two or more CV1 sensors with overlapping views of the play area.
 - Your VR headset (not the Rift; the one you're going to put on your face to play VR).
 - Linux x86-64 or Windows 11 x64. On Linux the default install runs the daemon as a systemd user service.
@@ -40,7 +40,7 @@ The installer builds `cv1touch`, `cv1touchd` and `cv1touch-gui` from source, ins
 
 Open **cv1touch** from the Start menu (Windows) or application menu (Linux), or run `cv1touch-gui --open`:
 
-1. If your controllers are not paired to the CV1 headset yet, open **Settings → Pair controllers** to pair them.
+1. If your controllers are not paired to your CV1 headset or FreeTouch dongle yet, open **Settings → Pair controllers** to pair them.
 2. Choose **Set up…** to calibrate and align your Touch controllers. The setup wizard walks you through every step from start to finish and remembers completed stages.
 3. Use **Overview** and **Stats** to check tracking health, **Sensor views** to inspect live infrared views, and **Save report** if you need help troubleshooting.
 

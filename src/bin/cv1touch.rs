@@ -88,9 +88,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("tilt", "tilt [DEGREES]"),
     ("sleep", "sleep [controllers SECONDS|never | sensors fast|deep|off | deep MINUTES|never]   (when idle controllers and sensors sleep)"),
     ("pin-base-station", "pin-base-station [on|off]   (SteamVR starts tracking the headset from a base station headset alignment measured; on by default)"),
+    ("radio", "radio [auto|headset|dongle]   (the controllers' radio: a Rift CV1 headset or a FreeTouch dongle; auto by default, CV1TOUCH_RADIO overrides it)"),
     ("report", "report [--out PATH] [--json] [--no-open]   (one file with the logs and settings, for someone helping you)"),
     ("stop", "stop   (stops the daemon, and its supervisor, and waits until they have ended)"),
-    ("pair", "pair [--check [--json] | --listen | --normal | --events]   (pair Touch controllers to the CV1 headset)"),
+    ("pair", "pair [--check [--json] | --listen | --normal | --events]   (pair Touch controllers to the CV1 headset or a FreeTouch dongle)"),
     ("sensors", "sensors | sensors install | sensors remove   (whether each sensor can be opened; install and remove: Windows, the sensors' USB driver)"),
     ("finish-setup", "finish-setup [--json]   (Windows: the sensors' driver and the SteamVR registration, as the installer does them)"),
     ("calibration", "calibration capture|provisional|load PATH"),
@@ -139,12 +140,13 @@ fn user_help() -> String {
     format!(
         "cv1touch: Oculus Rift CV1 Touch controllers in SteamVR.\n\n\
          \x20 cv1touch setup         set everything up, step by step; run this first\n\
-         \x20 cv1touch pair          pair Touch controllers to the CV1 headset\n\
+         \x20 cv1touch pair          pair Touch controllers to the CV1 headset or a FreeTouch dongle\n\
          \x20 cv1touch doctor        check the installation and say what to fix\n\
          \x20 cv1touch status        show the sensors and controllers, updated live\n\
          \x20 cv1touch input-test    check the buttons, triggers and sticks while SteamVR runs\n\
          \x20 cv1touch tilt [DEGREES]  show or set controller tilt for games that hold things at the wrong angle\n\
          \x20 cv1touch sleep         show or set when idle controllers and sensors sleep\n\
+         \x20 cv1touch radio         show or set the controllers' radio: headset, dongle or auto\n\
          \x20 cv1touch report        save the logs and settings in one file, for someone helping you\n\
          \x20 cv1touch stop          stop the cv1touch background daemon\n\
          {sensors}\n\
@@ -407,6 +409,106 @@ fn pin_base_station_with(
 /// asked to stop, or ran but never answered; 1 means it could not be reached at all, or refused.
 const STILL_RUNNING: i32 = 2;
 
+/// `cv1touch radio [auto|headset|dongle]`: the radio the controllers are reached through. Set
+/// through the daemon, which saves it and reopens on the radio it chooses, or, while the daemon
+/// isn't running, in the settings file it reads when it starts. Shown with the radio in use and
+/// any `CV1TOUCH_RADIO` override, from the daemon's status or else the settings file.
+fn radio(set: Option<&str>) -> i32 {
+    use cv1touch::settings::{self, RadioMode};
+    let set = match set.map(RadioMode::parse) {
+        Some(None) => usage(),
+        set => set.flatten(),
+    };
+    let request = |line: &str| daemon_request(line, Duration::from_secs(5));
+    match radio_with(
+        set,
+        &settings::default_path(),
+        settings::radio_mode_override(),
+        request,
+    ) {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(error) => {
+            eprintln!("cv1touch: {error}");
+            1
+        }
+    }
+}
+
+/// `radio` with the settings file at `path`, this environment's `CV1TOUCH_RADIO` (`local`, which
+/// only a daemon started from it takes) and the daemon reached through `request`.
+fn radio_with(
+    set: Option<cv1touch::settings::RadioMode>,
+    path: &Path,
+    local: Option<cv1touch::settings::RadioMode>,
+    mut request: impl FnMut(&str) -> io::Result<String>,
+) -> Result<String, String> {
+    use cv1touch::settings::{self, RadioMode};
+    let down = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        )
+    };
+    let mut note = String::new();
+    if let Some(mode) = set {
+        match request(&control::Command::radio_line(mode)) {
+            Ok(reply) => match reply.strip_prefix("ok ") {
+                Some(rest) if rest.starts_with(mode.name()) => {
+                    note = rest[mode.name().len()..].to_string();
+                }
+                _ => return Err(format!("cv1touchd: {reply}")),
+            },
+            Err(e) if down(&e) => {
+                let mut s = settings::load(path)?;
+                s.radio_mode = mode;
+                settings::save(path, &s)?;
+                note = " (cv1touchd uses it when it starts)".into();
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let (mode, forced, in_use) = match request("status") {
+        Ok(reply) => {
+            let status: serde_json::Value = reply
+                .strip_prefix("ok ")
+                .and_then(|json| serde_json::from_str(json).ok())
+                .ok_or_else(|| format!("cv1touchd: {reply}"))?;
+            let radio = &status["radio"];
+            let mode = radio["mode"]
+                .as_str()
+                .and_then(RadioMode::parse)
+                .ok_or("cv1touchd is too old to choose the controllers' radio: update it")?;
+            let forced = radio["mode_override"].as_str().and_then(RadioMode::parse);
+            let in_use = match radio["kind"].as_str() {
+                Some("headset") => "the Rift CV1 headset".to_string(),
+                Some("freetouch") => format!(
+                    "the FreeTouch dongle (firmware {})",
+                    radio["firmware"].as_str().unwrap_or("unknown")
+                ),
+                _ => status::rift_problem(&status)
+                    .map_or_else(|| "none yet".to_string(), |p| format!("none: {p}")),
+            };
+            (mode, forced, in_use)
+        }
+        Err(e) if down(&e) => (
+            settings::load(path)?.radio_mode,
+            local,
+            "none (cv1touchd is not running)".to_string(),
+        ),
+        Err(e) => return Err(e.to_string()),
+    };
+    let forced = forced.map_or_else(String::new, |f| {
+        format!(", overridden by {}={}", settings::RADIO_ENV, f.name())
+    });
+    Ok(format!(
+        "Radio: {}{forced}{note}\nIn use: {in_use}",
+        mode.name()
+    ))
+}
+
 /// `cv1touch stop`: asks the daemon to stop, then waits until it, and a supervisor running it,
 /// have ended (10 s at most), so that what comes next, an uninstaller say, finds their files
 /// free. Each holds a lock in the runtime directory while it runs: this user's daemon, not
@@ -569,7 +671,7 @@ fn json_status() -> i32 {
 /// A check `doctor` makes: its name, whether it passed, and what it looked at or found.
 type DoctorCheck = (&'static str, bool, String);
 
-/// The Oculus USB vendor: the headset, its sensors and the Touch controllers' dongle.
+/// The Oculus USB vendor: the headset and its sensors.
 const OCULUS: u16 = 0x2833;
 
 /// The Rift CV1 headset's USB product ID.
@@ -618,12 +720,45 @@ fn newest_valid_backup(path: &Path) -> Option<PathBuf> {
 }
 
 /// Why the headset can't be used now, for setup: it is not on USB, or the daemon's last open of
-/// it failed.
+/// it failed. Without a headset as the radio, only the daemon's reason it has no radio.
 fn rift_unusable(status: Option<&serde_json::Value>) -> Option<String> {
+    if headset_not_needed(status, local_radio_mode) {
+        return status.and_then(status::rift_problem);
+    }
     headset_check(status, || platform::usb::devices(OCULUS))
         .filter(|(_, ok, _)| !ok)
         .map(|(_, _, detail)| detail)
         .or_else(|| status.and_then(status::rift_problem))
+}
+
+/// The radio mode a daemon started from here would use: `CV1TOUCH_RADIO`, else the settings
+/// file's.
+fn local_radio_mode() -> cv1touch::settings::RadioMode {
+    use cv1touch::settings;
+    settings::radio_mode_override().unwrap_or_else(|| {
+        settings::load(&settings::default_path())
+            .map(|s| s.radio_mode)
+            .unwrap_or_default()
+    })
+}
+
+/// Whether the Rift CV1 headset need not be on USB: a FreeTouch dongle is the controllers'
+/// radio, or the radio is set to one, as the daemon's status says, or without a daemon, as
+/// `local` does. A daemon too old to say needs the headset.
+fn headset_not_needed(
+    status: Option<&serde_json::Value>,
+    local: impl FnOnce() -> cv1touch::settings::RadioMode,
+) -> bool {
+    use cv1touch::settings::RadioMode;
+    let mode = match status.map(|s| &s["radio"]) {
+        Some(radio) if radio["kind"] == "freetouch" => return true,
+        Some(radio) => radio["mode_override"]
+            .as_str()
+            .or_else(|| radio["mode"].as_str())
+            .and_then(RadioMode::parse),
+        None => Some(local()),
+    };
+    mode == Some(RadioMode::Dongle)
 }
 
 /// The headset check for doctor and setup: passed while the daemon has the headset open, else
@@ -718,8 +853,10 @@ fn doctor_checks() -> (Vec<DoctorCheck>, Option<serde_json::Value>) {
         Err(e) => e.to_string(),
     };
     let daemon = daemon.ok().flatten();
-    if let Some(check) = headset_check(daemon.as_ref(), || platform::usb::devices(OCULUS)) {
-        checks.insert(0, check);
+    if !headset_not_needed(daemon.as_ref(), local_radio_mode) {
+        if let Some(check) = headset_check(daemon.as_ref(), || platform::usb::devices(OCULUS)) {
+            checks.insert(0, check);
+        }
     }
     checks.push(("daemon", daemon.is_some(), detail));
     if daemon.is_some() || !stream_ok {
@@ -763,6 +900,18 @@ fn daemon_checks(
     }
     if let Some((ok, note)) = status::sensor_stream_health_check(status, explained) {
         checks.push(("sensor_stream_health", ok, note));
+    }
+    match (
+        status["radio"]["kind"].as_str(),
+        status::dongle_check_note(status),
+    ) {
+        (_, Some(note)) => checks.push(("radio", true, note)),
+        (Some("headset"), None) => checks.push((
+            "radio",
+            true,
+            "the Rift headset is the controllers' radio".into(),
+        )),
+        _ => {}
     }
     if let Some(note) = status::other_headset_note(status) {
         checks.push(("headset", true, format!("warning: {note}")));
@@ -1298,6 +1447,9 @@ fn status_board(shm_name: &str) -> i32 {
             push_line(&mut frame, &note);
         }
         if let Some(note) = complete.as_ref().and_then(status::scheduling_note) {
+            push_line(&mut frame, &note);
+        }
+        if let Some(note) = complete.as_ref().and_then(status::dongle_note) {
             push_line(&mut frame, &note);
         }
         if let Some(note) = complete.as_ref().and_then(status::other_headset_note) {
@@ -8150,6 +8302,8 @@ fn main() {
         ["pin-base-station"] => pin_base_station(None),
         ["pin-base-station", "on"] => pin_base_station(Some(true)),
         ["pin-base-station", "off"] => pin_base_station(Some(false)),
+        ["radio"] => radio(None),
+        ["radio", mode] => radio(Some(mode)),
         ["vr-pulse", index] => vr_pulse(index, "300"),
         ["vr-pulse", index, ms] => vr_pulse(index, ms),
         ["fit-render"] => fit_render(None),
@@ -9610,6 +9764,120 @@ mod tests {
                 && checks[2]
                     .2
                     .starts_with("warning: SteamVR is waiting to see base station LHB-0000000A")
+        );
+    }
+
+    /// With a FreeTouch dongle as the radio, doctor names it and asks nothing of the headset:
+    /// no headset USB check and no headset failure, even with an open that failed earlier.
+    #[test]
+    fn doctor_passes_with_a_freetouch_dongle_as_the_radio() {
+        use cv1touch::settings::RadioMode;
+        let mut status = serde_json::json!({
+            "rift": {"open": false, "error": "no Rift CV1 found"},
+            "radio": {"kind": "freetouch", "mode": "auto", "mode_override": null, "firmware": "3.1", "firmware_newer": false, "drops": 0, "faults": 0},
+            "sensors": [],
+        });
+        let none = std::collections::BTreeSet::new();
+        let checks = daemon_checks(&status, &none);
+        assert!(checks.iter().all(|c| c.0 != "headset"), "{checks:?}");
+        assert!(checks.contains(&(
+            "radio",
+            true,
+            "the FreeTouch dongle (firmware 3.1) is the controllers' radio".into()
+        )));
+        let never = || panic!("the daemon says");
+        assert!(headset_not_needed(Some(&status), never));
+        // set to the dongle and waiting for one: no headset USB check, but the wait is said
+        status["radio"] =
+            serde_json::json!({"kind": null, "mode": "dongle", "mode_override": null});
+        status["rift"]["error"] = "waiting for a FreeTouch dongle (radio is set to dongle)".into();
+        assert!(headset_not_needed(Some(&status), never));
+        let checks = daemon_checks(&status, &none);
+        assert!(checks.contains(&(
+            "headset",
+            false,
+            "waiting for a FreeTouch dongle (radio is set to dongle)".into()
+        )));
+        // an override to the headset, auto, or a daemon too old to say: the headset is checked
+        status["radio"]["mode_override"] = "headset".into();
+        assert!(!headset_not_needed(Some(&status), never));
+        status["radio"] = serde_json::json!({"kind": null, "mode": "auto", "mode_override": null});
+        assert!(!headset_not_needed(Some(&status), never));
+        assert!(!headset_not_needed(Some(&serde_json::json!({})), never));
+        // without a daemon, as this environment and the settings say
+        assert!(headset_not_needed(None, || RadioMode::Dongle));
+        assert!(!headset_not_needed(None, || RadioMode::Auto));
+    }
+
+    /// `radio` sets the mode through a running daemon or, with none, in the settings file, and
+    /// shows the mode, any override and the radio in use.
+    #[test]
+    fn radio_goes_through_the_daemon_or_the_settings_file() {
+        use cv1touch::settings::{self, RadioMode};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let status = |radio: serde_json::Value| {
+            format!(
+                "ok {}",
+                serde_json::json!({"radio": radio, "rift": {"open": true}})
+            )
+        };
+        let mut sent = Vec::new();
+        let text = super::radio_with(Some(RadioMode::Dongle), &path, None, |line| {
+            sent.push(line.to_string());
+            Ok(if line == "status" {
+                status(serde_json::json!({"kind": "freetouch", "firmware": "3.1", "mode": "dongle", "mode_override": null}))
+            } else {
+                "ok dongle".into()
+            })
+        })
+        .unwrap();
+        assert_eq!(sent, ["radio dongle", "status"]);
+        assert_eq!(
+            text,
+            "Radio: dongle\nIn use: the FreeTouch dongle (firmware 3.1)"
+        );
+        assert!(!path.exists(), "the daemon saves it, not the command");
+        let text = super::radio_with(None, &path, None, |_| {
+            Ok(status(serde_json::json!({"kind": "headset", "mode": "dongle", "mode_override": "headset"})))
+        })
+        .unwrap();
+        assert_eq!(
+            text,
+            "Radio: dongle, overridden by CV1TOUCH_RADIO=headset\nIn use: the Rift CV1 headset"
+        );
+        let down = |_: &str| Err(io::Error::new(io::ErrorKind::ConnectionRefused, "down"));
+        settings::save(
+            &path,
+            &settings::Settings {
+                tilt_deg: Some(5.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let text = super::radio_with(Some(RadioMode::Headset), &path, None, down).unwrap();
+        assert_eq!(
+            text,
+            "Radio: headset (cv1touchd uses it when it starts)\nIn use: none (cv1touchd is not running)"
+        );
+        assert_eq!(
+            settings::load(&path).map(|s| (s.radio_mode, s.tilt_deg)),
+            Ok((RadioMode::Headset, Some(5.0)))
+        );
+        let text = super::radio_with(None, &path, Some(RadioMode::Auto), down).unwrap();
+        assert!(
+            text.starts_with("Radio: headset, overridden by CV1TOUCH_RADIO=auto"),
+            "{text}"
+        );
+        // an older daemon refuses the command or does not say
+        assert!(
+            super::radio_with(Some(RadioMode::Auto), &path, None, |_| Ok(
+                "err unknown command".into()
+            ))
+            .is_err()
+        );
+        assert!(
+            super::radio_with(None, &path, None, |_| Ok(status(serde_json::Value::Null))).is_err()
         );
     }
 
