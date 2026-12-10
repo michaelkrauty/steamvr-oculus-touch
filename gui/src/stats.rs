@@ -64,7 +64,7 @@ fn tip(key: &str) -> &'static str {
         "Universe" => "SteamVR's ID for the tracked space. If your headset starts a new tracking space or Room Setup runs again, the headset alignment may need redoing.",
         "Base pin" => "The base station cv1touch has SteamVR track the headset from, so that the alignment stays valid, and who set it.",
         // Controller calibration.
-        "Left model offset" | "Right model offset" => "How well the controller's 3D model lines up with its tracked LEDs, as an RMS in millimeters, and how many LEDs the fit used. Lower is better.",
+        "Left model" | "Right model" => "The controller model offset: how well the controller's 3D model lines up with its tracked LEDs, as an RMS in millimeters, and how many LEDs the fit used. Lower is better.",
         "Left input" | "Right input" => "Whether the controller's trigger, grip and thumbstick ranges use your input calibration or the factory values.",
         // Daemon.
         "Mode" => "What the daemon tracks with: calibrated is the saved room calibration, provisional a rough placement of the sensors before there is one, and capture is setup logging calibration data.",
@@ -79,8 +79,9 @@ fn tip(key: &str) -> &'static str {
         "Logging" => "A tracking log the daemon is writing, for diagnosis.",
         // Radio.
         "Radio" => "The radio the Touch controllers talk to: the Rift CV1 headset or a FreeTouch USB dongle.",
-        "Radio choice" => "Which radio the daemon looks for. Automatic prefers the Rift headset when both are plugged in. Change it in Settings under Controller radio.",
+        "Radio choice" => "Which radio the daemon looks for. Automatic uses whichever is plugged in; with both, it prefers the one with paired controllers, else the Rift headset. Change it in Settings under Controller radio.",
         "Connected" => "Which radios are plugged in, whether or not the daemon is using them.",
+        "Paired" => "Which hands have a controller paired to the radio in use, as seen this session or remembered from earlier ones.",
         "Dongle error" => "Why the daemon could not open a connected FreeTouch dongle.",
         "Firmware" => "The FreeTouch dongle's firmware version, and whether it is newer than the versions cv1touch was tested with.",
         "USB drops" => "Reports lost on the USB connection since the dongle was opened. A few are normal; a rising count points to a USB port or cable problem.",
@@ -470,6 +471,9 @@ fn radio_stats(ui: &mut Ui, status: &Value) {
             None,
         ),
     ];
+    if let Some(paired) = model::paired_hands(status) {
+        rows.push(("Paired", paired.to_owned(), None));
+    }
     if let Some(error) = model::radio_dongle_error(status) {
         rows.push(("Dongle error", error.to_owned(), Some(Level::Warning)));
     }
@@ -646,8 +650,8 @@ fn room_stats(ui: &mut Ui, config: &ConfigStats, status: Option<&Value>) {
         kv(
             ui,
             &[
-                ("Left model offset", fit("left")),
-                ("Right model offset", fit("right")),
+                ("Left model", fit("left")),
+                ("Right model", fit("right")),
                 ("Left input", calibrated(0)),
                 ("Right input", calibrated(1)),
             ],
@@ -972,6 +976,7 @@ mod tests {
             "Radio",
             "Radio choice",
             "Connected",
+            "Paired",
             "Dongle error",
             "Radio slot",
             "Signal",

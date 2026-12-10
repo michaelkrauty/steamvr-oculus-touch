@@ -236,9 +236,24 @@ fn scenario(name: &str) -> Scene {
             }
             snap.hand_rates = [None, None];
         }
-        "overview-never-heard" => {
+        "overview-asleep-cold" => {
             for hand in status["hands"].as_array_mut().unwrap() {
                 hand["flags"] = json!(0);
+                hand["paired"] = json!(true);
+                hand["battery_percent"] = json!(null);
+            }
+            status["radio"]["paired_radios"] = json!(["headset"]);
+            snap.hand_rates = [None, None];
+        }
+        "overview-unpaired-dongle" => {
+            status["radio"] = json!({"kind": "freetouch", "mode": "auto", "mode_override": null,
+                "detected": ["dongle"], "paired_radios": ["headset"], "firmware": "3.1",
+                "firmware_newer": false, "drops": 0, "faults": 0,
+                "exposure": {"period_us": 19200, "anchors": 1, "jumps": 0}});
+            status["rift"] = json!({"open": false, "error": "no Rift CV1 found"});
+            for hand in status["hands"].as_array_mut().unwrap() {
+                hand["flags"] = json!(0);
+                hand["paired"] = json!(false);
                 hand["battery_percent"] = json!(null);
             }
             snap.hand_rates = [None, None];
@@ -253,6 +268,8 @@ fn scenario(name: &str) -> Scene {
             status["hands"][0]["rssi_dbm"] = json!(-48);
             status["hands"][1]["slot"] = json!(2);
             status["hands"][1]["rssi_dbm"] = json!(-52);
+            status["hands"][0]["paired"] = json!(true);
+            status["hands"][1]["paired"] = json!(false);
             snap.doctor.as_mut().unwrap()["checks"][1] = json!({"name": "headset_usb",
                 "ok": false, "detail": "The Rift headset could not be opened."});
         }
@@ -351,7 +368,7 @@ fn scenario(name: &str) -> Scene {
     }
 }
 
-const SCENARIOS: [(&str, &[&str]); 15] = [
+const SCENARIOS: [(&str, &[&str]); 16] = [
     (
         "overview-playing",
         &[
@@ -383,22 +400,36 @@ const SCENARIOS: [(&str, &[&str]); 15] = [
             "The FreeTouch dongle is not plugged in.",
             "Controller radio…",
             "Waiting for radio",
-            "Not heard from",
+            "Asleep",
         ],
     ),
     (
-        "overview-never-heard",
+        "overview-asleep-cold",
         &[
             "Ready to play",
-            "The controllers have not been heard from.",
-            "Pair controllers…",
-            "Not heard from",
+            "Asleep",
+            "Press a button to wake.",
+            "!What to do",
+            "!Pair",
+        ],
+    ),
+    (
+        "overview-unpaired-dongle",
+        &[
+            "Controllers not paired",
+            "via FreeTouch dongle",
+            "Not paired",
+            "No controller paired to this radio yet.",
+            "Pair…",
+            "!What to do",
+            "!Asleep",
         ],
     ),
     (
         "stats-dongle",
         &[
             "Radio choice",
+            "Paired",
             "Radio slot",
             "Signal",
             "-48 dBm",
@@ -434,7 +465,7 @@ const SCENARIOS: [(&str, &[&str]); 15] = [
             "FreeTouch dongle",
             "In use: Rift CV1 headset",
             "Pair controllers…",
-            "Align controllers to headset (15 s)…",
+            "Align to headset…",
             "Buttons and sticks…",
         ],
     ),
@@ -444,7 +475,7 @@ const SCENARIOS: [(&str, &[&str]); 15] = [
             "Let controllers sleep when idle",
             "Uses the controllers' built-in timeout (~60 s) on a FreeTouch dongle.",
             "In use: FreeTouch dongle (firmware 3.1)",
-            "Also connected: Rift CV1 headset",
+            "In use: FreeTouch dongle (firmware 3.1) · Rift CV1 headset also connected",
             "Install",
         ],
     ),
@@ -465,7 +496,10 @@ const SCENARIOS: [(&str, &[&str]); 15] = [
             "Off",
         ],
     ),
-    ("overview-asleep", &["Asleep", "Press a button to wake it."]),
+    (
+        "overview-asleep",
+        &["Ready to play", "Asleep", "Press a button to wake.", "!What to do"],
+    ),
     (
         "overview-warning-inline-fix",
         &[
@@ -576,11 +610,18 @@ fn screenshots_show_each_state_and_the_overview_fits_without_scrolling_or_waste(
                     let icons = icons.get_or_insert_with(|| Icons::load(ctx));
                     window::draw(ui, &view(&scene, icons, notice), &mut draw_tab)
                 });
+                // A leading `!` marks text that must not show.
                 for text in expected {
-                    assert!(
-                        labels.iter().any(|l| l.contains(text)),
-                        "{name}: missing {text:?} in {labels:?}"
-                    );
+                    match text.strip_prefix('!') {
+                        Some(text) => assert!(
+                            !labels.iter().any(|l| l.contains(text)),
+                            "{name}: shows {text:?} in {labels:?}"
+                        ),
+                        None => assert!(
+                            labels.iter().any(|l| l.contains(text)),
+                            "{name}: missing {text:?} in {labels:?}"
+                        ),
+                    }
                 }
                 assert!(
                     labels.iter().any(|l| l.contains(window::VERSION)),
@@ -731,6 +772,32 @@ fn no_text_overlaps_in_any_state() {
 /// the dongle offers no sleep timeout, and the radio choice stays usable without the daemon.
 #[test]
 fn settings_fit_the_minimum_size() {
+    // At the default width the maintenance shortcuts share one row.
+    for name in ["settings-tab", "settings-dongle"] {
+        let scene = scenario(name);
+        let mut icons = None;
+        let (_, _, _, boxes) = render_boxes(
+            egui::Theme::Dark,
+            [window::SIZE[0], 3200.0],
+            1.0,
+            &mut |ui: &mut egui::Ui, ctx: &egui::Context| {
+                let icons = icons.get_or_insert_with(|| Icons::load(ctx));
+                window::draw(ui, &view(&scene, icons, None), &mut Tab::Settings)
+            },
+        );
+        let top = |label: &str| {
+            let found = boxes.iter().find(|(l, _)| l == label);
+            found.and_then(|(_, r)| *r).map(|r| r.y0)
+        };
+        let tops = [
+            "Pair controllers…",
+            "Align to headset…",
+            "Buttons and sticks…",
+        ]
+        .map(top);
+        assert!(tops[0].is_some(), "{name}: {tops:?}");
+        assert!(tops.iter().all(|t| *t == tops[0]), "{name}: {tops:?}");
+    }
     for name in ["settings-tab", "settings-dongle", "settings-daemon-down"] {
         let scene = scenario(name);
         let size = [480.0, 3200.0];
@@ -1283,7 +1350,7 @@ fn setup_scenes() -> Vec<(
             guide(&[STATE, MENU]),
             &[
                 "cv1touch setup",
-                "Sensor views…",
+                "Sensor views",
                 "Before you start",
                 "A controller is asleep or out of range: press a button on each controller",
                 "Sensor 2 moved and is being placed again by itself.",
@@ -1311,7 +1378,7 @@ fn setup_scenes() -> Vec<(
             &[
                 "Before you start",
                 "Pair controllers…",
-                "A controller is asleep or out of range: press a button on each controller; if pressing a button does nothing, pair the controllers",
+                "A controller is asleep or out of range: press a button on each controller",
                 "5 Headset alignment",
                 "Recheck",
             ],
@@ -1517,7 +1584,7 @@ fn setup_menu_fits_at_default_size() {
         let footer_top = recheck[0].1.unwrap().y0;
         let header_bottom = boxes
             .iter()
-            .find(|(label, _)| label == "Sensor views…")
+            .find(|(label, _)| label == "Sensor views")
             .unwrap()
             .1
             .unwrap()
@@ -1832,8 +1899,14 @@ fn pair_screens_explain_each_step_without_overlapping_text() {
             }
             save(&format!("{name}{}", suffix(theme)), &pixels, dims);
         }
-        for size in [pair_window::SIZE, pair_window::MIN_SIZE] {
-            let (pixels, dims, _, boxes) = render_boxes(
+        let (pixels, dims, _, _) =
+            render(egui::Theme::Dark, pair_window::MIN_SIZE, PPP, |ui, _| {
+                pair_window::draw(ui, &mut state, session)
+            });
+        save(&format!("{name}-min"), &pixels, dims);
+        // Tall enough that nothing scrolls under the header or footer.
+        for size in [pair_window::SIZE, pair_window::MIN_SIZE].map(|[w, _]| [w, 1400.0]) {
+            let (_, _, _, boxes) = render_boxes(
                 egui::Theme::Dark,
                 size,
                 PPP,
@@ -1841,9 +1914,6 @@ fn pair_screens_explain_each_step_without_overlapping_text() {
                     pair_window::draw(ui, &mut state, session)
                 },
             );
-            if size == pair_window::MIN_SIZE {
-                save(&format!("{name}-min"), &pixels, dims);
-            }
             let overlaps = overlaps(&boxes);
             assert!(overlaps.is_empty(), "{name} {size:?}: {overlaps:?}");
             for (label, r) in boxes.iter().filter_map(|(l, r)| Some((l, (*r)?))) {

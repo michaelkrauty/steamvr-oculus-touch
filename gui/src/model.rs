@@ -140,14 +140,8 @@ fn counters(value: &Value) -> HashMap<String, (String, u64)> {
 
 /// A controller's state from its status flags: a short label, what it means, and its level.
 pub fn controller(flags: u64) -> (&'static str, &'static str, Level) {
-    if flags & 1 == 0 {
-        (
-            "Not heard from",
-            "Press a button to wake it. If that does nothing, pair it with Pair controllers… (Settings tab or tray menu).",
-            Level::Quiet,
-        )
-    } else if flags & 16 != 0 {
-        ("Asleep", "Press a button to wake it.", Level::Quiet)
+    if flags & 1 == 0 || flags & 16 != 0 {
+        ("Asleep", "Press a button to wake.", Level::Quiet)
     } else if flags & 2 == 0 {
         (
             "Out of range",
@@ -155,24 +149,58 @@ pub fn controller(flags: u64) -> (&'static str, &'static str, Level) {
             Level::Warning,
         )
     } else if flags & 8 != 0 {
-        (
-            "Radio gap",
-            "Its radio signal dropped for a moment.",
-            Level::Warning,
-        )
+        ("Radio gap", "Signal dropped briefly.", Level::Warning)
     } else if flags & 4 != 0 {
-        (
-            "Tracking",
-            "Position tracked: a sensor sees it.",
-            Level::Good,
-        )
+        ("Tracking", "Position tracked.", Level::Good)
     } else {
         (
             "Rotation only",
-            "No sensor sees it: only its rotation is tracked.",
+            "No sensor sees this controller.",
             Level::Warning,
         )
     }
+}
+
+/// Shown for a hand known to have no controller paired to the radio in use.
+pub const NOT_PAIRED: (&str, &str, Level) = (
+    "Not paired",
+    "No controller paired to this radio yet.",
+    Level::Quiet,
+);
+
+/// A controller's state from its `status.hands[i]` entry: as `controller`, except that a
+/// silent hand the daemon knows has no controller paired to this radio reads "Not paired".
+/// That is only said when another radio has paired controllers or the setup is not yet
+/// calibrated (`calibrated_setup`): otherwise a silent controller is almost surely asleep.
+pub fn hand_state(
+    hand: &Value,
+    status: &Value,
+    calibrated_setup: bool,
+) -> Option<(&'static str, &'static str, Level)> {
+    let flags = hand["flags"].as_u64()?;
+    let other_radio = status["radio"]["paired_radios"]
+        .as_array()
+        .is_some_and(|r| !r.is_empty());
+    let unpaired = flags & 1 == 0 && hand["paired"] == false && (other_radio || !calibrated_setup);
+    Some(if unpaired {
+        NOT_PAIRED
+    } else {
+        controller(flags)
+    })
+}
+
+/// Which hands have a controller paired to the radio in use, as "Left, Right", or "None
+/// recorded"; `None` from a daemon that does not say.
+pub fn paired_hands(status: &Value) -> Option<&'static str> {
+    let paired: Vec<bool> = (0..2)
+        .map(|i| status["hands"][i]["paired"].as_bool())
+        .collect::<Option<_>>()?;
+    Some(match paired[..] {
+        [true, true] => "Left, Right",
+        [true, false] => "Left",
+        [false, true] => "Right",
+        _ => "None recorded",
+    })
 }
 
 /// The controllers' radio the daemon uses (`radio.kind`): `headset` or `freetouch`.
@@ -728,11 +756,40 @@ mod tests {
         assert_eq!(sensor(&v, Some(0.0), None).0, "Replug");
     }
 
-    /// Never heard from also suggests pairing; asleep is no fault.
+    /// A silent controller is asleep unless the daemon knows this radio has none paired, and
+    /// even then only says so when another radio has them or the setup is new.
     #[test]
-    fn controllers_never_heard_suggest_pairing_and_asleep_is_no_fault() {
-        assert!(controller(0).1.contains("pair it"));
-        assert!(!controller(17).1.contains("pair"));
+    fn silent_controllers_are_asleep_unless_known_unpaired() {
+        assert_eq!(controller(0), controller(17));
+        assert!(!controller(0).1.contains("pair"));
+        let hand = |paired: Value| json!({"flags": 0, "paired": paired});
+        let status = json!({"radio": {"paired_radios": []}});
+        let other = json!({"radio": {"paired_radios": ["headset"]}});
+        let state = |h: &Value, s: &Value, c| hand_state(h, s, c).unwrap().0;
+        assert_eq!(state(&hand(json!(true)), &other, false), "Asleep");
+        assert_eq!(state(&hand(Value::Null), &other, false), "Asleep");
+        assert_eq!(state(&hand(json!(false)), &status, true), "Asleep");
+        assert_eq!(state(&hand(json!(false)), &json!({}), true), "Asleep");
+        assert_eq!(state(&hand(json!(false)), &status, false), "Not paired");
+        assert_eq!(state(&hand(json!(false)), &other, true), "Not paired");
+        let awake = json!({"flags": 7, "paired": false});
+        assert_eq!(state(&awake, &other, true), "Tracking");
+        assert_eq!(hand_state(&json!({}), &other, true), None);
+    }
+
+    #[test]
+    fn paired_hands_from_status() {
+        let s = |l: Value, r: Value| json!({"hands": [{"paired": l}, {"paired": r}]});
+        assert_eq!(
+            paired_hands(&s(json!(true), json!(true))),
+            Some("Left, Right")
+        );
+        assert_eq!(paired_hands(&s(json!(false), json!(true))), Some("Right"));
+        assert_eq!(
+            paired_hands(&s(json!(false), json!(false))),
+            Some("None recorded")
+        );
+        assert_eq!(paired_hands(&s(json!(true), Value::Null)), None);
     }
 
     #[test]
@@ -972,17 +1029,13 @@ mod tests {
     }
     #[test]
     fn flags_and_checks() {
-        assert_eq!(controller(0).0, "Not heard from");
+        assert_eq!(controller(0).0, "Asleep");
         assert_eq!(controller(17).0, "Asleep");
         assert_eq!(controller(3).0, "Rotation only");
         assert_eq!(controller(11).0, "Radio gap");
         assert_eq!(
             controller(7),
-            (
-                "Tracking",
-                "Position tracked: a sensor sees it.",
-                Level::Good
-            )
+            ("Tracking", "Position tracked.", Level::Good)
         );
         assert_eq!(problems(&json!({"checks":[{"ok":false,"detail":"failed"},{"ok":true,"detail":"warning: check"}]}), None).len(), 2);
     }

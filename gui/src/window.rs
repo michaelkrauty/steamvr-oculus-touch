@@ -139,7 +139,6 @@ pub enum Fix {
     OpenSetup,
     LineUpHeadset,
     CalibrateSensors,
-    Pair,
     OpenSettings,
 }
 
@@ -151,7 +150,6 @@ impl Fix {
             Self::OpenSetup => "Set up…",
             Self::LineUpHeadset => "Align controllers to headset (15 s)…",
             Self::CalibrateSensors => "Calibrate sensors",
-            Self::Pair => "Pair controllers…",
             Self::OpenSettings => "Controller radio…",
         }
     }
@@ -163,7 +161,6 @@ impl Fix {
             Self::OpenSetup => "Open the guided setup, which walks you through the steps that are not done yet.",
             Self::LineUpHeadset => "Wear the headset and hold both controllers to it for about 15 seconds to align the controllers with SteamVR's headset tracking.",
             Self::CalibrateSensors => "Work out where every sensor is again, so that a moved or new sensor is used for tracking. Takes about 2 minutes.",
-            Self::Pair => "Pair a controller that has never connected, or that was paired to another radio.",
             Self::OpenSettings => "Choose which radio the controllers use, in Settings.",
         }
     }
@@ -175,7 +172,6 @@ impl Fix {
             Self::OpenSetup => Action::Setup(Request::default()),
             Self::LineUpHeadset => Action::Setup(Request::HEADSET),
             Self::CalibrateSensors => Action::Setup(Request::stage(Stage::Sensors)),
-            Self::Pair => Action::Pair,
             Self::OpenSettings => Action::Tab(Tab::Settings),
         }
     }
@@ -272,28 +268,6 @@ pub fn alerts(snap: &Snapshot, daemon: Daemon, windows: bool) -> Vec<Alert> {
                     if faults == 1 { "" } else { "s" }
                 ),
                 None,
-            ));
-        }
-        let silent: Vec<_> = (0..2)
-            .filter(|&i| {
-                status["hands"][i]["flags"]
-                    .as_u64()
-                    .is_some_and(|f| f & 1 == 0)
-            })
-            .collect();
-        if status["engine_ready"] == true
-            && !silent.is_empty()
-            && !out.iter().any(|a| a.0 == Level::Bad)
-        {
-            let who = match silent[..] {
-                [0] => "The left controller has",
-                [1] => "The right controller has",
-                _ => "The controllers have",
-            };
-            out.push((
-                Level::Quiet,
-                format!("{who} not been heard from. Press a button to wake it; if that does nothing, pair it."),
-                Some(Fix::Pair),
             ));
         }
     }
@@ -841,6 +815,12 @@ fn headline(snap: &Snapshot, alerts: &[Alert]) -> (&'static str, Level) {
         ("Needs attention", Level::Warning)
     } else if snap.doctor.is_none() {
         ("Checking setup…", Level::Quiet)
+    } else if snap
+        .status
+        .as_ref()
+        .is_some_and(|s| (0..2).any(|i| hand_state(s, i) == Some(model::NOT_PAIRED)))
+    {
+        ("Controllers not paired", Level::Warning)
     } else {
         match live_level(snap) {
             Level::Good => ("Ready to play", Level::Good),
@@ -1270,7 +1250,7 @@ fn overview_tab(ui: &mut Ui, view: &View, alerts: &[Alert], action: &mut Option<
         Some(status) => {
             ui.columns(2, |columns| {
                 for (i, ui) in columns.iter_mut().enumerate() {
-                    controller_card(ui, snap, &status["hands"][i], i);
+                    controller_card(ui, snap, status, i, action);
                 }
             });
             sensors_card(ui, snap, status);
@@ -1294,13 +1274,23 @@ fn overview_tab(ui: &mut Ui, view: &View, alerts: &[Alert], action: &mut Option<
     calibration_card(ui, view);
 }
 
-fn controller_card(ui: &mut Ui, snap: &Snapshot, hand: &Value, i: usize) {
+/// The state of hand `i`, as its controller card shows it.
+fn hand_state(status: &Value, i: usize) -> Option<(&'static str, &'static str, Level)> {
+    model::hand_state(&status["hands"][i], status, status["mode"] == "calibrated")
+}
+
+fn controller_card(
+    ui: &mut Ui,
+    snap: &Snapshot,
+    status: &Value,
+    i: usize,
+    action: &mut Option<Action>,
+) {
     let name = if i == 0 { "Left" } else { "Right" };
+    let hand = &status["hands"][i];
     let flags = hand["flags"].as_u64();
-    let (state, hint, level) = flags.map_or(
-        ("Unknown", "No status yet.", Level::Quiet),
-        model::controller,
-    );
+    let (state, hint, level) =
+        hand_state(status, i).unwrap_or(("Unknown", "No status yet.", Level::Quiet));
     let asleep = flags.is_some_and(|f| f & 1 == 0 || f & 16 != 0);
     card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1365,7 +1355,20 @@ fn controller_card(ui: &mut Ui, snap: &Snapshot, hand: &Value, i: usize) {
                     ui.label(mono(format!("{battery:>3}%")));
                 }
                 None => {
-                    ui.add(egui::Label::new(weak(hint)).truncate());
+                    let pair = (state, hint, level) == model::NOT_PAIRED;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pair
+                            && ui
+                                .link(RichText::new("Pair…").small())
+                                .on_hover_text("Pair a controller to this radio.")
+                                .clicked()
+                        {
+                            *action = Some(Action::Pair);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(weak(hint)).truncate());
+                        });
+                    });
                 }
             }
         });
@@ -1977,7 +1980,6 @@ mod tests {
                 (Level::Warning, Some(Fix::LineUpHeadset)),
                 (Level::Warning, None),
                 (Level::Warning, None),
-                (Level::Quiet, Some(Fix::Pair)),
             ],
             "{all:?}"
         );
@@ -1987,35 +1989,37 @@ mod tests {
             all[2].1,
             "FreeTouch dongle recovered from 1 radio fault. Replug the dongle if this keeps rising."
         );
-        assert!(all[3]
-            .1
-            .starts_with("The left controller has not been heard from."));
         assert!(
             !all.iter().any(|a| a.1.contains("firmware")),
             "passive notes stay out"
         );
         assert_eq!(headline(&snap, &all), ("Needs attention", Level::Warning));
-        // A problem goes first, even one without a button, and turns the headline red; a
-        // controller that is not heard from then is no help.
+        // A problem goes first, even one without a button, and turns the headline red.
         snap.doctor.as_mut().unwrap()["checks"][0] = json!({"name": "steamvr_driver", "ok": false, "detail": "cv1touch is not registered with SteamVR"});
         let all = alerts(&snap, Daemon::Running, false);
         assert_eq!(
             (all[0].0, all[0].1.as_str(), all[0].2),
             (Level::Bad, "cv1touch is not registered with SteamVR.", None)
         );
-        assert!(!all.iter().any(|a| a.2 == Some(Fix::Pair)));
         assert_eq!(headline(&snap, &all), ("Needs attention", Level::Bad));
-        // Only never-heard controllers: a quiet note, and still ready.
+        // Silent controllers, paired or not, are no alert, and the setup stays ready.
         snap.doctor = Some(json!({"checks": []}));
         let status = snap.status.as_mut().unwrap();
         status["alignment"] = json!({});
         status["radio"]["faults"] = json!(0);
         status["hands"][1]["flags"] = json!(0);
-        let all = alerts(&snap, Daemon::Running, false);
-        assert_eq!(all.len(), 1);
-        assert!(all[0].1.starts_with("The controllers have"));
-        assert_eq!(Fix::Pair.action(), Action::Pair);
-        assert_ne!(headline(&snap, &all).1, Level::Warning);
+        // The headline alone says when this radio has none paired.
+        for paired in [json!(true), json!(false), Value::Null] {
+            let status = snap.status.as_mut().unwrap();
+            status["hands"][0]["paired"] = paired.clone();
+            status["hands"][1]["paired"] = paired.clone();
+            status["radio"]["paired_radios"] = json!(["headset"]);
+            let all = alerts(&snap, Daemon::Running, false);
+            assert!(all.is_empty(), "{all:?}");
+            let (text, level) = headline(&snap, &all);
+            assert_eq!(text == "Controllers not paired", paired == false);
+            assert_eq!(level == Level::Warning, paired == false);
+        }
     }
 
     /// The doctor's command-line advice reads as the window's own.

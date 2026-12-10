@@ -147,7 +147,7 @@ const RADIO: [(RadioMode, &str, &str); 3] = [
     (
         RadioMode::Auto,
         "Automatic",
-        "Use the Rift CV1 headset when plugged in, otherwise a FreeTouch dongle.",
+        "Uses your Rift CV1 headset or FreeTouch dongle automatically. When both are plugged in, prefers the radio with paired controllers (or the headset).",
     ),
     (
         RadioMode::Headset,
@@ -370,9 +370,9 @@ pub(super) fn tab(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
                         "Pair Touch controllers to your Rift headset or FreeTouch dongle.",
                     ),
                     (
-                        "Align controllers to headset (15 s)…",
+                        "Align to headset…",
                         Action::Setup(Request::HEADSET),
-                        "Wear the headset and hold both controllers to it for about 15 seconds to align the controllers with SteamVR's headset tracking.",
+                        "Align controllers to headset (15 s): wear the headset and hold both controllers to it.",
                     ),
                     (
                         "Buttons and sticks…",
@@ -440,24 +440,25 @@ fn radio_choice(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
         });
         return;
     }
+    let both = model::radio_detected(status) == Some((true, true));
     match model::radio_summary(status) {
         Some((name, _)) => {
-            ui.label(format!("In use: {name}"));
+            let other = match model::radio_kind(status) {
+                Some("headset") if both => " · FreeTouch dongle also connected",
+                Some("freetouch") if both => " · Rift CV1 headset also connected",
+                _ => "",
+            };
+            ui.label(format!("In use: {name}{other}"));
         }
         None => {
             ui.label(RichText::new("In use: none found").color(color(ui, Level::Warning)));
             if let Some(error) = model::radio_dongle_error(status) {
                 ui.label(weak(error));
             }
+            if both {
+                ui.label(weak("Connected: Rift CV1 headset, FreeTouch dongle"));
+            }
         }
-    }
-    if model::radio_detected(status) == Some((true, true)) {
-        let other = match model::radio_kind(status) {
-            Some("headset") => "FreeTouch dongle",
-            Some("freetouch") => "Rift CV1 headset",
-            _ => "Rift CV1 headset, FreeTouch dongle",
-        };
-        ui.label(weak(format!("Also connected: {other}")));
     }
     if let Some(forced) = model::radio_mode_override(status) {
         ui.label(weak(format!(

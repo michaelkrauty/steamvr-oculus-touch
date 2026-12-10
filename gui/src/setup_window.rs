@@ -130,7 +130,7 @@ fn header(ui: &mut Ui, guide: &Guide, action: &mut Option<SetupAction>) {
         ui.label(RichText::new("cv1touch setup").size(18.0).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .button("Sensor views…")
+                .button("Sensor views")
                 .on_hover_text("Show what each sensor sees, live, beside this window: useful to aim the sensors.")
                 .clicked()
             {
@@ -375,9 +375,11 @@ fn menu(ui: &mut Ui, guide: &Guide, starting_daemon: bool, action: &mut Option<S
                 });
                 for check in failing {
                     let pair = check.detail.contains("pair the controllers");
+                    // The button offers pairing; the text need not spell it out.
                     let detail = check
                         .detail
-                        .split_once(": open Pair controllers…")
+                        .split_once("; if pressing a button does nothing")
+                        .or_else(|| check.detail.split_once(": open Pair controllers…"))
                         .filter(|_| pair)
                         .map_or(check.detail.as_str(), |(advice, _)| advice);
                     ui.horizontal(|ui| {

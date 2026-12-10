@@ -14,8 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const SIZE: [f32; 2] = [620.0, 525.0];
-pub const MIN_SIZE: [f32; 2] = [480.0, 400.0];
+pub const SIZE: [f32; 2] = [560.0, 400.0];
+pub const MIN_SIZE: [f32; 2] = [460.0, 340.0];
 /// How long a dongle waits for a controller in pairing mode.
 const DONGLE_WAIT: Duration = Duration::from_secs(60);
 /// How long the headset listens before the session ends by itself.
