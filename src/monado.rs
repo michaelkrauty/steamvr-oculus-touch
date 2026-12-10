@@ -17,7 +17,14 @@ use crate::platform::dylib::Library;
 /// The tracking origin Monado's cv1touch driver gives the controllers.
 pub const ORIGIN: &str = "cv1touch";
 
-const LIBRARY: &str = "libmonado.so";
+/// Candidate shared library names for libmonado: unversioned first (local builds and
+/// development symlinks), then versioned SONAMEs shipped by distribution runtime packages.
+const LIBRARIES: [&str; 4] = [
+    "libmonado.so",
+    "libmonado.so.26",
+    "libmonado.so.25",
+    "libmonado.so.24",
+];
 const SUCCESS: i32 = 0;
 /// `MND_SPACE_REFERENCE_TYPE_STAGE`
 const STAGE: i32 = 3;
@@ -57,9 +64,12 @@ struct Api {
 
 impl Api {
     fn open() -> Result<Api, String> {
-        let lib = Library::open(Path::new(LIBRARY)).ok_or(
-            "libmonado.so is not installed: install Monado's development files, or its package that has libmonado",
-        )?;
+        let lib = LIBRARIES
+            .iter()
+            .find_map(|name| Library::open(Path::new(name)))
+            .ok_or(
+                "libmonado is not installed: install Monado (libmonado.so or libmonado.so.25)",
+            )?;
         let symbol = |name: &CStr| {
             let f = lib.symbol(name);
             if f.is_null() {
@@ -199,6 +209,12 @@ mod tests {
             Some(1)
         );
         assert_eq!(origin_index(["Simulated"], ORIGIN), None);
+    }
+
+    #[test]
+    fn library_candidates_cover_unversioned_and_versioned_sonames() {
+        assert_eq!(LIBRARIES[0], "libmonado.so");
+        assert!(LIBRARIES.contains(&"libmonado.so.25"));
     }
 
     /// Needs monado-service running with the cv1touch driver while cv1touchd runs:
