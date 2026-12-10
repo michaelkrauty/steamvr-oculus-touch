@@ -4,8 +4,8 @@ On Linux, CV1 Touch controllers also work with [Monado](https://monado.freedeskt
 
 ## What you need
 
-- Monado with its cv1touch driver (`drv_cv1touch`), as the active OpenXR runtime.
-- The OpenXR loader (`libopenxr_loader.so.1`, in most distributions' `openxr` package) and `libmonado.so`, which Monado installs.
+- Monado with its cv1touch driver (`drv_cv1touch`), as the active OpenXR runtime. Until [Monado MR !3147](https://gitlab.freedesktop.org/monado/monado/-/merge_requests/3147) is merged, build from the [`feat/drv-cv1touch` branch](https://gitlab.freedesktop.org/michaelkrauty/monado/-/tree/feat/drv-cv1touch) (for example, by pointing Envision at `https://gitlab.freedesktop.org/michaelkrauty/monado.git` on branch `feat/drv-cv1touch`).
+- The OpenXR loader (`libopenxr_loader.so.1`, in most distributions' `openxr` package) and `libmonado` (`libmonado.so` or versioned `libmonado.so.25`), which Monado installs.
 - The CV1 headset over USB and the CV1 sensors, as with SteamVR.
 
 ## Install
@@ -17,6 +17,8 @@ Run `python3 scripts/install.py` as described in [setup](setup.md#install). With
 ## How it fits together
 
 `cv1touchd` tracks the controllers and publishes them in the POSIX shared memory object `/cv1touch`. Monado's cv1touch driver reads it and shows the left and right controllers as Rift CV1 Touch controllers on a tracking origin of their own, named `cv1touch`, in cv1touch's own coordinates. Haptics go back to `cv1touchd` over its control socket, `$XDG_RUNTIME_DIR/cv1touch/control.sock`.
+
+Start `cv1touchd` before `monado-service`: Monado enables the cv1touch controllers when it sees `cv1touchd` running at startup, and otherwise leaves Monado's controllers untouched. Set `XRT_CV1TOUCH_ENABLE=0` in Monado's environment to disable the driver (for example, to use Monado's built-in Rift driver instead).
 
 [`common/cv1touch_shm.h`](../common/cv1touch_shm.h) defines the shared memory: each controller's pose (`orient` as x, y, z, w and `pos` in metres), velocities, buttons, touches, trigger, grip, stick and battery, under a seqlock with the reader rules and helpers for C readers. Its `alignment` block carries the SteamVR alignment, which the SteamVR driver applies; Monado gets its alignment through libmonado instead, as below.
 
@@ -34,9 +36,12 @@ Monado places tracking origins itself, so `cv1touch` hands it the result: setup 
 cv1touch monado-offset
 ```
 
-To do this on every start, add it to the Monado service with `systemctl --user edit monado.service` (the pause lets Monado open its socket first):
+To start Monado after `cv1touchd` and reapply the alignment on every start, add a drop-in with `systemctl --user edit monado.service` (the pause lets Monado open its socket first):
 
 ```ini
+[Unit]
+After=cv1touchd.service
+
 [Service]
 ExecStartPost=-/bin/sh -c 'sleep 2; exec %h/.local/bin/cv1touch monado-offset'
 ```
