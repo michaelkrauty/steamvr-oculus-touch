@@ -50,8 +50,8 @@ fn record_dongle(dongle: &Dongle, hand: &str, slot: u8) {
     let addr = dongle.identity.address;
     let now = unix_now();
     let _ = radios::update_file(&radios::default_path(), |r| match id.as_deref() {
-        Some(id) => r.record_observed(&addr, RadioKind::Freetouch, hand, id, now),
-        None => r.record_paired(&addr, RadioKind::Freetouch, hand, None, now),
+        Some(id) => r.record_observed_slot(&addr, RadioKind::Freetouch, hand, id, Some(slot), now),
+        None => r.record_paired_slot(&addr, RadioKind::Freetouch, hand, None, Some(slot), now),
     });
 }
 
@@ -416,6 +416,48 @@ fn newly_active(streams: &[(u8, u8, u64, u64)], paired_ns: u64) -> Option<(&'sta
     }
 }
 
+/// How long a controller seen on the dongle counts as live when picking a non-colliding reply
+/// slot for the next pairing.
+const DONGLE_LIVE_SLOT_NS: u64 = 5_000_000_000;
+
+/// Picks a FreeTouch reply slot (`1..=4`, or `None` for the firmware's hand default `Q 0`) for
+/// the next pairing so two controllers on the same dongle never collide on one slot.
+///
+/// - With no controllers known in `registry_slots` or currently heard on the dongle, returns
+///   `None` (`Q 0`, so left gets slot 1 and right gets slot 2).
+/// - Otherwise picks the first unused slot in `1..=4`, avoiding both recorded and live slots.
+/// - When all four slots are occupied, prefers a slot not heard live right now, breaking ties by
+///   oldest recorded timestamp.
+fn choose_dongle_slot(
+    registry_slots: &std::collections::BTreeMap<u8, u64>,
+    seen: &[(u8, u8, u64, u64)],
+    now_ns: u64,
+) -> Option<u8> {
+    let mut live = [false; 5];
+    for &(session, slot, _, last_ns) in seen {
+        if session_hand(session).is_some()
+            && (1..=4).contains(&slot)
+            && now_ns.saturating_sub(last_ns) <= DONGLE_LIVE_SLOT_NS
+        {
+            live[usize::from(slot)] = true;
+        }
+    }
+    let is_occupied = |s: u8| registry_slots.contains_key(&s) || live[usize::from(s)];
+    if !(1u8..=4).any(is_occupied) {
+        return None;
+    }
+    if let Some(free) = (1u8..=4).find(|&s| !is_occupied(s)) {
+        return Some(free);
+    }
+    (1u8..=4).min_by_key(|&s| {
+        (
+            live[usize::from(s)],
+            registry_slots.get(&s).copied().unwrap_or(0),
+            s,
+        )
+    })
+}
+
 /// Pairs the next controller put in pairing mode to `dongle`, on reply slot `slot` if given.
 /// `cancelled` is asked every 250 ms; `listening` is told when the dongle starts listening.
 /// An error when the dongle is gone.
@@ -426,6 +468,19 @@ fn dongle_pair(
     mut listening: impl FnMut() -> Result<(), String>,
 ) -> Result<DonglePairing, String> {
     let gone = |e: io::Error| format!("lost the FreeTouch dongle: {e}");
+    let slot = match slot {
+        Some(s) => Some(s),
+        None => {
+            // Give any already-awake or dozing controllers a moment to report in if the port
+            // just opened, so live slot occupancy is visible before picking a free reply slot.
+            if dongle.seen_streams().is_empty() {
+                thread::sleep(Duration::from_millis(100));
+            }
+            let registry = radios::load(&radios::default_path());
+            let used = registry.dongle_slot_ages(&dongle.identity.address);
+            choose_dongle_slot(&used, &dongle.seen_streams(), cv1touch::platform::now_ns())
+        }
+    };
     dongle.clear_pairing_events();
     dongle.start_pairing(slot).map_err(gone)?;
     let start = Instant::now();
@@ -1013,5 +1068,50 @@ mod tests {
         let shared = pair_question(pairing::Device::LeftTouch, Some(0xe976_a15d));
         assert!(shared.contains("e976a15d"));
         assert!(shared.contains("does not unpair it"));
+    }
+
+    #[test]
+    fn choose_dongle_slot_avoids_recorded_and_live_slots() {
+        use std::collections::BTreeMap;
+        let s = 1_000_000_000u64;
+        let now = 20 * s;
+        // Fresh dongle with nothing recorded or heard: let firmware pick by hand (Q 0).
+        assert_eq!(choose_dongle_slot(&BTreeMap::new(), &[], now), None);
+        // Slot 1 known -> pick 2; slot 2 known -> pick 1.
+        assert_eq!(
+            choose_dongle_slot(&BTreeMap::from([(1, 10)]), &[], now),
+            Some(2)
+        );
+        assert_eq!(
+            choose_dongle_slot(&BTreeMap::from([(2, 10)]), &[], now),
+            Some(1)
+        );
+        // First pair on slots 1 and 2 -> third gets slot 3, fourth gets slot 4.
+        assert_eq!(
+            choose_dongle_slot(&BTreeMap::from([(1, 10), (2, 10)]), &[], now),
+            Some(3)
+        );
+        assert_eq!(
+            choose_dongle_slot(&BTreeMap::from([(1, 10), (2, 10), (3, 20)]), &[], now),
+            Some(4)
+        );
+        // Live streams also reserve slots even with an empty registry.
+        let live = [(2, 1, 10 * s, now - s), (3, 2, 10 * s, now - s)];
+        assert_eq!(choose_dongle_slot(&BTreeMap::new(), &live, now), Some(3));
+        // Stale streams older than DONGLE_LIVE_SLOT_NS do not block a slot.
+        let stale = [(2, 1, s, now - DONGLE_LIVE_SLOT_NS - 1)];
+        assert_eq!(choose_dongle_slot(&BTreeMap::new(), &stale, now), None);
+        // All 4 recorded: prefer a slot not currently heard live, oldest timestamp first.
+        let full = BTreeMap::from([(1, 10), (2, 40), (3, 20), (4, 30)]);
+        let live_1_2 = [(2, 1, 10 * s, now - s), (3, 2, 10 * s, now - s)];
+        assert_eq!(choose_dongle_slot(&full, &live_1_2, now), Some(3));
+        // All 4 live: reuse the oldest timestamp.
+        let live_all = [
+            (2, 1, 10 * s, now - s),
+            (3, 2, 10 * s, now - s),
+            (2, 3, 10 * s, now - s),
+            (3, 4, 10 * s, now - s),
+        ];
+        assert_eq!(choose_dongle_slot(&full, &live_all, now), Some(1));
     }
 }

@@ -4196,7 +4196,13 @@ fn begin_engine_session(d: &Daemon) {
 /// One open engine, including setup and the radio scope, borrows its owner's native resources.
 /// Notes that controller `id` answers on `hand` of the open engine's radio (`radios.json`),
 /// saved from another thread when that changes, so the engine thread never waits on the disk.
-fn record_radio_controller(d: &Daemon, kind: radios::RadioKind, hand: usize, id: &str) {
+fn record_radio_controller(
+    d: &Daemon,
+    kind: radios::RadioKind,
+    hand: usize,
+    id: &str,
+    slot: Option<u8>,
+) {
     let Some(addr) = *d.active_radio_addr.lock().unwrap() else {
         return;
     };
@@ -4204,7 +4210,7 @@ fn record_radio_controller(d: &Daemon, kind: radios::RadioKind, hand: usize, id:
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |t| t.as_secs());
     let record = move |r: &mut radios::RadioRegistry, id: &str| {
-        r.record_observed(&addr, kind, hand, id, now)
+        r.record_observed_slot(&addr, kind, hand, id, slot, now)
     };
     if !record(&mut d.radio_registry.lock().unwrap(), id) {
         return;
@@ -7806,6 +7812,11 @@ fn keep_controllers_awake(e: &Engine, controller_sleep_s: u32) {
     }
 }
 
+/// Minimum idle standby duration before sending `Z` (`PowerState(0)`) to power off dozing
+/// controllers on a FreeTouch dongle, so short breaks keep fast wake while long idle saves
+/// batteries and silences unused spares.
+const DONGLE_POWER_OFF_MIN_NS: u64 = 5 * 60 * 1_000_000_000;
+
 /// The engine thread's loop for one open engine: OpenHMD's update (its own filter, the acquisition
 /// the tracker relies on, the headset, haptics), each controller's engine view for the radio
 /// thread, and the hands the radio thread does not publish (no tracker body, or no radio thread),
@@ -7834,6 +7845,9 @@ fn engine_loop(
     let mut video_idle = VideoIdle::default();
     let mut video_started = 0u64;
     let mut controller_sleep = opts.controller_idle_timeout_s;
+    let mut dongle_idle_since: Option<u64> = None;
+    let mut dongle_slept = false;
+    let mut logged_collision: [Option<u8>; 2] = [None; 2];
     keep_controllers_awake(e, controller_sleep);
     d.video_suspended.store(false, Ordering::Release);
     d.video_exempt_until.store(0, Ordering::Release);
@@ -7898,7 +7912,13 @@ fn engine_loop(
                     } else {
                         radios::RadioKind::Headset
                     };
-                    record_radio_controller(d, kind, h, id_str);
+                    let slot = e.dongle().and_then(|dongle| {
+                        let session = if h == HAND_LEFT { 2 } else { 3 };
+                        dongle
+                            .newest(session, now, 5_000_000_000)
+                            .map(|(slot, _)| slot)
+                    });
+                    record_radio_controller(d, kind, h, id_str, slot);
                     last_identity_gen[h] = cal_gen;
                 }
             }
@@ -8033,8 +8053,47 @@ fn engine_loop(
                 }
                 next_sensors = 0;
             }
+            if let Some(dongle) = e.dongle() {
+                if wanted || controller_sleep == 0 {
+                    dongle_idle_since = None;
+                    dongle_slept = false;
+                } else if !dongle_slept {
+                    let since = *dongle_idle_since.get_or_insert(now);
+                    let wait_ns =
+                        (u64::from(controller_sleep) * 1_000_000_000).max(DONGLE_POWER_OFF_MIN_NS);
+                    if now.saturating_sub(since) >= wait_ns {
+                        let heard = dongle.newest(2, now, 2_000_000_000).is_some()
+                            || dongle.newest(3, now, 2_000_000_000).is_some();
+                        if heard {
+                            if let Err(err) = dongle.sleep_controllers() {
+                                log!("controller sleep: the FreeTouch dongle: {err}");
+                            } else {
+                                log!("controllers idle on FreeTouch dongle: powering them off");
+                            }
+                        }
+                        dongle_slept = true;
+                    }
+                }
+            }
         }
         if now >= next_sensors {
+            if let Some(dongle) = e.dongle() {
+                for h in [HAND_LEFT, HAND_RIGHT] {
+                    let session = if h == HAND_LEFT { 2 } else { 3 };
+                    let col = dongle.slot_collision(session, now);
+                    if col != logged_collision[h] {
+                        let hand_name = ["left", "right"][h];
+                        if let Some(slot) = col {
+                            log!(
+                                "{hand_name}: two controllers are colliding on FreeTouch dongle slot {slot}; re-pair one with cv1touch pair so each gets its own slot, or remove the spare's battery"
+                            );
+                        } else {
+                            log!("{hand_name}: FreeTouch dongle slot collision cleared");
+                        }
+                        logged_collision[h] = col;
+                    }
+                }
+            }
             check_thread_priorities(d, now);
             let native = e.sensors();
             let streams = e.sensor_streams();
@@ -10712,11 +10771,18 @@ fn status_json(d: &Daemon) -> String {
     let shared = status_shared(d);
     let radio_lost = *d.radio_lost_percent.lock().unwrap();
     // with a FreeTouch dongle, each hand's controller heard within the last second: its reply
-    // slot and signal strength
-    let heard = {
+    // slot, signal strength, and whether two controllers are colliding on that slot
+    let (heard, collisions) = {
         let dongle = d.dongle.lock().unwrap().clone();
         let now = shm::now_ns();
-        [2, 3].map(|session| dongle.as_ref()?.newest(session, now, 1_000_000_000))
+        (
+            [2, 3].map(|session| dongle.as_ref()?.newest(session, now, 1_000_000_000)),
+            [2, 3].map(|session| {
+                dongle
+                    .as_ref()
+                    .is_some_and(|dg| dg.slot_collision(session, now).is_some())
+            }),
+        )
     };
     // a calibrated controller answers its radio; else one known paired to the open radio
     let paired = {
@@ -10734,11 +10800,12 @@ fn status_json(d: &Daemon) -> String {
         .zip(shared.track_stats.iter())
         .zip(radio_lost)
         .zip(heard)
-        .map(|(((((s, paired), name), ts), radio_lost), heard)| {
+        .zip(collisions)
+        .map(|((((((s, paired), name), ts), radio_lost), heard), collision)| {
             let t = ts.stats;
             let tracking = ts.tracking;
             format!(
-                "{{\"hand\":\"{name}\",\"flags\":{},\"paired\":{paired},\"radio_lost_percent\":{},\"slot\":{},\"rssi_dbm\":{},\"battery_percent\":{},\"tracker\":{{\"tracking\":{tracking},\"frames\":{},\"updates\":{},\"not_visible\":{},\"too_few\":{},\"rejected\":{},\"acquisitions\":{},\"good\":{},\"searched\":{},\"unconfirmed\":{},\"refused\":{},\"out_of_order\":{},\"wrong_locks\":{},\"accel_bias\":{},\"verified_accel_bias\":{}}}}}",
+                "{{\"hand\":\"{name}\",\"flags\":{},\"paired\":{paired},\"radio_lost_percent\":{},\"slot\":{},\"rssi_dbm\":{},\"slot_collision\":{collision},\"battery_percent\":{},\"tracker\":{{\"tracking\":{tracking},\"frames\":{},\"updates\":{},\"not_visible\":{},\"too_few\":{},\"rejected\":{},\"acquisitions\":{},\"good\":{},\"searched\":{},\"unconfirmed\":{},\"refused\":{},\"out_of_order\":{},\"wrong_locks\":{},\"accel_bias\":{},\"verified_accel_bias\":{}}}}}",
                 s.flags,
                 serde_json::json!(radio_lost),
                 serde_json::json!(heard.map(|(slot, _)| slot)),

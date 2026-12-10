@@ -168,6 +168,18 @@ pub const NOT_PAIRED: (&str, &str, Level) = (
     Level::Quiet,
 );
 
+/// Shown when two controllers of one hand are colliding on the same FreeTouch dongle reply slot.
+pub const SLOT_COLLISION: (&str, &str, Level) = (
+    "Slot collision",
+    "Two controllers of this hand share one dongle slot.",
+    Level::Bad,
+);
+
+/// Whether two controllers of this hand are colliding on the same FreeTouch dongle reply slot.
+pub fn hand_slot_collision(hand: &Value) -> bool {
+    hand["slot_collision"] == true
+}
+
 /// A controller's state from its `status.hands[i]` entry: as `controller`, except that a
 /// silent hand the daemon knows has no controller paired to this radio reads "Not paired".
 /// That is only said when another radio has paired controllers or the setup is not yet
@@ -177,6 +189,9 @@ pub fn hand_state(
     status: &Value,
     calibrated_setup: bool,
 ) -> Option<(&'static str, &'static str, Level)> {
+    if hand_slot_collision(hand) {
+        return Some(SLOT_COLLISION);
+    }
     let flags = hand["flags"].as_u64()?;
     let other_radio = status["radio"]["paired_radios"]
         .as_array()

@@ -1004,6 +1004,9 @@ fn daemon_checks(
         )),
         _ => {}
     }
+    if let Some(note) = status::dongle_slot_collision_note(status) {
+        checks.push(("radio_slots", false, note));
+    }
     if let Some(note) = status::other_headset_note(status) {
         checks.push(("headset", true, format!("warning: {note}")));
     }
@@ -1507,6 +1510,12 @@ fn status_board(shm_name: &str) -> i32 {
             .and_then(|v| status::radio_loss_note(v, &hands))
         {
             push_line(&mut frame, &note);
+        }
+        if let Some(note) = complete
+            .as_ref()
+            .and_then(status::dongle_slot_collision_note)
+        {
+            push_line(&mut frame, &format!("warning: {note}"));
         }
         if !sensor_note.is_empty() {
             push_line(&mut frame, &sensor_note);

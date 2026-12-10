@@ -117,6 +117,7 @@ fn check_title(name: &str) -> &'static str {
         "base_station_pin" => "Base station pin",
         "base_stations" => "Base stations",
         "radio" => "Controller radio",
+        "radio_slots" => "Dongle reply slots",
         _ => "System check",
     }
 }
@@ -149,6 +150,7 @@ fn check_tip(name: &str) -> &'static str {
         "base_station_pin" => "Whether SteamVR tracks the headset from the base station cv1touch asked for.",
         "base_stations" => "Whether the base stations appear to have moved since headset alignment.",
         "radio" => "Which radio the Touch controllers talk to: the Rift headset or a FreeTouch USB dongle.",
+        "radio_slots" => "Whether two controllers of the same hand are colliding on one FreeTouch dongle reply slot.",
         _ => "One of cv1touch doctor's checks of the installation and the daemon.",
     }
 }
@@ -898,6 +900,7 @@ mod tests {
             "base_station_pin",
             "base_stations",
             "radio",
+            "radio_slots",
         ] {
             assert!(plain(check_tip(name)), "{name}");
             assert_ne!(check_tip(name), check_tip("a future check"), "{name}");

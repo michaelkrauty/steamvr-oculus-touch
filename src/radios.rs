@@ -33,6 +33,8 @@ pub struct PairedController {
     pub controller: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radio_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
     pub updated_unix_s: u64,
 }
 
@@ -173,9 +175,23 @@ impl RadioRegistry {
         controller_id: &str,
         now_unix_s: u64,
     ) -> bool {
+        self.record_observed_slot(addr, kind, hand, controller_id, None, now_unix_s)
+    }
+
+    /// Like `record_observed`, also recording a FreeTouch dongle reply slot (`1..=4`) when known.
+    pub fn record_observed_slot(
+        &mut self,
+        addr: &[u8; 5],
+        kind: RadioKind,
+        hand: usize,
+        controller_id: &str,
+        slot: Option<u8>,
+        now_unix_s: u64,
+    ) -> bool {
         if hand > 1 {
             return false;
         }
+        let slot = slot.filter(|&s| (1..=4).contains(&s));
         let key = address_key(addr);
         let mut changed =
             self.remove_elsewhere(&key, |p| p.controller.as_deref() == Some(controller_id));
@@ -188,18 +204,34 @@ impl RadioRegistry {
             .iter_mut()
             .find(|p| p.controller.as_deref() == Some(controller_id))
         {
+            if let Some(s) = slot {
+                if p.slot != Some(s) {
+                    p.slot = Some(s);
+                    p.updated_unix_s = now_unix_s;
+                    changed = true;
+                }
+            }
             if switched || now_unix_s.saturating_sub(p.updated_unix_s) >= REFRESH_S {
                 p.updated_unix_s = now_unix_s;
                 changed = true;
             }
-        } else if let Some(p) = list.iter_mut().find(|p| p.controller.is_none()) {
+        } else if let Some(idx) = list
+            .iter()
+            .position(|p| p.controller.is_none() && (slot.is_none() || p.slot == slot))
+            .or_else(|| list.iter().position(|p| p.controller.is_none()))
+        {
+            let p = &mut list[idx];
             p.controller = Some(controller_id.to_owned());
+            if slot.is_some() {
+                p.slot = slot;
+            }
             p.updated_unix_s = now_unix_s;
             changed = true;
         } else {
             list.push(PairedController {
                 controller: Some(controller_id.to_owned()),
                 radio_id: None,
+                slot,
                 updated_unix_s: now_unix_s,
             });
             changed = true;
@@ -218,7 +250,20 @@ impl RadioRegistry {
         radio_id: Option<&str>,
         now_unix_s: u64,
     ) -> bool {
-        self.record_pairing(addr, kind, hand, radio_id, now_unix_s, true)
+        self.record_pairing((addr, kind), hand, radio_id, None, now_unix_s, true)
+    }
+
+    /// Like `record_paired`, also recording a FreeTouch dongle reply slot (`1..=4`) when known.
+    pub fn record_paired_slot(
+        &mut self,
+        addr: &[u8; 5],
+        kind: RadioKind,
+        hand: usize,
+        radio_id: Option<&str>,
+        slot: Option<u8>,
+        now_unix_s: u64,
+    ) -> bool {
+        self.record_pairing((addr, kind), hand, radio_id, slot, now_unix_s, true)
     }
 
     /// Passive check (`cv1touch pair --check`): records what answers `addr` without overriding a
@@ -231,21 +276,22 @@ impl RadioRegistry {
         radio_id: Option<&str>,
         now_unix_s: u64,
     ) -> bool {
-        self.record_pairing(addr, kind, hand, radio_id, now_unix_s, false)
+        self.record_pairing((addr, kind), hand, radio_id, None, now_unix_s, false)
     }
 
     fn record_pairing(
         &mut self,
-        addr: &[u8; 5],
-        kind: RadioKind,
+        (addr, kind): (&[u8; 5], RadioKind),
         hand: usize,
         radio_id: Option<&str>,
+        slot: Option<u8>,
         now_unix_s: u64,
         make_preferred: bool,
     ) -> bool {
         if hand > 1 {
             return false;
         }
+        let slot = slot.filter(|&s| (1..=4).contains(&s));
         let key = address_key(addr);
         let mut changed = match radio_id {
             Some(rid) => self.remove_elsewhere(&key, |p| p.radio_id.as_deref() == Some(rid)),
@@ -264,17 +310,26 @@ impl RadioRegistry {
                 .or_else(|| {
                     (!make_preferred && list.len() == 1 && list[0].radio_id.is_none()).then_some(0)
                 }),
-            None => list
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, p)| p.updated_unix_s)
-                .map(|(i, _)| i),
+            None => match slot {
+                Some(s) => list.iter().position(|p| p.slot == Some(s)),
+                None => list
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, p)| p.updated_unix_s)
+                    .map(|(i, _)| i),
+            },
         };
         match existing.map(|i| &mut list[i]) {
             Some(p) => {
                 if let Some(rid) = radio_id {
                     if p.radio_id.is_none() {
                         p.radio_id = Some(rid.to_owned());
+                        changed = true;
+                    }
+                }
+                if let Some(s) = slot {
+                    if p.slot != Some(s) {
+                        p.slot = Some(s);
                         changed = true;
                     }
                 }
@@ -287,12 +342,39 @@ impl RadioRegistry {
                 list.push(PairedController {
                     controller: None,
                     radio_id: radio_id.map(str::to_owned),
+                    slot,
                     updated_unix_s: now_unix_s,
                 });
                 changed = true;
             }
         }
         changed
+    }
+
+    /// Reply slots (`1..=4`) known to be in use on the FreeTouch dongle at `addr`, mapped to each
+    /// slot's newest update timestamp. Legacy entries with no recorded slot imply FreeTouch's
+    /// hand defaults (slot 1 for left, slot 2 for right).
+    pub fn dongle_slot_ages(&self, addr: &[u8; 5]) -> BTreeMap<u8, u64> {
+        let mut slots = BTreeMap::new();
+        let Some(entry) = self.radios.get(&address_key(addr)) else {
+            return slots;
+        };
+        if entry.kind != RadioKind::Freetouch {
+            return slots;
+        }
+        for (default_slot, list) in [(1u8, &entry.left), (2u8, &entry.right)] {
+            for p in list {
+                let slot = p
+                    .slot
+                    .filter(|&s| (1..=4).contains(&s))
+                    .unwrap_or(default_slot);
+                slots
+                    .entry(slot)
+                    .and_modify(|t: &mut u64| *t = (*t).max(p.updated_unix_s))
+                    .or_insert(p.updated_unix_s);
+            }
+        }
+        slots
     }
 
     /// Whether any controller is paired to `hand` of the radio at `addr`.
@@ -492,6 +574,7 @@ mod tests {
             [PairedController {
                 controller: Some("aa".into()),
                 radio_id: Some("1234abcd".into()),
+                slot: None,
                 updated_unix_s: 20,
             }]
         );
@@ -585,5 +668,31 @@ mod tests {
         assert!(names.is_empty(), "{names:?}");
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(load(&path), RadioRegistry::default());
+    }
+
+    #[test]
+    fn dongle_slots_are_tracked_and_legacy_entries_imply_hand_defaults() {
+        let mut r = RadioRegistry::default();
+        // Legacy entries without explicit slots imply slot 1 for left and slot 2 for right.
+        r.record_observed(&DONGLE, Freetouch, HAND_LEFT, "l1", 10);
+        r.record_observed(&DONGLE, Freetouch, HAND_RIGHT, "r1", 20);
+        let ages = r.dongle_slot_ages(&DONGLE);
+        assert_eq!(ages.get(&1), Some(&10));
+        assert_eq!(ages.get(&2), Some(&20));
+        assert_eq!(ages.len(), 2);
+        // Recording explicit slots for a second pair tracks slots 3 and 4 independently.
+        assert!(r.record_observed_slot(&DONGLE, Freetouch, HAND_LEFT, "l2", Some(3), 30));
+        assert!(r.record_paired_slot(&DONGLE, Freetouch, HAND_RIGHT, None, Some(4), 40));
+        let ages = r.dongle_slot_ages(&DONGLE);
+        assert_eq!(ages.get(&3), Some(&30));
+        assert_eq!(ages.get(&4), Some(&40));
+        // Re-pairing an existing controller moves its recorded slot without duplicating it.
+        assert!(r.record_observed_slot(&DONGLE, Freetouch, HAND_LEFT, "l1", Some(3), 50));
+        let ages = r.dongle_slot_ages(&DONGLE);
+        assert!(!ages.contains_key(&1));
+        assert_eq!(ages.get(&3), Some(&50));
+        // Headset entries never contribute dongle slots.
+        r.record_observed(&HMD, Headset, HAND_LEFT, "h1", 60);
+        assert!(r.dongle_slot_ages(&HMD).is_empty());
     }
 }

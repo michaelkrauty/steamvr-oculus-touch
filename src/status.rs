@@ -388,6 +388,26 @@ pub fn dongle_check_note(value: &serde_json::Value) -> Option<String> {
     })
 }
 
+/// Warning note when two same-hand controllers are colliding on the same FreeTouch dongle reply
+/// slot, from `status.hands[].slot_collision`.
+pub fn dongle_slot_collision_note(value: &serde_json::Value) -> Option<String> {
+    let parts: Vec<String> = (0..2)
+        .filter_map(|h| {
+            let hand = &value["hands"][h];
+            (hand["slot_collision"] == true).then(|| match hand["slot"].as_u64() {
+                Some(slot) => format!("{} (slot {slot})", HAND_NAMES[h]),
+                None => HAND_NAMES[h].to_owned(),
+            })
+        })
+        .collect();
+    (!parts.is_empty()).then(|| {
+        format!(
+            "two controllers are colliding on the same FreeTouch dongle slot ({}); re-pair one with cv1touch pair so each gets its own slot, or remove the spare's battery",
+            parts.join(" and ")
+        )
+    })
+}
+
 /// While SteamVR's headset is another than the one the controllers were lined up with, or the
 /// same non-Lighthouse headset started a new tracking universe (`alignment.headset`,
 /// `align::Registration::headset_match`), what doctor and the status board say about it, with the
@@ -1669,5 +1689,38 @@ mod tests {
             note.starts_with("a base station, or another infrared light, near (2.0, 2.5, -1.2) m seems to have moved"),
             "{note}"
         );
+    }
+
+    #[test]
+    fn dongle_slot_collision_note_names_colliding_hands_and_slots() {
+        assert_eq!(dongle_slot_collision_note(&serde_json::json!({})), None);
+        assert_eq!(
+            dongle_slot_collision_note(&serde_json::json!({
+                "hands": [
+                    {"hand": "left", "slot": 1, "slot_collision": false},
+                    {"hand": "right", "slot": 2, "slot_collision": false},
+                ]
+            })),
+            None
+        );
+        let note = dongle_slot_collision_note(&serde_json::json!({
+            "hands": [
+                {"hand": "left", "slot": 1, "slot_collision": true},
+                {"hand": "right", "slot": 2, "slot_collision": false},
+            ]
+        }))
+        .unwrap();
+        assert!(
+            note.contains("left (slot 1)") && note.contains("cv1touch pair"),
+            "{note}"
+        );
+        let both = dongle_slot_collision_note(&serde_json::json!({
+            "hands": [
+                {"hand": "left", "slot": 1, "slot_collision": true},
+                {"hand": "right", "slot": 2, "slot_collision": true},
+            ]
+        }))
+        .unwrap();
+        assert!(both.contains("left (slot 1) and right (slot 2)"), "{both}");
     }
 }

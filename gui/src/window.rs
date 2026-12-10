@@ -140,6 +140,7 @@ pub enum Fix {
     LineUpHeadset,
     CalibrateSensors,
     OpenSettings,
+    PairControllers,
 }
 
 impl Fix {
@@ -151,6 +152,7 @@ impl Fix {
             Self::LineUpHeadset => "Align controllers to headset (15 s)…",
             Self::CalibrateSensors => "Calibrate sensors",
             Self::OpenSettings => "Controller radio…",
+            Self::PairControllers => "Pair controllers…",
         }
     }
 
@@ -162,6 +164,7 @@ impl Fix {
             Self::LineUpHeadset => "Wear the headset and hold both controllers to it for about 15 seconds to align the controllers with SteamVR's headset tracking.",
             Self::CalibrateSensors => "Work out where every sensor is again, so that a moved or new sensor is used for tracking. Takes about 2 minutes.",
             Self::OpenSettings => "Choose which radio the controllers use, in Settings.",
+            Self::PairControllers => "Pair a controller again so each controller uses its own FreeTouch dongle slot.",
         }
     }
 
@@ -173,6 +176,7 @@ impl Fix {
             Self::LineUpHeadset => Action::Setup(Request::HEADSET),
             Self::CalibrateSensors => Action::Setup(Request::stage(Stage::Sensors)),
             Self::OpenSettings => Action::Tab(Tab::Settings),
+            Self::PairControllers => Action::Pair,
         }
     }
 }
@@ -228,6 +232,7 @@ pub fn alerts(snap: &Snapshot, daemon: Daemon, windows: bool) -> Vec<Alert> {
             // Said from the live status instead.
             "headset" | "headset_usb" if radio.is_some() => continue,
             "headset" | "headset_alignment" if level == Level::Warning => continue,
+            "radio_slots" => continue,
             "daemon" => (daemon == Daemon::Stopped).then_some(Fix::StartDaemon),
             _ if detail.starts_with("todo: ") => Some(Fix::OpenSetup),
             // The installer helps a sensor only when it lacks a driver it can bind, not when
@@ -268,6 +273,28 @@ pub fn alerts(snap: &Snapshot, daemon: Daemon, windows: bool) -> Vec<Alert> {
                     if faults == 1 { "" } else { "s" }
                 ),
                 None,
+            ));
+        }
+        let colliding: Vec<String> = (0..2)
+            .filter_map(|i| {
+                let hand = &status["hands"][i];
+                model::hand_slot_collision(hand).then(|| {
+                    let name = if i == 0 { "left" } else { "right" };
+                    match model::hand_slot(hand) {
+                        Some(slot) => format!("{name} (slot {slot})"),
+                        None => name.to_owned(),
+                    }
+                })
+            })
+            .collect();
+        if !colliding.is_empty() {
+            out.push((
+                Level::Bad,
+                format!(
+                    "Two controllers are colliding on the same FreeTouch dongle slot ({}). Re-pair one so each gets its own slot, or remove the spare's battery.",
+                    colliding.join(" and ")
+                ),
+                Some(Fix::PairControllers),
             ));
         }
     }
@@ -2372,5 +2399,37 @@ mod tests {
             selected.is_some_and(|text| text.contains("Sensor 1")),
             "expected selected alert text on Copy event, got {selected:?}"
         );
+    }
+
+    #[test]
+    fn dongle_slot_collision_surfaces_bad_state_and_pair_fix() {
+        let mut snap = Snapshot::default();
+        snap.status = Some(json!({
+            "mode": "calibrated",
+            "engine_ready": true,
+            "radio": {"kind": "freetouch", "firmware": "3.1"},
+            "hands": [
+                {"hand": "left", "flags": 7, "slot": 1, "slot_collision": true},
+                {"hand": "right", "flags": 7, "slot": 2, "slot_collision": false},
+            ],
+            "sensors": [],
+        }));
+        snap.doctor = Some(json!({
+            "checks": [
+                {"name": "radio_slots", "ok": false, "detail": "two controllers are colliding on the same FreeTouch dongle slot (left (slot 1))"}
+            ]
+        }));
+        let status = snap.status.as_ref().unwrap();
+        assert_eq!(hand_state(status, 0), Some(model::SLOT_COLLISION));
+        let list = alerts(&snap, Daemon::Running, false);
+        assert_eq!(
+            list.len(),
+            1,
+            "doctor radio_slots check must not duplicate live alert: {list:?}"
+        );
+        assert_eq!(list[0].0, Level::Bad);
+        assert!(list[0].1.contains("left (slot 1)"), "{}", list[0].1);
+        assert_eq!(list[0].2, Some(Fix::PairControllers));
+        assert_eq!(Fix::PairControllers.action(), Action::Pair);
     }
 }
