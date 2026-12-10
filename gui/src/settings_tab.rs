@@ -5,7 +5,7 @@
 //! shortcuts. Every change goes through the daemon or the CLI, which save it.
 
 use super::*;
-use actions::{SensorSleep, Sleep};
+use actions::{RadioMode, SensorSleep, Sleep};
 
 /// What the window knows about the settings besides the daemon's status.
 #[derive(Default)]
@@ -18,6 +18,8 @@ pub struct Local {
     pub tilt: Option<(f64, Instant)>,
     /// Sleep settings just asked for, likewise.
     pub sleep: Option<(Sleep, Instant)>,
+    /// The radio just chosen, likewise.
+    pub radio: Option<(RadioMode, Instant)>,
     /// The last change's error.
     pub message: Option<(Level, String)>,
     /// `finish-setup`: Some(None) while it runs, then its result.
@@ -53,7 +55,22 @@ impl Local {
         {
             self.sleep = None;
         }
+        if self.radio.is_some_and(|(mode, at)| {
+            model::radio_mode(status) == Some(mode.name()) || at.elapsed() > CONFIRM
+        }) {
+            self.radio = None;
+        }
     }
+}
+
+/// The radio choice shown: the one just made, the daemon's, the saved one, or automatic.
+fn radio(view: &View) -> RadioMode {
+    view.local
+        .radio
+        .map(|r| r.0)
+        .or_else(|| RadioMode::parse(model::radio_mode(view.snap.status.as_ref()?)?))
+        .or_else(|| RadioMode::parse(view.config.settings.as_ref()?["radio_mode"].as_str()?))
+        .unwrap_or(RadioMode::Auto)
 }
 
 /// The sleep settings shown: those just set, the daemon's, or the saved ones.
@@ -123,6 +140,23 @@ const SENSOR_SLEEP: [(SensorSleep, &str, &str); 3] = [
     (SensorSleep::Off, "Off", "The sensors keep sending video while the controllers sleep."),
 ];
 const AUTOSTART_TIP: &str = "Start cv1touch's tray icon when you log in, so that its status and menu are always one click away. The tracking itself does not need it.";
+const RADIO: [(RadioMode, &str, &str); 3] = [
+    (
+        RadioMode::Auto,
+        "Automatic",
+        "Use the Rift CV1 headset or a FreeTouch dongle, whichever is plugged in.",
+    ),
+    (
+        RadioMode::Headset,
+        "Rift CV1 headset",
+        "Talk to the controllers through the Rift CV1 headset's radio.",
+    ),
+    (
+        RadioMode::Dongle,
+        "FreeTouch dongle",
+        "Talk to the controllers through a FreeTouch USB dongle, without the Rift headset.",
+    ),
+];
 
 pub(super) fn tab(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
     let local = view.local;
@@ -218,6 +252,36 @@ pub(super) fn tab(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
         }
     });
     card(ui, |ui| {
+        title(ui, "Controller radio");
+        let from = radio(view);
+        ui.horizontal(|ui| {
+            for (mode, label, tip) in RADIO {
+                if ui
+                    .add_enabled(running, egui::Button::selectable(from == mode, label))
+                    .on_hover_text(tip)
+                    .on_disabled_hover_text(tip)
+                    .clicked()
+                    && mode != from
+                {
+                    *action = Some(Action::Radio(mode));
+                }
+            }
+        });
+        if let Some(forced) = view
+            .snap
+            .status
+            .as_ref()
+            .and_then(model::radio_mode_override)
+        {
+            ui.label(weak(format!(
+                "CV1TOUCH_RADIO={forced} currently overrides the saved setting."
+            )));
+        }
+        if !running {
+            ui.label(weak("Start the daemon to change the radio."));
+        }
+    });
+    card(ui, |ui| {
         title(ui, "Desktop");
         match local.autostart {
             Some(mut on) => {
@@ -256,7 +320,7 @@ pub(super) fn tab(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
         title(ui, "Maintenance");
         ui.horizontal_wrapped(|ui| {
             let mut shortcuts = vec![
-                ("Pair controllers…", Action::Pair, "Pair Touch controllers to your headset."),
+                ("Pair controllers…", Action::Pair, "Pair Touch controllers to your Rift headset or FreeTouch dongle."),
                 (
                     "Align controllers to headset (15 s)…",
                     Action::Setup(Request::HEADSET),
@@ -577,6 +641,36 @@ mod tests {
         assert_eq!(shown(&snap, &config, &local), (10.5, asked));
         local.confirm(Some(&json!({"controller_sleep_timeout_s": 0})));
         assert!(local.sleep.is_none());
+    }
+
+    #[test]
+    fn the_radio_choice_shows_the_daemon_then_the_saved_file() {
+        let icons = Icons::load(&egui::Context::default());
+        let mut snap = Snapshot::default();
+        let mut config = ConfigStats::default();
+        let mut local = Local::default();
+        let shown = |snap: &Snapshot, config: &ConfigStats, local: &Local| {
+            radio(&View {
+                snap,
+                config,
+                daemon: Daemon::Stopped,
+                notice: None,
+                icons: &icons,
+                report: None,
+                local,
+            })
+        };
+        assert_eq!(shown(&snap, &config, &local), RadioMode::Auto);
+        config.settings = Some(json!({"radio_mode": "dongle"}));
+        assert_eq!(shown(&snap, &config, &local), RadioMode::Dongle);
+        snap.status = Some(json!({"radio": {"mode": "headset", "mode_override": "dongle"}}));
+        assert_eq!(shown(&snap, &config, &local), RadioMode::Headset);
+        local.radio = Some((RadioMode::Auto, Instant::now()));
+        assert_eq!(shown(&snap, &config, &local), RadioMode::Auto);
+        local.confirm(snap.status.as_ref());
+        assert!(local.radio.is_some(), "not confirmed yet");
+        local.confirm(Some(&json!({"radio": {"mode": "auto"}})));
+        assert!(local.radio.is_none());
     }
 
     #[cfg(target_os = "linux")]

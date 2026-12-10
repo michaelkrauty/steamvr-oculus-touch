@@ -31,6 +31,9 @@ impl Commands {
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Pair(Device, u32),
+    /// Pair the next controller put in pairing mode to a FreeTouch dongle, on a reply slot if
+    /// given.
+    PairNext(Option<u8>),
     Stop,
 }
 
@@ -46,7 +49,15 @@ fn parse(line: &str) -> Option<Command> {
     let command = match args.next()? {
         "done" | "cancel" | "quit" => Command::Stop,
         "pair" => {
-            let name = args.next()?;
+            let Some(name) = args.next() else {
+                return Some(Command::PairNext(None));
+            };
+            if let Some(slot @ 1..=4) = name.parse().ok().filter(|_| name.len() == 1) {
+                return args
+                    .next()
+                    .is_none()
+                    .then_some(Command::PairNext(Some(slot)));
+            }
             let device = Device::ALL.into_iter().find(|&d| hand(d) == name)?;
             let address = args.next()?;
             if address.len() != 8 || !address.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -77,7 +88,83 @@ fn record_event(event: &str, record: &Record) -> Value {
             })
         })
         .collect();
-    json!({"event": event, "headset": record.headset, "devices": devices})
+    json!({"event": event, "radio": {"kind": "headset"}, "headset": record.headset, "devices": devices})
+}
+
+/// What a FreeTouch dongle of radio `address` and firmware `firmware` tells the client first:
+/// no headset, nothing to recover, and no list of paired controllers.
+fn dongle_ready_event(address: &[u8; 5], firmware: u32) -> Value {
+    json!({"event": "ready",
+        "radio": {"kind": "freetouch", "firmware": dongle::firmware_text(firmware)},
+        "address": pairing::hex(address), "headset": null, "devices": null, "recovery": false})
+}
+
+/// Pairs controllers to a FreeTouch dongle, one `pair` command at a time.
+fn dongle_events(commands: &mut Commands) -> Result<(), String> {
+    let (dongle, _) = open_dongle()?;
+    emit(dongle_ready_event(
+        &dongle.identity.address,
+        dongle.identity.firmware,
+    ))?;
+    emit(json!({"event":"status", "message":DONGLE_REPLACES}))?;
+    let invalid =
+        || emit(json!({"event":"error", "fatal":false, "message":"Invalid pairing command."}));
+    loop {
+        if interrupted() {
+            return Err("Pairing was interrupted.".into());
+        }
+        let slot = match commands.next() {
+            Ok(Some(Command::Stop)) | Err(TryRecvError::Disconnected) => return Ok(()),
+            Ok(Some(Command::PairNext(slot))) => slot,
+            Ok(_) => {
+                invalid()?;
+                continue;
+            }
+            Err(TryRecvError::Empty) => {
+                // Waits for the next command, and notices an unplug.
+                dongle
+                    .wait_pairing_event(Duration::from_millis(250))
+                    .map_err(|e| format!("Lost the FreeTouch dongle: {e}"))?;
+                continue;
+            }
+        };
+        let mut stopping = false;
+        let cancelled = || loop {
+            if interrupted() {
+                return Ok(true);
+            }
+            match commands.next() {
+                Ok(Some(Command::Stop)) | Err(TryRecvError::Disconnected) => {
+                    stopping = true;
+                    return Ok(true);
+                }
+                Err(TryRecvError::Empty) => return Ok(false),
+                Ok(_) => emit(json!({"event":"error", "fatal":false,
+                    "message":"Already pairing a controller."}))?,
+            }
+        };
+        let listening = || emit(json!({"event":"listening", "message":DONGLE_ASK}));
+        match dongle_pair(&dongle, slot, cancelled, listening)? {
+            DonglePairing::Paired(found) => {
+                let mut event = json!({"event":"paired", "ok":true});
+                if let Some((hand, slot)) = found {
+                    event["hand"] = json!(hand);
+                    event["slot"] = json!(slot);
+                }
+                emit(event)?;
+            }
+            DonglePairing::Failed(why) => emit(json!({"event":"paired", "ok":false, "error":why}))?,
+            DonglePairing::Cancelled => {
+                emit(json!({"event":"status", "message":DONGLE_STILL_LISTENING}))?;
+                if interrupted() {
+                    return Err("Pairing was interrupted.".into());
+                }
+                if stopping {
+                    return Ok(());
+                }
+            }
+        }
+    }
 }
 
 /// Armed before requesting the mode change, including when reopening fails. Drop never
@@ -155,7 +242,7 @@ fn poll(
             }
             match commands.next() {
                 Ok(Some(Command::Stop)) | Err(TryRecvError::Disconnected) => return Ok(()),
-                Ok(None) => emit(
+                Ok(None | Some(Command::PairNext(_))) => emit(
                     json!({"event":"error", "fatal":false, "message":"Invalid pairing command."}),
                 )?,
                 Ok(Some(Command::Pair(device, address))) => {
@@ -218,16 +305,21 @@ fn poll(
 }
 
 fn work(commands: Receiver<Option<Command>>, recovery: &mut bool) -> Result<(), String> {
+    let radio = radio()?;
     if daemon_is_running() {
         return Err(stop_daemon_hint().into());
     }
+    let mut commands = Commands::new(commands);
+    if radio == Radio::Dongle {
+        return dongle_events(&mut commands);
+    }
     let mut dev = open_control()?;
+    emit(json!({"event":"ready", "radio":{"kind":"headset"}}))?;
     let boot = pairing::boot_mode(&mut dev).map_err(|e| e.to_string())?;
     let mut guard = BackToNormal {
         dev: Some(dev),
         armed: boot == Ok(BootMode::Pairing),
     };
-    let mut commands = Commands::new(commands);
     let result = (|| {
         let dev = guard.dev.as_mut().expect("headset opened");
         let before = read_record(dev)?;
@@ -348,6 +440,40 @@ mod tests {
         for other in ["--normal", "--check", "--listen", "--json"] {
             assert_eq!(flags(&["--events", other]), None);
         }
+    }
+
+    #[test]
+    fn dongle_commands_pair_the_next_controller() {
+        assert_eq!(parse("pair"), Some(Command::PairNext(None)));
+        assert_eq!(parse("pair 3"), Some(Command::PairNext(Some(3))));
+        for invalid in ["pair 0", "pair 5", "pair 03", "pair 3 left", "pair left"] {
+            assert_eq!(parse(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn a_dongle_names_itself_with_no_headset_and_nothing_to_recover() {
+        assert_eq!(
+            dongle_ready_event(&[0x12, 0x34, 0x56, 0x78, 0x9a], 0x0301),
+            json!({"event":"ready", "radio":{"kind":"freetouch", "firmware":"3.1"},
+                "address":"12 34 56 78 9a", "headset":null, "devices":null, "recovery":false})
+        );
+    }
+
+    #[test]
+    fn headset_snapshots_keep_their_fields_and_name_the_radio() {
+        let record = Record {
+            format: String::new(),
+            created_unix_s: 1,
+            headset: "0102030405".into(),
+            boot_mode: "normal".into(),
+            devices: Vec::new(),
+        };
+        let event = record_event("before", &record);
+        assert_eq!(event["event"], "before");
+        assert_eq!(event["headset"], "0102030405");
+        assert_eq!(event["devices"], json!([]));
+        assert_eq!(event["radio"], json!({"kind":"headset"}));
     }
 
     #[test]

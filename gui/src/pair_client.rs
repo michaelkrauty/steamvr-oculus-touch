@@ -18,13 +18,17 @@ pub struct Controller {
     pub address: String,
 }
 
+fn hand(v: &Value) -> Option<&'static str> {
+    match v.as_str()? {
+        "left" => Some("left"),
+        "right" => Some("right"),
+        _ => None,
+    }
+}
+
 impl Controller {
     fn parse(v: &Value) -> Option<Self> {
-        let hand = match v["device"].as_str()? {
-            "left" => "left",
-            "right" => "right",
-            _ => return None,
-        };
+        let hand = hand(&v["device"])?;
         let address = v["address"].as_str()?;
         (address.len() == 8 && address.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Self {
             hand,
@@ -33,17 +37,66 @@ impl Controller {
     }
 }
 
+/// The radio a pairing session pairs the controllers to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Radio {
+    /// The Rift CV1 headset, with its radio address when known.
+    Headset(Option<String>),
+    /// A FreeTouch USB dongle, with its firmware version when known.
+    Dongle(Option<String>),
+}
+
+impl Radio {
+    /// From a snapshot: `radio.kind`, or the headset of a CLI that predates `radio`.
+    fn parse(v: &Value) -> Self {
+        let text = |v: &Value| v.as_str().map(str::to_owned);
+        if v["radio"]["kind"] == "freetouch" {
+            Self::Dongle(text(&v["radio"]["firmware"]))
+        } else {
+            Self::Headset(text(&v["headset"]))
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Headset(Some(address)) => format!("Rift CV1 headset ({address})"),
+            Self::Headset(None) => "Rift CV1 headset".into(),
+            Self::Dongle(Some(firmware)) => format!("FreeTouch dongle (firmware {firmware})"),
+            Self::Dongle(None) => "FreeTouch dongle".into(),
+        }
+    }
+}
+
+/// Which snapshot of the radio's pairings an event carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The session is ready; the radio only.
+    Ready,
+    Before,
+    After,
+}
+
+/// A pairing's result. A dongle may name the hand and slot rather than the controller.
+#[derive(Debug, PartialEq)]
+pub struct Paired {
+    pub controller: Option<Controller>,
+    pub hand: Option<&'static str>,
+    pub slot: Option<u64>,
+    pub result: Result<(), String>,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Status(String),
     Snapshot {
-        after: bool,
-        headset: String,
+        stage: Stage,
+        radio: Radio,
         controllers: Vec<Controller>,
     },
-    Listening,
+    /// Listening for controllers in pairing mode, with what to do when the CLI says.
+    Listening(Option<String>),
     Broadcast(Controller, String, bool, bool),
-    Paired(Controller, Result<(), String>),
+    Paired(Paired),
     Error(String, bool),
     Done,
     Finished,
@@ -54,30 +107,41 @@ fn parse_event(line: &str) -> Option<Event> {
     let text = |key: &str| v[key].as_str().map(str::to_owned);
     Some(match v["event"].as_str()? {
         "status" => Event::Status(text("message")?),
-        name @ ("before" | "after") => Event::Snapshot {
-            after: name == "after",
-            headset: text("headset")?,
-            controllers: v["devices"]
-                .as_array()?
-                .iter()
-                .filter_map(Controller::parse)
-                .collect(),
+        name @ ("ready" | "before" | "after") => Event::Snapshot {
+            stage: match name {
+                "ready" => Stage::Ready,
+                "before" => Stage::Before,
+                _ => Stage::After,
+            },
+            radio: Radio::parse(&v),
+            controllers: match v["devices"].as_array() {
+                Some(devices) => devices.iter().filter_map(Controller::parse).collect(),
+                None if name == "ready" => Vec::new(),
+                None => return None,
+            },
         },
-        "listening" => Event::Listening,
+        "listening" => Event::Listening(text("message")),
         "broadcast" => Event::Broadcast(
             Controller::parse(&v)?,
             text("firmware")?,
             v["already_paired"].as_bool()?,
             v["also_paired"].as_bool()?,
         ),
-        "paired" => Event::Paired(
-            Controller::parse(&v)?,
-            if v["ok"].as_bool()? {
-                Ok(())
-            } else {
-                Err(text("error")?)
-            },
-        ),
+        "paired" => {
+            let controller = Controller::parse(&v);
+            Event::Paired(Paired {
+                hand: controller.as_ref().map(|c| c.hand).or(hand(&v["hand"])),
+                controller,
+                slot: v["slot"].as_u64(),
+                result: if v["ok"].as_bool()? {
+                    Ok(())
+                } else {
+                    Err(text("error")
+                        .or(text("reason"))
+                        .unwrap_or_else(|| "Pairing failed.".into()))
+                },
+            })
+        }
         "error" => Event::Error(text("message")?, v["recovery"].as_bool().unwrap_or(false)),
         "done" => Event::Done,
         _ => return None,
@@ -86,6 +150,8 @@ fn parse_event(line: &str) -> Option<Event> {
 
 pub enum Request {
     Pair(Controller),
+    /// A dongle: pair the next controller put in pairing mode.
+    PairNext,
     Done,
     Cancel,
 }
@@ -94,6 +160,7 @@ impl Request {
     fn command(&self) -> String {
         match self {
             Self::Pair(c) => format!("pair {} {}", c.hand, c.address),
+            Self::PairNext => "pair".into(),
             Self::Done => "done".into(),
             Self::Cancel => "cancel".into(),
         }
@@ -253,9 +320,13 @@ fn run(recovery: bool, commands: &Receiver<Request>, emit: &impl Fn(Event)) -> R
     }
     let mut reported = false;
     let mut done = false;
+    let dongle = std::cell::Cell::new(false);
     let mut forward = |event| {
         reported |= matches!(event, Event::Error(..));
         done |= matches!(event, Event::Done);
+        if let Event::Snapshot { radio, .. } = &event {
+            dongle.set(matches!(radio, Radio::Dongle(_)));
+        }
         emit(event);
     };
     // Allow for headset reboots, radio timeouts, and restoration after a failed reboot.
@@ -320,7 +391,12 @@ fn run(recovery: bool, commands: &Receiver<Request>, emit: &impl Fn(Event)) -> R
             // concurrently.
             warned_slow_cleanup = true;
             emit(Event::Status(
-                "Still waiting for the headset to return to normal mode…".into(),
+                if dongle.get() {
+                    "Still waiting for pairing to end…"
+                } else {
+                    "Still waiting for the headset to return to normal mode…"
+                }
+                .into(),
             ));
         }
     }
@@ -403,5 +479,86 @@ mod tests {
         assert_eq!(Request::Pair(controller).command(), "pair right 000000ab");
         assert_eq!(parse_event(&line.replace("right", "other")), None);
         assert_eq!(parse_event(&line.replace("000000AB", "00\nquit")), None);
+    }
+
+    #[test]
+    fn parses_headset_and_dongle_snapshots() {
+        let devices = r#""devices":[{"device":"left","address":"0000000A"},{"device":"right","address":null}]"#;
+        let left = Controller {
+            hand: "left",
+            address: "0000000a".into(),
+        };
+        // A CLI without `radio`, and one with it.
+        for line in [
+            format!(r#"{{"event":"before","headset":"aa bb cc dd ee",{devices}}}"#),
+            format!(
+                r#"{{"event":"before","radio":{{"kind":"headset"}},"headset":"aa bb cc dd ee","recovery":false,{devices}}}"#
+            ),
+        ] {
+            assert_eq!(
+                parse_event(&line),
+                Some(Event::Snapshot {
+                    stage: Stage::Before,
+                    radio: Radio::Headset(Some("aa bb cc dd ee".into())),
+                    controllers: vec![left.clone()],
+                })
+            );
+        }
+        for headset in [r#""headset":null,"#, ""] {
+            let line = format!(
+                r#"{{"event":"after","radio":{{"kind":"freetouch","firmware":"3.1"}},{headset}"recovery":false,{devices}}}"#
+            );
+            let radio = Radio::Dongle(Some("3.1".into()));
+            assert_eq!(radio.label(), "FreeTouch dongle (firmware 3.1)");
+            assert_eq!(
+                parse_event(&line),
+                Some(Event::Snapshot {
+                    stage: Stage::After,
+                    radio,
+                    controllers: vec![left.clone()],
+                })
+            );
+        }
+        assert_eq!(
+            parse_event(
+                r#"{"event":"ready","radio":{"kind":"freetouch"},"headset":null,"recovery":false}"#
+            ),
+            Some(Event::Snapshot {
+                stage: Stage::Ready,
+                radio: Radio::Dongle(None),
+                controllers: vec![],
+            })
+        );
+        assert_eq!(parse_event(r#"{"event":"before","headset":"aa"}"#), None);
+    }
+
+    #[test]
+    fn parses_paired_events_with_or_without_the_controller() {
+        let paired = |line: &str| match parse_event(line) {
+            Some(Event::Paired(paired)) => paired,
+            other => panic!("{other:?}"),
+        };
+        let p = paired(r#"{"event":"paired","device":"right","address":"000000AB","ok":true}"#);
+        assert_eq!(
+            (
+                p.controller.unwrap().address.as_str(),
+                p.hand,
+                p.slot,
+                p.result
+            ),
+            ("000000ab", Some("right"), None, Ok(()))
+        );
+        let p = paired(r#"{"event":"paired","ok":true,"hand":"left","slot":2}"#);
+        assert_eq!(
+            (p.controller, p.hand, p.slot, p.result),
+            (None, Some("left"), Some(2), Ok(()))
+        );
+        let p = paired(r#"{"event":"paired","ok":false,"reason":"no free slot"}"#);
+        assert_eq!((p.hand, p.result), (None, Err("no free slot".into())));
+        let p = paired(
+            r#"{"event":"paired","device":"left","address":"0000000A","ok":false,"error":"timed out"}"#,
+        );
+        assert_eq!(p.result, Err("timed out".into()));
+        assert_eq!(parse_event(r#"{"event":"paired","hand":"left"}"#), None);
     }
 }

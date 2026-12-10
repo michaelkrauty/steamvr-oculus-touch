@@ -60,6 +60,9 @@ pub enum Command {
     /// Whether the SteamVR driver keeps SteamVR starting from a measured base station
     /// (`settings::Settings::pin_base_station`; None shows it).
     PinBaseStation(Option<bool>),
+    /// Which radio reaches the controllers (`settings::Settings::radio_mode`): `radio <mode>`,
+    /// replied to with `ok <mode>`.
+    Radio(crate::settings::RadioMode),
     /// Arm or disarm input injection for automated tests (None shows it). Armed, it disarms
     /// itself after a while.
     TestInject(Option<bool>),
@@ -95,6 +98,15 @@ pub enum SleepChange {
 
 pub const SLEEP_USAGE: &str =
     "usage: sleep [controllers SECONDS|never | sensors fast|deep|off | deep MINUTES|never]";
+
+pub const RADIO_USAGE: &str = "usage: radio auto|headset|dongle";
+
+impl Command {
+    /// The request line for `Command::Radio(mode)`.
+    pub fn radio_line(mode: crate::settings::RadioMode) -> String {
+        format!("radio {}", mode.name())
+    }
+}
 
 fn parse_sleep(what: &str, value: &str) -> Result<SleepChange, String> {
     use crate::settings;
@@ -390,6 +402,10 @@ pub fn parse(line: &str) -> Result<Command, String> {
         ["pin-base-station", "on"] => Ok(Command::PinBaseStation(Some(true))),
         ["pin-base-station", "off"] => Ok(Command::PinBaseStation(Some(false))),
         ["pin-base-station", ..] => Err("usage: pin-base-station [on|off]".into()),
+        ["radio", mode] => crate::settings::RadioMode::parse(mode)
+            .map(Command::Radio)
+            .ok_or_else(|| RADIO_USAGE.into()),
+        ["radio", ..] => Err(RADIO_USAGE.into()),
         ["universe-watch"] => Ok(Command::UniverseWatch(None)),
         ["universe-watch", "on"] => Ok(Command::UniverseWatch(Some(true))),
         ["universe-watch", "off"] => Ok(Command::UniverseWatch(Some(false))),
@@ -1054,6 +1070,15 @@ mod tests {
 
     #[test]
     fn parse_alignment_reload() {
+        use crate::settings::RadioMode;
+        for mode in [RadioMode::Auto, RadioMode::Headset, RadioMode::Dongle] {
+            let line = Command::radio_line(mode);
+            assert_eq!(line, format!("radio {}", mode.name()));
+            assert_eq!(parse(&line), Ok(Command::Radio(mode)));
+        }
+        for bad in ["radio", "radio usb", "radio Dongle", "radio auto now"] {
+            assert_eq!(parse(bad), Err(RADIO_USAGE.into()), "{bad}");
+        }
         assert_eq!(parse("alignment reload"), Ok(Command::AlignmentReload));
         assert_eq!(parse("tilt"), Ok(Command::Tilt(None)));
         assert_eq!(parse("pin-base-station"), Ok(Command::PinBaseStation(None)));

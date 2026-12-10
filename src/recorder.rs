@@ -26,6 +26,7 @@
 //! 4 x f64 rotation (x, y, z, w), 3 x f64 velocity (zero without has_vel), sensor serial in UTF-8
 //! (the optical bridge hint the daemon offered its tracking pipeline for that frame and hand;
 //! written after the frame's FRAME_OBS; additive to v2).
+//! RADIO_CLOCK = u32 poll_us (dongle clock sample in µs; additive to v2, older readers skip it).
 //! Tracking threads only copy into a ring under a mutex (no I/O); a writer thread does the file I/O.
 
 use std::fs::File;
@@ -79,6 +80,14 @@ pub const STREAM_OVERLAP: u16 = 15;
 /// Optical bridge hint offered to the pipeline with one frame for one hand. Payload: see the
 /// module comment and `overlap_hint_payload`. Additive to v2.
 pub const OVERLAP_HINT: u16 = 16;
+/// A radio clock sample from a FreeTouch dongle (4-byte little-endian poll timestamp in µs), so
+/// recordings made without a headset can be replayed. Additive to v2, older readers skip it.
+pub const RADIO_CLOCK: u16 = 17;
+
+pub fn decode_radio_clock(payload: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = payload.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
 
 pub fn decode_inspection_identity(payload: &[u8]) -> Option<crate::engine::InspectionIdentity> {
     (payload.len() == size_of::<crate::engine::InspectionIdentity>())

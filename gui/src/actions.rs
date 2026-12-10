@@ -431,6 +431,36 @@ pub fn set_sleep(line: &str) -> Result<(), String> {
     set_setting(line, "sleep setting")
 }
 
+/// Which radio the daemon looks for to talk to the controllers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadioMode {
+    Auto,
+    Headset,
+    Dongle,
+}
+
+impl RadioMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Headset, Self::Dongle];
+
+    /// The name the daemon's status and its `radio` command use.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Headset => "headset",
+            Self::Dongle => "dongle",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.name() == name)
+    }
+}
+
+/// Chooses the controllers' radio: `radio auto|headset|dongle`.
+pub fn set_radio_mode(mode: RadioMode) -> Result<(), String> {
+    set_setting(&format!("radio {}", mode.name()), "radio choice")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,6 +537,18 @@ mod tests {
             Err(TOO_OLD.to_owned())
         );
         assert!(parse_report(&output(1, "{\"ok\":true}", "")).is_err());
+    }
+
+    #[test]
+    fn radio_modes_round_trip_and_their_replies_apply() {
+        for mode in RadioMode::ALL {
+            assert_eq!(RadioMode::parse(mode.name()), Some(mode));
+            assert_eq!(
+                parse_setting(&format!("ok {}\n", mode.name()), "radio choice"),
+                Ok(())
+            );
+        }
+        assert_eq!(RadioMode::parse("other"), None);
     }
 
     #[test]

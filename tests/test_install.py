@@ -570,6 +570,50 @@ class InstallTests(unittest.TestCase):
         for closed in asked:
             self.assertFalse(INSTALLER.devices_usable(sysfs, dev, usable=lambda node: node != closed), str(closed))
 
+    def add_tty(self, sysfs, name, usb, product):
+        device = sysfs / "bus/usb/devices" / usb
+        interface = device / f"{usb}:1.0/tty" / name
+        interface.mkdir(parents=True)
+        for attribute, value in (("idVendor", "cafe"), ("idProduct", "4001"), ("product", product), ("busnum", 2), ("devnum", 7)):
+            (device / attribute).write_text(f"{value}\n")
+        (sysfs / "class/tty").mkdir(parents=True, exist_ok=True)
+        (sysfs / "class/tty" / name).mkdir()
+        (sysfs / "class/tty" / name / "device").symlink_to(interface.parent.parent)
+
+    def test_freetouch_dongle_counts_as_usable_only_when_its_port_can_be_opened(self):
+        sysfs, dev = self.root / "sys", self.root / "dev"
+        self.add_tty(sysfs, "ttyACM0", "2-1", "Some other gadget")
+        self.assertFalse(INSTALLER.devices_usable(sysfs, dev, usable=lambda node: True), "a foreign cafe:4001 is ignored")
+        self.add_tty(sysfs, "ttyACM1", "2-2", "FreeTouch dongle")
+        asked = []
+        self.assertTrue(INSTALLER.devices_usable(sysfs, dev, usable=lambda node: asked.append(node) or True), "dongle alone")
+        self.assertEqual(asked, [dev / "ttyACM1"])
+        self.assertFalse(INSTALLER.devices_usable(sysfs, dev, usable=lambda node: False))
+        headset = sysfs / "bus/usb/devices/1-2"
+        headset.mkdir(parents=True)
+        for attribute, value in (("idVendor", "2833"), ("busnum", 1), ("devnum", 5)):
+            (headset / attribute).write_text(f"{value}\n")
+        self.assertTrue(INSTALLER.devices_usable(sysfs, dev, usable=lambda node: True))
+        self.assertFalse(INSTALLER.devices_usable(sysfs, dev, usable=lambda node: node != dev / "ttyACM1"),
+                         "an open headset does not hide a closed dongle")
+        rules = self.root / "rules.d"
+        rules.mkdir()
+        steps = "\n".join(INSTALLER.next_steps(self.prefix, False, path="/usr/bin", rule_dirs=[rules],
+                                               usable=lambda: INSTALLER.devices_usable(sysfs, dev, usable=lambda node: node != dev / "ttyACM1")))
+        self.assertIn("headset (or FreeTouch dongle) and sensors", steps)
+        self.assertIn("udevadm", steps)
+
+    def test_rule_without_the_dongle_line_is_not_cv1touchs(self):
+        rules = self.root / "rules.d"
+        rules.mkdir()
+        current = (INSTALLER.ROOT / "udev/70-cv1touch.rules").read_text()
+        old = "".join(line for line in current.splitlines(keepends=True) if "cafe" not in line)
+        self.assertNotEqual(old, current)
+        (rules / "70-cv1touch.rules").write_text(old)
+        self.assertFalse(INSTALLER.udev_rule_installed([rules]))
+        (rules / "70-cv1touch.rules").write_text(current)
+        self.assertTrue(INSTALLER.udev_rule_installed([rules]))
+
     def test_missing_artifact_leaves_no_partial_installation(self):
         (self.bundle / "driver_cv1touch.so").unlink()
         self.assertNotEqual(self.invoke().returncode, 0)

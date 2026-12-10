@@ -35,7 +35,7 @@ sudo install -m 0644 udev/70-cv1touch.rules /etc/udev/rules.d/70-cv1touch.rules
 sudo udevadm control --reload-rules
 ```
 
-Then reconnect the headset and sensors. The rule gives the user at the local seat access to the Oculus USB and hidraw devices through logind. A remote or headless session needs group permissions set up by an administrator instead.
+Then reconnect the headset (or FreeTouch dongle) and sensors. The rule gives the user at the local seat access to the Oculus USB/hidraw devices and the FreeTouch dongle's serial port through logind (and tells ModemManager not to probe the dongle). A remote or headless session needs group permissions set up by an administrator instead.
 
 Spread the sensors across USB controllers. If a sensor's video keeps stopping, `cv1touch doctor` says when it ran out of USB bandwidth.
 
@@ -80,9 +80,9 @@ The driver's input profile is built at install time from SteamVR's own Oculus To
 
 ## Pair controllers
 
-Each controller must be paired to your CV1 headset; ones bought with the headset usually are. Open **cv1touch** and choose **Settings → Pair controllers** (or **Pair controllers…** from the tray menu) to check and pair them. It stops and restarts the daemon for you.
+Each controller must be paired to the radio in use, a CV1 headset or a [FreeTouch dongle](no-headset.md); controllers bought with a headset are usually paired to it. Open **cv1touch** and choose **Settings → Pair controllers** (or **Pair controllers…** from the tray menu) to check and pair them. It stops and restarts the daemon for you.
 
-From the command line, stop the daemon first since pairing uses the headset's radio:
+From the command line, stop the daemon first since pairing uses the radio:
 
 ```sh
 cv1touch stop
@@ -91,11 +91,15 @@ cv1touch pair
 systemctl --user start cv1touchd
 ```
 
-`--check` shows what is paired and changes nothing (add `--json` for machine-readable output); wake each controller first (press any button). `cv1touch pair` restarts the headset in pairing mode and lists each controller that asks to be paired; to make one ask, hold Menu (☰) and Y on the left controller, or the Oculus button and B on the right one, until its light blinks.
+`--check` shows what is paired and changes nothing (add `--json` for machine-readable output); wake each controller first (press any button). `cv1touch pair` puts the radio in pairing mode and lists each controller that asks to be paired; to make one ask, hold Menu (☰) and Y on the left controller, or the Oculus button and B on the right one, until its light blinks.
 
-Pairing writes the headset's radio address into the controller without unpairing any previous controller, so several controllers for one hand can stay paired to the same headset. Two of them answer in the same radio slot and drown each other out while both are awake, so cv1touchd has the one you set down fall asleep within a few seconds; until it does, the one you picked up tracks poorly and misses button presses. A controller set down this way keeps falling asleep after a second of stillness until cv1touchd next sees it wake or its battery is taken out.
+Pairing writes the radio's address into the controller, which unpairs it from any other radio. Other controllers stay paired, so several controllers for one hand can share one radio. Two of them answer in the same radio slot and drown each other out while both are awake, so cv1touchd has the one you set down fall asleep within a few seconds; until it does, the one you picked up tracks poorly and misses button presses. A controller set down this way keeps falling asleep after a second of stillness until cv1touchd next sees it wake or its battery is taken out.
 
-`--listen` lists the controllers that ask without pairing any, `--events` runs pairing for a graphical front end with one JSON object per line, and `--normal` returns a headset left in pairing mode back to normal mode. The headset returns to normal mode at the end, or on Ctrl+C, and every run saves what was paired before and after in `$XDG_STATE_HOME/cv1touch/pairing/` (on Windows, `%LOCALAPPDATA%\cv1touch\state\pairing\`).
+`--listen` lists the controllers that ask without pairing any, `--events` runs pairing for a graphical front end with one JSON object per line, and `--normal` returns a radio left in pairing mode back to normal mode. The radio returns to normal mode at the end, or on Ctrl+C, and every run saves what was paired before and after in `$XDG_STATE_HOME/cv1touch/pairing/` (on Windows, `%LOCALAPPDATA%\cv1touch\state\pairing\`).
+
+### Controller radio
+
+cv1touch uses a CV1 headset if one is plugged in and otherwise a [FreeTouch dongle](no-headset.md). To choose, run `cv1touch radio auto|headset|dongle`, use the desktop app's **Settings** tab, or set `CV1TOUCH_RADIO=auto|headset|dongle`. `cv1touch status` shows the radio in use.
 
 ## Guided setup
 
@@ -138,6 +142,8 @@ Any headset that works in SteamVR can be used, including Quest over Steam Link, 
 Because there are no fixed base stations, cv1touch follows the headset's live SteamVR universe ID so the controllers stay visible if the headset starts a new tracking space (for example after a boundary reset or a new wireless session). If the tracking space changed, `cv1touch doctor`, `cv1touch status` and `cv1touch-gui` warn you so you can redo Headset alignment (about 15 seconds) if your hands appear offset.
 
 On Quest, use SteamVR's seated or standing recenter rather than the headset's own recenter button when possible; in Virtual Desktop, enabling **Stage Tracking** keeps the play space anchored across sessions.
+
+The CV1 headset, or a [FreeTouch dongle](no-headset.md), supplies the radio link; your other VR headset supplies the reference pose.
 
 After setup, check both hands in SteamVR. `cv1touch input-test` checks the buttons, triggers and sticks while a VR app has focus.
 

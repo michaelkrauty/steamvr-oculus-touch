@@ -12,7 +12,7 @@ fn tip(key: &str) -> &'static str {
         "Optical rate" => "How many times a second the sensors' video updates this controller's position. It follows the sensors' frame rate while a sensor sees the controller, and drops to 0 when none does or the controller sleeps.",
         "Flags" => "The controller's state bits from the daemon: 0x01 heard from, 0x02 in radio range, 0x04 position tracked, 0x08 radio gap, 0x10 asleep. 0x07 means awake, in range and tracked.",
         "Battery" => "The battery level the controller last reported. It is only known while the controller is awake; replace the AA battery when it gets low.",
-        "Radio loss" => "The share of the controller's radio packets that did not arrive in the last minute. Under 20% is normal; higher loss can cause stutter, so move closer to the headset or clear the path between them.",
+        "Radio loss" => "The share of the controller's radio packets that did not arrive in the last minute. Under 20% is normal; higher loss can cause stutter, so move closer to the radio or clear the path between them.",
         "Tracking" => "Whether the tracker holds the controller's position from the sensors' video right now. No while it is out of every sensor's view or asleep.",
         "Updates" => "Sensor frames that updated the controller's position. It keeps rising while the controller is tracked.",
         "Frames" => "Sensor frames the tracker looked at for this controller.",
@@ -76,6 +76,13 @@ fn tip(key: &str) -> &'static str {
         "Unknown frames" => "Frames from a sensor the tracker had not admitted, such as one just unplugged. It should stay at or near 0.",
         "Pending dropped" => "Frames the tracking pipeline dropped while they waited. It should stay at or near 0.",
         "Logging" => "A tracking log the daemon is writing, for diagnosis.",
+        // Radio.
+        "Radio" => "The radio the Touch controllers talk to: the Rift CV1 headset or a FreeTouch USB dongle.",
+        "Radio choice" => "Which radio the daemon looks for: automatic takes whichever is plugged in. Change it in Settings under Controller radio.",
+        "Firmware" => "The FreeTouch dongle's firmware version, and whether it is newer than the versions cv1touch was tested with.",
+        "USB drops" => "Reports from the dongle lost on the USB connection. A few are normal; a rising count points to a USB port or cable problem.",
+        "Radio faults" => "Faults the dongle's radio reported. This should stay 0; replug the dongle if it rises.",
+        "Exposure grid" => "The sensors' exposure timing, taken from the dongle's clock: its period, how often it was anchored, and how often it jumped. Controller position starts once it is anchored.",
         _ => "",
     }
 }
@@ -102,6 +109,7 @@ fn check_tip(name: &str) -> &'static str {
         "headset" => "Whether SteamVR uses the headset cv1touch was aligned with.",
         "headset_alignment" => "Whether SteamVR tracks the headset from a base station the headset alignment measured.",
         "base_station_pin" => "Whether SteamVR tracks the headset from the base station cv1touch asked for.",
+        "radio" => "Which radio the Touch controllers talk to: the Rift headset or a FreeTouch USB dongle.",
         _ => "One of cv1touch doctor's checks of the installation and the daemon.",
     }
 }
@@ -345,6 +353,83 @@ fn sensor_stats(
     });
 }
 
+/// The controllers' radio, and for a FreeTouch dongle its health and exposure timing.
+fn radio_stats(ui: &mut Ui, status: &Value) {
+    let Some((name, _)) = model::radio_summary(status) else {
+        return;
+    };
+    let choice = match (
+        model::radio_mode(status),
+        model::radio_mode_override(status),
+    ) {
+        (_, Some(forced)) => format!("{forced} (set by CV1TOUCH_RADIO)"),
+        (Some(mode), None) => mode.to_owned(),
+        (None, None) => "–".to_owned(),
+    };
+    let mut rows = vec![("Radio", name, None), ("Radio choice", choice, None)];
+    if model::is_freetouch_dongle(status) {
+        let newer = model::radio_firmware_newer(status);
+        rows.push((
+            "Firmware",
+            format!(
+                "{}{}",
+                model::radio_firmware(status).unwrap_or("–"),
+                if newer { ", newer than tested" } else { "" }
+            ),
+            newer.then_some(Level::Warning),
+        ));
+        let drops = model::radio_drops(status);
+        rows.push((
+            "USB drops",
+            drops.map_or("–".into(), |n| n.to_string()),
+            None,
+        ));
+        let faults = model::radio_faults(status);
+        rows.push((
+            "Radio faults",
+            faults.map_or("–".into(), |n| n.to_string()),
+            faults.filter(|n| *n > 0).map(|_| Level::Bad),
+        ));
+        let e = &status["radio"]["exposure"];
+        if e.is_object() {
+            let anchors = e["anchors"].as_u64().unwrap_or(0);
+            let grid = if anchors == 0 {
+                "waiting for the dongle's clock".to_owned()
+            } else {
+                format!(
+                    "{} ms period, {anchors} anchor{}, {} jumps",
+                    e["period_us"]
+                        .as_f64()
+                        .map_or("–".into(), |us| format!("{:.1}", us / 1000.0)),
+                    if anchors == 1 { "" } else { "s" },
+                    num(&e["jumps"], 0)
+                )
+            };
+            rows.push((
+                "Exposure grid",
+                grid,
+                (anchors == 0).then_some(Level::Warning),
+            ));
+        }
+    }
+    card(ui, |ui| {
+        title(ui, "Radio");
+        egui::Grid::new("radio-stats")
+            .num_columns(2)
+            .spacing([16.0, 2.0])
+            .show(ui, |ui| {
+                for (key, value, level) in rows {
+                    let text = mono(value);
+                    let text = match level {
+                        Some(level) => text.color(color(ui, level)),
+                        None => text,
+                    };
+                    row(ui, key, text);
+                }
+            });
+    });
+}
+
 pub(super) fn tab(ui: &mut Ui, view: &View) {
     let snap = view.snap;
     let config = view.config;
@@ -521,6 +606,7 @@ pub(super) fn tab(ui: &mut Ui, view: &View) {
         );
     });
     if let Some(status) = &snap.status {
+        radio_stats(ui, status);
         card(ui, |ui| {
             title(ui, "Daemon");
             let q = &status["camera_queue"];
@@ -630,6 +716,7 @@ mod tests {
             "headset",
             "headset_alignment",
             "base_station_pin",
+            "radio",
         ] {
             assert!(plain(check_tip(name)), "{name}");
             assert_ne!(check_tip(name), check_tip("a future check"), "{name}");
@@ -657,6 +744,12 @@ mod tests {
             "Failure kind",
             "Error code",
             "OS error",
+            "Radio",
+            "Radio choice",
+            "Firmware",
+            "USB drops",
+            "Radio faults",
+            "Exposure grid",
         ] {
             assert!(plain(tip(key)), "{key}");
         }

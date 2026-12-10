@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 michaelkrauty
 
-//! `cv1touch pair`: pairing Touch controllers to the CV1 headset, with no Oculus
-//! software. The protocol lives in the library (`cv1touch::pairing`); this is the person's side.
+//! `cv1touch pair`: pairing Touch controllers to the CV1 headset or a FreeTouch dongle, with no
+//! Oculus software. The protocols live in the library (`cv1touch::pairing`, `cv1touch::dongle`);
+//! this is the person's side.
 
 use super::*;
+use cv1touch::dongle::{self, Dongle};
 use cv1touch::pairing::{self, BootMode, Broadcast, Offer, Record};
 use cv1touch::platform::hid::{self, Device as RadioDevice, FeatureDevice, Waker};
+use cv1touch::settings::{self, RadioMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -102,10 +105,10 @@ fn daemon_is_running() -> bool {
 
 fn stop_daemon_hint() -> &'static str {
     if cfg!(windows) {
-        "cv1touchd is running and uses the headset's radio; stop it first with cv1touch stop \
+        "cv1touchd is running and uses the controllers' radio; stop it first with cv1touch stop \
          (or Stop daemon in the tray app), then start it again afterwards"
     } else {
-        "cv1touchd is running and uses the headset's radio; stop it first with cv1touch stop \
+        "cv1touchd is running and uses the controllers' radio; stop it first with cv1touch stop \
          (or systemctl --user stop cv1touchd), then start it again afterwards with \
          systemctl --user start cv1touchd"
     }
@@ -117,6 +120,253 @@ fn start_daemon_hint() -> &'static str {
     } else {
         "Start the daemon again: systemctl --user start cv1touchd"
     }
+}
+
+/// The radio `cv1touch pair` pairs controllers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Radio {
+    Headset,
+    Dongle,
+}
+
+/// The radio to pair to under `mode`, given whether a Rift CV1 headset and a FreeTouch dongle
+/// are plugged in. Only auto falls back from one to the other.
+fn choose_radio(mode: RadioMode, headset: bool, dongle: bool) -> Result<Radio, String> {
+    match mode {
+        RadioMode::Headset if headset => Ok(Radio::Headset),
+        RadioMode::Headset => Err(format!(
+            "no Rift CV1 headset found on USB, and the controllers' radio is set to headset \
+             (cv1touch radio, or {})",
+            settings::RADIO_ENV
+        )),
+        RadioMode::Dongle if dongle => Ok(Radio::Dongle),
+        RadioMode::Dongle => Err(format!(
+            "no FreeTouch dongle found on USB, and the controllers' radio is set to dongle \
+             (cv1touch radio, or {})",
+            settings::RADIO_ENV
+        )),
+        RadioMode::Auto if headset => Ok(Radio::Headset),
+        RadioMode::Auto if dongle => Ok(Radio::Dongle),
+        RadioMode::Auto => Err(
+            "no controller radio found: plug in a Rift CV1 headset or a FreeTouch dongle".into(),
+        ),
+    }
+}
+
+/// The ports that name themselves FreeTouch dongles.
+fn dongle_ports() -> Vec<platform::serial::Candidate> {
+    let mut ports = platform::serial::ports(dongle::VENDOR, dongle::PRODUCT).unwrap_or_default();
+    ports.retain(|p| dongle::named_freetouch(&p.name));
+    ports
+}
+
+/// The radio the effective radio mode picks from what is plugged in.
+fn radio() -> Result<Radio, String> {
+    let mode = settings::radio_mode_override().unwrap_or_else(|| {
+        settings::load(&settings::default_path())
+            .map(|s| s.radio_mode)
+            .unwrap_or_default()
+    });
+    let headset = hid::headset_interface(0).is_some() || hid::headset_interface(1).is_some();
+    let dongle = mode != RadioMode::Headset
+        && !(mode == RadioMode::Auto && headset)
+        && !dongle_ports().is_empty();
+    choose_radio(mode, headset, dongle)
+}
+
+/// The first FreeTouch dongle that opens, and its port.
+fn open_dongle() -> Result<(Dongle, PathBuf), String> {
+    let mut refused = Vec::new();
+    for port in dongle_ports() {
+        let hooks = dongle::Hooks {
+            clock: Box::new(|_, _, _| {}),
+            exposure: Box::new(|| None),
+            log: Box::new(|line| eprintln!("cv1touch: {line}")),
+        };
+        match Dongle::open(&port.path, hooks) {
+            Ok(d) => return Ok((d, port.path)),
+            Err(e) => refused.push(format!("{} {e}", port.path.display())),
+        }
+    }
+    Err(if refused.is_empty() {
+        "the FreeTouch dongle is gone from USB (is it plugged in?)".into()
+    } else {
+        refused.join("; ")
+    })
+}
+
+/// How long a dongle pairing is waited for: its own 60 s window, and some slack.
+const DONGLE_PAIR_LIMIT: Duration = Duration::from_secs(65);
+/// How long a newly paired controller is given to show which hand and slot it is.
+const DONGLE_SEEN_WAIT: Duration = Duration::from_millis(1500);
+
+const DONGLE_NORMAL: &str = "nothing to do: a FreeTouch dongle does not stay in pairing mode";
+const DONGLE_UNLISTED: &str = "A FreeTouch dongle does not list the controllers paired to it.";
+const DONGLE_REPLACES: &str = "Pairing a controller to the FreeTouch dongle replaces its pairing \
+     to a Rift headset; to use it with the headset again, pair it with cv1touch pair while the \
+     headset is the controllers' radio.";
+const DONGLE_ASK: &str = "Put the controller in pairing mode: Left = Menu + Y, Right = Oculus + B";
+const DONGLE_FAILED: &str =
+    "pairing failed: hold the controller closer to the dongle and try again";
+const DONGLE_TIMED_OUT: &str = "no controller entered pairing mode within 60 s";
+const DONGLE_STILL_LISTENING: &str =
+    "The dongle's 60 s pairing window may still be open: a controller put in pairing mode \
+     before it ends is still paired.";
+
+/// How one dongle pairing ended.
+#[derive(Debug, PartialEq, Eq)]
+enum DonglePairing {
+    /// Paired; the hand and reply slot of the controller, when it showed itself.
+    Paired(Option<(&'static str, u8)>),
+    Failed(&'static str),
+    /// Given up before the dongle said how it ended.
+    Cancelled,
+}
+
+/// The hand of a dongle session, as the headset numbers them.
+fn session_hand(session: u8) -> Option<&'static str> {
+    match session {
+        2 => Some("left"),
+        3 => Some("right"),
+        _ => None,
+    }
+}
+
+/// The one controller (session, slot) heard from since `since_ns` that was not heard from in
+/// the second before `before_ns`, when `before` was taken; None when none or several.
+fn newly_active(
+    before: &[(u8, u8, u64)],
+    before_ns: u64,
+    now: &[(u8, u8, u64)],
+    since_ns: u64,
+) -> Option<(&'static str, u8)> {
+    let active = |s: u8, slot: u8| {
+        before
+            .iter()
+            .any(|b| (b.0, b.1) == (s, slot) && b.2.saturating_add(1_000_000_000) >= before_ns)
+    };
+    let mut new = now
+        .iter()
+        .filter(|n| n.2 >= since_ns && session_hand(n.0).is_some() && !active(n.0, n.1));
+    match (new.next(), new.next()) {
+        (Some(n), None) => session_hand(n.0).map(|hand| (hand, n.1)),
+        _ => None,
+    }
+}
+
+/// Pairs the next controller put in pairing mode to `dongle`, on reply slot `slot` if given.
+/// `cancelled` is asked every 250 ms; `listening` is told when the dongle starts listening.
+/// An error when the dongle is gone.
+fn dongle_pair(
+    dongle: &Dongle,
+    slot: Option<u8>,
+    mut cancelled: impl FnMut() -> Result<bool, String>,
+    mut listening: impl FnMut() -> Result<(), String>,
+) -> Result<DonglePairing, String> {
+    let gone = |e: io::Error| format!("lost the FreeTouch dongle: {e}");
+    dongle.clear_pairing_events();
+    let before = dongle.seen();
+    let before_ns = platform::now_ns();
+    dongle.start_pairing(slot).map_err(gone)?;
+    let start = Instant::now();
+    while start.elapsed() < DONGLE_PAIR_LIMIT {
+        if cancelled()? {
+            return Ok(DonglePairing::Cancelled);
+        }
+        match dongle
+            .wait_pairing_event(Duration::from_millis(250))
+            .map_err(gone)?
+        {
+            Some(1) => listening()?,
+            Some(2) => {
+                let seen = Instant::now();
+                let mut found = None;
+                while found.is_none() && seen.elapsed() < DONGLE_SEEN_WAIT {
+                    thread::sleep(Duration::from_millis(50));
+                    found = newly_active(&before, before_ns, &dongle.seen(), before_ns);
+                }
+                return Ok(DonglePairing::Paired(found));
+            }
+            Some(3) => return Ok(DonglePairing::Failed(DONGLE_FAILED)),
+            Some(4) => return Ok(DonglePairing::Failed(DONGLE_TIMED_OUT)),
+            _ => {}
+        }
+    }
+    Ok(DonglePairing::Failed(DONGLE_TIMED_OUT))
+}
+
+fn dongle_summary(dongle: &Dongle, path: &Path) -> String {
+    format!(
+        "FreeTouch dongle at {}: radio address {}, firmware {}",
+        path.display(),
+        pairing::hex(&dongle.identity.address),
+        dongle::firmware_text(dongle.identity.firmware)
+    )
+}
+
+/// `cv1touch pair` with a FreeTouch dongle.
+fn dongle_work(mode: Mode) -> Result<(), String> {
+    let (dongle, path) = open_dongle()?;
+    match mode {
+        Mode::Check { json: true } => {
+            println!(
+                "{:#}",
+                serde_json::json!({
+                    "radio": {"kind": "freetouch", "firmware": dongle::firmware_text(dongle.identity.firmware)},
+                    "address": pairing::hex(&dongle.identity.address),
+                    "path": path,
+                    "devices": null,
+                    "note": DONGLE_UNLISTED,
+                })
+            );
+            return Ok(());
+        }
+        Mode::Check { json: false } => {
+            println!("{}\n{DONGLE_UNLISTED}", dongle_summary(&dongle, &path));
+            return Ok(());
+        }
+        Mode::Listen => {
+            return Err(
+                "a FreeTouch dongle pairs each controller that asks: it cannot list them \
+                 without pairing; run cv1touch pair"
+                    .into(),
+            )
+        }
+        _ => {}
+    }
+    println!("{}\n{DONGLE_REPLACES}", dongle_summary(&dongle, &path));
+    loop {
+        human_action("Press Enter to pair a controller (q: quit).");
+        let Some(line) = read_prompt_line()? else {
+            break;
+        };
+        if line.trim().eq_ignore_ascii_case("q") {
+            break;
+        }
+        println!("Pairing (press Enter to stop)...");
+        let cancelled = || {
+            Ok(interrupted() || matches!(next_line(Duration::ZERO), Line::Typed(_) | Line::Closed))
+        };
+        let listening = || {
+            human_action(DONGLE_ASK);
+            Ok(())
+        };
+        match dongle_pair(&dongle, None, cancelled, listening)? {
+            DonglePairing::Paired(Some((hand, slot))) => {
+                println!("Paired the {hand} controller (slot {slot}).")
+            }
+            DonglePairing::Paired(None) => println!("Paired a controller."),
+            DonglePairing::Failed(why) => println!("{why}"),
+            DonglePairing::Cancelled => {
+                println!("{DONGLE_STILL_LISTENING}");
+                if interrupted() {
+                    return Err("interrupted".into());
+                }
+            }
+        }
+    }
+    println!("{}", start_daemon_hint());
+    Ok(())
 }
 
 /// Reads one line from the terminal, returning early on Ctrl+C (`Err`) or EOF (`Ok(None)`).
@@ -294,8 +544,16 @@ pub(super) fn run(mode: Mode) -> i32 {
 
 fn work(mode: Mode) -> Result<(), String> {
     catch_interrupts();
+    let radio = radio()?;
+    if radio == Radio::Dongle && mode == Mode::Normal {
+        println!("{DONGLE_NORMAL}");
+        return Ok(());
+    }
     if daemon_is_running() {
         return Err(stop_daemon_hint().into());
+    }
+    if radio == Radio::Dongle {
+        return dongle_work(mode);
     }
     let mut dev = open_control()?;
     if mode == Mode::Normal {
@@ -473,6 +731,46 @@ mod tests {
         assert_eq!(flags(&["--normal"]), Some(Mode::Normal));
         assert_eq!(flags(&["--json"]), None);
         assert_eq!(flags(&["--bogus"]), None);
+    }
+
+    #[test]
+    fn radio_choice_falls_back_only_in_auto() {
+        use RadioMode::*;
+        assert_eq!(choose_radio(Auto, true, true), Ok(Radio::Headset));
+        assert_eq!(choose_radio(Auto, false, true), Ok(Radio::Dongle));
+        assert!(choose_radio(Auto, false, false)
+            .unwrap_err()
+            .starts_with("no controller radio found"));
+        assert_eq!(choose_radio(Headset, true, true), Ok(Radio::Headset));
+        assert!(choose_radio(Headset, false, true)
+            .unwrap_err()
+            .contains("set to headset"));
+        assert_eq!(choose_radio(Dongle, true, true), Ok(Radio::Dongle));
+        assert!(choose_radio(Dongle, true, false)
+            .unwrap_err()
+            .contains("set to dongle"));
+    }
+
+    #[test]
+    fn a_newly_paired_controller_is_the_one_that_just_came() {
+        let s = 1_000_000_000;
+        // The right controller (session 3) answered all along; the left one is new on slot 2.
+        let before = [(3, 1, 9 * s), (2, 1, 2 * s)];
+        let now = [(3, 1, 11 * s), (2, 1, 2 * s), (2, 2, 11 * s)];
+        assert_eq!(
+            newly_active(&before, 10 * s, &now, 10 * s),
+            Some(("left", 2))
+        );
+        // A controller asleep before pairing that wakes on its old slot is new too.
+        let now = [(3, 1, 11 * s), (2, 1, 11 * s)];
+        assert_eq!(
+            newly_active(&before, 10 * s, &now, 10 * s),
+            Some(("left", 1))
+        );
+        // Nothing new, or more than one: unknown.
+        assert_eq!(newly_active(&before, 10 * s, &before, 10 * s), None);
+        let now = [(3, 2, 11 * s), (2, 2, 11 * s)];
+        assert_eq!(newly_active(&before, 10 * s, &now, 10 * s), None);
     }
 
     #[test]

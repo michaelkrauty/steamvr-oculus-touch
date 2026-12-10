@@ -175,13 +175,90 @@ pub fn controller(flags: u64) -> (&'static str, &'static str, Level) {
     }
 }
 
+/// The controllers' radio the daemon uses (`radio.kind`): `headset` or `freetouch`.
+pub fn radio_kind(status: &Value) -> Option<&str> {
+    status["radio"]["kind"].as_str()
+}
+
+/// Whether the controllers' radio is a FreeTouch USB dongle rather than the Rift headset.
+pub fn is_freetouch_dongle(status: &Value) -> bool {
+    radio_kind(status) == Some("freetouch")
+}
+
+pub fn radio_firmware(status: &Value) -> Option<&str> {
+    status["radio"]["firmware"].as_str()
+}
+
+/// Whether the dongle's firmware is newer than the one cv1touch was tested with.
+pub fn radio_firmware_newer(status: &Value) -> bool {
+    status["radio"]["firmware_newer"] == true
+}
+
+/// The saved radio choice: `auto`, `headset` or `dongle`.
+pub fn radio_mode(status: &Value) -> Option<&str> {
+    status["radio"]["mode"].as_str()
+}
+
+/// The radio choice `CV1TOUCH_RADIO` forces over the saved one, if set.
+pub fn radio_mode_override(status: &Value) -> Option<&str> {
+    status["radio"]["mode_override"].as_str()
+}
+
+/// USB transfers from the dongle that were lost.
+pub fn radio_drops(status: &Value) -> Option<u64> {
+    status["radio"]["drops"].as_u64()
+}
+
+/// Faults the dongle's radio reported.
+pub fn radio_faults(status: &Value) -> Option<u64> {
+    status["radio"]["faults"].as_u64()
+}
+
+/// Whether the daemon does without the Rift headset: a dongle is the radio, or one is chosen.
+pub fn headset_unused(status: &Value) -> bool {
+    is_freetouch_dongle(status) || radio_mode(status) == Some("dongle")
+}
+
+/// The active radio for display, and a note when something about it needs attention.
+pub fn radio_summary(status: &Value) -> Option<(String, Option<String>)> {
+    match radio_kind(status)? {
+        "freetouch" => {
+            let name = match radio_firmware(status) {
+                Some(firmware) => format!("FreeTouch dongle (firmware {firmware})"),
+                None => "FreeTouch dongle".to_owned(),
+            };
+            let mut notes = Vec::new();
+            if radio_firmware_newer(status) {
+                notes.push("firmware newer than tested".to_owned());
+            }
+            if let Some(faults) = radio_faults(status).filter(|n| *n > 0) {
+                notes.push(format!(
+                    "{faults} radio fault{}",
+                    if faults == 1 { "" } else { "s" }
+                ));
+            }
+            Some((name, (!notes.is_empty()).then(|| notes.join(", "))))
+        }
+        "headset" => Some(("Rift CV1 headset".to_owned(), None)),
+        _ => None,
+    }
+}
+
+/// Whether a doctor check only fails for want of the Rift headset while the daemon does
+/// without it.
+pub fn headset_check_moot(check: &Value, status: Option<&Value>) -> bool {
+    check["ok"] == false
+        && matches!(check["name"].as_str(), Some("headset_usb" | "headset"))
+        && status.is_some_and(headset_unused)
+}
+
 /// The headset's state when it can't be used: unplugged (doctor's USB check failed), or the
-/// daemon's last open of it failed (`rift` in its status).
+/// daemon's last open of it failed (`rift` in its status). None while the daemon does without it.
 pub fn headset_problem(snap: &Snapshot) -> Option<&'static str> {
     if snap
         .status
         .as_ref()
-        .is_some_and(|s| s["rift"]["open"] == true)
+        .is_some_and(|s| s["rift"]["open"] == true || headset_unused(s))
     {
         return None;
     }
@@ -266,9 +343,15 @@ pub fn inactive_sensors(status: &Value) -> Vec<PendingSensorRow<'_>> {
                 "Checking whether the USB device is ready.",
                 Level::Warning,
             ),
-            "waiting_headset" => (
+            // An older daemon has no `radio`: its radio is always the headset.
+            "waiting_headset" if status.get("radio").is_none_or(|r| r["kind"] == "headset") => (
                 "Waiting for headset",
                 "Waiting for the headset before opening the sensor.",
+                Level::Warning,
+            ),
+            "waiting_headset" => (
+                "Waiting for radio",
+                "Waiting for the controllers' radio before opening the sensor.",
                 Level::Warning,
             ),
             "opening" => (
@@ -484,11 +567,13 @@ impl Daemon {
     }
 }
 
-pub fn problems(doctor: &Value) -> Vec<(Level, String)> {
+/// The doctor's failures and warnings, less those that do not apply to `status`.
+pub fn problems(doctor: &Value, status: Option<&Value>) -> Vec<(Level, String)> {
     doctor["checks"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|c| !headset_check_moot(c, status))
         .filter_map(|c| {
             let detail = c["detail"].as_str().unwrap_or("No details available");
             if c["ok"].as_bool() != Some(true) {
@@ -581,6 +666,60 @@ mod tests {
         );
     }
 
+    /// With a FreeTouch dongle as the radio, a missing headset is no problem.
+    #[test]
+    fn a_freetouch_dongle_needs_no_headset() {
+        let status = json!({
+            "rift": {"open": false, "error": "no Rift CV1 found"},
+            "radio": {"kind": "freetouch", "mode": "auto", "mode_override": "dongle",
+                "firmware": "3.1", "firmware_newer": true, "drops": 2, "faults": 1},
+        });
+        assert!(is_freetouch_dongle(&status));
+        assert_eq!(radio_kind(&status), Some("freetouch"));
+        assert_eq!(radio_firmware(&status), Some("3.1"));
+        assert_eq!(radio_mode(&status), Some("auto"));
+        assert_eq!(radio_mode_override(&status), Some("dongle"));
+        assert!(radio_firmware_newer(&status));
+        assert_eq!(
+            (radio_drops(&status), radio_faults(&status)),
+            (Some(2), Some(1))
+        );
+        assert_eq!(
+            radio_summary(&status),
+            Some((
+                "FreeTouch dongle (firmware 3.1)".to_owned(),
+                Some("firmware newer than tested, 1 radio fault".to_owned())
+            ))
+        );
+        let doctor = json!({"checks": [
+            {"name": "headset_usb", "ok": false, "detail": "The Rift CV1 headset is not connected."},
+            {"name": "headset", "ok": false, "detail": "cv1touchd cannot open the Rift CV1 headset"},
+            {"name": "daemon", "ok": true, "detail": "running"}]});
+        let mut snap = Snapshot {
+            status: Some(status.clone()),
+            doctor: Some(doctor.clone()),
+            ..Default::default()
+        };
+        assert_eq!(headset_problem(&snap), None);
+        assert!(problems(&doctor, Some(&status)).is_empty());
+        let pending = json!({"radio": {"kind": null, "mode": "auto"},
+            "sensor_hotplug": {"pending": [{"serial": "A", "state": "waiting_headset"}]}});
+        assert_eq!(inactive_sensors(&pending)[0].label, "Waiting for radio");
+        // The headset as the radio, or an older daemon without `radio`, keeps the headset.
+        let rift = json!({"rift": {"open": false, "error": "no Rift CV1 found"},
+            "radio": {"kind": "headset", "mode": "auto"}});
+        assert!(!is_freetouch_dongle(&rift));
+        assert_eq!(
+            radio_summary(&rift),
+            Some(("Rift CV1 headset".to_owned(), None))
+        );
+        assert_eq!(problems(&doctor, Some(&rift)).len(), 2);
+        snap.status = Some(rift);
+        assert_eq!(headset_problem(&snap), Some("Headset unplugged"));
+        snap.status = Some(json!({"radio": {"kind": null, "mode": "dongle"}}));
+        assert_eq!(headset_problem(&snap), None, "the dongle is chosen");
+    }
+
     #[test]
     fn checks_from_before_the_daemon_started_are_outdated() {
         let mut snap = Snapshot::default();
@@ -654,7 +793,7 @@ mod tests {
                 Level::Good
             )
         );
-        assert_eq!(problems(&json!({"checks":[{"ok":false,"detail":"failed"},{"ok":true,"detail":"warning: check"}]})).len(), 2);
+        assert_eq!(problems(&json!({"checks":[{"ok":false,"detail":"failed"},{"ok":true,"detail":"warning: check"}]}), None).len(), 2);
     }
     #[test]
     fn video_proof_requires_matching_advanced_authoritative_counter() {

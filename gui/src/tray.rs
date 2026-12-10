@@ -241,10 +241,12 @@ impl Health {
             && value["checks"].as_array().is_some_and(|checks| {
                 !checks.is_empty()
                     && checks.iter().all(|check| {
-                        check["ok"].as_bool() == Some(true)
-                            && check["detail"].as_str().is_some_and(|detail| {
-                                !detail.starts_with("todo: ") && !detail.starts_with("warning: ")
-                            })
+                        crate::model::headset_check_moot(check, Some(&value["daemon"]))
+                            || check["ok"].as_bool() == Some(true)
+                                && check["detail"].as_str().is_some_and(|detail| {
+                                    !detail.starts_with("todo: ")
+                                        && !detail.starts_with("warning: ")
+                                })
                     })
             })
         {
@@ -1031,6 +1033,14 @@ mod tests {
             Health::from_doctor(&json!({"daemon": null, "checks": [{"ok": false}]})),
             Health::Stopped
         );
+        // A missing headset is no problem while a FreeTouch dongle is the radio.
+        let dongle = |kind| {
+            json!({"daemon": {"radio": {"kind": kind}}, "checks": [
+                {"name": "headset_usb", "ok": false, "detail": "not connected"},
+                {"name": "daemon", "ok": true, "detail": "running"}]})
+        };
+        assert_eq!(Health::from_doctor(&dongle("freetouch")), Health::Ready);
+        assert_eq!(Health::from_doctor(&dongle("headset")), Health::Warning);
     }
 
     #[test]

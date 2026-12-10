@@ -1479,7 +1479,7 @@ static void stop_hotplug_worker(rift_tracker_ctx *ctx)
  * packet signalled a new camera exposure, we take
  * a snapshot of the predicted state of each device
  * into a lagged fusion slot */
-void rift_tracker_on_new_exposure (rift_tracker_ctx *ctx, uint32_t hmd_ts, uint16_t exposure_count, uint32_t exposure_hmd_ts, uint8_t led_pattern_phase)
+static void rift_tracker_on_new_exposure_at (rift_tracker_ctx *ctx, uint64_t local_ts, uint32_t hmd_ts, uint16_t exposure_count, uint32_t exposure_hmd_ts, uint8_t led_pattern_phase)
 {
 	rift_tracker_exposure_info *info;
 	bool is_new_exposure = false;
@@ -1514,15 +1514,13 @@ void rift_tracker_on_new_exposure (rift_tracker_ctx *ctx, uint32_t hmd_ts, uint1
 		info->led_pattern_phase = led_pattern_phase;
 	}
 
-	uint64_t now = ohmd_monotonic_get(ctx->ohmd_ctx);
-
-	info->local_ts = now;
+	info->local_ts = local_ts;
 	info->count = exposure_count;
 	info->hmd_ts = exposure_hmd_ts;
 	info->led_pattern_phase = led_pattern_phase;
 
 	LOGD ("%f Have new exposure TS %u count %u LED pattern phase %d",
-		(double) (now) / 1000000.0, exposure_count, exposure_hmd_ts, led_pattern_phase);
+		(double) (local_ts) / 1000000.0, exposure_count, exposure_hmd_ts, led_pattern_phase);
 
 	if ((int32_t)(exposure_hmd_ts - hmd_ts) < -1500) {
 		LOGV("Exposure timestamp %u was more than 1.5 IMU samples earlier than IMU ts %u by %u µS",
@@ -1578,6 +1576,27 @@ void rift_tracker_on_new_exposure (rift_tracker_ctx *ctx, uint32_t hmd_ts, uint1
 
 done:
 	ohmd_unlock_mutex (ctx->tracker_lock);
+}
+
+void rift_tracker_on_new_exposure (rift_tracker_ctx *ctx, uint32_t hmd_ts, uint16_t exposure_count, uint32_t exposure_hmd_ts, uint8_t led_pattern_phase)
+{
+	rift_tracker_on_new_exposure_at (ctx, ohmd_monotonic_get(ctx->ohmd_ctx), hmd_ts, exposure_count, exposure_hmd_ts, led_pattern_phase);
+}
+
+/* cv1touch: a radio the caller serves (ohmd_cv1touch_set_radio) times the exposures in place of
+ * the headset's IMU reports. It has no LED pattern phase; none is used, since blob flicker
+ * detection is never enabled (blobwatch_set_flicker has no caller). */
+#define RADIO_NO_LED_PATTERN_PHASE 255
+
+void rift_tracker_take_radio_exposure (rift_tracker_ctx *ctx, const ohmd_cv1touch_radio *radio)
+{
+	uint32_t poll_ts, exposure_ts;
+	uint16_t count;
+	uint64_t host_ns = 0;
+
+	if (radio->exposure && radio->exposure (radio->user, &poll_ts, &exposure_ts, &count, &host_ns) > 0)
+		rift_tracker_on_new_exposure_at (ctx, host_ns ? host_ns : ohmd_monotonic_get(ctx->ohmd_ctx),
+			poll_ts, count, exposure_ts, RADIO_NO_LED_PATTERN_PHASE);
 }
 
 /* Called from a sensor device when a video frame has been captured.

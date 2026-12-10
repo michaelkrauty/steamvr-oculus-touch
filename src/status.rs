@@ -351,6 +351,43 @@ pub fn unmeasured_base_note(value: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// What the daemon's status says the controllers' radio is (`radio.kind`), for `status`, `doctor`
+/// and `setup`: None for the Rift headset, or while no engine is open.
+pub fn dongle_note(value: &serde_json::Value) -> Option<String> {
+    (value["radio"]["kind"] == "freetouch").then(|| {
+        format!(
+            "The controllers' radio is a FreeTouch dongle (firmware {}), not a Rift headset. The sensors' camera exposures are timed from the dongle's clock, so controller position starts a few seconds after the sensors' video does.",
+            value["radio"]["firmware"].as_str().unwrap_or("unknown")
+        )
+    })
+}
+
+/// doctor's radio check while a FreeTouch dongle is the controllers' radio: its firmware, and
+/// whether that is newer than this version was made for or the dongle has recovered from radio
+/// faults.
+pub fn dongle_check_note(value: &serde_json::Value) -> Option<String> {
+    let radio = &value["radio"];
+    (radio["kind"] == "freetouch").then(|| {
+        let mut note = format!(
+            "the FreeTouch dongle (firmware {}) is the controllers' radio",
+            radio["firmware"].as_str().unwrap_or("unknown")
+        );
+        if radio["firmware_newer"] == true {
+            note.push_str(&format!(
+                "; its firmware is newer than the {} this version of cv1touch was made for: if the controllers misbehave, run cv1touch report and attach the file it writes to your bug report",
+                crate::dongle::firmware_text(crate::dongle::KNOWN_FIRMWARE)
+            ));
+        }
+        if let Some(n) = radio["faults"].as_u64().filter(|&n| n > 0) {
+            note.push_str(&format!(
+                "; it has recovered from {n} radio fault{} since cv1touchd opened it",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        note
+    })
+}
+
 /// While SteamVR's headset is another than the one the controllers were lined up with, or the
 /// same non-Lighthouse headset started a new tracking universe (`alignment.headset`,
 /// `align::Registration::headset_match`), what doctor and the status board say about it, with the
@@ -423,14 +460,30 @@ pub fn moved_station_note(value: &serde_json::Value) -> Option<String> {
 /// What every surface says when the Rift CV1 headset is not on USB.
 pub const RIFT_UNPLUGGED: &str = "The Rift CV1 headset is not connected. Plug in its USB cable.";
 
-/// Why the daemon cannot use the headset (`rift` in its status): its last open failed. None
-/// while it is open, before its first open, or from a daemon that does not say.
+/// Why the daemon cannot reach the controllers' radio (`rift` in its status): its last open
+/// failed. Worded for the radio it was set to (`radio.mode`, or `radio.mode_override` from
+/// `CV1TOUCH_RADIO`): the headset for a daemon that does not say. None while a radio is open (a
+/// FreeTouch dongle included), before its first open, or from a daemon that does not say.
 pub fn rift_problem(value: &serde_json::Value) -> Option<String> {
+    let radio = &value["radio"];
+    if radio["kind"] == "freetouch" {
+        return None;
+    }
     let rift = &value["rift"];
-    (rift["open"] == false)
+    let e = (rift["open"] == false)
         .then(|| rift["error"].as_str())
-        .flatten()
-        .map(|e| format!("cv1touchd cannot open the Rift CV1 headset: {e}"))
+        .flatten()?;
+    let mode = radio["mode_override"]
+        .as_str()
+        .or_else(|| radio["mode"].as_str());
+    Some(match mode {
+        Some("dongle") if e.starts_with("waiting for") => e.to_owned(),
+        Some("dongle") => format!("cv1touchd cannot open the FreeTouch dongle: {e}"),
+        Some("auto") => format!(
+            "waiting for the controllers' radio (Rift CV1 headset or FreeTouch dongle): {e}"
+        ),
+        _ => format!("cv1touchd cannot open the Rift CV1 headset: {e}"),
+    })
 }
 
 /// Why the daemon could not load the saved sensor calibration at startup, and so runs with
@@ -804,6 +857,37 @@ impl RateTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dongle is named with its firmware, and that exposures are timed from it; the headset is not
+    /// mentioned, nor a daemon without the field.
+    #[test]
+    fn a_dongle_radio_is_said_plainly() {
+        let note =
+            dongle_note(&serde_json::json!({"radio": {"kind": "freetouch", "firmware": "3.1"}}));
+        let note = note.unwrap();
+        assert!(
+            note.contains("FreeTouch dongle (firmware 3.1)")
+                && note.contains("timed from the dongle's clock")
+        );
+        assert_eq!(
+            dongle_note(&serde_json::json!({"radio": {"kind": "headset"}})),
+            None
+        );
+        assert_eq!(dongle_note(&serde_json::json!({})), None);
+        assert_eq!(
+            dongle_check_note(&serde_json::json!({"radio": {"kind": "freetouch", "firmware": "3.1", "firmware_newer": false, "faults": 0}})).as_deref(),
+            Some("the FreeTouch dongle (firmware 3.1) is the controllers' radio")
+        );
+        let note = dongle_check_note(&serde_json::json!({"radio": {"kind": "freetouch", "firmware": "3.3", "firmware_newer": true, "faults": 2}})).unwrap();
+        assert!(
+            note.contains("newer than the 3.2") && note.contains("recovered from 2 radio faults"),
+            "{note}"
+        );
+        assert_eq!(
+            dongle_check_note(&serde_json::json!({"radio": {"kind": "headset"}})),
+            None
+        );
+    }
 
     /// What doctor and the status board say about the base-station pin: the unmeasured base's
     /// remedy is a restart once cv1touch pinned a measured station, and a wait for the pinned
@@ -1353,6 +1437,30 @@ mod tests {
             Some("cv1touchd cannot open the Rift CV1 headset: no Rift CV1 found")
         );
         headless["rift"] = serde_json::json!({"open": true, "error": null});
+        assert_eq!(rift_problem(&headless), None);
+        // worded for the radio it is set to; none while a dongle is the radio
+        headless["rift"] = serde_json::json!({"open": false, "error": "no Rift CV1 found"});
+        headless["radio"] =
+            serde_json::json!({"kind": null, "mode": "auto", "mode_override": null});
+        assert_eq!(
+            rift_problem(&headless).as_deref(),
+            Some("waiting for the controllers' radio (Rift CV1 headset or FreeTouch dongle): no Rift CV1 found")
+        );
+        headless["radio"]["mode_override"] = "headset".into();
+        assert_eq!(
+            rift_problem(&headless).as_deref(),
+            Some("cv1touchd cannot open the Rift CV1 headset: no Rift CV1 found")
+        );
+        headless["radio"] =
+            serde_json::json!({"kind": null, "mode": "dongle", "mode_override": null});
+        headless["rift"]["error"] =
+            "waiting for a FreeTouch dongle (radio is set to dongle)".into();
+        assert_eq!(
+            rift_problem(&headless).as_deref(),
+            Some("waiting for a FreeTouch dongle (radio is set to dongle)")
+        );
+        headless["radio"] =
+            serde_json::json!({"kind": "freetouch", "mode": "auto", "mode_override": null});
         assert_eq!(rift_problem(&headless), None);
         let mut failed_scan = pending(&["opening"]);
         failed_scan["sensor_hotplug"]["scan_error"] = "USB listing interrupted".into();

@@ -92,6 +92,8 @@ void ohmd_assert_fail(const char *expr, const char *file, int line, const char *
 static _Thread_local int locks_held;
 static ohmd_mutex *allowed_outer_lock;
 static _Thread_local ohmd_mutex *held_outer_lock;
+/* The exposure paths take a device's lock under tracker_lock, the tracker's own order. */
+static bool tracker_then_device;
 ohmd_mutex *ohmd_create_mutex(ohmd_context *ctx)
 {
 	(void)ctx;
@@ -107,8 +109,9 @@ void ohmd_lock_mutex(ohmd_mutex *m)
 	if (locks_held == 0) {
 		held_outer_lock = m;
 	} else {
-		CHECK(locks_held == 1 && allowed_outer_lock != NULL &&
-		      held_outer_lock == allowed_outer_lock && m != allowed_outer_lock);
+		CHECK(locks_held == 1 && (tracker_then_device ||
+		      (allowed_outer_lock != NULL &&
+		       held_outer_lock == allowed_outer_lock && m != allowed_outer_lock)));
 	}
 	CHECK(pthread_mutex_lock((pthread_mutex_t *)m) == 0);
 	locks_held++;
@@ -679,8 +682,81 @@ static int ownership_regression(void)
 	return retained ? 1 : 0;
 }
 
+/* A radio the caller serves (a FreeTouch dongle) times the exposures: the exposure it announces
+ * is the one a frame starting just after it captures, with a delay slot for each controller,
+ * so the pose search and fusion see it as they see the headset's. An exposure it times on the
+ * host's clock is stamped with that time, not with the time it was asked. */
+static int radio_asks;
+static int radio_exposure(void *user, uint32_t *poll_ts, uint32_t *exposure_ts, uint16_t *count,
+	uint64_t *host_ns)
+{
+	CHECK(user == &radio_asks);
+	CHECK(*host_ns == 0);
+	switch (radio_asks++) {
+	case 0: /* host time unknown */
+		*poll_ts = 4100;
+		*exposure_ts = 4000;
+		*count = 7;
+		return 1;
+	case 2:
+		*poll_ts = 34100;
+		*exposure_ts = 34000;
+		*count = 8;
+		*host_ns = ohmd_monotonic_get(NULL) + 30000000;
+		return 1;
+	default:
+		return 0; /* none new since */
+	}
+}
+static int radio_exposure_reaches_both_controllers(void)
+{
+	struct fixture *f = create_fixture(3, 1000000);
+	f->ctx.devices[1].device_lock = ohmd_create_mutex(NULL);
+	posef pose = {.orient = {.w = 1}};
+	rift_leds leds = {0};
+	rift_tracked_device_imu_calibration calibration = f->calibration;
+	rift_tracked_device_priv *right = (rift_tracked_device_priv *)rift_tracker_add_device(&f->ctx, 1,
+		&pose, &pose, &leds, &calibration);
+	CHECK(f->ctx.n_devices == 2);
+	/* Feed an IMU report to both controllers so idle UKF gating marks them active. */
+	rift_tracked_device_imu_update(&f->dev->base, 10000000000ull, 1000000, 0.002f, &mag, &accel, &mag);
+	rift_tracked_device_imu_update(&right->base, 10000000000ull, 1000000, 0.002f, &mag, &accel, &mag);
+	const ohmd_cv1touch_radio radio = {.user = &radio_asks, .exposure = radio_exposure};
+	tracker_then_device = true;
+	rift_tracker_take_radio_exposure(&f->ctx, &radio);
+	rift_tracker_take_radio_exposure(&f->ctx, &radio);
+	CHECK(radio_asks == 2 && f->ctx.exposure_history_size == 1);
+	rift_tracker_exposure_info info;
+	uint64_t now = ohmd_monotonic_get(NULL);
+	CHECK(f->ctx.exposure_history[0].local_ts == now);
+	CHECK(rift_tracker_frame_captured(&f->ctx, now + 4000000, now + 1500000, &info, "sensor"));
+	CHECK(info.count == 7 && info.hmd_ts == 4000 && info.led_pattern_phase == 255 && info.n_devices == 2);
+	CHECK(info.devices[0].fusion_slot >= 0 && info.devices[1].fusion_slot >= 0);
+	rift_tracker_frame_release(&f->ctx, now + 9000000, now + 1500000, &info, "sensor");
+	/* stamped with the host time it reports: a frame 30 ms later matches it, not the first */
+	rift_tracker_take_radio_exposure(&f->ctx, &radio);
+	CHECK(radio_asks == 3 && f->ctx.exposure_history_size == 2);
+	CHECK(f->ctx.exposure_history[1].local_ts == now + 30000000);
+	CHECK(rift_tracker_frame_captured(&f->ctx, now + 34000000, now + 31500000, &info, "sensor"));
+	CHECK(info.count == 8 && info.hmd_ts == 34000 && info.local_ts == now + 30000000);
+	CHECK(info.devices[0].fusion_slot >= 0 && info.devices[1].fusion_slot >= 0);
+	/* a radio with no exposure callback announces none */
+	const ohmd_cv1touch_radio none = {0};
+	rift_tracker_take_radio_exposure(&f->ctx, &none);
+	CHECK(f->ctx.exposure_history_size == 2);
+	rift_tracker_frame_release(&f->ctx, now + 39000000, now + 31500000, &info, "sensor");
+	rift_kalman_6dof_clear(&right->ukf_fusion);
+	ohmd_destroy_mutex(right->device_lock);
+	destroy_fixture(f);
+	CHECK(live_matrices == 0);
+	puts("test_native_clock_gap: ok");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "radio-exposure") == 0)
+		return radio_exposure_reaches_both_controllers();
 	if (argc == 2 && strcmp(argv[1], "ownership") == 0)
 		return ownership_regression();
 	if (argc == 2 && strcmp(argv[1], "continuity") == 0) {

@@ -17,7 +17,9 @@ Open **cv1touch** and choose **Save report** (or run `cv1touch report`). This sa
 | --- | --- |
 | `cv1touchd isn't running` | Open **cv1touch** and choose **Start daemon** (or on Linux, run `systemctl --user start cv1touchd`). If it stops again, the log says why. |
 | `error while loading shared libraries` after a system update | Quit SteamVR, then in the source folder run `cargo clean` and `python3 scripts/install.py`. Calibration and settings are kept. |
-| The controllers don't appear | Press a button on each to wake it, and check the batteries. They must be paired to the CV1 headset that is plugged in (use **Settings → Pair controllers** if they are not paired yet). **Overview** or `cv1touch status` shows whether each is awake. |
+| The controllers don't appear | Press a button on each to wake it, and check the batteries. They must be paired to the radio in use (`cv1touch status` shows which; use **Settings → Pair controllers** if they are not paired yet). **Overview** or `cv1touch status` shows whether each is awake. |
+| A FreeTouch dongle is not detected | It needs FreeTouch firmware 3.1 or later. On Linux, install `udev/70-cv1touch.rules` again and replug the dongle; the rule also keeps ModemManager off it. See [Without a Rift headset](no-headset.md). |
+| A CV1 headset and a FreeTouch dongle are both plugged in | The headset is used. To use the dongle, run `cv1touch radio dongle` or choose it in the desktop app's **Settings** tab. |
 | A sensor is missing or sends no video | `cv1touch doctor` names it. Check its cable, or move it to a different USB controller (not another port on the same hub). `cv1touch sensors` says whether each sensor can be opened, and on Windows whether it has its driver. |
 | A new sensor is not used | `cv1touch status` says what it is waiting for. Once it sends video, [add it to the calibration](setup.md#add-or-remove-sensors). |
 | A sensor was bumped or moved | Keep playing with the controllers in its view; it is [placed again automatically](setup.md#sensors-that-move). Redo Sensor positions only if `cv1touch doctor` says to. |

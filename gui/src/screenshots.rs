@@ -160,6 +160,7 @@ fn playing() -> (Snapshot, ConfigStats) {
             "unknown_frames": 0, "pending_frames_dropped": 0},
         "ignored_sensors": [], "calibrated_sensors": (0..5).map(serial).collect::<Vec<_>>(),
         "sensor_streams": streams,
+        "radio": {"kind": "headset", "mode": "auto", "mode_override": null},
     });
     let checks = [
         "daemon",
@@ -213,6 +214,18 @@ fn scenario(name: &str) -> Scene {
     let mut local = Local::default();
     match name {
         "overview-playing" => {}
+        "overview-dongle" => {
+            status["radio"] = json!({"kind": "freetouch", "mode": "auto", "mode_override": null,
+                "firmware": "3.1", "firmware_newer": false, "drops": 4, "faults": 2,
+                "exposure": {"period_us": 19200, "anchors": 1, "jumps": 0}});
+            status["rift"] = json!({"open": false, "error": "no Rift CV1 found"});
+        }
+        "stats-dongle" => {
+            tab = Tab::Stats;
+            status["radio"] = json!({"kind": "freetouch", "mode": "dongle", "mode_override": null,
+                "firmware": "3.1", "firmware_newer": true, "drops": 4, "faults": 0,
+                "exposure": {"period_us": 19200, "anchors": 1, "jumps": 0}});
+        }
         "overview-report-saved" => {
             report = Some(ReportState::Saved(Saved {
                 path: "/home/u/Desktop/cv1touch-report-2026-11-25-232800-UTC.zip".into(),
@@ -289,7 +302,7 @@ fn scenario(name: &str) -> Scene {
     }
 }
 
-const SCENARIOS: [(&str, &[&str]); 9] = [
+const SCENARIOS: [(&str, &[&str]); 11] = [
     (
         "overview-playing",
         &[
@@ -301,6 +314,23 @@ const SCENARIOS: [(&str, &[&str]); 9] = [
             "Tracking",
             "Sensor views",
             "Active",
+            "Rift CV1 headset",
+        ],
+    ),
+    (
+        "overview-dongle",
+        &[
+            "Ready to play",
+            "FreeTouch dongle (firmware 3.1)",
+            "2 radio faults",
+        ],
+    ),
+    (
+        "stats-dongle",
+        &[
+            "Radio choice",
+            "3.1, newer than tested",
+            "19.2 ms period, 1 anchor, 0 jumps",
         ],
     ),
     (
@@ -322,6 +352,8 @@ const SCENARIOS: [(&str, &[&str]); 9] = [
             "Step down to deep sleep after",
             "Start tray icon when I log in",
             "Desktop shortcut and window icon",
+            "Controller radio",
+            "FreeTouch dongle",
             "Align controllers to headset (15 s)…",
             "Calibrate buttons & sticks…",
         ],
