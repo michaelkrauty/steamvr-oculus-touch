@@ -364,7 +364,10 @@ fn open_dongle() -> Result<(Dongle, PathBuf), String> {
 /// How long a dongle pairing is waited for: its own 60 s window, and some slack.
 const DONGLE_PAIR_LIMIT: Duration = Duration::from_secs(65);
 /// How long a newly paired controller is given to show which hand and slot it is.
-const DONGLE_SEEN_WAIT: Duration = Duration::from_millis(1500);
+const DONGLE_SEEN_WAIT: Duration = Duration::from_secs(3);
+/// Slack before `STATUS_PAIRING = 2` when matching a freshly started controller stream, in case
+/// its first input report arrived just before the status record.
+const DONGLE_PAIR_SLACK_NS: u64 = 250_000_000;
 
 const DONGLE_NORMAL: &str = "nothing to do: a FreeTouch dongle does not stay in pairing mode";
 const DONGLE_UNLISTED: &str = "A FreeTouch dongle does not list the controllers paired to it.";
@@ -398,24 +401,17 @@ fn session_hand(session: u8) -> Option<&'static str> {
     }
 }
 
-/// The one controller (session, slot) heard from since `since_ns` that was not heard from in
-/// the second before `before_ns`, when `before` was taken; None when none or several.
-fn newly_active(
-    before: &[(u8, u8, u64)],
-    before_ns: u64,
-    now: &[(u8, u8, u64)],
-    since_ns: u64,
-) -> Option<(&'static str, u8)> {
-    let active = |s: u8, slot: u8| {
-        before
-            .iter()
-            .any(|b| (b.0, b.1) == (s, slot) && b.2.saturating_add(1_000_000_000) >= before_ns)
-    };
-    let mut new = now
-        .iter()
-        .filter(|n| n.2 >= since_ns && session_hand(n.0).is_some() && !active(n.0, n.1));
+/// The one controller `(session, slot)` whose report stream started around or after `paired_ns`
+/// (when the dongle reported pairing success); None when none or several. Controllers that were
+/// already streaming before pairing are excluded, while a re-paired controller that went silent in
+/// pairing mode and reconnected on its old slot starts a new stream and matches.
+fn newly_active(streams: &[(u8, u8, u64, u64)], paired_ns: u64) -> Option<(&'static str, u8)> {
+    let since = paired_ns.saturating_sub(DONGLE_PAIR_SLACK_NS);
+    let mut new = streams.iter().filter(|&&(s, _, started, last)| {
+        session_hand(s).is_some() && started >= since && last >= since
+    });
     match (new.next(), new.next()) {
-        (Some(n), None) => session_hand(n.0).map(|hand| (hand, n.1)),
+        (Some(&(s, slot, _, _)), None) => session_hand(s).map(|hand| (hand, slot)),
         _ => None,
     }
 }
@@ -431,8 +427,6 @@ fn dongle_pair(
 ) -> Result<DonglePairing, String> {
     let gone = |e: io::Error| format!("lost the FreeTouch dongle: {e}");
     dongle.clear_pairing_events();
-    let before = dongle.seen();
-    let before_ns = platform::now_ns();
     dongle.start_pairing(slot).map_err(gone)?;
     let start = Instant::now();
     while start.elapsed() < DONGLE_PAIR_LIMIT {
@@ -440,21 +434,23 @@ fn dongle_pair(
             return Ok(DonglePairing::Cancelled);
         }
         match dongle
-            .wait_pairing_event(Duration::from_millis(250))
+            .wait_pairing_outcome(Duration::from_millis(250))
             .map_err(gone)?
         {
-            Some(1) => listening()?,
-            Some(2) => {
+            Some((1, _)) => listening()?,
+            Some((2, paired_ns)) => {
                 let seen = Instant::now();
                 let mut found = None;
                 while found.is_none() && seen.elapsed() < DONGLE_SEEN_WAIT {
-                    thread::sleep(Duration::from_millis(50));
-                    found = newly_active(&before, before_ns, &dongle.seen(), before_ns);
+                    found = newly_active(&dongle.seen_streams(), paired_ns);
+                    if found.is_none() {
+                        thread::sleep(Duration::from_millis(50));
+                    }
                 }
                 return Ok(DonglePairing::Paired(found));
             }
-            Some(3) => return Ok(DonglePairing::Failed(DONGLE_FAILED)),
-            Some(4) => return Ok(DonglePairing::Failed(DONGLE_TIMED_OUT)),
+            Some((3, _)) => return Ok(DonglePairing::Failed(DONGLE_FAILED)),
+            Some((4, _)) => return Ok(DonglePairing::Failed(DONGLE_TIMED_OUT)),
             _ => {}
         }
     }
@@ -993,23 +989,21 @@ mod tests {
     #[test]
     fn a_newly_paired_controller_is_the_one_that_just_came() {
         let s = 1_000_000_000;
-        // The right controller (session 3) answered all along; the left one is new on slot 2.
-        let before = [(3, 1, 9 * s), (2, 1, 2 * s)];
-        let now = [(3, 1, 11 * s), (2, 1, 2 * s), (2, 2, 11 * s)];
-        assert_eq!(
-            newly_active(&before, 10 * s, &now, 10 * s),
-            Some(("left", 2))
-        );
-        // A controller asleep before pairing that wakes on its old slot is new too.
-        let now = [(3, 1, 11 * s), (2, 1, 11 * s)];
-        assert_eq!(
-            newly_active(&before, 10 * s, &now, 10 * s),
-            Some(("left", 1))
-        );
+        // Left (session 2) streamed since t=2 s; right (session 3) starts right after pairing at 10 s.
+        let streams = [(2, 1, 2 * s, 11 * s), (3, 2, 10 * s + 200_000_000, 11 * s)];
+        assert_eq!(newly_active(&streams, 10 * s), Some(("right", 2)));
+        // A re-paired controller that went silent during pairing and reconnected just before
+        // STATUS_PAIRING = 2 (within slack) matches too.
+        let streams = [(2, 1, 2 * s, 10 * s), (3, 2, 10 * s - 100_000_000, 10 * s)];
+        assert_eq!(newly_active(&streams, 10 * s), Some(("right", 2)));
+        // Another controller woken earlier during the 60 s pairing wait (t=6 s) is excluded.
+        let streams = [(2, 1, 6 * s, 11 * s), (3, 2, 10 * s + 500_000_000, 11 * s)];
+        assert_eq!(newly_active(&streams, 10 * s), Some(("right", 2)));
         // Nothing new, or more than one: unknown.
-        assert_eq!(newly_active(&before, 10 * s, &before, 10 * s), None);
-        let now = [(3, 2, 11 * s), (2, 2, 11 * s)];
-        assert_eq!(newly_active(&before, 10 * s, &now, 10 * s), None);
+        let old = [(2, 1, 2 * s, 10 * s), (3, 2, 2 * s, 10 * s)];
+        assert_eq!(newly_active(&old, 10 * s), None);
+        let both_new = [(2, 1, 10 * s, 11 * s), (3, 2, 10 * s, 11 * s)];
+        assert_eq!(newly_active(&both_new, 10 * s), None);
     }
 
     #[test]

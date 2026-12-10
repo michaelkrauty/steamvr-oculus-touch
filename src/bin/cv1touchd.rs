@@ -1872,7 +1872,7 @@ fn exposure_offset_ns(d: &Daemon, dongle: bool) -> i64 {
         d.dongle_exposure_offset_ns
             .lock()
             .unwrap()
-            .unwrap_or(pipeline::DEFAULT_EXPOSURE_OFFSET_NS)
+            .unwrap_or(settings::DEFAULT_DONGLE_EXPOSURE_OFFSET_NS)
     } else {
         pipeline::DEFAULT_EXPOSURE_OFFSET_NS
     }
@@ -20319,6 +20319,15 @@ mod tests {
         assert_eq!(
             handle(&d, "tilt 50"),
             "err tilt must be a number of degrees within +-45"
+        );
+        // default offsets: dongle uses its own measured default, headset uses pipeline default
+        assert_eq!(
+            exposure_offset_ns(&d, true),
+            settings::DEFAULT_DONGLE_EXPOSURE_OFFSET_NS
+        );
+        assert_eq!(
+            exposure_offset_ns(&d, false),
+            pipeline::DEFAULT_EXPOSURE_OFFSET_NS
         );
         // the file gains an offset, which the daemon takes when it sees the change
         let mut kept = settings::load(&d.settings_path).unwrap();

@@ -797,6 +797,24 @@ fn settings_fit_the_minimum_size() {
         .map(top);
         assert!(tops[0].is_some(), "{name}: {tops:?}");
         assert!(tops.iter().all(|t| *t == tops[0]), "{name}: {tops:?}");
+        // Desktop action button sits right after its status label, not pushed to the far right.
+        let (status_label, button_label) = if name == "settings-tab" {
+            ("Menu entry and window icon installed", "Remove")
+        } else {
+            ("Menu entry and window icon not installed", "Install")
+        };
+        let rect = |label: &str| boxes.iter().find(|(l, _)| l == label).and_then(|(_, r)| *r);
+        let label_r = rect(status_label).expect("desktop status label");
+        let button_r = rect(button_label).expect("desktop action button");
+        assert!(
+            (button_r.y0 - label_r.y0).abs() < 8.0,
+            "{name}: {button_label:?} ({button_r:?}) not aligned with {status_label:?} ({label_r:?})"
+        );
+        let gap = button_r.x0 - label_r.x1;
+        assert!(
+            (0.0..=24.0).contains(&gap),
+            "{name}: {button_label:?} gap from {status_label:?} is {gap:.1} pt (expected adjacent)"
+        );
     }
     for name in ["settings-tab", "settings-dongle", "settings-daemon-down"] {
         let scene = scenario(name);

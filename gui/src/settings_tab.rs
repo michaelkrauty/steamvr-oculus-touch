@@ -348,16 +348,14 @@ pub(super) fn tab(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
                     } else {
                         "Menu entry and window icon not installed"
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (label, tip) = if installed {
-                            ("Remove", "Remove cv1touch's menu entry and icons for your user.")
-                        } else {
-                            ("Install", "Add a menu entry and icons for your user. Wayland desktops need them to show the window's icon.")
-                        };
-                        if ui.button(label).on_hover_text(tip).clicked() {
-                            *action = Some(Action::Desktop(!installed));
-                        }
-                    });
+                    let (label, tip) = if installed {
+                        ("Remove", "Remove cv1touch's menu entry and icons for your user.")
+                    } else {
+                        ("Install", "Add a menu entry and icons for your user. Wayland desktops need them to show the window's icon.")
+                    };
+                    if ui.button(label).on_hover_text(tip).clicked() {
+                        *action = Some(Action::Desktop(!installed));
+                    }
                 });
             });
         }

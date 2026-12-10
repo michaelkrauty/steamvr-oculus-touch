@@ -39,6 +39,9 @@ const REPLY_WAIT: Duration = Duration::from_millis(100);
 const READ_TRIES: u32 = 10;
 /// Reports kept for a reader that fell behind, about 1.2 s at both controllers' rate.
 const QUEUE: usize = 512;
+/// A silence longer than this starts a new report stream for a (session, slot) pair, so a
+/// controller that went into pairing mode and reconnected on the same slot counts as new.
+const STREAM_GAP_NS: u64 = 500_000_000;
 
 /// What carries the dongle's bytes: its serial port, or a test's.
 pub trait Link: Send + Sync {
@@ -232,6 +235,13 @@ pub struct DongleStats {
     pub faults: u32,
 }
 
+#[derive(Clone, Copy)]
+struct SeenReport {
+    started_ns: u64,
+    last_ns: u64,
+    rssi: u8,
+}
+
 struct Shared {
     link: Box<dyn Link>,
     /// Held over each command, so no two interleave on the port.
@@ -242,12 +252,12 @@ struct Shared {
     read: Mutex<Option<FlashRead>>,
     /// Per hand (session 2, 3): the reply slot of the controller its calibration reads answer.
     read_slot: Mutex<[Option<u8>; 2]>,
-    /// Pairing outcomes (`freetouch::Status::pairing`) not yet waited for.
-    pairing: Mutex<VecDeque<u32>>,
+    /// Pairing outcomes (`freetouch::Status::pairing`) and their arrival time, not yet waited for.
+    pairing: Mutex<VecDeque<(u32, u64)>>,
     pairing_ready: Condvar,
     /// Each (session, reply slot) heard from, the host time its newest report arrived and that
     /// report's signal strength (-dBm).
-    seen: Mutex<BTreeMap<(u8, u8), (u64, u8)>>,
+    seen: Mutex<BTreeMap<(u8, u8), SeenReport>>,
     /// The dongle's own drop count counts from its power-up: whether a status record has given
     /// it yet, the last it gave, and what it has added since this host opened the dongle. Written
     /// by the reader thread alone.
@@ -292,10 +302,20 @@ impl Shared {
         match event {
             Event::Report { input, report } => {
                 (self.hooks.clock)(arrival_ns, input.poll_us, None);
-                self.seen
-                    .lock()
-                    .unwrap()
-                    .insert((input.session, input.slot), (arrival_ns, input.rssi));
+                let mut seen = self.seen.lock().unwrap();
+                seen.entry((input.session, input.slot))
+                    .and_modify(|s| {
+                        if arrival_ns.saturating_sub(s.last_ns) > STREAM_GAP_NS {
+                            s.started_ns = arrival_ns;
+                        }
+                        s.last_ns = arrival_ns;
+                        s.rssi = input.rssi;
+                    })
+                    .or_insert(SeenReport {
+                        started_ns: arrival_ns,
+                        last_ns: arrival_ns,
+                        rssi: input.rssi,
+                    });
                 if let Some(r) = freetouch::radio_report(input.session, &report) {
                     self.engine.push(r);
                     self.radio.push(r);
@@ -311,7 +331,10 @@ impl Shared {
                         "FreeTouch dongle: its radio faulted (code {code:#x}) and was restarted"
                     ));
                 } else if let Some(outcome) = s.pairing() {
-                    self.pairing.lock().unwrap().push_back(outcome);
+                    self.pairing
+                        .lock()
+                        .unwrap()
+                        .push_back((outcome, arrival_ns));
                     self.pairing_ready.notify_all();
                 }
             }
@@ -612,6 +635,12 @@ impl Dongle {
     /// 4 timed out), waiting up to `timeout`: None when none came. An error once the dongle is
     /// gone.
     pub fn wait_pairing_event(&self, timeout: Duration) -> io::Result<Option<u32>> {
+        Ok(self.wait_pairing_outcome(timeout)?.map(|(o, _)| o))
+    }
+
+    /// Like `wait_pairing_event`, also returning the host time (`platform::now_ns`) when the
+    /// outcome arrived.
+    pub fn wait_pairing_outcome(&self, timeout: Duration) -> io::Result<Option<(u32, u64)>> {
         let deadline = Instant::now() + timeout;
         let mut events = self.shared.pairing.lock().unwrap();
         loop {
@@ -639,7 +668,16 @@ impl Dongle {
     pub fn seen(&self) -> Vec<(u8, u8, u64)> {
         let seen = self.shared.seen.lock().unwrap();
         seen.iter()
-            .map(|(&(s, slot), &(ns, _))| (s, slot, ns))
+            .map(|(&(s, slot), r)| (s, slot, r.last_ns))
+            .collect()
+    }
+
+    /// Each controller heard from, as `(session, reply slot, stream_start_ns, last_ns)`, where
+    /// `stream_start_ns` resets after a silence longer than `STREAM_GAP_NS`.
+    pub fn seen_streams(&self) -> Vec<(u8, u8, u64, u64)> {
+        let seen = self.shared.seen.lock().unwrap();
+        seen.iter()
+            .map(|(&(s, slot), r)| (s, slot, r.started_ns, r.last_ns))
             .collect()
     }
 
@@ -648,9 +686,9 @@ impl Dongle {
     pub fn newest(&self, session: u8, now_ns: u64, max_age_ns: u64) -> Option<(u8, u8)> {
         let seen = self.shared.seen.lock().unwrap();
         seen.iter()
-            .filter(|((s, _), &(ns, _))| *s == session && now_ns.saturating_sub(ns) <= max_age_ns)
-            .max_by_key(|(_, &(ns, _))| ns)
-            .map(|(&(_, slot), &(_, rssi))| (slot, rssi))
+            .filter(|((s, _), r)| *s == session && now_ns.saturating_sub(r.last_ns) <= max_age_ns)
+            .max_by_key(|(_, r)| r.last_ns)
+            .map(|(&(_, slot), r)| (slot, r.rssi))
     }
 
     /// The radio thread's reader: its own copy of every report.
@@ -1189,6 +1227,33 @@ mod tests {
         let (result, waited) = waiter.join().unwrap();
         assert!(result.is_err());
         assert!(waited < Duration::from_secs(2), "{waited:?}");
+    }
+
+    /// `seen_streams` keeps the stream start across steady reports and resets it after a gap.
+    #[test]
+    fn seen_streams_resets_start_after_a_silence() {
+        let fake = Arc::new(Fake::default());
+        let dongle = started(&fake);
+        let report = |seq: u32| freetouch::encode_input(&KEY, seq, 5000, 0, 3, 2, &[0; 25]);
+        let s = 1_000_000_000;
+        // drive dispatch directly for deterministic timestamps
+        let mut p = Parser::new();
+        p.push(&identity(KNOWN_FIRMWARE));
+        assert!(p.next_event().is_some());
+        p.push(&report(1));
+        dongle.shared.dispatch(p.next_event().unwrap(), 10 * s);
+        p.push(&report(2));
+        dongle
+            .shared
+            .dispatch(p.next_event().unwrap(), 10 * s + 100_000_000);
+        assert_eq!(
+            dongle.seen_streams(),
+            [(3, 2, 10 * s, 10 * s + 100_000_000)]
+        );
+        // silence > STREAM_GAP_NS starts a fresh stream on the same slot
+        p.push(&report(3));
+        dongle.shared.dispatch(p.next_event().unwrap(), 12 * s);
+        assert_eq!(dongle.seen_streams(), [(3, 2, 12 * s, 12 * s)]);
     }
 
     /// A status record carrying the dongle's drop count `drops`.
