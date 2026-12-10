@@ -456,9 +456,28 @@ impl RadioMode {
     }
 }
 
-/// Chooses the controllers' radio: `radio auto|headset|dongle`.
+/// Chooses the controllers' radio: `radio auto|headset|dongle` through the running daemon, or
+/// saved by `cv1touch radio` for its next start while it is stopped.
 pub fn set_radio_mode(mode: RadioMode) -> Result<(), String> {
-    set_setting(&format!("radio {}", mode.name()), "radio choice")
+    let line = format!("radio {}", mode.name());
+    match crate::preview_client::request_once(&format!("{line}\n")) {
+        Ok(reply) => parse_setting(&reply, "radio choice"),
+        Err(PreviewError::DaemonStopped) => {
+            let out = client::run(&["radio", mode.name()], Duration::from_secs(10))?;
+            if out.code == Some(0) {
+                Ok(())
+            } else {
+                let error = out.stderr.trim();
+                Err(if error.is_empty() {
+                    "Could not save the radio choice.".to_owned()
+                } else {
+                    error.to_owned()
+                })
+            }
+        }
+        Err(PreviewError::UnsupportedDaemon) => Err(TOO_OLD.into()),
+        Err(PreviewError::Other(error)) => Err(error),
+    }
 }
 
 #[cfg(test)]

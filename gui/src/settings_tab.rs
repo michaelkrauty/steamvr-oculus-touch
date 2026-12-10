@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 michaelkrauty
 
-//! The Settings tab: the controller angle, sleep, desktop integration and quick maintenance
-//! shortcuts. Every change goes through the daemon or the CLI, which save it.
+//! The Settings tab: the controllers' angle, sleep and radio, the sensors' sleep, desktop
+//! integration and quick maintenance shortcuts. Every change goes through the daemon or the
+//! CLI, which save it.
 
 use super::*;
 use actions::{RadioMode, SensorSleep, Sleep};
@@ -133,7 +134,9 @@ fn tilt(view: &View) -> f64 {
 
 const TILT_TIP: &str = "How far the controllers are shown pitched from how they are tracked, with the front end up for positive angles. Some games hold a tool or a gun at an angle that feels wrong; tilting the controllers here changes how it sits in your hand. 0° shows them exactly as tracked.";
 const CONTROLLER_SLEEP_TIP: &str = "Let the controllers sleep after this long without moving; press a button to wake one. Keeping them awake drains their AA batteries faster and keeps the sensors awake too.";
+const DONGLE_SLEEP_TIP: &str = "Let the controllers sleep when they are not used; press a button to wake one. Keeping them awake drains their AA batteries faster and keeps the sensors awake too.";
 const DEEP_SLEEP_TIP: &str = "After this long in fast sleep, the sensors step down to deep sleep, which wakes slower but frees USB bandwidth. Unchecked, they stay in fast sleep.";
+const SENSORS_FOLLOW: &str = "Sensors only sleep while the controllers sleep.";
 const SENSOR_SLEEP: [(SensorSleep, &str, &str); 3] = [
     (SensorSleep::Fast, "Fast", "The sensors stop sending video while the controllers sleep and wake in about 50 ms."),
     (SensorSleep::Deep, "Deep", "The sensors power down while the controllers sleep, freeing USB bandwidth; they wake in about 1.3 s."),
@@ -144,7 +147,7 @@ const RADIO: [(RadioMode, &str, &str); 3] = [
     (
         RadioMode::Auto,
         "Automatic",
-        "Use the Rift CV1 headset or a FreeTouch dongle, whichever is plugged in.",
+        "Use the Rift CV1 headset when plugged in, otherwise a FreeTouch dongle.",
     ),
     (
         RadioMode::Headset,
@@ -158,133 +161,176 @@ const RADIO: [(RadioMode, &str, &str); 3] = [
     ),
 ];
 
+/// The width of the label column every card lines its controls up against.
+const LABEL_WIDTH: f32 = 110.0;
+
+/// One row of a card: a label in the left column and its controls to the right of it.
+fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.horizontal_top(|ui| {
+        let size = egui::vec2(LABEL_WIDTH, ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(
+            size,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(size);
+                ui.label(label);
+            },
+        );
+        ui.vertical(add).inner
+    })
+    .inner
+}
+
 pub(super) fn tab(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
     let local = view.local;
+    let status = view.snap.status.as_ref();
+    let running = status.is_some();
     if let Some((level, text)) = &local.message {
         ui.horizontal_wrapped(|ui| {
             dot(ui, *level);
             ui.label(RichText::new(text).color(color(ui, *level)));
         });
     }
-    let running = view.snap.status.is_some();
-    card(ui, |ui| {
-        title(ui, "Controller angle");
-        ui.horizontal(|ui| {
-            let shown = tilt(view);
-            let id = ui.make_persistent_id("tilt-drag");
-            let mut value = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(shown);
-            let slider = ui
-                .add_enabled(
-                    running,
-                    egui::Slider::new(&mut value, -45.0..=45.0)
-                        .step_by(0.5)
-                        .fixed_decimals(1)
-                        .suffix("°")
-                        .text("Tilt"),
-                )
-                .on_hover_text(TILT_TIP)
-                .on_disabled_hover_text(TILT_TIP);
-            if slider.dragged() {
-                ui.data_mut(|d| d.insert_temp(id, value));
-            } else if slider.drag_stopped() || slider.changed() {
-                ui.data_mut(|d| d.remove::<f64>(id));
-                *action = Some(Action::Tilt(value));
-            }
-            if ui
-                .add_enabled(running && shown != 0.0, egui::Button::new("Reset to 0°"))
-                .on_hover_text("Show the controllers exactly as they are tracked.")
-                .clicked()
-            {
-                *action = Some(Action::Tilt(0.0));
-            }
+    if !running {
+        card(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let text = "Start the daemon to change live tracking settings (Controller radio can still be saved).";
+                let width = ui.available_width() - 110.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| ui.label(text),
+                );
+                if view.daemon == Daemon::Stopped {
+                    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                    let right = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.allocate_ui_with_layout(size, right, |ui| {
+                        let start = ServiceAction::Start;
+                        if ui
+                            .button("Start daemon")
+                            .on_hover_text(start.tooltip())
+                            .clicked()
+                        {
+                            *action = Some(Action::Service(start));
+                        }
+                    });
+                }
+            });
         });
-        if !running {
-            ui.label(weak("Start the daemon to change the angle."));
-        }
-    });
+    }
+    let from = sleep(view);
+    let mut to = from;
     card(ui, |ui| {
-        title(ui, "Sleep");
-        let from = sleep(view);
-        let mut to = from;
-        if let Some(seconds) = timeout(
-            ui,
-            running,
-            "Put controllers to sleep when inactive",
-            CONTROLLER_SLEEP_TIP,
-            from.controllers,
-            (60, 5..=86400, " s"),
-        ) {
-            to.controllers = seconds;
-        }
-        ui.horizontal(|ui| {
-            ui.label("Sensor sleep");
-            for (mode, label, tip) in SENSOR_SLEEP {
+        title(ui, "Controllers");
+        row(ui, "Angle", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let shown = tilt(view);
+                let id = ui.make_persistent_id("tilt-drag");
+                let mut value = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(shown);
+                ui.spacing_mut().slider_width = 220.0;
+                let slider = ui
+                    .add_enabled(
+                        running,
+                        egui::Slider::new(&mut value, -45.0..=45.0)
+                            .step_by(0.5)
+                            .fixed_decimals(1)
+                            .suffix("°"),
+                    )
+                    .on_hover_text(TILT_TIP)
+                    .on_disabled_hover_text(TILT_TIP);
+                if slider.dragged() {
+                    ui.data_mut(|d| d.insert_temp(id, value));
+                } else if slider.drag_stopped() || slider.changed() {
+                    ui.data_mut(|d| d.remove::<f64>(id));
+                    *action = Some(Action::Tilt(value));
+                }
+                if ui
+                    .add_enabled(running && shown != 0.0, egui::Button::new("Reset to 0°"))
+                    .on_hover_text("Show the controllers exactly as they are tracked.")
+                    .clicked()
+                {
+                    *action = Some(Action::Tilt(0.0));
+                }
+            });
+        });
+        row(ui, "Sleep", |ui| {
+            if status.is_some_and(model::is_freetouch_dongle) {
+                let mut on = from.controllers > 0;
                 if ui
                     .add_enabled(
                         running,
-                        egui::Button::selectable(from.sensors == mode, label),
+                        egui::Checkbox::new(&mut on, "Let controllers sleep when idle"),
                     )
-                    .on_hover_text(tip)
-                    .on_disabled_hover_text(tip)
-                    .clicked()
+                    .on_hover_text(DONGLE_SLEEP_TIP)
+                    .on_disabled_hover_text(DONGLE_SLEEP_TIP)
+                    .changed()
                 {
-                    to.sensors = mode;
+                    to.controllers = if on { 60 } else { 0 };
                 }
-            }
-        });
-        if from.sensors == SensorSleep::Fast {
-            if let Some(minutes) = timeout(
+                ui.label(weak(
+                    "Uses the controllers' built-in timeout (~60 s) on a FreeTouch dongle.",
+                ));
+            } else if let Some(seconds) = timeout(
                 ui,
                 running,
-                "Step down to deep sleep after",
-                DEEP_SLEEP_TIP,
-                from.deep_minutes,
-                (10, 1..=1440, " min"),
+                "Let controllers sleep after",
+                CONTROLLER_SLEEP_TIP,
+                from.controllers,
+                (60, 5..=86400, " s"),
             ) {
-                to.deep_minutes = minutes;
+                to.controllers = seconds;
             }
-        }
-        if to != from {
-            *action = Some(Action::Sleep(from, to));
-        }
-        if !running {
-            ui.label(weak("Start the daemon to change how things sleep."));
-        }
+        });
+        row(ui, "Controller radio", |ui| radio_choice(ui, view, action));
     });
     card(ui, |ui| {
-        title(ui, "Controller radio");
-        let from = radio(view);
-        ui.horizontal(|ui| {
-            for (mode, label, tip) in RADIO {
-                if ui
-                    .add_enabled(running, egui::Button::selectable(from == mode, label))
-                    .on_hover_text(tip)
-                    .on_disabled_hover_text(tip)
-                    .clicked()
-                    && mode != from
-                {
-                    *action = Some(Action::Radio(mode));
+        title(ui, "Sensors");
+        // Sensors sleep only along with the controllers.
+        let can_sleep = running && from.controllers > 0;
+        let follow = |tip| {
+            if from.controllers > 0 {
+                tip
+            } else {
+                SENSORS_FOLLOW
+            }
+        };
+        row(ui, "Sensor sleep", |ui| {
+            ui.horizontal(|ui| {
+                for (mode, label, tip) in SENSOR_SLEEP {
+                    if ui
+                        .add_enabled(
+                            can_sleep,
+                            egui::Button::selectable(from.sensors == mode, label),
+                        )
+                        .on_hover_text(tip)
+                        .on_disabled_hover_text(follow(tip))
+                        .clicked()
+                    {
+                        to.sensors = mode;
+                    }
+                }
+            });
+            if from.sensors == SensorSleep::Fast {
+                if let Some(minutes) = timeout(
+                    ui,
+                    can_sleep,
+                    "Step down to deep sleep after",
+                    follow(DEEP_SLEEP_TIP),
+                    from.deep_minutes,
+                    (10, 1..=1440, " min"),
+                ) {
+                    to.deep_minutes = minutes;
                 }
             }
         });
-        if let Some(forced) = view
-            .snap
-            .status
-            .as_ref()
-            .and_then(model::radio_mode_override)
-        {
-            ui.label(weak(format!(
-                "CV1TOUCH_RADIO={forced} currently overrides the saved setting."
-            )));
-        }
-        if !running {
-            ui.label(weak("Start the daemon to change the radio."));
-        }
     });
+    if to != from {
+        *action = Some(Action::Sleep(from, to));
+    }
     card(ui, |ui| {
-        title(ui, "Desktop");
-        match local.autostart {
-            Some(mut on) => {
+        title(ui, "Desktop and maintenance");
+        if let Some(mut on) = local.autostart {
+            row(ui, "Tray icon", |ui| {
                 if ui
                     .checkbox(&mut on, "Start tray icon when I log in")
                     .on_hover_text(AUTOSTART_TIP)
@@ -292,75 +338,132 @@ pub(super) fn tab(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
                 {
                     *action = Some(Action::Autostart(on));
                 }
-            }
-            None => {
-                ui.add_enabled(
-                    false,
-                    egui::Checkbox::new(&mut false, "Start tray icon when I log in"),
-                )
-                .on_disabled_hover_text("Not available on this system.");
-            }
-        }
-        if let Some(installed) = local.desktop {
-            ui.horizontal(|ui| {
-                ui.label("Desktop shortcut and window icon");
-                ui.label(weak(if installed { "installed" } else { "not installed" }));
-                let (label, tip) = if installed {
-                    ("Remove", "Remove cv1touch's menu entry and icons for your user.")
-                } else {
-                    ("Install", "Add a menu entry and icons for your user. Wayland desktops need them to show the window's icon.")
-                };
-                if ui.button(label).on_hover_text(tip).clicked() {
-                    *action = Some(Action::Desktop(!installed));
-                }
             });
         }
-    });
-    card(ui, |ui| {
-        title(ui, "Maintenance");
-        ui.horizontal_wrapped(|ui| {
-            let mut shortcuts = vec![
-                ("Pair controllers…", Action::Pair, "Pair Touch controllers to your Rift headset or FreeTouch dongle."),
-                (
-                    "Align controllers to headset (15 s)…",
-                    Action::Setup(Request::HEADSET),
-                    "Wear the headset and hold both controllers to it for about 15 seconds to align the controllers with SteamVR's headset tracking.",
-                ),
-                (
-                    "Calibrate buttons & sticks…",
-                    Action::Setup(Request::stage(Stage::Buttons)),
-                    "Measure your triggers, grips and sticks at rest and at their limits, so that games read their full range.",
-                ),
-            ];
-            if cfg!(windows) {
-                shortcuts.push((
-                    "Finish driver & SteamVR setup",
-                    Action::FinishSetup,
-                    "Give the sensors their driver and add cv1touch to SteamVR, as the installer does. Close SteamVR first.",
-                ));
-            }
-            for (label, value, tip) in shortcuts {
-                let enabled = !(value == Action::FinishSetup && local.finish == Some(None));
-                if ui
-                    .add_enabled(enabled, egui::Button::new(label))
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    *action = Some(value);
+        if let Some(installed) = local.desktop {
+            row(ui, "Desktop", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(if installed {
+                        "Menu entry and window icon installed"
+                    } else {
+                        "Menu entry and window icon not installed"
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (label, tip) = if installed {
+                            ("Remove", "Remove cv1touch's menu entry and icons for your user.")
+                        } else {
+                            ("Install", "Add a menu entry and icons for your user. Wayland desktops need them to show the window's icon.")
+                        };
+                        if ui.button(label).on_hover_text(tip).clicked() {
+                            *action = Some(Action::Desktop(!installed));
+                        }
+                    });
+                });
+            });
+        }
+        row(ui, "Maintenance", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut shortcuts = vec![
+                    (
+                        "Pair controllers…",
+                        Action::Pair,
+                        "Pair Touch controllers to your Rift headset or FreeTouch dongle.",
+                    ),
+                    (
+                        "Align controllers to headset (15 s)…",
+                        Action::Setup(Request::HEADSET),
+                        "Wear the headset and hold both controllers to it for about 15 seconds to align the controllers with SteamVR's headset tracking.",
+                    ),
+                    (
+                        "Buttons and sticks…",
+                        Action::Setup(Request::stage(Stage::Buttons)),
+                        "Measure your triggers, grips and sticks at rest and at their limits, so that games read their full range.",
+                    ),
+                ];
+                if cfg!(windows) {
+                    shortcuts.push((
+                        "Finish driver & SteamVR setup",
+                        Action::FinishSetup,
+                        "Give the sensors their driver and add cv1touch to SteamVR, as the installer does. Close SteamVR first.",
+                    ));
                 }
+                for (label, value, tip) in shortcuts {
+                    let enabled = !(value == Action::FinishSetup && local.finish == Some(None));
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(label))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        *action = Some(value);
+                    }
+                }
+            });
+            match &local.finish {
+                Some(None) => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label("Finishing driver & SteamVR setup…");
+                    });
+                }
+                Some(Some(finish)) => finish_checklist(ui, finish),
+                None => {}
             }
         });
-        match &local.finish {
-            Some(None) => {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    ui.label("Finishing driver & SteamVR setup…");
-                });
+    });
+}
+
+/// The radio choice, which can be saved with the daemon stopped, and the radio in use.
+fn radio_choice(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
+    let from = radio(view);
+    ui.horizontal_wrapped(|ui| {
+        for (mode, label, tip) in RADIO {
+            if ui
+                .add(egui::Button::selectable(from == mode, label))
+                .on_hover_text(tip)
+                .clicked()
+                && mode != from
+            {
+                *action = Some(Action::Radio(mode));
             }
-            Some(Some(finish)) => finish_checklist(ui, finish),
-            None => {}
         }
     });
+    let Some(status) = view.snap.status.as_ref() else {
+        if view.local.radio.is_none() {
+            ui.label(weak("Saved; used when the daemon starts."));
+        }
+        return;
+    };
+    if view.local.radio.is_some() {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new());
+            ui.label("Switching…");
+        });
+        return;
+    }
+    match model::radio_summary(status) {
+        Some((name, _)) => {
+            ui.label(format!("In use: {name}"));
+        }
+        None => {
+            ui.label(RichText::new("In use: none found").color(color(ui, Level::Warning)));
+            if let Some(error) = model::radio_dongle_error(status) {
+                ui.label(weak(error));
+            }
+        }
+    }
+    if model::radio_detected(status) == Some((true, true)) {
+        let other = match model::radio_kind(status) {
+            Some("headset") => "FreeTouch dongle",
+            Some("freetouch") => "Rift CV1 headset",
+            _ => "Rift CV1 headset, FreeTouch dongle",
+        };
+        ui.label(weak(format!("Also connected: {other}")));
+    }
+    if let Some(forced) = model::radio_mode_override(status) {
+        ui.label(weak(format!(
+            "CV1TOUCH_RADIO={forced} currently overrides the saved setting."
+        )));
+    }
 }
 
 fn finish_checklist(ui: &mut Ui, finish: &Finish) {

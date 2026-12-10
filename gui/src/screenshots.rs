@@ -10,6 +10,7 @@ use crate::{
     client::StatusError,
     config_stats::ConfigStats,
     model::{Daemon, Level, Snapshot},
+    pair_window,
     preview_client::{Blob, Device, Feed, Mode, PreviewError, PreviewSnapshot, SensorFrame},
     setup_client::{tests as events, Guide, Hand},
     setup_window,
@@ -220,11 +221,40 @@ fn scenario(name: &str) -> Scene {
                 "exposure": {"period_us": 19200, "anchors": 1, "jumps": 0}});
             status["rift"] = json!({"open": false, "error": "no Rift CV1 found"});
         }
+        "overview-dongle-unplugged" => {
+            status["radio"] = json!({"kind": null, "mode": "dongle", "mode_override": null,
+                "detected": ["headset"], "dongle_error": null});
+            status["rift"] = json!({"open": false, "error": "no FreeTouch dongle found"});
+            status["engine_ready"] = json!(false);
+            status["sensors"] = json!([]);
+            status["sensor_hotplug"] = json!({"pending": (0..5)
+                .map(|i| json!({"serial": serial(i), "state": "waiting_headset"}))
+                .collect::<Vec<_>>()});
+            for hand in status["hands"].as_array_mut().unwrap() {
+                hand["flags"] = json!(0);
+                hand["battery_percent"] = json!(null);
+            }
+            snap.hand_rates = [None, None];
+        }
+        "overview-never-heard" => {
+            for hand in status["hands"].as_array_mut().unwrap() {
+                hand["flags"] = json!(0);
+                hand["battery_percent"] = json!(null);
+            }
+            snap.hand_rates = [None, None];
+        }
         "stats-dongle" => {
             tab = Tab::Stats;
             status["radio"] = json!({"kind": "freetouch", "mode": "dongle", "mode_override": null,
-                "firmware": "3.1", "firmware_newer": true, "drops": 4, "faults": 0,
+                "detected": ["headset", "dongle"], "firmware": "3.1", "firmware_newer": true,
+                "drops": 4, "faults": 0,
                 "exposure": {"period_us": 19200, "anchors": 1, "jumps": 0}});
+            status["hands"][0]["slot"] = json!(1);
+            status["hands"][0]["rssi_dbm"] = json!(-48);
+            status["hands"][1]["slot"] = json!(2);
+            status["hands"][1]["rssi_dbm"] = json!(-52);
+            snap.doctor.as_mut().unwrap()["checks"][1] = json!({"name": "headset_usb",
+                "ok": false, "detail": "The Rift headset could not be opened."});
         }
         "overview-report-saved" => {
             report = Some(ReportState::Saved(Saved {
@@ -238,6 +268,25 @@ fn scenario(name: &str) -> Scene {
             status["tilt_deg"] = json!(7.5);
             local.autostart = Some(true);
             local.desktop = Some(true);
+        }
+        "settings-dongle" => {
+            tab = Tab::Settings;
+            status["radio"] = json!({"kind": "freetouch", "mode": "dongle", "mode_override": null,
+                "detected": ["headset", "dongle"], "firmware": "3.1", "firmware_newer": false,
+                "drops": 0, "faults": 0});
+            local.autostart = Some(false);
+            local.desktop = Some(false);
+        }
+        "settings-daemon-down" => {
+            tab = Tab::Settings;
+            snap.status(
+                Err(StatusError {
+                    down: true,
+                    message: "cv1touchd isn't running".into(),
+                }),
+                std::time::Instant::now(),
+            );
+            config.settings = Some(json!({"format": "cv1touch-settings", "radio_mode": "dongle"}));
         }
         "settings-sleep-deep" => {
             tab = Tab::Settings;
@@ -302,7 +351,7 @@ fn scenario(name: &str) -> Scene {
     }
 }
 
-const SCENARIOS: [(&str, &[&str]); 11] = [
+const SCENARIOS: [(&str, &[&str]); 15] = [
     (
         "overview-playing",
         &[
@@ -314,23 +363,52 @@ const SCENARIOS: [(&str, &[&str]); 11] = [
             "Tracking",
             "Sensor views",
             "Active",
-            "Rift CV1 headset",
+            "via Rift headset",
+            "Agreement",
+            "Battery",
         ],
     ),
     (
         "overview-dongle",
         &[
+            "Needs attention",
+            "via FreeTouch dongle",
+            "FreeTouch dongle recovered from 2 radio faults. Replug the dongle if this keeps rising.",
+        ],
+    ),
+    (
+        "overview-dongle-unplugged",
+        &[
+            "Dongle unplugged",
+            "The FreeTouch dongle is not plugged in.",
+            "Controller radio…",
+            "Waiting for radio",
+            "Not heard from",
+        ],
+    ),
+    (
+        "overview-never-heard",
+        &[
             "Ready to play",
-            "FreeTouch dongle (firmware 3.1)",
-            "2 radio faults",
+            "The controllers have not been heard from.",
+            "Pair controllers…",
+            "Not heard from",
         ],
     ),
     (
         "stats-dongle",
         &[
             "Radio choice",
+            "Radio slot",
+            "Signal",
+            "-48 dBm",
+            "heard · in range · tracked",
+            "Rift headset, FreeTouch dongle",
             "3.1, newer than tested",
             "19.2 ms period, 1 anchor, 0 jumps",
+            "Sensor video",
+            "Headset USB",
+            "N/A",
         ],
     ),
     (
@@ -345,23 +423,43 @@ const SCENARIOS: [(&str, &[&str]); 11] = [
     (
         "settings-tab",
         &[
-            "Controller angle",
+            "Controllers",
             "Reset to 0°",
-            "Put controllers to sleep when inactive",
+            "Let controllers sleep after",
             "Sensor sleep",
             "Step down to deep sleep after",
             "Start tray icon when I log in",
-            "Desktop shortcut and window icon",
+            "Menu entry and window icon installed",
             "Controller radio",
             "FreeTouch dongle",
+            "In use: Rift CV1 headset",
+            "Pair controllers…",
             "Align controllers to headset (15 s)…",
-            "Calibrate buttons & sticks…",
+            "Buttons and sticks…",
+        ],
+    ),
+    (
+        "settings-dongle",
+        &[
+            "Let controllers sleep when idle",
+            "Uses the controllers' built-in timeout (~60 s) on a FreeTouch dongle.",
+            "In use: FreeTouch dongle (firmware 3.1)",
+            "Also connected: Rift CV1 headset",
+            "Install",
+        ],
+    ),
+    (
+        "settings-daemon-down",
+        &[
+            "Start the daemon to change live tracking settings (Controller radio can still be saved).",
+            "Start daemon",
+            "Saved; used when the daemon starts.",
         ],
     ),
     (
         "settings-sleep-deep",
         &[
-            "Put controllers to sleep when inactive",
+            "Let controllers sleep after",
             "Fast",
             "Deep",
             "Off",
@@ -492,7 +590,7 @@ fn screenshots_show_each_state_and_the_overview_fits_without_scrolling_or_waste(
                 assert!(!labels.iter().any(|l| l.contains("Headset: not reported")));
                 assert_eq!(
                     labels.iter().any(|l| l.contains("Step down to deep sleep")),
-                    name == "settings-tab",
+                    tab == Tab::Settings && name != "settings-sleep-deep",
                     "{name}: deep sleep shows only with fast sleep"
                 );
                 let running = !name.contains("daemon-down");
@@ -598,47 +696,101 @@ fn no_text_overlaps_in_any_state() {
             }
         }
     }
-    // Minimum window width must keep the versioned header subtitle clear of the tabs.
-    let scene = scenario("overview-playing");
-    let mut icons = None;
-    let mut draw_tab = Tab::Overview;
-    let min_size = [480.0, 620.0];
-    let (_, _, _, boxes) = render_boxes(
-        egui::Theme::Dark,
-        min_size,
-        1.0,
-        &mut |ui: &mut egui::Ui, ctx: &egui::Context| {
-            let icons = icons.get_or_insert_with(|| Icons::load(ctx));
-            window::draw(ui, &view(&scene, icons, None), &mut draw_tab)
-        },
-    );
-    let header_boxes: Boxes = boxes
-        .into_iter()
-        .filter(|(label, _)| {
-            label.contains(window::VERSION)
-                || matches!(
-                    label.as_str(),
-                    "Ready to play" | "Overview" | "Stats" | "Settings"
-                )
-        })
-        .collect();
-    assert!(
-        header_boxes
-            .iter()
-            .any(|(l, _)| l.contains(window::VERSION)),
-        "min width: missing version in header"
-    );
-    let header_overlaps = overlaps(&header_boxes);
-    assert!(
-        header_overlaps.is_empty(),
-        "min width header overlaps: {header_overlaps:?}"
-    );
-    for (label, r) in header_boxes.iter().filter_map(|(l, r)| Some((l, (*r)?))) {
+    // Every overview state at the least window width, tall enough not to scroll.
+    for (name, _) in SCENARIOS.iter().filter(|(n, _)| n.starts_with("overview")) {
+        let scene = scenario(name);
+        let mut icons = None;
+        let mut draw_tab = Tab::Overview;
+        let min_size = [480.0, 900.0];
+        let (pixels, dims, _, boxes) = render_boxes(
+            egui::Theme::Dark,
+            min_size,
+            1.0,
+            &mut |ui: &mut egui::Ui, ctx: &egui::Context| {
+                let icons = icons.get_or_insert_with(|| Icons::load(ctx));
+                window::draw(ui, &view(&scene, icons, None), &mut draw_tab)
+            },
+        );
+        save(&format!("{name}-min-width"), &pixels, dims);
         assert!(
-            r.x0 >= 0.0 && r.x1 <= min_size[0] as f64,
-            "min width header: {label:?} is cut off at {r:?}"
+            boxes.iter().any(|(l, _)| l.contains(window::VERSION)),
+            "{name} at min width: missing version in header"
+        );
+        let overlaps = overlaps(&boxes);
+        assert!(overlaps.is_empty(), "{name} at min width: {overlaps:?}");
+        for (label, r) in boxes.iter().filter_map(|(l, r)| Some((l, (*r)?))) {
+            assert!(
+                r.x0 >= 0.0 && r.x1 <= min_size[0] as f64,
+                "{name} at min width: {label:?} is cut off at {r:?}"
+            );
+        }
+    }
+}
+
+/// At the minimum window size the Settings tab keeps its text apart and inside the window,
+/// the dongle offers no sleep timeout, and the radio choice stays usable without the daemon.
+#[test]
+fn settings_fit_the_minimum_size() {
+    for name in ["settings-tab", "settings-dongle", "settings-daemon-down"] {
+        let scene = scenario(name);
+        let size = [480.0, 3200.0];
+        let mut icons = None;
+        let (_, _, _, boxes) = render_boxes(
+            egui::Theme::Dark,
+            size,
+            1.0,
+            &mut |ui: &mut egui::Ui, ctx: &egui::Context| {
+                let icons = icons.get_or_insert_with(|| Icons::load(ctx));
+                window::draw(ui, &view(&scene, icons, None), &mut Tab::Settings)
+            },
+        );
+        // The footer's buttons are the window's, not the tab's.
+        let tab: Boxes = boxes
+            .iter()
+            .filter(|(_, r)| r.is_some_and(|r| r.y1 < size[1] as f64 - 60.0))
+            .cloned()
+            .collect();
+        let overlaps = overlaps(&tab);
+        assert!(overlaps.is_empty(), "{name} at 480 pt: {overlaps:?}");
+        for (label, r) in tab.iter().filter_map(|(l, r)| Some((l, (*r)?))) {
+            assert!(
+                r.x0 >= 0.0 && r.x1 <= size[0] as f64,
+                "{name} at 480 pt: {label:?} is cut off at {r:?}"
+            );
+        }
+        assert_eq!(
+            boxes
+                .iter()
+                .any(|(l, _)| l == "Let controllers sleep after"),
+            name != "settings-dongle",
+            "{name}: the sleep timeout shows only without a dongle"
         );
     }
+    // The radio buttons stay enabled with the daemon stopped; the live settings do not.
+    let scene = scenario("settings-daemon-down");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let icons = Icons::load(&ctx);
+    let mut out = None;
+    for _ in 0..2 {
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            window::draw(ui, &view(&scene, &icons, None), &mut Tab::Settings);
+        });
+        frame.textures_delta.clear();
+        out = Some(frame);
+    }
+    let update = out.unwrap().platform_output.accesskit_update.unwrap();
+    let disabled = |label: &str| {
+        let node = update.nodes.iter().map(|(_, n)| n);
+        let mut node = node.filter(|n| n.label() == Some(label));
+        node.next()
+            .unwrap_or_else(|| panic!("no {label:?}"))
+            .is_disabled()
+    };
+    for label in ["Automatic", "Rift CV1 headset", "FreeTouch dongle"] {
+        assert!(!disabled(label), "{label} is disabled");
+    }
+    assert!(disabled("Reset to 0°"));
 }
 
 #[test]
@@ -930,7 +1082,7 @@ fn sensor_view_screenshots_show_the_grid_zoom_and_every_empty_state() {
         "5 sensors active",
         "Blobs & LEDs",
         "Enhance room",
-        "HUD",
+        "Labels",
         "Sensor 1 · …0001 · 15 fps · 14 ms",
         "Sensor 5 · …0005 · 15 fps · 26 ms",
         "L 9/11  R 10/12",
@@ -975,7 +1127,7 @@ fn sensor_view_screenshots_show_the_grid_zoom_and_every_empty_state() {
     for text in [
         "‹ All sensors",
         "Sensor 2 · …0002 · 640×480",
-        "Sensor 2 · …0002 · 30 fps · 17 ms",
+        "30 fps · 17 ms",
         "R 10/12",
     ] {
         assert!(
@@ -1022,6 +1174,9 @@ fn sensor_view_screenshots_show_the_grid_zoom_and_every_empty_state() {
             labels.iter().any(|l| l == text),
             "missing {text:?} in {labels:?}"
         );
+        if matches!(feed, Feed::Failed(PreviewError::DaemonStopped)) {
+            assert!(labels.iter().any(|l| l == "Start daemon"));
+        }
         if let Some(name) = name {
             save(name, &pixels, dims);
         }
@@ -1128,35 +1283,51 @@ fn setup_scenes() -> Vec<(
             guide(&[STATE, MENU]),
             &[
                 "cv1touch setup",
-                "1 Sensors",
-                "5 Headset",
-                "Sensor views",
+                "Sensor views…",
                 "Before you start",
-                "a controller is asleep or out of range: press a button on each controller",
+                "A controller is asleep or out of range: press a button on each controller",
                 "Sensor 2 moved and is being placed again by itself.",
-                "1  Sensor positions",
+                "1 Sensor positions",
+                "2 Floor level",
+                "3 Controller model",
+                "4 Buttons and sticks",
+                "5 Headset alignment",
                 "Redo",
                 "Run",
                 "Keep saved",
-                "needs redoing (the sensors moved)",
-                "saved earlier, not verified",
-                "waiting: press a button on each controller",
+                "Done · ~2 min",
+                "Needs redoing (the sensors moved) · ~2 min",
+                "Saved earlier, not verified · ~1 min",
+                "Waiting: press a button on each controller · ~1 min",
                 "Continue setup",
                 "Recheck",
                 "Close",
             ],
-            &["Cancel"],
+            &["Cancel", "1 Sensors", "5 Headset", "Pair controllers…"],
+        ),
+        (
+            "setup-menu-unpaired",
+            unpaired_setup_menu(),
+            &[
+                "Before you start",
+                "Pair controllers…",
+                "A controller is asleep or out of range: press a button on each controller; if pressing a button does nothing, pair the controllers",
+                "5 Headset alignment",
+                "Recheck",
+            ],
+            &["Cancel", "1 Sensors", "5 Headset"],
         ),
         (
             "setup-start-prompt",
             guide(&[STATE, MENU, SENSORS_START, START]),
             &[
                 "Start capture",
-                "You can also press A on your right controller",
+                "1 Sensors",
+                "5 Headset",
                 "Stand where the sensors can see you. Press A on the right controller (or Enter) to start.",
                 "Cancel",
             ],
-            &["Measure now", "Continue setup"],
+            &["Measure now", "Continue setup", "You can also press A on your right controller"],
         ),
         (
             "setup-capture-progress",
@@ -1190,7 +1361,10 @@ fn setup_scenes() -> Vec<(
                 "72° of 90°",
                 "95° of 90°",
                 "22° of 15°",
-                "812 poses over 18.7 s · stops by itself within 41 s",
+                "812 poses over 18.7 s",
+                "Tilt left",
+                "Tilt right",
+                "41 s left",
                 "Finish early",
                 "Cancel",
             ],
@@ -1201,7 +1375,8 @@ fn setup_scenes() -> Vec<(
             guide(&[STATE, MENU, BUTTONS_START, BUTTONS_STEP, TRIGGERS, INPUTS]),
             &[
                 "Buttons and sticks",
-                "2/4 Pull both triggers all the way and hold them there until the double beep.",
+                "2/4",
+                "Pull both triggers all the way and hold them there until the double beep.",
                 "Measure now",
                 "Trigger 91%",
                 "Trigger 62%",
@@ -1209,14 +1384,19 @@ fn setup_scenes() -> Vec<(
                 "Right",
                 "Cancel",
             ],
-            &["Start capture", "You can also press A on your right controller"],
+            &[
+                "Start capture",
+                "You can also press A on your right controller",
+                "Pull both triggers all the way and hold them there.",
+                "2/4 Pull both triggers all the way and hold them there until the double beep.",
+            ],
         ),
         (
             "setup-retry",
             guide(&[STATE, MENU, HEADSET_START, STAGE_FAILED, RETRY]),
             &[
                 "Headset alignment did not finish.",
-                "the left controller slid on the headset (it turned 4°); your previous calibration is unchanged",
+                "The left controller slid on the headset (it turned 4°); your previous calibration is unchanged",
                 "Try again",
                 "Try without slip check",
                 "Skip",
@@ -1233,16 +1413,30 @@ fn setup_scenes() -> Vec<(
         (
             "setup-done",
             guide(&[STATE, MENU, STAGE_DONE, DONE]),
-            &["Setup complete. Ready to play!", "Floor: floor leveled: 0.4° correction", "Close"],
+            &["Setup complete. Ready to play!", "Floor: Floor leveled: 0.4° correction", "Close"],
             &["Cancel", "Continue setup"],
         ),
         (
             "setup-done-error",
             guide(&[DONE_ERROR]),
-            &["another setup guide is running; finish it first", "Close"],
+            &["Another setup guide is running; finish it first", "Close"],
             &["Cancel"],
         ),
     ]
+}
+
+fn unpaired_setup_menu() -> Guide {
+    let mut guide = events::guide(&[events::STATE, events::MENU]);
+    let check = guide
+        .state
+        .as_mut()
+        .unwrap()
+        .checks
+        .iter_mut()
+        .find(|c| c.name == "controllers_awake")
+        .unwrap();
+    check.detail.push_str("; if pressing a button does nothing, pair the controllers: open Pair controllers… (or run cv1touch pair)");
+    guide
 }
 
 /// Live hands from the inputs tap, which take the place of the event's slower ones.
@@ -1299,6 +1493,62 @@ fn setup_screens_follow_the_guide_and_offer_only_what_it_accepts() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn setup_menu_fits_at_default_size() {
+    let size = setup_window::SIZE;
+    for guide in [
+        events::guide(&[events::STATE, events::MENU]),
+        unpaired_setup_menu(),
+    ] {
+        let (_, _, _, boxes) = render_boxes(
+            egui::Theme::Dark,
+            size,
+            1.0,
+            &mut |ui: &mut egui::Ui, _: &egui::Context| setup_window::draw(ui, &guide, None, false),
+        );
+        let recheck: Vec<_> = boxes
+            .iter()
+            .filter(|(label, _)| label == "Recheck")
+            .collect();
+        assert_eq!(recheck.len(), 1);
+        let footer_top = recheck[0].1.unwrap().y0;
+        let header_bottom = boxes
+            .iter()
+            .find(|(label, _)| label == "Sensor views…")
+            .unwrap()
+            .1
+            .unwrap()
+            .y1;
+        let stages = &guide.state.as_ref().unwrap().stages;
+        assert_eq!(stages.len(), 5);
+        for (index, stage) in stages.iter().enumerate() {
+            let label = format!("{} {}", index + 1, stage.title);
+            assert!(boxes
+                .iter()
+                .any(|(text, bounds)| text == &label && bounds.is_some()));
+        }
+        for (label, r) in boxes.iter().filter_map(|(l, r)| Some((l, (*r)?))) {
+            assert!(
+                r.x0 >= 0.0
+                    && r.x1 <= f64::from(size[0])
+                    && r.y0 >= 0.0
+                    && r.y1 <= f64::from(size[1]),
+                "{label:?} falls outside the window: {r:?}"
+            );
+            if r.y0 > header_bottom
+                && !matches!(label.as_str(), "Continue setup" | "Recheck" | "Close")
+            {
+                // Leave enough room for the row's bottom margin and the footer's top margin.
+                assert!(
+                    r.y1 + 16.0 <= footer_top,
+                    "{label:?} does not fit above the footer: {r:?}"
+                );
+            }
+        }
+        assert!(overlaps(&boxes).is_empty(), "{:?}", overlaps(&boxes));
     }
 }
 
@@ -1373,6 +1623,14 @@ fn no_user_text_says_camera_or_streaming() {
     ] {
         labels.extend(render_cameras(&feed, &mut Settings::default(), cameras::SIZE).3);
     }
+    for (_, mut state, session) in pair_scenes() {
+        labels.extend(
+            render(egui::Theme::Dark, pair_window::SIZE, 1.0, |ui, _| {
+                pair_window::draw(ui, &mut state, session)
+            })
+            .3,
+        );
+    }
     for (_, guide, _, _) in setup_scenes() {
         labels.extend(
             render(egui::Theme::Dark, setup_window::SIZE, 1.0, |ui, _| {
@@ -1403,6 +1661,8 @@ fn no_user_text_says_camera_or_streaming() {
         ("desktop.rs", include_str!("desktop.rs")),
         ("main.rs", include_str!("main.rs")),
         ("model.rs", include_str!("model.rs")),
+        ("pair_client.rs", include_str!("pair_client.rs")),
+        ("pair_window.rs", include_str!("pair_window.rs")),
         ("preview_client.rs", include_str!("preview_client.rs")),
         ("settings_tab.rs", include_str!("settings_tab.rs")),
         ("setup_client.rs", include_str!("setup_client.rs")),
@@ -1426,6 +1686,172 @@ fn no_user_text_says_camera_or_streaming() {
                 n + 1,
                 source.lines().nth(n).unwrap().trim()
             );
+        }
+    }
+}
+
+/// The pairing window's states: the confirmation, a dongle ready and waiting, and the headset
+/// listening and finished. With whether a session runs.
+fn pair_scenes() -> Vec<(&'static str, pair_window::State, bool)> {
+    use crate::pair_client::{Controller, Event, Paired, Radio, RadioChoice, Request, Stage};
+    let both = || Some(vec![RadioChoice::Headset, RadioChoice::Dongle]);
+    let snapshot = |stage, radio: &Radio, controllers: &[(&'static str, &str)]| Event::Snapshot {
+        stage,
+        radio: radio.clone(),
+        controllers: controllers
+            .iter()
+            .map(|&(hand, address)| Controller {
+                hand,
+                address: address.into(),
+            })
+            .collect(),
+        detected: (stage == Stage::Ready).then(both).flatten(),
+    };
+    let scene = |events: Vec<Event>, request: Option<Request>| {
+        let mut state = pair_window::State::default();
+        state.set_plan(&Ok(json!({"radio": {"kind": "headset", "mode": "auto",
+            "detected": ["headset", "dongle"]}})));
+        state.start();
+        for event in events {
+            state.receive(event);
+        }
+        if let Some(request) = request {
+            state.send(request);
+        }
+        state
+    };
+    let dongle = Radio::Dongle(Some("3.1".into()));
+    let headset = Radio::Headset(Some("4a 1c 90 2e 77".into()));
+    let right_paired = Event::Paired(Paired {
+        controller: None,
+        hand: Some("right"),
+        slot: Some(1),
+        result: Ok(()),
+    });
+    let left = Controller {
+        hand: "left",
+        address: "1a2b3c4d".into(),
+    };
+    let listening = || {
+        vec![
+            snapshot(Stage::Ready, &headset, &[]),
+            snapshot(Stage::Before, &headset, &[("right", "0f0e0d0c")]),
+            Event::Listening(None),
+            Event::Broadcast(left.clone(), "1.3".into(), false, false),
+        ]
+    };
+    let mut confirm = pair_window::State::default();
+    confirm.set_plan(&Ok(
+        json!({"radio": {"kind": "freetouch", "firmware": "3.1",
+        "mode": "auto", "detected": ["headset", "dongle"]}}),
+    ));
+    let mut after = listening();
+    after.extend([
+        Event::Paired(Paired {
+            controller: Some(left.clone()),
+            hand: Some("left"),
+            slot: None,
+            result: Ok(()),
+        }),
+        snapshot(
+            Stage::After,
+            &headset,
+            &[("left", "1a2b3c4d"), ("right", "0f0e0d0c")],
+        ),
+        Event::Done,
+        Event::Finished,
+    ]);
+    vec![
+        ("pair-confirm", confirm, false),
+        (
+            "pair-dongle-ready",
+            scene(
+                vec![snapshot(Stage::Ready, &dongle, &[]), right_paired],
+                None,
+            ),
+            true,
+        ),
+        (
+            "pair-dongle-pending",
+            scene(
+                vec![snapshot(Stage::Ready, &dongle, &[])],
+                Some(Request::PairNext),
+            ),
+            true,
+        ),
+        ("pair-headset-listening", scene(listening(), None), true),
+        ("pair-headset-after", scene(after, None), false),
+    ]
+}
+
+#[test]
+fn pair_screens_explain_each_step_without_overlapping_text() {
+    let expected: [&[&str]; 5] = [
+        &[
+            "Tracking pauses while pairing and resumes when you finish.",
+            "Rift CV1 headset",
+            "FreeTouch dongle",
+            "Start pairing",
+            "Close",
+        ],
+        &[
+            "FreeTouch dongle (firmware 3.1)",
+            "Pair controller",
+            "Right controller paired",
+            "Switch to Rift CV1 headset",
+            "Done",
+            "Cancel",
+        ],
+        &["FreeTouch dongle (firmware 3.1)", "Cancel"],
+        &[
+            "Rift CV1 headset (4a 1c 90 2e 77)",
+            "Paired before",
+            "Controllers ready to pair",
+            "Pair",
+            "Switch to FreeTouch dongle",
+        ],
+        &["Paired before", "Paired after", "new", "Close"],
+    ];
+    for ((name, mut state, session), shown) in pair_scenes().into_iter().zip(expected) {
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let (pixels, dims, action, labels) = render(theme, pair_window::SIZE, PPP, |ui, _| {
+                pair_window::draw(ui, &mut state, session)
+            });
+            assert_eq!(action, None, "{name}");
+            for text in shown {
+                assert!(
+                    labels.iter().any(|l| l == text),
+                    "{name}: missing {text:?} in {labels:?}"
+                );
+            }
+            if name == "pair-dongle-pending" {
+                assert!(labels
+                    .iter()
+                    .any(|l| l.starts_with("Waiting for a controller in pairing mode (")));
+                assert!(!labels.iter().any(|l| l == "Pair controller"));
+            }
+            save(&format!("{name}{}", suffix(theme)), &pixels, dims);
+        }
+        for size in [pair_window::SIZE, pair_window::MIN_SIZE] {
+            let (pixels, dims, _, boxes) = render_boxes(
+                egui::Theme::Dark,
+                size,
+                PPP,
+                &mut |ui: &mut egui::Ui, _: &egui::Context| {
+                    pair_window::draw(ui, &mut state, session)
+                },
+            );
+            if size == pair_window::MIN_SIZE {
+                save(&format!("{name}-min"), &pixels, dims);
+            }
+            let overlaps = overlaps(&boxes);
+            assert!(overlaps.is_empty(), "{name} {size:?}: {overlaps:?}");
+            for (label, r) in boxes.iter().filter_map(|(l, r)| Some((l, (*r)?))) {
+                assert!(
+                    r.x0 >= 0.0 && r.x1 <= size[0] as f64,
+                    "{name} {size:?}: {label:?} is cut off at {r:?}"
+                );
+            }
         }
     }
 }

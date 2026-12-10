@@ -36,6 +36,7 @@ pub enum SetupAction {
     /// A command line for the guide.
     Send(String),
     Sensors,
+    Pair,
     StartDaemon,
     Close,
 }
@@ -63,6 +64,14 @@ pub fn unwrap(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn sentence(text: &str) -> String {
+    let text = unwrap(text);
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
 /// The buttons a prompt offers besides Cancel, with their commands: only what its `choices`
@@ -121,7 +130,7 @@ fn header(ui: &mut Ui, guide: &Guide, action: &mut Option<SetupAction>) {
         ui.label(RichText::new("cv1touch setup").size(18.0).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .button("Sensor views")
+                .button("Sensor views…")
                 .on_hover_text("Show what each sensor sees, live, beside this window: useful to aim the sensors.")
                 .clicked()
             {
@@ -129,7 +138,9 @@ fn header(ui: &mut Ui, guide: &Guide, action: &mut Option<SetupAction>) {
             }
         });
     });
-    let active = guide.active_stage();
+    let Some(active) = guide.active_stage() else {
+        return;
+    };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (i, stage) in Stage::ALL.into_iter().enumerate() {
@@ -141,11 +152,11 @@ fn header(ui: &mut Ui, guide: &Guide, action: &mut Option<SetupAction>) {
             let response = pill(
                 ui,
                 level,
-                active == Some(stage.id()),
+                active == stage.id(),
                 &format!("{} {}", i + 1, stage.short()),
             );
             if let Some(info) = info {
-                response.on_hover_text(format!("{}: {}", info.title, info.summary));
+                response.on_hover_text(format!("{}: {}", info.title, sentence(&info.summary)));
             }
             if i + 1 < Stage::ALL.len() {
                 ui.label(weak("·"));
@@ -345,10 +356,9 @@ fn menu(ui: &mut Ui, guide: &Guide, starting_daemon: bool, action: &mut Option<S
     {
         ui.horizontal_wrapped(|ui| {
             dot(ui, level);
-            ui.label(text);
+            ui.label(sentence(text));
         });
     }
-    let daemon_down = state.checks.iter().any(|c| c.name == "daemon" && !c.ok);
     let failing = failing_checks(state);
     if !failing.is_empty() {
         let tint = color(ui, Level::Warning);
@@ -362,42 +372,56 @@ fn menu(ui: &mut Ui, guide: &Guide, starting_daemon: bool, action: &mut Option<S
                 ui.horizontal(|ui| {
                     dot(ui, Level::Warning);
                     ui.label(RichText::new("Before you start").strong().color(tint));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("Recheck")
-                            .on_hover_text("Look again once you have done this.")
-                            .clicked()
-                        {
-                            *action = Some(SetupAction::Send("recheck".into()));
-                        }
-                        if daemon_down {
-                            let label = if starting_daemon {
-                                ServiceAction::Start.progress()
-                            } else {
-                                ServiceAction::Start.label()
-                            };
-                            if ui
-                                .add_enabled(!starting_daemon, egui::Button::new(label).small())
-                                .on_hover_text(ServiceAction::Start.tooltip())
-                                .clicked()
-                            {
-                                *action = Some(SetupAction::StartDaemon);
-                            }
-                        }
-                    });
                 });
                 for check in failing {
-                    ui.label(unwrap(&check.detail));
+                    let pair = check.detail.contains("pair the controllers");
+                    let detail = check
+                        .detail
+                        .split_once(": open Pair controllers…")
+                        .filter(|_| pair)
+                        .map_or(check.detail.as_str(), |(advice, _)| advice);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if check.name == "daemon" {
+                                let label = if starting_daemon {
+                                    ServiceAction::Start.progress()
+                                } else {
+                                    ServiceAction::Start.label()
+                                };
+                                if ui
+                                    .add_enabled(!starting_daemon, egui::Button::new(label).small())
+                                    .on_hover_text(ServiceAction::Start.tooltip())
+                                    .clicked()
+                                {
+                                    *action = Some(SetupAction::StartDaemon);
+                                }
+                            } else if pair && ui.small_button("Pair controllers…").clicked() {
+                                *action = Some(SetupAction::Pair);
+                            }
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.add(egui::Label::new(sentence(detail)).wrap());
+                            });
+                        });
+                    });
                 }
             });
     }
     for (i, stage) in state.stages.iter().enumerate() {
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{}  {}", i + 1, stage.title)).strong());
-                ui.label(weak(&stage.minutes));
+                let level = state_level(&stage.state);
+                let summary = sentence(&stage.summary);
+                dot(ui, level);
+                left_label(
+                    ui,
+                    145.0,
+                    RichText::new(format!("{} {}", i + 1, stage.title)).strong(),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let run = if stage.state == "ready" {
+                    let run = if matches!(
+                        stage.state.as_str(),
+                        "ready" | "unknown" | "stale" | "invalid"
+                    ) {
                         "Redo"
                     } else {
                         "Run"
@@ -405,7 +429,7 @@ fn menu(ui: &mut Ui, guide: &Guide, starting_daemon: bool, action: &mut Option<S
                     let tip = if stage.can_run {
                         format!("Run {} now.", stage.title)
                     } else {
-                        format!("Not now: {}", stage.summary)
+                        format!("Not now: {summary}")
                     };
                     if ui
                         .add_enabled(stage.can_run, egui::Button::new(run))
@@ -425,15 +449,33 @@ fn menu(ui: &mut Ui, guide: &Guide, starting_daemon: bool, action: &mut Option<S
                     {
                         *action = Some(SetupAction::Send(format!("keep {}", stage.id)));
                     }
+                    ui.allocate_ui_with_layout(
+                        [ui.available_width(), ui.spacing().interact_size.y].into(),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let text = format!("{summary} · {}", stage.minutes);
+                            ui.add(
+                                egui::Label::new(RichText::new(&text).color(color(ui, level)))
+                                    .truncate(),
+                            )
+                            .on_hover_text(format!("{text}\n{}", state_tip(&stage.state)));
+                        },
+                    );
                 });
-            });
-            ui.horizontal(|ui| {
-                dot(ui, state_level(&stage.state));
-                ui.label(RichText::new(&stage.summary).color(color(ui, state_level(&stage.state))))
-                    .on_hover_text(state_tip(&stage.state));
             });
         });
     }
+}
+
+fn left_label(ui: &mut Ui, width: f32, text: impl Into<egui::WidgetText>) {
+    ui.allocate_ui_with_layout(
+        [width, ui.spacing().interact_size.y].into(),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.add(egui::Label::new(text).truncate());
+        },
+    );
 }
 
 /// What a stage's planner state means, in a sentence.
@@ -465,20 +507,32 @@ fn stage_view(ui: &mut Ui, guide: &Guide, live: Option<&Hands>) {
         })
         .unwrap_or_else(|| id.to_owned());
     let prompt = guide.prompt.as_ref().filter(|p| p.id != "menu");
+    let step = (id == "buttons")
+        .then(|| guide.status.as_deref()?.trim().split_once(' '))
+        .flatten()
+        .filter(|(number, _)| matches!(*number, "1/4" | "2/4" | "3/4" | "4/4"));
     card(ui, |ui| {
         title(ui, &title_text);
         if let Some(start) = &guide.stage {
             ui.label(unwrap(&start.instructions));
         }
     });
-    if let Some(prompt) = prompt {
+    if let Some((number, instruction)) = step.filter(|_| prompt.is_none_or(|p| p.id != "retry")) {
+        let tint = ui.visuals().selection.bg_fill;
+        action_card(ui, tint, |ui| {
+            ui.horizontal(|ui| {
+                pill(ui, Level::Quiet, true, number);
+                ui.add(egui::Label::new(RichText::new(sentence(instruction)).strong()).wrap());
+            });
+        });
+    } else if let Some(prompt) = prompt {
         match prompt.id.as_str() {
             "retry" => {
                 let tint = color(ui, Level::Bad);
                 action_card(ui, tint, |ui| {
                     ui.label(RichText::new(unwrap(&prompt.message)).strong().color(tint));
                     if let Some((_, error)) = &guide.failed {
-                        ui.label(unwrap(error));
+                        ui.label(sentence(error));
                     }
                 });
             }
@@ -490,9 +544,14 @@ fn stage_view(ui: &mut Ui, guide: &Guide, live: Option<&Hands>) {
                 });
             }
             _ => {
-                card(ui, |ui| {
-                    ui.label(unwrap(&prompt.message));
-                    if prompt.accepts_controller_button && prompt.offers("go") {
+                let tint = ui.visuals().selection.bg_fill;
+                action_card(ui, tint, |ui| {
+                    let text = sentence(&prompt.message);
+                    let mentions_a = text
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|word| word == "A");
+                    ui.label(RichText::new(text).strong());
+                    if prompt.accepts_controller_button && prompt.offers("go") && !mentions_a {
                         ui.label(
                             RichText::new("You can also press A on your right controller")
                                 .small()
@@ -503,8 +562,12 @@ fn stage_view(ui: &mut Ui, guide: &Guide, live: Option<&Hands>) {
             }
         }
     }
-    if let Some(status) = &guide.status {
-        ui.label(RichText::new(status.trim()).strong());
+    if let Some(status) = guide
+        .status
+        .as_ref()
+        .filter(|_| step.is_none() && (id != "buttons" || prompt.is_none()))
+    {
+        ui.label(RichText::new(sentence(status)).strong());
     }
     if let Some(progress) = &guide.progress {
         let fraction = progress
@@ -539,9 +602,9 @@ fn stage_view(ui: &mut Ui, guide: &Guide, live: Option<&Hands>) {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
                     ui.label(if progress.detail.is_empty() {
-                        "Restarting tracking…"
+                        "Restarting tracking…".to_owned()
                     } else {
-                        &progress.detail
+                        sentence(&progress.detail)
                     });
                 });
             }
@@ -602,7 +665,7 @@ fn headset_gauges(ui: &mut Ui, m: &Value, fraction: Option<(f64, f64)>) {
     };
     let gauge = |ui: &mut Ui, name: &str, done: f64, need: f64, text: String| {
         ui.horizontal(|ui| {
-            ui.add_sized([96.0, 18.0], egui::Label::new(name));
+            left_label(ui, 76.0, name);
             let f = if need > 0.0 {
                 (done / need).clamp(0.0, 1.0)
             } else {
@@ -648,26 +711,26 @@ fn headset_gauges(ui: &mut Ui, m: &Value, fraction: Option<(f64, f64)>) {
         let (left, right) = range("roll_deg").unwrap_or_default();
         gauge(
             ui,
-            "Tilt one way",
+            "Tilt left",
             -left,
             nod,
             format!("{:.0}° of {nod:.0}°", (-left).max(0.0)),
         );
         gauge(
             ui,
-            "Tilt the other",
+            "Tilt right",
             right,
             nod,
             format!("{:.0}° of {nod:.0}°", right.max(0.0)),
         );
         ui.label(weak(format!(
-            "{} poses over {:.1} s{}",
+            "{} poses over {:.1} s",
             m["pairs"].as_u64().unwrap_or(0),
-            m["seconds"].as_f64().unwrap_or(0.0),
-            fraction.map_or(String::new(), |(_, left)| format!(
-                " · stops by itself within {left:.0} s"
-            ))
+            m["seconds"].as_f64().unwrap_or(0.0)
         )));
+        if let Some((f, left)) = fraction {
+            gauge(ui, "Capture", f, 1.0, format!("{left:.0} s left"));
+        }
     });
 }
 
@@ -739,8 +802,8 @@ fn completion_banner(guide: &Guide) -> (Level, String) {
     });
     match (&guide.done, &guide.ended) {
         (Some((true, None)), _) => (Level::Good, "Setup complete. Ready to play!".to_owned()),
-        (Some((_, Some(error))), _) => (Level::Bad, unwrap(error)),
-        (None, Some(ended)) => (Level::Bad, ended.clone()),
+        (Some((_, Some(error))), _) => (Level::Bad, sentence(error)),
+        (None, Some(ended)) => (Level::Bad, sentence(ended)),
         _ if all_ready && guide.finished.is_empty() => (
             Level::Quiet,
             "Cancelled. Your saved setup is unchanged.".to_owned(),
@@ -767,14 +830,14 @@ fn completion(ui: &mut Ui, guide: &Guide) {
         });
         for (stage, summary) in &guide.finished {
             let title = Stage::parse(stage).map_or(stage.as_str(), |s| s.short());
-            ui.label(format!("{title}: {summary}"));
+            ui.label(format!("{title}: {}", sentence(summary)));
         }
         if level != Level::Good {
             if let Some(state) = &guide.state {
                 for stage in state.stages.iter().filter(|s| s.state != "ready") {
                     ui.horizontal(|ui| {
                         dot(ui, state_level(&stage.state));
-                        ui.label(format!("{}: {}", stage.title, stage.summary));
+                        ui.label(format!("{}: {}", stage.title, sentence(&stage.summary)));
                     });
                 }
             }
@@ -840,6 +903,11 @@ impl eframe::App for App {
             }
             Some(SetupAction::Sensors) => {
                 let _ = crate::tray::show(crate::tray::Kind::Sensors);
+            }
+            Some(SetupAction::Pair) => {
+                if let Err(error) = crate::tray::show(crate::tray::Kind::Pair) {
+                    eprintln!("cv1touch-gui: could not open pairing: {error}");
+                }
             }
             Some(SetupAction::StartDaemon) => {
                 let (tx, rx) = mpsc::channel();
