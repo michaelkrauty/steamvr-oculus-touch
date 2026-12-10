@@ -854,7 +854,15 @@ mod tests {
         ];
         for t in &texts {
             assert!(t.starts_with("it "), "{t}");
-            assert!(!t.contains("/dev/") && !t.contains("COM"), "{t}");
+            assert!(
+                !t.contains("/dev/")
+                    && !t.contains("\\\\.\\")
+                    && !t
+                        .as_bytes()
+                        .windows(4)
+                        .any(|w| &w[..3] == b"COM" && w[3].is_ascii_digit()),
+                "{t}"
+            );
             assert!(!t.contains('\u{2014}') && !t.contains('\u{2013}'), "{t}");
         }
         assert!(texts[0].contains("nothing was sent to it"));

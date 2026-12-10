@@ -313,7 +313,7 @@ fn with_daemon_stopped(
 /// The CLI's arguments. `--radio` is passed only when chosen, so older CLIs keep working.
 fn args(recovery: bool, radio: Option<RadioChoice>) -> Vec<&'static str> {
     if recovery {
-        return vec!["pair", "--normal"];
+        return vec!["pair", "--radio", "headset", "--normal"];
     }
     let mut args = vec!["pair"];
     if let Some(radio) = radio {
@@ -619,8 +619,12 @@ mod tests {
             args(false, Some(RadioChoice::Headset)),
             ["pair", "--radio", "headset", "--events"]
         );
-        // Only the headset has a normal mode to return to.
-        assert_eq!(args(true, Some(RadioChoice::Dongle)), ["pair", "--normal"]);
+        // Only the headset has a normal mode to return to, so recovery forces it.
+        assert_eq!(args(true, None), ["pair", "--radio", "headset", "--normal"]);
+        assert_eq!(
+            args(true, Some(RadioChoice::Dongle)),
+            ["pair", "--radio", "headset", "--normal"]
+        );
         // A switch ends this radio's CLI as Done does; the next one starts with `--radio`.
         assert_eq!(Request::Radio(RadioChoice::Dongle).command(), "done");
     }
