@@ -88,6 +88,10 @@ impl RadioEntry {
 pub struct RadioRegistry {
     pub format: String,
     pub version: u32,
+    /// The radio kind most recently paired to or seen with a live controller; `Automatic` uses it
+    /// when both a Rift headset and a FreeTouch dongle have paired controllers recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_kind: Option<RadioKind>,
     /// Keyed by `address_key`.
     #[serde(default)]
     pub radios: BTreeMap<String, RadioEntry>,
@@ -98,6 +102,7 @@ impl Default for RadioRegistry {
         RadioRegistry {
             format: FORMAT.into(),
             version: 1,
+            last_kind: None,
             radios: BTreeMap::new(),
         }
     }
@@ -149,6 +154,13 @@ impl RadioRegistry {
         changed
     }
 
+    fn set_last_kind(&mut self, kind: RadioKind, changed: &mut bool) {
+        if self.last_kind != Some(kind) {
+            self.last_kind = Some(kind);
+            *changed = true;
+        }
+    }
+
     /// The daemon saw controller `controller_id` on `hand` of the radio at `addr`. A controller
     /// is paired to one radio at a time, so it leaves any other. A placeholder a pairing left on
     /// that hand takes its identity. False when nothing changed, or only a timestamp less than
@@ -167,6 +179,8 @@ impl RadioRegistry {
         let key = address_key(addr);
         let mut changed =
             self.remove_elsewhere(&key, |p| p.controller.as_deref() == Some(controller_id));
+        let switched = self.last_kind != Some(kind);
+        self.set_last_kind(kind, &mut changed);
         let list = self
             .hand_list(addr, kind, hand, &mut changed)
             .expect("a known hand");
@@ -174,7 +188,7 @@ impl RadioRegistry {
             .iter_mut()
             .find(|p| p.controller.as_deref() == Some(controller_id))
         {
-            if now_unix_s.saturating_sub(p.updated_unix_s) >= REFRESH_S {
+            if switched || now_unix_s.saturating_sub(p.updated_unix_s) >= REFRESH_S {
                 p.updated_unix_s = now_unix_s;
                 changed = true;
             }
@@ -204,6 +218,31 @@ impl RadioRegistry {
         radio_id: Option<&str>,
         now_unix_s: u64,
     ) -> bool {
+        self.record_pairing(addr, kind, hand, radio_id, now_unix_s, true)
+    }
+
+    /// Passive check (`cv1touch pair --check`): records what answers `addr` without overriding a
+    /// preferred radio kind already set by an active pairing or daemon session.
+    pub fn record_checked(
+        &mut self,
+        addr: &[u8; 5],
+        kind: RadioKind,
+        hand: usize,
+        radio_id: Option<&str>,
+        now_unix_s: u64,
+    ) -> bool {
+        self.record_pairing(addr, kind, hand, radio_id, now_unix_s, false)
+    }
+
+    fn record_pairing(
+        &mut self,
+        addr: &[u8; 5],
+        kind: RadioKind,
+        hand: usize,
+        radio_id: Option<&str>,
+        now_unix_s: u64,
+        make_preferred: bool,
+    ) -> bool {
         if hand > 1 {
             return false;
         }
@@ -212,16 +251,34 @@ impl RadioRegistry {
             Some(rid) => self.remove_elsewhere(&key, |p| p.radio_id.as_deref() == Some(rid)),
             None => false,
         };
+        if make_preferred || self.last_kind.is_none() {
+            self.set_last_kind(kind, &mut changed);
+        }
         let list = self
             .hand_list(addr, kind, hand, &mut changed)
             .expect("a known hand");
         let existing = match radio_id {
-            Some(rid) => list.iter_mut().find(|p| p.radio_id.as_deref() == Some(rid)),
-            None => list.iter_mut().max_by_key(|p| p.updated_unix_s),
+            Some(rid) => list
+                .iter()
+                .position(|p| p.radio_id.as_deref() == Some(rid))
+                .or_else(|| {
+                    (!make_preferred && list.len() == 1 && list[0].radio_id.is_none()).then_some(0)
+                }),
+            None => list
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, p)| p.updated_unix_s)
+                .map(|(i, _)| i),
         };
-        match existing {
+        match existing.map(|i| &mut list[i]) {
             Some(p) => {
-                if p.updated_unix_s != now_unix_s {
+                if let Some(rid) = radio_id {
+                    if p.radio_id.is_none() {
+                        p.radio_id = Some(rid.to_owned());
+                        changed = true;
+                    }
+                }
+                if make_preferred && p.updated_unix_s != now_unix_s {
                     p.updated_unix_s = now_unix_s;
                     changed = true;
                 }
@@ -254,6 +311,34 @@ impl RadioRegistry {
                 .any(|e| e.kind == kind && !e.is_empty())
         };
         (paired(RadioKind::Headset), paired(RadioKind::Freetouch))
+    }
+
+    /// Which radio kind `Automatic` tries first when both a Rift headset and a FreeTouch dongle
+    /// are plugged in: the only kind with paired controllers, else the kind most recently paired
+    /// to or seen with a live controller (`last_kind`, falling back to the newest timestamp), or
+    /// None when no paired controllers are recorded.
+    pub fn preferred_kind(&self) -> Option<RadioKind> {
+        match self.paired_kinds() {
+            (true, false) => Some(RadioKind::Headset),
+            (false, true) => Some(RadioKind::Freetouch),
+            (false, false) => None,
+            (true, true) => self.last_kind.or_else(|| {
+                let newest = |kind| {
+                    self.radios
+                        .values()
+                        .filter(|e| e.kind == kind)
+                        .flat_map(|e| e.left.iter().chain(&e.right))
+                        .map(|p| p.updated_unix_s)
+                        .max()
+                        .unwrap_or(0)
+                };
+                if newest(RadioKind::Freetouch) > newest(RadioKind::Headset) {
+                    Some(RadioKind::Freetouch)
+                } else {
+                    Some(RadioKind::Headset)
+                }
+            }),
+        }
     }
 }
 
@@ -435,6 +520,42 @@ mod tests {
         assert_eq!(r.paired_kinds(), (false, true));
         r.record_paired(&HMD, Headset, HAND_RIGHT, Some("01"), 1);
         assert_eq!(r.paired_kinds(), (true, true));
+    }
+
+    #[test]
+    fn preferred_kind_follows_most_recent_pairing_or_session() {
+        let mut r = RadioRegistry::default();
+        assert_eq!(r.preferred_kind(), None);
+        // controllers previously used on the headset
+        r.record_observed(&HMD, Headset, HAND_LEFT, "aa", 10);
+        r.record_observed(&HMD, Headset, HAND_RIGHT, "bb", 10);
+        assert_eq!(r.preferred_kind(), Some(Headset));
+        // pairing a controller to the dongle without an identity still prefers the dongle
+        r.record_paired(&DONGLE, Freetouch, HAND_LEFT, None, 20);
+        assert_eq!(r.paired_kinds(), (true, true));
+        assert_eq!(r.preferred_kind(), Some(Freetouch));
+        // a passive check on the headset does not override the dongle preference
+        r.record_checked(&HMD, Headset, HAND_LEFT, Some("1234abcd"), 25);
+        assert_eq!(r.preferred_kind(), Some(Freetouch));
+        // observing a live controller on the headset switches preference back even within REFRESH_S
+        assert!(r.record_observed(&HMD, Headset, HAND_LEFT, "aa", 30));
+        assert_eq!(r.preferred_kind(), Some(Headset));
+        // a second observation on the same radio within REFRESH_S does not rewrite
+        assert!(!r.record_observed(&HMD, Headset, HAND_LEFT, "aa", 35));
+        // pairing both controllers to the dongle with their identities clears the headset entry
+        r.record_observed(&DONGLE, Freetouch, HAND_LEFT, "aa", 40);
+        r.record_observed(&DONGLE, Freetouch, HAND_RIGHT, "bb", 40);
+        assert_eq!(r.paired_kinds(), (false, true));
+        assert_eq!(r.preferred_kind(), Some(Freetouch));
+        // legacy registries without last_kind break ties by newest timestamp
+        let mut legacy = RadioRegistry::default();
+        legacy.record_observed(&HMD, Headset, HAND_LEFT, "aa", 10);
+        legacy.record_paired(&DONGLE, Freetouch, HAND_RIGHT, None, 20);
+        legacy.last_kind = None;
+        assert_eq!(legacy.preferred_kind(), Some(Freetouch));
+        legacy.record_observed(&HMD, Headset, HAND_LEFT, "aa", 5000);
+        legacy.last_kind = None;
+        assert_eq!(legacy.preferred_kind(), Some(Headset));
     }
 
     #[test]

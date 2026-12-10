@@ -3765,20 +3765,21 @@ enum RadioPick {
 
 /// In auto mode with both a Rift headset and a FreeTouch dongle on USB (`headset`, `dongle`), the
 /// radio tried first, the other being tried when the engine will not open on it: the dongle when
-/// only dongles have controllers paired to them (`paired`: headsets', dongles',
-/// `RadioRegistry::paired_kinds`), else the headset. None otherwise: there is no other radio to
-/// try, or the radio is set to one.
+/// `preferred` (`RadioRegistry::preferred_kind`) is a dongle, else the headset. None otherwise:
+/// there is no other radio to try, or the radio is set to one.
 fn auto_first(
     mode: settings::RadioMode,
     headset: bool,
     dongle: bool,
-    paired: (bool, bool),
+    preferred: Option<radios::RadioKind>,
 ) -> Option<RadioPick> {
-    (mode == settings::RadioMode::Auto && headset && dongle).then_some(if !paired.0 && paired.1 {
-        RadioPick::Dongle
-    } else {
-        RadioPick::Headset
-    })
+    (mode == settings::RadioMode::Auto && headset && dongle).then_some(
+        if preferred == Some(radios::RadioKind::Freetouch) {
+            RadioPick::Dongle
+        } else {
+            RadioPick::Headset
+        },
+    )
 }
 
 /// The radio for an engine open: the FreeTouch dongle opened, or None for the headset, and
@@ -3821,8 +3822,8 @@ fn open_with_fallback<D, E>(
 
 /// The FreeTouch dongle the engine is to open, or None for the headset's radio, and whether the
 /// other is tried should the engine not open on it. In auto mode a plugged-in headset is the
-/// radio and a dongle beside it is left closed, unless only dongles have controllers paired to
-/// them (`auto_first`), or the headset would not open (`retry`); set to the headset, a dongle is
+/// radio and a dongle beside it is left closed, unless a dongle is preferred by the pairing
+/// registry (`auto_first`), or the headset would not open (`retry`); set to the headset, a dongle is
 /// always left closed, and set to the dongle, it is opened beside a headset too. Otherwise the first port on the dongle's USB ID that names itself FreeTouch and then sends a
 /// FreeTouch identity of a usable firmware (`dongle::identify`) is used; nothing is written to
 /// any other. What it finds is logged when it changes, naming no port; the radios on USB and why
@@ -3845,8 +3846,8 @@ fn choose_dongle(
     let first = if retry {
         Some(RadioPick::Dongle)
     } else {
-        let paired = d.radio_registry.lock().unwrap().paired_kinds();
-        auto_first(mode, headset, named, paired)
+        let preferred = d.radio_registry.lock().unwrap().preferred_kind();
+        auto_first(mode, headset, named, preferred)
     };
     let headset_first =
         mode == settings::RadioMode::Auto && headset && first != Some(RadioPick::Dongle);
@@ -28657,30 +28658,32 @@ mod tests {
         assert!(dongle_note(dongle::KNOWN_FIRMWARE + 1).contains("newer than the 3.2"));
     }
 
-    /// Automatic tries the headset first beside a dongle unless only dongles have controllers
-    /// paired to them; with one radio on USB, or set to one, there is nothing to fall back to.
+    /// Automatic tries the dongle first beside a headset when the pairing registry prefers a
+    /// dongle, else the headset; with one radio on USB, or set to one, there is nothing to fall
+    /// back to.
     #[test]
     fn automatic_picks_the_radio_the_controllers_are_paired_to() {
+        use radios::RadioKind;
         use settings::RadioMode::{Auto, Dongle, Headset};
-        let all = [(false, false), (true, false), (false, true), (true, true)];
-        for paired in all {
+        let all = [None, Some(RadioKind::Headset), Some(RadioKind::Freetouch)];
+        for preferred in all {
             // headset only, dongle only, neither
-            assert_eq!(auto_first(Auto, true, false, paired), None);
-            assert_eq!(auto_first(Auto, false, true, paired), None);
-            assert_eq!(auto_first(Auto, false, false, paired), None);
+            assert_eq!(auto_first(Auto, true, false, preferred), None);
+            assert_eq!(auto_first(Auto, false, true, preferred), None);
+            assert_eq!(auto_first(Auto, false, false, preferred), None);
             // set to one radio, never the other
             for mode in [Headset, Dongle] {
-                assert_eq!(auto_first(mode, true, true, paired), None);
+                assert_eq!(auto_first(mode, true, true, preferred), None);
             }
         }
         // both on USB
         assert_eq!(
-            auto_first(Auto, true, true, (false, true)),
+            auto_first(Auto, true, true, Some(RadioKind::Freetouch)),
             Some(RadioPick::Dongle)
         );
-        for paired in [(false, false), (true, false), (true, true)] {
+        for preferred in [None, Some(RadioKind::Headset)] {
             assert_eq!(
-                auto_first(Auto, true, true, paired),
+                auto_first(Auto, true, true, preferred),
                 Some(RadioPick::Headset)
             );
         }

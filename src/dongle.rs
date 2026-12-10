@@ -522,6 +522,49 @@ impl Dongle {
         (self.shared.hooks.exposure)()
     }
 
+    /// Reads the 16-byte calibration hash (`0x1bf0`) from the controller on `(session, slot)` and
+    /// formats it as the 32 lowercase hex digits `Engine::controller_identity` uses. Returns None
+    /// when the controller does not answer within `wait` or the dongle disconnects.
+    pub fn read_controller_identity(
+        &self,
+        session: u8,
+        slot: u8,
+        wait: Duration,
+    ) -> Option<String> {
+        self.shared.replies.lock().unwrap().clear();
+        let req = cmd::config_read(session, CALIBRATION_HASH_AT, 16);
+        let start = Instant::now();
+        let mut last_send: Option<Instant> = None;
+        loop {
+            if self.shared.gone.load(Ordering::Acquire) {
+                return None;
+            }
+            if last_send.is_none_or(|t| t.elapsed() >= REPLY_WAIT) {
+                if self.shared.send(&[&req]).is_err() {
+                    return None;
+                }
+                last_send = Some(Instant::now());
+            }
+            let replies: Vec<Reply> = self.shared.replies.lock().unwrap().drain(..).collect();
+            for reply in &replies {
+                if reply.slot == slot {
+                    if let Some(data) = flash_reply(reply.frame(), session, CALIBRATION_HASH_AT, 16)
+                    {
+                        use std::fmt::Write;
+                        return Some(data.iter().fold(String::with_capacity(32), |mut s, b| {
+                            let _ = write!(s, "{b:02x}");
+                            s
+                        }));
+                    }
+                }
+            }
+            if start.elapsed() >= wait {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Gives up the calibration read under way.
     pub fn cancel_read(&self) {
         let mut read = self.shared.read.lock().unwrap();
@@ -1269,6 +1312,33 @@ mod tests {
         fake.feed(&on_slot(2, 20, &[0x22; 16]));
         assert_eq!(read(&mut out, 20), Flash::Done);
         assert_eq!(out, [0x22; 16]);
+    }
+
+    /// `read_controller_identity` reads the calibration hash of the requested slot only.
+    #[test]
+    fn controller_identity_reads_the_requested_slot_only() {
+        let fake = Arc::new(Fake::default());
+        let dongle = started(&fake);
+        let on_slot = |slot: u8, hash: &[u8; 16]| {
+            let mut r = reply(2, 0x1bf0, 16, hash);
+            r[53] = slot;
+            r
+        };
+        // a reply on another slot arrives first and is ignored; the requested slot answers
+        let reader = Arc::clone(&fake);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            reader.feed(&on_slot(1, &[0x11; 16]));
+            reader.feed(&on_slot(2, &[0xab; 16]));
+        });
+        let id = dongle.read_controller_identity(2, 2, Duration::from_secs(1));
+        t.join().unwrap();
+        assert_eq!(id.as_deref(), Some("abababababababababababababababab"));
+        // no answer within the timeout returns None
+        assert_eq!(
+            dongle.read_controller_identity(2, 3, Duration::from_millis(25)),
+            None
+        );
     }
 
     /// The read's argument is where the header ends: data that happens to hold it is no reply.

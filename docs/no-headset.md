@@ -28,7 +28,7 @@ Pair each controller with `cv1touch pair` or with **Settings → Pair controller
 
 `radio` selects which radio cv1touch uses:
 
-- `auto` (default): whichever radio is plugged in. With both plugged in, the headset, unless the controllers are paired only to the dongle; if the engine will not open on the first, the other is tried.
+- `auto` (default): whichever radio is plugged in. With both plugged in, the radio most recently paired or used with your controllers, else the headset; if the engine will not open on the first, the other is tried.
 - `headset`: only a CV1 headset.
 - `dongle`: only the dongle, even while a CV1 headset is plugged in.
 

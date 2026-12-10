@@ -166,7 +166,7 @@ fn dongle_events(
             DonglePairing::Paired(found) => {
                 let mut event = json!({"event":"paired", "ok":true});
                 if let Some((hand, slot)) = found {
-                    record_dongle(&dongle.identity.address, hand);
+                    record_dongle(&dongle, hand, slot);
                     event["hand"] = json!(hand);
                     event["slot"] = json!(slot);
                 }

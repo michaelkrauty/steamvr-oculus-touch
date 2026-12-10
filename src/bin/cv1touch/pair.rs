@@ -37,14 +37,22 @@ fn record_headset(addr: &[u8; 5], device: pairing::Device, controller: u32) {
     );
 }
 
-/// A controller paired to the `hand` ("left", "right") of the FreeTouch dongle at `addr`.
-fn record_dongle(addr: &[u8; 5], hand: &str) {
-    let hand = match hand {
-        "left" => cv1touch::shm::HAND_LEFT,
-        "right" => cv1touch::shm::HAND_RIGHT,
+/// A controller paired to `hand` ("left", "right") on `slot` of `dongle`. Reads its calibration
+/// hash so `radios.json` moves it off any previous radio at once, falling back to a placeholder
+/// when the read times out.
+fn record_dongle(dongle: &Dongle, hand: &str, slot: u8) {
+    let (hand, session) = match hand {
+        "left" => (cv1touch::shm::HAND_LEFT, 2),
+        "right" => (cv1touch::shm::HAND_RIGHT, 3),
         _ => return,
     };
-    record_paired(addr, RadioKind::Freetouch, hand, None);
+    let id = dongle.read_controller_identity(session, slot, Duration::from_millis(1200));
+    let addr = dongle.identity.address;
+    let now = unix_now();
+    let _ = radios::update_file(&radios::default_path(), |r| match id.as_deref() {
+        Some(id) => r.record_observed(&addr, RadioKind::Freetouch, hand, id, now),
+        None => r.record_paired(&addr, RadioKind::Freetouch, hand, None, now),
+    });
 }
 
 /// The controllers answering the headset in `record`, as `--check` found them.
@@ -57,11 +65,23 @@ fn record_checked(record: &Record) {
     let Some(addr) = addr.and_then(|a| <[u8; 5]>::try_from(a).ok()) else {
         return;
     };
-    for slot in &record.devices {
-        if let Some(info) = &slot.info {
-            record_headset(&addr, slot.device, info.address);
+    let now = unix_now();
+    let _ = radios::update_file(&radios::default_path(), |r| {
+        let mut changed = false;
+        for slot in &record.devices {
+            if let Some(info) = &slot.info {
+                let rid = format!("{:08x}", info.address);
+                changed |= r.record_checked(
+                    &addr,
+                    RadioKind::Headset,
+                    device_hand(slot.device),
+                    Some(&rid),
+                    now,
+                );
+            }
         }
-    }
+        changed
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,7 +220,12 @@ pub(super) enum Radio {
 
 /// The radio to pair to under `mode`, given whether a Rift CV1 headset and a FreeTouch dongle
 /// are plugged in. Only auto falls back from one to the other.
-fn choose_radio(mode: RadioMode, headset: bool, dongle: bool) -> Result<Radio, String> {
+fn choose_radio(
+    mode: RadioMode,
+    headset: bool,
+    dongle: bool,
+    preferred: Option<RadioKind>,
+) -> Result<Radio, String> {
     match mode {
         RadioMode::Headset if headset => Ok(Radio::Headset),
         RadioMode::Headset => Err(format!(
@@ -214,6 +239,9 @@ fn choose_radio(mode: RadioMode, headset: bool, dongle: bool) -> Result<Radio, S
              (cv1touch radio, or {})",
             settings::RADIO_ENV
         )),
+        RadioMode::Auto if headset && dongle && preferred == Some(RadioKind::Freetouch) => {
+            Ok(Radio::Dongle)
+        }
         RadioMode::Auto if headset => Ok(Radio::Headset),
         RadioMode::Auto if dongle => Ok(Radio::Dongle),
         RadioMode::Auto => Err(
@@ -242,7 +270,8 @@ struct Chosen {
 fn radio(forced: Option<Radio>) -> Result<Chosen, String> {
     let usb = dongle::radios_on_usb();
     let Some(radio) = forced else {
-        let radio = choose_radio(local_radio_mode(), usb.0, usb.1)?;
+        let preferred = radios::load(&radios::default_path()).preferred_kind();
+        let radio = choose_radio(local_radio_mode(), usb.0, usb.1, preferred)?;
         return Ok(Chosen {
             radio,
             usb,
@@ -276,18 +305,17 @@ fn radio(forced: Option<Radio>) -> Result<Chosen, String> {
     Ok(Chosen {
         radio,
         usb,
-        note: other_radio_note(radio, mode, usb.0),
+        note: other_radio_note(radio, mode),
     })
 }
 
-/// The note for pairing to `radio` while cv1touchd, under radio mode `mode` and with the headset
-/// on USB or not, uses the other one; None when it uses this one.
-fn other_radio_note(radio: Radio, mode: RadioMode, headset: bool) -> Option<String> {
+/// The note for pairing to `radio` while cv1touchd is explicitly set to the other radio; None in
+/// auto mode (which follows the newly paired radio) or when it already uses this one.
+fn other_radio_note(radio: Radio, mode: RadioMode) -> Option<String> {
     let daemon = match mode {
         RadioMode::Headset => Radio::Headset,
         RadioMode::Dongle => Radio::Dongle,
-        RadioMode::Auto if headset => Radio::Headset,
-        RadioMode::Auto => Radio::Dongle,
+        RadioMode::Auto => return None,
     };
     let name = |r| match r {
         Radio::Headset => "the Rift CV1 headset",
@@ -490,7 +518,7 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
         };
         match dongle_pair(&dongle, None, cancelled, listening)? {
             DonglePairing::Paired(Some((hand, slot))) => {
-                record_dongle(&dongle.identity.address, hand);
+                record_dongle(&dongle, hand, slot);
                 println!("Paired the {hand} controller (slot {slot}).")
             }
             DonglePairing::Paired(None) => println!("Paired a controller."),
@@ -911,20 +939,19 @@ mod tests {
     #[test]
     fn a_forced_radio_notes_when_cv1touchd_uses_the_other() {
         use RadioMode::*;
-        assert_eq!(other_radio_note(Radio::Headset, Headset, true), None);
-        assert_eq!(other_radio_note(Radio::Headset, Auto, true), None);
-        assert_eq!(other_radio_note(Radio::Dongle, Dongle, true), None);
-        assert_eq!(other_radio_note(Radio::Dongle, Auto, false), None);
+        assert_eq!(other_radio_note(Radio::Headset, Headset), None);
+        assert_eq!(other_radio_note(Radio::Headset, Auto), None);
+        assert_eq!(other_radio_note(Radio::Dongle, Dongle), None);
+        assert_eq!(other_radio_note(Radio::Dongle, Auto), None);
         assert_eq!(
-            other_radio_note(Radio::Dongle, Auto, true).as_deref(),
+            other_radio_note(Radio::Dongle, Headset).as_deref(),
             Some(
                 "Note: cv1touchd uses the Rift CV1 headset as the controllers' radio, not the \
                  FreeTouch dongle paired here; to switch it: cv1touch radio dongle, or Settings \
                  -> Controller radio."
             )
         );
-        assert!(other_radio_note(Radio::Dongle, Headset, false).is_some());
-        let note = other_radio_note(Radio::Headset, Dongle, true).unwrap();
+        let note = other_radio_note(Radio::Headset, Dongle).unwrap();
         assert!(
             note.contains("uses the FreeTouch dongle") && note.contains("cv1touch radio headset"),
             "{note}"
@@ -934,17 +961,31 @@ mod tests {
     #[test]
     fn radio_choice_falls_back_only_in_auto() {
         use RadioMode::*;
-        assert_eq!(choose_radio(Auto, true, true), Ok(Radio::Headset));
-        assert_eq!(choose_radio(Auto, false, true), Ok(Radio::Dongle));
-        assert!(choose_radio(Auto, false, false)
+        assert_eq!(choose_radio(Auto, true, true, None), Ok(Radio::Headset));
+        assert_eq!(
+            choose_radio(Auto, true, true, Some(RadioKind::Headset)),
+            Ok(Radio::Headset)
+        );
+        assert_eq!(
+            choose_radio(Auto, true, true, Some(RadioKind::Freetouch)),
+            Ok(Radio::Dongle)
+        );
+        assert_eq!(choose_radio(Auto, false, true, None), Ok(Radio::Dongle));
+        assert!(choose_radio(Auto, false, false, None)
             .unwrap_err()
             .starts_with("no controller radio found"));
-        assert_eq!(choose_radio(Headset, true, true), Ok(Radio::Headset));
-        assert!(choose_radio(Headset, false, true)
+        assert_eq!(
+            choose_radio(Headset, true, true, Some(RadioKind::Freetouch)),
+            Ok(Radio::Headset)
+        );
+        assert!(choose_radio(Headset, false, true, None)
             .unwrap_err()
             .contains("set to headset"));
-        assert_eq!(choose_radio(Dongle, true, true), Ok(Radio::Dongle));
-        assert!(choose_radio(Dongle, true, false)
+        assert_eq!(
+            choose_radio(Dongle, true, true, Some(RadioKind::Headset)),
+            Ok(Radio::Dongle)
+        );
+        assert!(choose_radio(Dongle, true, false, None)
             .unwrap_err()
             .contains("set to dongle"));
     }
