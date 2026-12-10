@@ -38,7 +38,7 @@ Set it with `cv1touch radio auto|headset|dongle`, the desktop app's **Settings**
 
 Buttons, sticks, triggers, capacitive touch, battery level, vibration, orientation and position. With the dongle, cv1touch times the sensors' camera exposures from the dongle's clock; position starts a few seconds after the sensors' video does. Each controller's factory calibration is read through the dongle.
 
-`cv1touch sleep controllers` also sets the dongle's controller sleep: `never` has the dongle keep the controllers awake, and a timeout lets them sleep on their own. See [sleep](setup.md#sleep).
+A dongle can only keep the controllers awake or let them sleep on their own timeout, so with the dongle, `cv1touch sleep controllers never` keeps them awake and any number of seconds lets them sleep after about 60 s without moving; the number applies with a headset. `cv1touch sleep` says which applies. See [sleep](setup.md#sleep).
 
 ## Back to a headset
 

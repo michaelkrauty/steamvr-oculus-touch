@@ -25,8 +25,24 @@ pub(super) enum Mode {
     Events,
 }
 
-/// Parses `cv1touch pair`'s flags, or None when they do not match.
-pub(super) fn flags(args: &[&str]) -> Option<Mode> {
+/// Parses `cv1touch pair`'s flags, with any `--radio headset|dongle` among them. An error, with
+/// why when there is more to say than the usage, when they do not match.
+pub(super) fn flags(args: &[&str]) -> Result<(Mode, Option<Radio>), Option<&'static str>> {
+    let Some(at) = args.iter().position(|a| *a == "--radio") else {
+        return mode_flags(args).map(|mode| (mode, None)).ok_or(None);
+    };
+    let radio = match args.get(at + 1) {
+        Some(&"headset") => Radio::Headset,
+        Some(&"dongle") => Radio::Dongle,
+        _ => return Err(Some("--radio takes headset or dongle")),
+    };
+    let rest: Vec<&str> = args[..at].iter().chain(&args[at + 2..]).copied().collect();
+    mode_flags(&rest)
+        .map(|mode| (mode, Some(radio)))
+        .ok_or(None)
+}
+
+fn mode_flags(args: &[&str]) -> Option<Mode> {
     match args {
         [] => Some(Mode::Pair),
         ["--check"] => Some(Mode::Check { json: false }),
@@ -124,7 +140,7 @@ fn start_daemon_hint() -> &'static str {
 
 /// The radio `cv1touch pair` pairs controllers to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Radio {
+pub(super) enum Radio {
     Headset,
     Dongle,
 }
@@ -160,18 +176,82 @@ fn dongle_ports() -> Vec<platform::serial::Candidate> {
     ports
 }
 
-/// The radio the effective radio mode picks from what is plugged in.
-fn radio() -> Result<Radio, String> {
-    let mode = settings::radio_mode_override().unwrap_or_else(|| {
-        settings::load(&settings::default_path())
-            .map(|s| s.radio_mode)
-            .unwrap_or_default()
-    });
-    let headset = hid::headset_interface(0).is_some() || hid::headset_interface(1).is_some();
-    let dongle = mode != RadioMode::Headset
-        && !(mode == RadioMode::Auto && headset)
-        && !dongle_ports().is_empty();
-    choose_radio(mode, headset, dongle)
+/// What `cv1touch pair` pairs to: the radio, the radios on USB as (headset, dongle), and a note
+/// when cv1touchd uses the other radio.
+struct Chosen {
+    radio: Radio,
+    usb: (bool, bool),
+    note: Option<String>,
+}
+
+/// The radio `forced` names, which must be on USB, else the one the effective radio mode picks
+/// from what is plugged in.
+fn radio(forced: Option<Radio>) -> Result<Chosen, String> {
+    let usb = dongle::radios_on_usb();
+    let Some(radio) = forced else {
+        let radio = choose_radio(local_radio_mode(), usb.0, usb.1)?;
+        return Ok(Chosen {
+            radio,
+            usb,
+            note: None,
+        });
+    };
+    match radio {
+        Radio::Headset if !usb.0 => {
+            return Err(
+                "--radio headset: no Rift CV1 headset found on USB (is it plugged in?)".into(),
+            )
+        }
+        Radio::Dongle if !usb.1 => {
+            return Err(
+                "--radio dongle: no FreeTouch dongle found on USB (is it plugged in?)".into(),
+            )
+        }
+        _ => {}
+    }
+    let mode = daemon_status(Duration::from_secs(2), DaemonPurpose::Check)
+        .ok()
+        .flatten()
+        .and_then(|s| {
+            let r = &s["radio"];
+            r["mode_override"]
+                .as_str()
+                .or_else(|| r["mode"].as_str())
+                .and_then(RadioMode::parse)
+        })
+        .unwrap_or_else(local_radio_mode);
+    Ok(Chosen {
+        radio,
+        usb,
+        note: other_radio_note(radio, mode, usb.0),
+    })
+}
+
+/// The note for pairing to `radio` while cv1touchd, under radio mode `mode` and with the headset
+/// on USB or not, uses the other one; None when it uses this one.
+fn other_radio_note(radio: Radio, mode: RadioMode, headset: bool) -> Option<String> {
+    let daemon = match mode {
+        RadioMode::Headset => Radio::Headset,
+        RadioMode::Dongle => Radio::Dongle,
+        RadioMode::Auto if headset => Radio::Headset,
+        RadioMode::Auto => Radio::Dongle,
+    };
+    let name = |r| match r {
+        Radio::Headset => "the Rift CV1 headset",
+        Radio::Dongle => "the FreeTouch dongle",
+    };
+    let word = match radio {
+        Radio::Headset => "headset",
+        Radio::Dongle => "dongle",
+    };
+    (daemon != radio).then(|| {
+        format!(
+            "Note: cv1touchd uses {} as the controllers' radio, not {} paired here; to switch it: \
+             cv1touch radio {word}, or Settings -> Controller radio.",
+            name(daemon),
+            name(radio)
+        )
+    })
 }
 
 /// The first FreeTouch dongle that opens, and its port.
@@ -185,7 +265,12 @@ fn open_dongle() -> Result<(Dongle, PathBuf), String> {
         };
         match Dongle::open(&port.path, hooks) {
             Ok(d) => return Ok((d, port.path)),
-            Err(e) => refused.push(format!("{} {e}", port.path.display())),
+            Err(e) => {
+                let why = format!("the FreeTouch dongle: {e}");
+                if !refused.contains(&why) {
+                    refused.push(why);
+                }
+            }
         }
     }
     Err(if refused.is_empty() {
@@ -295,10 +380,9 @@ fn dongle_pair(
     Ok(DonglePairing::Failed(DONGLE_TIMED_OUT))
 }
 
-fn dongle_summary(dongle: &Dongle, path: &Path) -> String {
+fn dongle_summary(dongle: &Dongle) -> String {
     format!(
-        "FreeTouch dongle at {}: radio address {}, firmware {}",
-        path.display(),
+        "FreeTouch dongle: radio address {}, firmware {}",
         pairing::hex(&dongle.identity.address),
         dongle::firmware_text(dongle.identity.firmware)
     )
@@ -322,7 +406,7 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
             return Ok(());
         }
         Mode::Check { json: false } => {
-            println!("{}\n{DONGLE_UNLISTED}", dongle_summary(&dongle, &path));
+            println!("{}\n{DONGLE_UNLISTED}", dongle_summary(&dongle));
             return Ok(());
         }
         Mode::Listen => {
@@ -334,7 +418,7 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
         }
         _ => {}
     }
-    println!("{}\n{DONGLE_REPLACES}", dongle_summary(&dongle, &path));
+    println!("{}\n{DONGLE_REPLACES}", dongle_summary(&dongle));
     loop {
         human_action("Press Enter to pair a controller (q: quit).");
         let Some(line) = read_prompt_line()? else {
@@ -529,11 +613,11 @@ fn pair_question(device: pairing::Device, also_paired: Option<u32>) -> String {
     }
 }
 
-pub(super) fn run(mode: Mode) -> i32 {
+pub(super) fn run(mode: Mode, forced: Option<Radio>) -> i32 {
     if mode == Mode::Events {
-        return event_mode();
+        return event_mode(forced);
     }
-    match work(mode) {
+    match work(mode, forced) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("cv1touch: {e}");
@@ -542,15 +626,21 @@ pub(super) fn run(mode: Mode) -> i32 {
     }
 }
 
-fn work(mode: Mode) -> Result<(), String> {
+fn work(mode: Mode, forced: Option<Radio>) -> Result<(), String> {
     catch_interrupts();
-    let radio = radio()?;
+    let Chosen { radio, note, .. } = radio(forced)?;
     if radio == Radio::Dongle && mode == Mode::Normal {
         println!("{DONGLE_NORMAL}");
         return Ok(());
     }
     if daemon_is_running() {
         return Err(stop_daemon_hint().into());
+    }
+    match note {
+        // stdout is the JSON
+        Some(note) if mode == (Mode::Check { json: true }) => eprintln!("{note}"),
+        Some(note) => println!("{note}"),
+        None => {}
     }
     if radio == Radio::Dongle {
         return dongle_work(mode);
@@ -717,20 +807,70 @@ mod tests {
 
     #[test]
     fn pair_flags_parse_all_modes_and_reject_unknown_arguments() {
-        assert_eq!(flags(&[]), Some(Mode::Pair));
-        assert_eq!(flags(&["--check"]), Some(Mode::Check { json: false }));
+        let plain = |args: &[&str]| flags(args).ok().map(|(mode, _)| mode);
+        assert_eq!(plain(&[]), Some(Mode::Pair));
+        assert_eq!(plain(&["--check"]), Some(Mode::Check { json: false }));
         assert_eq!(
-            flags(&["--check", "--json"]),
+            plain(&["--check", "--json"]),
             Some(Mode::Check { json: true })
         );
         assert_eq!(
-            flags(&["--json", "--check"]),
+            plain(&["--json", "--check"]),
             Some(Mode::Check { json: true })
         );
-        assert_eq!(flags(&["--listen"]), Some(Mode::Listen));
-        assert_eq!(flags(&["--normal"]), Some(Mode::Normal));
-        assert_eq!(flags(&["--json"]), None);
-        assert_eq!(flags(&["--bogus"]), None);
+        assert_eq!(plain(&["--listen"]), Some(Mode::Listen));
+        assert_eq!(plain(&["--normal"]), Some(Mode::Normal));
+        assert_eq!(flags(&["--events"]), Ok((Mode::Events, None)));
+        assert_eq!(flags(&["--json"]), Err(None));
+        assert_eq!(flags(&["--bogus"]), Err(None));
+    }
+
+    #[test]
+    fn pair_takes_a_radio_anywhere_and_refuses_a_bad_one() {
+        assert_eq!(
+            flags(&["--radio", "dongle"]),
+            Ok((Mode::Pair, Some(Radio::Dongle)))
+        );
+        assert_eq!(
+            flags(&["--events", "--radio", "headset"]),
+            Ok((Mode::Events, Some(Radio::Headset)))
+        );
+        assert_eq!(
+            flags(&["--check", "--radio", "dongle", "--json"]),
+            Ok((Mode::Check { json: true }, Some(Radio::Dongle)))
+        );
+        let bad = Err(Some("--radio takes headset or dongle"));
+        assert_eq!(flags(&["--radio"]), bad);
+        assert_eq!(flags(&["--radio", "auto"]), bad);
+        assert_eq!(flags(&["--radio", "--events"]), bad);
+        assert_eq!(
+            flags(&["--radio", "dongle", "--radio", "dongle"]),
+            Err(None)
+        );
+        assert_eq!(flags(&["--radio", "dongle", "--bogus"]), Err(None));
+    }
+
+    #[test]
+    fn a_forced_radio_notes_when_cv1touchd_uses_the_other() {
+        use RadioMode::*;
+        assert_eq!(other_radio_note(Radio::Headset, Headset, true), None);
+        assert_eq!(other_radio_note(Radio::Headset, Auto, true), None);
+        assert_eq!(other_radio_note(Radio::Dongle, Dongle, true), None);
+        assert_eq!(other_radio_note(Radio::Dongle, Auto, false), None);
+        assert_eq!(
+            other_radio_note(Radio::Dongle, Auto, true).as_deref(),
+            Some(
+                "Note: cv1touchd uses the Rift CV1 headset as the controllers' radio, not the \
+                 FreeTouch dongle paired here; to switch it: cv1touch radio dongle, or Settings \
+                 -> Controller radio."
+            )
+        );
+        assert!(other_radio_note(Radio::Dongle, Headset, false).is_some());
+        let note = other_radio_note(Radio::Headset, Dongle, true).unwrap();
+        assert!(
+            note.contains("uses the FreeTouch dongle") && note.contains("cv1touch radio headset"),
+            "{note}"
+        );
     }
 
     #[test]

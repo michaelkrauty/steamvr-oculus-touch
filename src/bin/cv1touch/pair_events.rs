@@ -92,20 +92,38 @@ fn record_event(event: &str, record: &Record) -> Value {
 }
 
 /// What a FreeTouch dongle of radio `address` and firmware `firmware` tells the client first:
-/// no headset, nothing to recover, and no list of paired controllers.
-fn dongle_ready_event(address: &[u8; 5], firmware: u32) -> Value {
+/// no headset, nothing to recover, no list of paired controllers, and the radios on USB.
+fn dongle_ready_event(address: &[u8; 5], firmware: u32, usb: (bool, bool)) -> Value {
     json!({"event": "ready",
         "radio": {"kind": "freetouch", "firmware": dongle::firmware_text(firmware)},
-        "address": pairing::hex(address), "headset": null, "devices": null, "recovery": false})
+        "address": pairing::hex(address), "headset": null, "devices": null, "recovery": false,
+        "detected": radio_names(usb)})
+}
+
+/// What the headset tells the client first: its kind and the radios on USB.
+fn headset_ready_event(usb: (bool, bool)) -> Value {
+    json!({"event":"ready", "radio":{"kind":"headset"}, "detected": radio_names(usb)})
+}
+
+fn note_event(note: Option<String>) -> Result<(), String> {
+    note.map_or(Ok(()), |message| {
+        emit(json!({"event":"status", "message":message}))
+    })
 }
 
 /// Pairs controllers to a FreeTouch dongle, one `pair` command at a time.
-fn dongle_events(commands: &mut Commands) -> Result<(), String> {
+fn dongle_events(
+    commands: &mut Commands,
+    usb: (bool, bool),
+    note: Option<String>,
+) -> Result<(), String> {
     let (dongle, _) = open_dongle()?;
     emit(dongle_ready_event(
         &dongle.identity.address,
         dongle.identity.firmware,
+        usb,
     ))?;
+    note_event(note)?;
     emit(json!({"event":"status", "message":DONGLE_REPLACES}))?;
     let invalid =
         || emit(json!({"event":"error", "fatal":false, "message":"Invalid pairing command."}));
@@ -304,17 +322,22 @@ fn poll(
     Ok(())
 }
 
-fn work(commands: Receiver<Option<Command>>, recovery: &mut bool) -> Result<(), String> {
-    let radio = radio()?;
+fn work(
+    commands: Receiver<Option<Command>>,
+    recovery: &mut bool,
+    forced: Option<Radio>,
+) -> Result<(), String> {
+    let Chosen { radio, usb, note } = radio(forced)?;
     if daemon_is_running() {
         return Err(stop_daemon_hint().into());
     }
     let mut commands = Commands::new(commands);
     if radio == Radio::Dongle {
-        return dongle_events(&mut commands);
+        return dongle_events(&mut commands, usb, note);
     }
     let mut dev = open_control()?;
-    emit(json!({"event":"ready", "radio":{"kind":"headset"}}))?;
+    emit(headset_ready_event(usb))?;
+    note_event(note)?;
     let boot = pairing::boot_mode(&mut dev).map_err(|e| e.to_string())?;
     let mut guard = BackToNormal {
         dev: Some(dev),
@@ -363,7 +386,7 @@ fn work(commands: Receiver<Option<Command>>, recovery: &mut bool) -> Result<(), 
     result
 }
 
-pub(super) fn event_mode() -> i32 {
+pub(super) fn event_mode(forced: Option<Radio>) -> i32 {
     catch_interrupts();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -376,7 +399,7 @@ pub(super) fn event_mode() -> i32 {
         }
     });
     let mut recovery = false;
-    if let Err(message) = work(rx, &mut recovery) {
+    if let Err(message) = work(rx, &mut recovery, forced) {
         let _ =
             emit(json!({"event":"error", "fatal":true, "message":message, "recovery":recovery}));
         return 1;
@@ -436,9 +459,9 @@ mod tests {
         ] {
             assert_eq!(parse(invalid), None);
         }
-        assert_eq!(flags(&["--events"]), Some(Mode::Events));
+        assert_eq!(flags(&["--events"]), Ok((Mode::Events, None)));
         for other in ["--normal", "--check", "--listen", "--json"] {
-            assert_eq!(flags(&["--events", other]), None);
+            assert_eq!(flags(&["--events", other]), Err(None));
         }
     }
 
@@ -454,10 +477,20 @@ mod tests {
     #[test]
     fn a_dongle_names_itself_with_no_headset_and_nothing_to_recover() {
         assert_eq!(
-            dongle_ready_event(&[0x12, 0x34, 0x56, 0x78, 0x9a], 0x0301),
+            dongle_ready_event(&[0x12, 0x34, 0x56, 0x78, 0x9a], 0x0301, (true, true)),
             json!({"event":"ready", "radio":{"kind":"freetouch", "firmware":"3.1"},
-                "address":"12 34 56 78 9a", "headset":null, "devices":null, "recovery":false})
+                "address":"12 34 56 78 9a", "headset":null, "devices":null, "recovery":false,
+                "detected":["headset", "dongle"]})
         );
+    }
+
+    #[test]
+    fn the_headset_names_itself_and_the_radios_on_usb() {
+        assert_eq!(
+            headset_ready_event((true, false)),
+            json!({"event":"ready", "radio":{"kind":"headset"}, "detected":["headset"]})
+        );
+        assert_eq!(headset_ready_event((false, false))["detected"], json!([]));
     }
 
     #[test]

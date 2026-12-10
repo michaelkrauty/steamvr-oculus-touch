@@ -508,7 +508,7 @@ class InstallTests(unittest.TestCase):
         rules = self.root / "rules.d"
         rules.mkdir()
         binaries = str(self.prefix / "bin")
-        unusable = {"rule_dirs": [rules], "usable": lambda: False}
+        unusable = {"rule_dirs": [rules], "usable": lambda: False, "unshielded": lambda: False}
         steps = "\n".join(INSTALLER.next_steps(self.prefix, False, path="/usr/bin", **unusable))
         self.assertIn(f"export PATH={shlex.quote(binaries)}:\"$PATH\"", steps)
         rule = INSTALLER.ROOT / "udev/70-cv1touch.rules"
@@ -523,9 +523,9 @@ class InstallTests(unittest.TestCase):
                                               'ATTRS{idVendor}=="2833", ATTRS{idProduct}=="0101", TAG+="uaccess"\n')
         self.assertIn("udevadm", "\n".join(INSTALLER.next_steps(self.prefix, False, path="/usr/bin", **unusable)))
         # unless the connected devices can be opened anyway
-        opened = "\n".join(INSTALLER.next_steps(self.prefix, False, path="/usr/bin", rule_dirs=[rules], usable=lambda: True, limits=lambda: True))
+        opened = "\n".join(INSTALLER.next_steps(self.prefix, False, path="/usr/bin", rule_dirs=[rules], usable=lambda: True, unshielded=lambda: False, limits=lambda: True))
         self.assertNotIn("sudo", opened)
-        limited = {"path": "/usr/bin", "rule_dirs": [rules], "usable": lambda: True, "limits": lambda: False}
+        limited = {"path": "/usr/bin", "rule_dirs": [rules], "usable": lambda: True, "unshielded": lambda: False, "limits": lambda: False}
         steps = "\n".join(INSTALLER.next_steps(self.prefix, False, **limited))
         for name in ("cv1touch-user-limits.conf", "cv1touchd-limits.conf"):
             source = INSTALLER.ROOT / "systemd" / name
@@ -579,6 +579,7 @@ class InstallTests(unittest.TestCase):
         (sysfs / "class/tty").mkdir(parents=True, exist_ok=True)
         (sysfs / "class/tty" / name).mkdir()
         (sysfs / "class/tty" / name / "device").symlink_to(interface.parent.parent)
+        (sysfs / "class/tty" / name / "dev").write_text(f"166:{name.removeprefix('ttyACM')}\n")
 
     def test_freetouch_dongle_counts_as_usable_only_when_its_port_can_be_opened(self):
         sysfs, dev = self.root / "sys", self.root / "dev"
@@ -599,9 +600,45 @@ class InstallTests(unittest.TestCase):
         rules = self.root / "rules.d"
         rules.mkdir()
         steps = "\n".join(INSTALLER.next_steps(self.prefix, False, path="/usr/bin", rule_dirs=[rules],
-                                               usable=lambda: INSTALLER.devices_usable(sysfs, dev, usable=lambda node: node != dev / "ttyACM1")))
+                                               usable=lambda: INSTALLER.devices_usable(sysfs, dev, usable=lambda node: node != dev / "ttyACM1"),
+                                               unshielded=lambda: False))
         self.assertIn("headset (or FreeTouch dongle) and sensors", steps)
         self.assertIn("udevadm", steps)
+
+    def test_dongle_without_modemmanager_ignore_is_reported(self):
+        sysfs, udev_data = self.root / "sys", self.root / "udev-data"
+        rules = self.root / "rules.d"
+        rules.mkdir()
+        self.add_tty(sysfs, "ttyACM0", "2-1", "Some other gadget")
+        self.assertFalse(INSTALLER.dongles_unshielded(sysfs, udev_data), "no udev database: unknown")
+        udev_data.mkdir()
+        self.assertFalse(INSTALLER.dongles_unshielded(sysfs, udev_data), "a foreign cafe:4001 is ignored")
+        self.add_tty(sysfs, "ttyACM1", "2-2", "FreeTouch dongle")
+        (udev_data / "c166:1").write_text("I:123\nE:ID_MM_CANDIDATE=1\n")
+        unshielded = lambda: INSTALLER.dongles_unshielded(sysfs, udev_data)
+        self.assertTrue(unshielded())
+        # a user who can open the port (as in uucp or dialout) is still told to install the rule
+        steps = "\n".join(INSTALLER.next_steps(self.prefix, False, path="/usr/bin", rule_dirs=[rules],
+                                               usable=lambda: True, unshielded=unshielded, limits=lambda: True))
+        self.assertIn("sudo install -m 0644", steps)
+        self.assertIn("ModemManager", steps)
+        self.assertNotIn("udevadm trigger", steps)
+        # with the rule installed, the dongle only needs replugging
+        (rules / "70-cv1touch.rules").write_text((INSTALLER.ROOT / "udev/70-cv1touch.rules").read_text())
+        steps = "\n".join(INSTALLER.next_steps(self.prefix, False, path="/usr/bin", rule_dirs=[rules],
+                                               usable=lambda: True, unshielded=unshielded, limits=lambda: True))
+        self.assertNotIn("sudo install", steps)
+        self.assertIn("Unplug the FreeTouch dongle and plug it back in so the udev rule applies "
+                      "(or run: sudo udevadm trigger --subsystem-match=tty).", steps)
+        (rules / "70-cv1touch.rules").unlink()
+        (udev_data / "c166:1").write_text("I:123\nE:ID_MM_DEVICE_IGNORE=1\n")
+        self.assertFalse(unshielded())
+        steps = "\n".join(INSTALLER.next_steps(self.prefix, False, path="/usr/bin", rule_dirs=[rules],
+                                               usable=lambda: True, unshielded=unshielded, limits=lambda: True))
+        self.assertNotIn("sudo", steps)
+        for text in (steps, Path(INSTALLER.__file__).read_text()):
+            self.assertNotIn("\u2014", text)
+            self.assertNotIn("\u2013", text)
 
     def test_rule_without_the_dongle_line_is_not_cv1touchs(self):
         rules = self.root / "rules.d"
@@ -1560,7 +1597,7 @@ class InstallTests(unittest.TestCase):
         self.assertIn("requires Rust 1.95+", stderr.getvalue())
         steps = "\n".join(INSTALLER.next_steps(
             self.prefix, False, path=str(self.prefix / "bin"),
-            rule_dirs=[], usable=lambda: True, gui=False, gui_skipped_rust=(1, 85),
+            rule_dirs=[], usable=lambda: True, unshielded=lambda: False, gui=False, gui_skipped_rust=(1, 85),
         ))
         self.assertIn("Rust 1.95+ is required", steps)
         self.assertIn("cv1touch setup", steps)

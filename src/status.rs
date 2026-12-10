@@ -460,13 +460,33 @@ pub fn moved_station_note(value: &serde_json::Value) -> Option<String> {
 /// What every surface says when the Rift CV1 headset is not on USB.
 pub const RIFT_UNPLUGGED: &str = "The Rift CV1 headset is not connected. Plug in its USB cable.";
 
+/// The controllers' sleep, in words, while a FreeTouch dongle is their radio and they are let
+/// sleep after `seconds` without moving: the dongle can only keep them awake or let them sleep on
+/// their own timeout, so the setting applies with the headset only.
+pub fn dongle_controller_sleep(seconds: u32) -> String {
+    format!("controllers sleep after about 60 s without moving (their own timeout: a FreeTouch dongle can only keep them awake or not; {seconds} s applies with the headset)")
+}
+
+/// What every surface says when, with the radio on auto, neither radio is on USB.
+pub const NO_RADIO: &str =
+    "No controller radio is connected. Plug in the Rift CV1 headset or a FreeTouch dongle.";
+
+/// The controller radios on USB as the daemon last listed them (`radio.detected`), as
+/// (headset, FreeTouch dongle); None from a daemon that does not say.
+pub fn radios_detected(value: &serde_json::Value) -> Option<(bool, bool)> {
+    let detected = value["radio"]["detected"].as_array()?;
+    let has = |kind: &str| detected.iter().any(|k| k == kind);
+    Some((has("headset"), has("dongle")))
+}
+
 /// Why the daemon cannot reach the controllers' radio (`rift` in its status): its last open
 /// failed. Worded for the radio it was set to (`radio.mode`, or `radio.mode_override` from
-/// `CV1TOUCH_RADIO`): the headset for a daemon that does not say. None while a radio is open (a
-/// FreeTouch dongle included), before its first open, or from a daemon that does not say.
+/// `CV1TOUCH_RADIO`) and, on auto, for the radios on USB (`radio.detected`) and why a dongle
+/// would not open (`radio.dongle_error`): the headset for a daemon that does not say. None while
+/// a radio is open, before its first open, or from a daemon that does not say.
 pub fn rift_problem(value: &serde_json::Value) -> Option<String> {
     let radio = &value["radio"];
-    if radio["kind"] == "freetouch" {
+    if radio["kind"].is_string() {
         return None;
     }
     let rift = &value["rift"];
@@ -476,10 +496,17 @@ pub fn rift_problem(value: &serde_json::Value) -> Option<String> {
     let mode = radio["mode_override"]
         .as_str()
         .or_else(|| radio["mode"].as_str());
-    Some(match mode {
-        Some("dongle") if e.starts_with("waiting for") => e.to_owned(),
-        Some("dongle") => format!("cv1touchd cannot open the FreeTouch dongle: {e}"),
-        Some("auto") => format!(
+    let dongle_error = radio["dongle_error"].as_str();
+    let cannot_open = |why: &str| format!("cv1touchd cannot open the FreeTouch dongle: {why}");
+    Some(match (mode, radios_detected(value)) {
+        (Some("dongle"), _) => match dongle_error {
+            Some(why) => cannot_open(why),
+            None if e.starts_with("waiting for") => e.to_owned(),
+            None => cannot_open(e),
+        },
+        (Some("auto"), Some((false, false))) => NO_RADIO.to_owned(),
+        (Some("auto"), Some((false, true))) => cannot_open(dongle_error.unwrap_or(e)),
+        (Some("auto"), _) => format!(
             "waiting for the controllers' radio (Rift CV1 headset or FreeTouch dongle): {e}"
         ),
         _ => format!("cv1touchd cannot open the Rift CV1 headset: {e}"),
@@ -1459,14 +1486,81 @@ mod tests {
             rift_problem(&headless).as_deref(),
             Some("waiting for a FreeTouch dongle (radio is set to dongle)")
         );
+        // a refusal the daemon gave wins over the engine's error
+        headless["radio"]["dongle_error"] = "it has FreeTouch firmware 3.0, which ...".into();
+        assert_eq!(
+            rift_problem(&headless).as_deref(),
+            Some("cv1touchd cannot open the FreeTouch dongle: it has FreeTouch firmware 3.0, which ...")
+        );
         headless["radio"] =
             serde_json::json!({"kind": "freetouch", "mode": "auto", "mode_override": null});
+        assert_eq!(rift_problem(&headless), None);
+        headless["radio"]["kind"] = "headset".into();
         assert_eq!(rift_problem(&headless), None);
         let mut failed_scan = pending(&["opening"]);
         failed_scan["sensor_hotplug"]["scan_error"] = "USB listing interrupted".into();
         assert_eq!(
             sensor_hotplug_check(&failed_scan, &none).map(|(ok, _)| ok),
             Some(false)
+        );
+    }
+
+    /// On auto, the wording follows the radios the daemon found on USB: neither, a dongle alone
+    /// (with why it would not open), or a headset; a daemon that does not list them gets the
+    /// older wording.
+    #[test]
+    fn failed_auto_radio_is_worded_for_what_is_on_usb() {
+        let status = |detected: serde_json::Value, dongle_error: serde_json::Value| {
+            serde_json::json!({
+                "rift": {"open": false, "error": "no Rift CV1 found"},
+                "radio": {"kind": null, "mode": "dongle", "mode_override": "auto",
+                    "detected": detected, "dongle_error": dongle_error},
+            })
+        };
+        let problem = |detected, dongle_error| rift_problem(&status(detected, dongle_error));
+        assert_eq!(
+            problem(serde_json::json!([]), serde_json::Value::Null).as_deref(),
+            Some(NO_RADIO)
+        );
+        assert_eq!(
+            problem(
+                serde_json::json!(["dongle"]),
+                "it could not be opened: busy".into()
+            )
+            .as_deref(),
+            Some("cv1touchd cannot open the FreeTouch dongle: it could not be opened: busy")
+        );
+        assert_eq!(
+            problem(serde_json::json!(["dongle"]), serde_json::Value::Null).as_deref(),
+            Some("cv1touchd cannot open the FreeTouch dongle: no Rift CV1 found")
+        );
+        let waiting = Some(
+            "waiting for the controllers' radio (Rift CV1 headset or FreeTouch dongle): no Rift CV1 found",
+        );
+        for detected in [
+            serde_json::json!(["headset"]),
+            serde_json::json!(["headset", "dongle"]),
+        ] {
+            assert_eq!(
+                problem(detected, serde_json::Value::Null).as_deref(),
+                waiting
+            );
+        }
+        let mut older = status(serde_json::Value::Null, serde_json::Value::Null);
+        assert_eq!(radios_detected(&older), None);
+        assert_eq!(rift_problem(&older).as_deref(), waiting);
+        older["radio"]["mode_override"] = serde_json::Value::Null;
+        older["radio"]["dongle_error"] = "it could not be opened: busy".into();
+        assert_eq!(
+            rift_problem(&older).as_deref(),
+            Some("cv1touchd cannot open the FreeTouch dongle: it could not be opened: busy")
+        );
+        assert_eq!(
+            radios_detected(&status(
+                serde_json::json!(["headset", "dongle"]),
+                serde_json::Value::Null
+            )),
+            Some((true, true))
         );
     }
 

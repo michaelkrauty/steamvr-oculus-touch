@@ -8,16 +8,17 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 - A [FreeTouch](https://github.com/Juspertinry/freetouch-dongle) USB dongle (firmware 3.1 or later) can serve as the controllers' radio in place of a CV1 headset, with SteamVR or Monado: buttons, sticks, triggers, capacitive touch, battery level, vibration, orientation and position. See [Without a Rift headset](docs/no-headset.md).
 - The dongle sends no exposure stamps, so cv1touch times the sensors' camera exposures from the dongle's 32-bit clock, safe across its wraparound. Position starts a few seconds after the sensors' video does. `dongle_exposure_offset_ns` in `settings.json` (4 ms by default) sets the offset to the physical exposure, and `cv1touch status --json` and `cv1touch report` include the exposure grid's state (`radio.exposure`).
-- `cv1touch pair` and the desktop app's **Pair controllers** pair controllers to the dongle directly.
+- `cv1touch pair` and the desktop app's **Pair controllers** pair controllers to the dongle directly. `cv1touch pair --radio headset|dongle` picks the radio when both are plugged in, and says when `cv1touchd` uses the other one.
 - `cv1touch radio auto|headset|dongle`, the desktop app's **Settings** tab, `radio_mode` in `settings.json` and the `CV1TOUCH_RADIO` environment variable choose the radio. `auto` (the default) uses a CV1 headset when one is plugged in and otherwise the dongle; `dongle` uses the dongle even while a headset is plugged in.
-- `cv1touch status`, `cv1touch doctor`, `cv1touch setup` and the desktop app say which radio is in use.
+- `cv1touch status`, `cv1touch doctor`, `cv1touch setup` and the desktop app say which radio is in use. `cv1touch status --json` lists the radios on USB (`radio.detected`), why a dongle could not be used (`radio.dongle_error`), and with the dongle each controller's reply slot and signal strength (`slot`, `rssi_dbm`); `cv1touch radio` shows which radios are connected. With neither radio plugged in, status and `cv1touch doctor` say so instead of asking for the headset.
 
 ### Changed
 
-- `cv1touch sleep controllers` also sets whether the dongle keeps controllers awake. Stopping the daemon stops the dongle's vibration, and firmware 3.2 and later also stops it when the port closes and recovers from radio faults on its own.
+- `cv1touch sleep controllers` also sets whether the dongle keeps controllers awake; with the dongle, a timeout means the controllers' own, about 60 s, and `cv1touch sleep` says so. Opening the dongle and stopping the daemon stop its vibration, and firmware 3.2 and later also stops it when the port closes and recovers from radio faults on its own.
+- The dongle's USB drop count in `status` (`radio.drops`) counts from when `cv1touchd` opened it.
 - Linux: `udev/70-cv1touch.rules` gives the logged-in user the dongle's serial port (`cafe:4001`) and keeps ModemManager from probing it, so the rule needs installing again. The installer and `cv1touch doctor` check it.
 - Windows: the dongle uses Windows's built-in USB serial driver (`usbser.sys`); no extra driver is installed.
-- A device on the dongle's USB ID is used only after it identifies itself as FreeTouch; nothing is written to any other device.
+- A device on the dongle's USB ID is used only after it identifies itself as FreeTouch; nothing is written to any other device, and one that is not a usable dongle is tried again only every 30 s. The daemon's log names no serial port.
 
 ## [0.9.0](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.9.0) - 2026-12-09
 

@@ -363,6 +363,11 @@ struct Daemon {
     /// The FreeTouch dongle the open engine reaches the controllers through, for its counts in
     /// `status` and for controller sleep; None with the headset or without an engine.
     dongle: Mutex<Option<Arc<dongle::Dongle>>>,
+    /// Why the FreeTouch dongles on USB were last not opened, for `status`; None once one opens,
+    /// while none is plugged in, or while the radio leaves them alone.
+    dongle_error: Mutex<Option<String>>,
+    /// When the controller radios on USB were last listed, and which were: headset, dongle.
+    radio_detected: Mutex<Option<(std::time::Instant, [bool; 2])>>,
     /// The base-station pin (see `BasePin`).
     base_pin: Mutex<BasePin>,
     /// Held while the alignment is published, so that the tilt published is the newest (see
@@ -2047,11 +2052,13 @@ impl From<&settings::Settings> for Sleep {
     }
 }
 
-/// The `sleep` reply: all three settings in words.
-fn sleep_text(s: Sleep) -> String {
+/// The `sleep` reply: all three settings in words, the controllers' as they are with a FreeTouch
+/// dongle as their radio (`dongle`).
+fn sleep_text(s: Sleep, dongle: bool) -> String {
     use settings::SensorSleepMode as Mode;
     let controllers = match s.controllers_s {
         0 => "controllers never sleep".to_string(),
+        n if dongle => cv1touch::status::dongle_controller_sleep(n),
         n => format!("controllers sleep after {n} s without moving"),
     };
     let sensors = match (s.sensors, s.deep_minutes) {
@@ -3669,7 +3676,7 @@ fn sensor_watch_main(d: Arc<Daemon>) {
 /// The only thread that touches OpenHMD.
 fn engine_main(d: Arc<Daemon>) {
     let mut last_err = String::new();
-    let mut last_radio = String::new();
+    let mut probe = DongleProbe::default();
     let mut reopening_since = None;
     while !d.quit.load(Ordering::Acquire) {
         let (mut opts, revision) = requested_engine_options(&d);
@@ -3679,11 +3686,9 @@ fn engine_main(d: Arc<Daemon>) {
         // opening waits on native sensor starts, and the first update finishes initializing
         pass.begin_startup(shm::now_ns());
         let mode = radio_mode(&d);
-        let dongle = choose_dongle(&d, mode, &mut last_radio);
-        let opened = open_engine(&d, &mut last_err, || match dongle {
-            // set to the dongle, the headset is never opened in its place
-            None if mode == settings::RadioMode::Dongle => Err(WAITING_FOR_DONGLE.to_owned()),
-            dongle => Engine::open(&opts, d.clone(), dongle),
+        let dongle = choose_dongle(&d, mode, &mut probe);
+        let opened = open_engine(&d, &mut last_err, || {
+            Engine::open(&opts, d.clone(), dongle?)
         });
         let Some(e) = opened else {
             pass.idle();
@@ -3720,69 +3725,141 @@ struct RiftState {
 /// Why the engine is not open while the radio is set to the dongle and none is usable.
 const WAITING_FOR_DONGLE: &str = "waiting for a FreeTouch dongle (radio is set to dongle)";
 
+/// How long a port that showed itself not to be a usable FreeTouch dongle (another device, or
+/// firmware too old) is left alone before it is tried again: each try waits up to 2 s and raises
+/// DTR. A port that could not be opened is tried again on every pass.
+const REFUSAL_KEPT: std::time::Duration = Duration::from_secs(30);
+
+/// What `choose_dongle` last logged, and the ports it is leaving alone for now (`REFUSAL_KEPT`),
+/// with when and why they were refused.
+#[derive(Default)]
+struct DongleProbe {
+    last_note: String,
+    refused: std::collections::HashMap<PathBuf, (std::time::Instant, String)>,
+}
+
 /// The FreeTouch dongle the engine is to open, or None for the headset's radio. In auto mode a
 /// plugged-in headset is the radio, and a dongle beside it is left closed; set to the headset, a
 /// dongle is always left closed, and set to the dongle, it is opened beside a headset too.
 /// Otherwise the first port on the dongle's USB ID that names itself FreeTouch and then sends a
 /// FreeTouch identity of a usable firmware (`dongle::identify`) is used; nothing is written to
-/// any other. What it finds is logged when it changes.
+/// any other. What it finds is logged when it changes, naming no port; the radios on USB and why
+/// a dongle was not opened go to `status`. An error, for the engine's open, when no radio is
+/// left: set to the dongle without a usable one, or in auto mode without a headset and with a
+/// dongle that would not open.
 fn choose_dongle(
     d: &Arc<Daemon>,
     mode: settings::RadioMode,
-    last: &mut String,
-) -> Option<Arc<dongle::Dongle>> {
+    probe: &mut DongleProbe,
+) -> Result<Option<Arc<dongle::Dongle>>, String> {
     let ports = platform::serial::ports(dongle::VENDOR, dongle::PRODUCT).unwrap_or_default();
-    let headset = mode == settings::RadioMode::Auto && hid::headset_interface(1).is_some();
-    let (tries, mut notes) = dongle_candidates(mode, headset, &ports);
+    let headset = hid::headset_interface(0).is_some() || hid::headset_interface(1).is_some();
+    let named = ports.iter().any(|p| dongle::named_freetouch(&p.name));
+    *d.radio_detected.lock().unwrap() = Some((std::time::Instant::now(), [headset, named]));
+    probe.refused.retain(|path, (at, _)| {
+        at.elapsed() < REFUSAL_KEPT && ports.iter().any(|p| p.path == *path)
+    });
+    let (tries, mut notes) =
+        dongle_candidates(mode, mode == settings::RadioMode::Auto && headset, &ports);
     let mut found = None;
+    let mut refusals: Vec<String> = Vec::new();
     for port in tries {
-        let at = port.path.display();
-        *d.dongle_timing.lock().unwrap() = Some(DongleTiming::default());
-        let hooks = dongle::Hooks {
-            clock: Box::new({
-                let d = d.clone();
-                move |ts, us, period| d.dongle_clock(ts, us, period)
-            }),
-            exposure: Box::new({
-                let d = d.clone();
-                move || d.dongle_timing.lock().unwrap().as_mut()?.pending.take()
-            }),
-            log: Box::new(|line| log!("{line}")),
-        };
-        match dongle::Dongle::open(&port.path, hooks) {
-            Ok(found_one) => {
-                let firmware = found_one.identity.firmware;
-                notes.push(format!(
-                    "the controllers' radio is the FreeTouch dongle at {at}, firmware {}{}; camera exposures are timed from its clock",
-                    dongle::firmware_text(firmware),
-                    if firmware > dongle::KNOWN_FIRMWARE {
-                        format!(", newer than the {} this version of cv1touch was made for: if the controllers misbehave, run cv1touch report and attach the file it writes to your bug report", dongle::firmware_text(dongle::KNOWN_FIRMWARE))
-                    } else {
-                        String::new()
+        let refusal = match probe.refused.get(&port.path) {
+            Some((_, why)) => why.clone(),
+            None => match open_dongle(d, &port.path) {
+                Ok(found_one) => {
+                    notes.push(dongle_note(found_one.identity.firmware));
+                    found = Some(Arc::new(found_one));
+                    break;
+                }
+                Err(e) => {
+                    let why = e.to_string();
+                    if !matches!(e, dongle::Refusal::Io(_)) {
+                        let refused = (std::time::Instant::now(), why.clone());
+                        probe.refused.insert(port.path.clone(), refused);
                     }
-                ));
-                found = Some(Arc::new(found_one));
-                break;
-            }
-            Err(e) => notes.push(format!("{at} {e}")),
+                    why
+                }
+            },
+        };
+        if !refusals.contains(&refusal) {
+            refusals.push(refusal);
         }
     }
     if found.is_none() {
         *d.dongle_timing.lock().unwrap() = None;
     }
+    notes.extend(
+        refusals
+            .iter()
+            .map(|why| format!("a port that names itself a FreeTouch dongle is not used: {why}")),
+    );
     let note = notes.join("; ");
-    if note != *last {
+    if note != probe.last_note {
         if !note.is_empty() {
             log!("{note}");
         }
-        *last = note;
+        probe.last_note = note;
     }
-    found
+    let error = (found.is_none() && !refusals.is_empty()).then(|| refusals.join("; "));
+    *d.dongle_error.lock().unwrap() = error.clone();
+    match found {
+        Some(found) => Ok(Some(found)),
+        None => without_dongle(mode, headset, error).map(|()| None),
+    }
 }
 
-/// The ports on the dongle's USB ID worth opening, in order, and what is said about the others.
-/// None when the radio is set to the headset, or in auto mode while a headset is plugged in
-/// (`headset`): it is the radio, and the dongle is left alone.
+/// With no dongle opened, why the engine is not to open on the headset: set to the dongle (it is
+/// never opened in the headset's place), why the dongles on USB were not opened (`error`) or
+/// that none is; in auto mode without a headset (`headset`), why a dongle was not opened. Ok
+/// when the headset is to be opened.
+fn without_dongle(
+    mode: settings::RadioMode,
+    headset: bool,
+    error: Option<String>,
+) -> Result<(), String> {
+    match (mode, error) {
+        (settings::RadioMode::Dongle, error) => {
+            Err(error.unwrap_or_else(|| WAITING_FOR_DONGLE.to_owned()))
+        }
+        (settings::RadioMode::Auto, Some(error)) if !headset => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Opens the FreeTouch dongle at `path`, its clock feeding the daemon's exposure timing.
+fn open_dongle(d: &Arc<Daemon>, path: &Path) -> Result<dongle::Dongle, dongle::Refusal> {
+    *d.dongle_timing.lock().unwrap() = Some(DongleTiming::default());
+    let hooks = dongle::Hooks {
+        clock: Box::new({
+            let d = d.clone();
+            move |ts, us, period| d.dongle_clock(ts, us, period)
+        }),
+        exposure: Box::new({
+            let d = d.clone();
+            move || d.dongle_timing.lock().unwrap().as_mut()?.pending.take()
+        }),
+        log: Box::new(|line| log!("{line}")),
+    };
+    dongle::Dongle::open(path, hooks)
+}
+
+/// The log line for a dongle opened with `firmware`.
+fn dongle_note(firmware: u32) -> String {
+    format!(
+        "the controllers' radio is a FreeTouch dongle, firmware {}{}; camera exposures are timed from its clock",
+        dongle::firmware_text(firmware),
+        if firmware > dongle::KNOWN_FIRMWARE {
+            format!(", newer than the {} this version of cv1touch was made for: if the controllers misbehave, run cv1touch report and attach the file it writes to your bug report", dongle::firmware_text(dongle::KNOWN_FIRMWARE))
+        } else {
+            String::new()
+        }
+    )
+}
+
+/// The ports on the dongle's USB ID worth opening, in order, and what is said about the others,
+/// naming no port. None when the radio is set to the headset, or in auto mode while a headset is
+/// plugged in (`headset`): it is the radio, and the dongle is left alone.
 fn dongle_candidates(
     mode: settings::RadioMode,
     headset: bool,
@@ -3801,7 +3878,7 @@ fn dongle_candidates(
     }
     let notes = other
         .iter()
-        .map(|p| format!("{} on the FreeTouch dongle's USB ID calls itself \"{}\", so it is another device: left alone", p.path.display(), p.name))
+        .map(|p| format!("a device on the FreeTouch dongle's USB ID calls itself \"{}\", so it is another device: left alone", p.name))
         .collect();
     (named, notes)
 }
@@ -3818,10 +3895,26 @@ fn radio_status(e: &Engine) -> serde_json::Value {
     }
 }
 
+/// How long the radios on USB, as `status` reports them, may be old before they are listed again.
+const RADIO_DETECTED_KEPT: std::time::Duration = Duration::from_secs(2);
+
 /// The radio for `status`: the open engine's (`kind`, null without one), the saved mode and
-/// `CV1TOUCH_RADIO`'s, and with a dongle its counts and exposure timing (`exposure::Report`,
-/// which `cv1touch report` carries). No port path or chip ID.
+/// `CV1TOUCH_RADIO`'s, the radios on USB (`detected`: "headset", "dongle"), why a dongle was not
+/// opened (`dongle_error`), and with a dongle its counts and exposure timing
+/// (`exposure::Report`, which `cv1touch report` carries). No port path or chip ID.
 fn radio_json(d: &Daemon) -> serde_json::Value {
+    let detected = {
+        let mut detected = d.radio_detected.lock().unwrap();
+        match *detected {
+            Some((at, radios)) if at.elapsed() < RADIO_DETECTED_KEPT => radios,
+            _ => {
+                // the system's device lists only: no port is opened
+                let (headset, dongle) = dongle::radios_on_usb();
+                *detected = Some((std::time::Instant::now(), [headset, dongle]));
+                [headset, dongle]
+            }
+        }
+    };
     let mut radio = d
         .radio
         .lock()
@@ -3834,6 +3927,16 @@ fn radio_json(d: &Daemon) -> serde_json::Value {
     r.insert(
         "mode_override".into(),
         d.radio_override.map(settings::RadioMode::name).into(),
+    );
+    let detected: Vec<&str> = ["headset", "dongle"]
+        .into_iter()
+        .zip(detected)
+        .filter_map(|(kind, on)| on.then_some(kind))
+        .collect();
+    r.insert("detected".into(), detected.into());
+    r.insert(
+        "dongle_error".into(),
+        d.dongle_error.lock().unwrap().clone().into(),
     );
     if r.get("kind").and_then(serde_json::Value::as_str) == Some("freetouch") {
         let stats = d
@@ -10472,18 +10575,28 @@ fn status_json(d: &Daemon) -> String {
     let al = d.shm.alignment().unwrap_or_default();
     let shared = status_shared(d);
     let radio_lost = *d.radio_lost_percent.lock().unwrap();
+    // with a FreeTouch dongle, each hand's controller heard within the last second: its reply
+    // slot and signal strength
+    let heard = {
+        let dongle = d.dongle.lock().unwrap().clone();
+        let now = shm::now_ns();
+        [2, 3].map(|session| dongle.as_ref()?.newest(session, now, 1_000_000_000))
+    };
     let hands_json: Vec<String> = hands
         .iter()
         .zip(["left", "right"])
         .zip(shared.track_stats.iter())
         .zip(radio_lost)
-        .map(|(((s, name), ts), radio_lost)| {
+        .zip(heard)
+        .map(|((((s, name), ts), radio_lost), heard)| {
             let t = ts.stats;
             let tracking = ts.tracking;
             format!(
-                "{{\"hand\":\"{name}\",\"flags\":{},\"radio_lost_percent\":{},\"battery_percent\":{},\"tracker\":{{\"tracking\":{tracking},\"frames\":{},\"updates\":{},\"not_visible\":{},\"too_few\":{},\"rejected\":{},\"acquisitions\":{},\"good\":{},\"searched\":{},\"unconfirmed\":{},\"refused\":{},\"out_of_order\":{},\"wrong_locks\":{},\"accel_bias\":{},\"verified_accel_bias\":{}}}}}",
+                "{{\"hand\":\"{name}\",\"flags\":{},\"radio_lost_percent\":{},\"slot\":{},\"rssi_dbm\":{},\"battery_percent\":{},\"tracker\":{{\"tracking\":{tracking},\"frames\":{},\"updates\":{},\"not_visible\":{},\"too_few\":{},\"rejected\":{},\"acquisitions\":{},\"good\":{},\"searched\":{},\"unconfirmed\":{},\"refused\":{},\"out_of_order\":{},\"wrong_locks\":{},\"accel_bias\":{},\"verified_accel_bias\":{}}}}}",
                 s.flags,
                 serde_json::json!(radio_lost),
+                serde_json::json!(heard.map(|(slot, _)| slot)),
+                serde_json::json!(heard.map(|(_, rssi)| -i16::from(rssi))),
                 serde_json::json!(cv1touch::status::battery_percent(s)),
                 t.frames,
                 t.updates,
@@ -10885,9 +10998,10 @@ fn handle(d: &Daemon, line: &str) -> String {
                 }
                 unsaved = save_settings(d);
             }
+            let dongle = d.dongle.lock().unwrap().is_some();
             format!(
                 "ok sleep: {}{unsaved}",
-                sleep_text(*d.sleep.lock().unwrap())
+                sleep_text(*d.sleep.lock().unwrap(), dongle)
             )
         }
         Ok(Command::PinBaseStation(v)) => {
@@ -12107,6 +12221,8 @@ fn main() {
         radio: Mutex::new(None),
         dongle_timing: Mutex::new(None),
         dongle: Mutex::new(None),
+        dongle_error: Mutex::new(None),
+        radio_detected: Mutex::new(None),
         base_pin: Mutex::new(BasePin {
             watch: base_pin::Watch::new(settings.pin_base_station),
             ..Default::default()
@@ -14873,6 +14989,8 @@ mod tests {
             radio: Mutex::new(None),
             dongle_timing: Mutex::new(None),
             dongle: Mutex::new(None),
+            dongle_error: Mutex::new(None),
+            radio_detected: Mutex::new(None),
             base_pin: Mutex::new(BasePin::default()),
             alignment_publish: Mutex::new(()),
             settings_path: std::env::temp_dir()
@@ -28301,7 +28419,9 @@ mod tests {
         let (tries, notes) = dongle_candidates(Auto, false, &ports);
         assert_eq!(tries, [&ports[1]]);
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("/dev/ttyACM0") && notes[0].contains("left alone"));
+        assert!(notes[0].contains("\"TinyUSB Device\"") && notes[0].contains("left alone"));
+        // no note names a port
+        assert!(!notes[0].contains("/dev/"), "{notes:?}");
         // in auto mode, with a headset plugged in, no port is opened
         let (tries, notes) = dongle_candidates(Auto, true, &ports);
         assert!(tries.is_empty());
@@ -28323,9 +28443,124 @@ mod tests {
         for headset in [false, true] {
             let (tries, notes) = dongle_candidates(Dongle, headset, &ports);
             assert_eq!(tries, [&ports[1]]);
-            assert!(notes[0].contains("/dev/ttyACM0"));
+            assert!(notes[0].contains("TinyUSB Device") && !notes[0].contains("/dev/"));
             assert!(dongle_candidates(Dongle, headset, &ports[..1]).0.is_empty());
         }
+    }
+
+    /// Without a dongle opened, the engine opens on the headset unless set to the dongle, or in
+    /// auto mode without a headset and with a dongle that would not open: then the open fails
+    /// with why.
+    #[test]
+    fn without_a_dongle_the_engine_opens_on_the_headset_or_says_why_not() {
+        use settings::RadioMode::{Auto, Dongle, Headset};
+        let why = || Some("it could not be opened: busy".to_owned());
+        assert_eq!(
+            without_dongle(Dongle, true, None),
+            Err(WAITING_FOR_DONGLE.to_owned())
+        );
+        assert_eq!(
+            without_dongle(Dongle, false, why()),
+            Err("it could not be opened: busy".to_owned())
+        );
+        assert_eq!(
+            without_dongle(Auto, false, why()),
+            Err("it could not be opened: busy".to_owned())
+        );
+        assert_eq!(without_dongle(Auto, false, None), Ok(()));
+        assert_eq!(without_dongle(Auto, true, why()), Ok(()));
+        assert_eq!(without_dongle(Headset, false, why()), Ok(()));
+        assert!(!dongle_note(dongle::KNOWN_FIRMWARE).contains(" at "));
+        assert!(dongle_note(dongle::KNOWN_FIRMWARE + 1).contains("newer than the 3.2"));
+    }
+
+    /// A FreeTouch dongle's link that hands out the bytes put in its inbox.
+    #[derive(Default, Clone)]
+    struct FakeDongle {
+        inbox: Arc<Mutex<std::collections::VecDeque<u8>>>,
+    }
+
+    impl dongle::Link for FakeDongle {
+        fn read(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            let mut inbox = self.inbox.lock().unwrap();
+            if inbox.is_empty() {
+                drop(inbox);
+                thread::sleep(timeout.min(Duration::from_millis(5)));
+                return Ok(0);
+            }
+            let n = buf.len().min(inbox.len());
+            for b in &mut buf[..n] {
+                *b = inbox.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+
+        fn write_all(&self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const FAKE_KEY: [u8; 16] = *b"fictional key 03";
+
+    /// An open dongle, fake, with the daemon's hooks.
+    fn fake_dongle(d: &Arc<Daemon>) -> (FakeDongle, Arc<dongle::Dongle>) {
+        let fake = FakeDongle::default();
+        let mut identity = [0u8; cv1touch::freetouch::RECORD_SIZE];
+        identity[..4].copy_from_slice(b"CV1S");
+        identity[4..8].copy_from_slice(&9u32.to_le_bytes());
+        identity[8..12].copy_from_slice(&21u32.to_le_bytes());
+        identity[12..16].copy_from_slice(&dongle::KNOWN_FIRMWARE.to_le_bytes());
+        identity[25..41].copy_from_slice(&FAKE_KEY);
+        fake.inbox.lock().unwrap().extend(identity);
+        let hooks = dongle::Hooks {
+            clock: Box::new({
+                let d = d.clone();
+                move |ts, us, period| d.dongle_clock(ts, us, period)
+            }),
+            exposure: Box::new(|| None),
+            log: Box::new(|_| {}),
+        };
+        let found =
+            dongle::Dongle::start(Box::new(fake.clone()), hooks, Duration::from_secs(2)).unwrap();
+        (fake, Arc::new(found))
+    }
+
+    /// With a dongle, each hand heard within the last second carries its reply slot and signal
+    /// strength in `status`; a hand not heard, and every hand with the headset, carries nulls.
+    #[test]
+    fn status_carries_each_hands_dongle_slot_and_signal() {
+        let d = Arc::new(status_daemon());
+        let hands = |d: &Daemon| {
+            let v: serde_json::Value =
+                serde_json::from_str(status_json(d).strip_prefix("ok ").unwrap()).unwrap();
+            [0, 1].map(|i| {
+                (
+                    v["hands"][i]["slot"].clone(),
+                    v["hands"][i]["rssi_dbm"].clone(),
+                )
+            })
+        };
+        let null = (serde_json::Value::Null, serde_json::Value::Null);
+        assert_eq!(hands(&d), [null.clone(), null.clone()]);
+        let (fake, found) = fake_dongle(&d);
+        let mut report = cv1touch::freetouch::encode_input(&FAKE_KEY, 1, 5000, 0, 3, 2, &[0; 25]);
+        report[15] = 57;
+        fake.inbox.lock().unwrap().extend(report);
+        let start = std::time::Instant::now();
+        while found.seen().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        *d.dongle.lock().unwrap() = Some(found);
+        assert_eq!(hands(&d), [null, (2.into(), (-57).into())]);
+        // a dongle as the radio: the controllers sleep on their own timeout
+        assert!(handle(&d, "sleep").starts_with(&format!(
+            "ok sleep: {};",
+            cv1touch::status::dongle_controller_sleep(60)
+        )));
+        handle(&d, "sleep controllers 0");
+        assert!(handle(&d, "sleep").starts_with("ok sleep: controllers never sleep;"));
+        let _ = std::fs::remove_dir_all(d.settings_path.parent().unwrap());
     }
 
     /// `radio` saves the mode and, when it changes, reopens the engine; `status` always carries
@@ -28338,10 +28573,31 @@ mod tests {
                 serde_json::from_str(status_json(d).strip_prefix("ok ").unwrap()).unwrap();
             status["radio"].clone()
         };
+        *d.radio_detected.lock().unwrap() = Some((std::time::Instant::now(), [false, false]));
         assert_eq!(
             radio(&d),
-            serde_json::json!({"kind": null, "mode": "auto", "mode_override": null})
+            serde_json::json!({"kind": null, "mode": "auto", "mode_override": null,
+                "detected": [], "dongle_error": null})
         );
+        // the radios on USB, in order, and why a dongle was not opened
+        for (radios, detected) in [
+            ([true, false], serde_json::json!(["headset"])),
+            ([false, true], serde_json::json!(["dongle"])),
+            ([true, true], serde_json::json!(["headset", "dongle"])),
+        ] {
+            *d.radio_detected.lock().unwrap() = Some((std::time::Instant::now(), radios));
+            assert_eq!(radio(&d)["detected"], detected);
+        }
+        *d.dongle_error.lock().unwrap() = Some("it could not be opened: busy".into());
+        assert_eq!(radio(&d)["dongle_error"], "it could not be opened: busy");
+        *d.dongle_error.lock().unwrap() = None;
+        // a listing older than 2 s is made again: a list, whatever is plugged in
+        *d.radio_detected.lock().unwrap() = Some((
+            std::time::Instant::now() - RADIO_DETECTED_KEPT,
+            [true, true],
+        ));
+        assert!(radio(&d)["detected"].is_array());
+        assert!(d.radio_detected.lock().unwrap().unwrap().0.elapsed() < RADIO_DETECTED_KEPT);
         assert_eq!(radio_mode(&d), settings::RadioMode::Auto);
         let revision = d.engine_requested.load(Ordering::Acquire);
         assert_eq!(handle(&d, "radio dongle"), "ok dongle");

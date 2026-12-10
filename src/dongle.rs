@@ -81,17 +81,41 @@ pub enum Refusal {
     Io(io::Error),
 }
 
+/// A clause that stands on its own after "the FreeTouch dongle: " or "a port: ", naming no port,
+/// with what to do where there is something to do.
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const UPDATE: &str = "update it to FreeTouch 3.1 or later as FreeTouch's INSTALL.md says";
         match self {
-            Refusal::Silent => write!(f, "sent nothing a FreeTouch dongle sends within {} s, so it is another device on the same USB ID; nothing was sent to it", IDENTIFY_WAIT.as_secs()),
-            Refusal::NoIdentity => write!(f, "is a FreeTouch dongle with firmware older than 3.0, which cv1touch cannot use: {UPDATE}"),
-            Refusal::Old(0) => write!(f, "is a FreeTouch dongle with firmware 3.0, which cv1touch cannot use (3.0 does not find the controllers' radio hopping by itself): {UPDATE}"),
-            Refusal::Old(v) => write!(f, "is a FreeTouch dongle with firmware {}, which cv1touch cannot use: {UPDATE}", firmware_text(*v)),
-            Refusal::Io(e) => write!(f, "could not be read: {e}"),
+            Refusal::Silent => write!(f, "it sent nothing a FreeTouch dongle sends within {} s: another device on the same USB ID, so nothing was sent to it", IDENTIFY_WAIT.as_secs()),
+            Refusal::NoIdentity => write!(f, "it has FreeTouch firmware older than 3.0, which cv1touch cannot use: {UPDATE}"),
+            Refusal::Old(0) => write!(f, "it has FreeTouch firmware 3.0, which cv1touch cannot use (3.0 does not find the controllers' radio hopping by itself): {UPDATE}"),
+            Refusal::Old(v) => write!(f, "it has FreeTouch firmware {}, which cv1touch cannot use: {UPDATE}", firmware_text(*v)),
+            Refusal::Io(e) => write!(f, "it could not be opened: {e}{}", io_hint(e.kind())),
         }
     }
+}
+
+/// What to do about a port that could not be opened, by why.
+fn io_hint(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        #[cfg(unix)]
+        io::ErrorKind::PermissionDenied => "; install cv1touch's udev rule (docs/setup.md#device-access), then unplug the dongle and plug it back in",
+        #[cfg(windows)]
+        io::ErrorKind::PermissionDenied => "; another program has its COM port open (a serial terminal, firmware updater, or another cv1touch): close it",
+        io::ErrorKind::ResourceBusy => "; another program holds the port exclusively: close it",
+        _ => "",
+    }
+}
+
+/// Which controller radios are on USB, as (headset, FreeTouch dongle), from the system's device
+/// lists alone: no port is opened, so nothing is written to any device and none is held.
+pub fn radios_on_usb() -> (bool, bool) {
+    let headset = hid::headset_interface(0).is_some() || hid::headset_interface(1).is_some();
+    let dongle = serial::ports(VENDOR, PRODUCT)
+        .map(|ports| ports.iter().any(|p| named_freetouch(&p.name)))
+        .unwrap_or(false);
+    (headset, dongle)
 }
 
 /// Reads `link` until it shows a FreeTouch status record, writing nothing before that; asks for
@@ -202,7 +226,7 @@ struct FlashRead {
 /// What the dongle's status records have counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DongleStats {
-    /// Records the dongle could not queue over USB, as it last said.
+    /// Records the dongle could not queue over USB, since it was opened.
     pub drops: u32,
     /// Radio faults it recovered from, since it was opened.
     pub faults: u32,
@@ -221,9 +245,15 @@ struct Shared {
     /// Pairing outcomes (`freetouch::Status::pairing`) not yet waited for.
     pairing: Mutex<VecDeque<u32>>,
     pairing_ready: Condvar,
-    /// Each (session, reply slot) heard from, and the host time its newest report arrived.
-    seen: Mutex<BTreeMap<(u8, u8), u64>>,
-    drops: AtomicU32,
+    /// Each (session, reply slot) heard from, the host time its newest report arrived and that
+    /// report's signal strength (-dBm).
+    seen: Mutex<BTreeMap<(u8, u8), (u64, u8)>>,
+    /// The dongle's own drop count counts from its power-up: whether a status record has given
+    /// it yet, the last it gave, and what it has added since this host opened the dongle. Written
+    /// by the reader thread alone.
+    drops_seen: AtomicBool,
+    drops_last: AtomicU32,
+    drops_session: AtomicU32,
     faults: AtomicU32,
     stop: AtomicBool,
     gone: AtomicBool,
@@ -246,6 +276,17 @@ impl Shared {
         self.pairing_ready.notify_all();
     }
 
+    /// Adds what the dongle's drop count `raw` grew by since its last status record; its first is
+    /// a baseline, and a count lower than the last means the dongle restarted counting.
+    fn count_drops(&self, raw: u32) {
+        if self.drops_seen.swap(true, Ordering::Relaxed) {
+            let last = self.drops_last.load(Ordering::Relaxed);
+            let added = if raw >= last { raw - last } else { raw };
+            self.drops_session.fetch_add(added, Ordering::Relaxed);
+        }
+        self.drops_last.store(raw, Ordering::Relaxed);
+    }
+
     /// One record, read from bytes that arrived at `arrival_ns`.
     fn dispatch(&self, event: Event, arrival_ns: u64) {
         match event {
@@ -254,14 +295,14 @@ impl Shared {
                 self.seen
                     .lock()
                     .unwrap()
-                    .insert((input.session, input.slot), arrival_ns);
+                    .insert((input.session, input.slot), (arrival_ns, input.rssi));
                 if let Some(r) = freetouch::radio_report(input.session, &report) {
                     self.engine.push(r);
                     self.radio.push(r);
                 }
             }
             Event::Status(s) => {
-                self.drops.store(s.drops, Ordering::Relaxed);
+                self.count_drops(s.drops);
                 if let Some((poll_us, period_us)) = s.poll_clock() {
                     (self.hooks.clock)(arrival_ns, poll_us, Some(period_us));
                 } else if let Some(code) = s.fault() {
@@ -352,6 +393,12 @@ impl Dongle {
     pub fn start(link: Box<dyn Link>, hooks: Hooks, wait: Duration) -> Result<Dongle, Refusal> {
         let mut parser = Parser::new();
         let identity = identify(link.as_ref(), &mut parser, wait)?;
+        // A FreeTouch dongle from here on: stop any vibration a host that crashed left on
+        // (firmware 3.1 repeats the last).
+        [cmd::haptic(2, 0, 160), cmd::haptic(3, 0, 160)]
+            .iter()
+            .try_for_each(|c| link.write_all(c))
+            .map_err(Refusal::Io)?;
         let shared = Arc::new(Shared {
             link,
             write: Mutex::new(()),
@@ -363,7 +410,9 @@ impl Dongle {
             pairing: Mutex::new(VecDeque::new()),
             pairing_ready: Condvar::new(),
             seen: Mutex::new(BTreeMap::new()),
-            drops: AtomicU32::new(0),
+            drops_seen: AtomicBool::new(false),
+            drops_last: AtomicU32::new(0),
+            drops_session: AtomicU32::new(0),
             faults: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             gone: AtomicBool::new(false),
@@ -497,7 +546,7 @@ impl Dongle {
     /// The dongle's counts of lost records and radio faults.
     pub fn stats(&self) -> DongleStats {
         DongleStats {
-            drops: self.shared.drops.load(Ordering::Relaxed),
+            drops: self.shared.drops_session.load(Ordering::Relaxed),
             faults: self.shared.faults.load(Ordering::Relaxed),
         }
     }
@@ -546,7 +595,19 @@ impl Dongle {
     /// (`platform::now_ns`) its newest report arrived: after a pairing, the one that just came.
     pub fn seen(&self) -> Vec<(u8, u8, u64)> {
         let seen = self.shared.seen.lock().unwrap();
-        seen.iter().map(|(&(s, slot), &ns)| (s, slot, ns)).collect()
+        seen.iter()
+            .map(|(&(s, slot), &(ns, _))| (s, slot, ns))
+            .collect()
+    }
+
+    /// The reply slot and signal strength (-dBm) of the newest report from the controllers of
+    /// `session` (2 left, 3 right), if one arrived within `max_age_ns` of `now_ns`.
+    pub fn newest(&self, session: u8, now_ns: u64, max_age_ns: u64) -> Option<(u8, u8)> {
+        let seen = self.shared.seen.lock().unwrap();
+        seen.iter()
+            .filter(|((s, _), &(ns, _))| *s == session && now_ns.saturating_sub(ns) <= max_age_ns)
+            .max_by_key(|(_, &(ns, _))| ns)
+            .map(|(&(_, slot), &(_, rssi))| (slot, rssi))
     }
 
     /// The radio thread's reader: its own copy of every report.
@@ -691,14 +752,23 @@ mod tests {
         (hooks, clock, logs)
     }
 
+    /// What a dongle is sent once it has shown itself: both hands' vibration stopped.
+    fn haptics_stopped() -> Vec<u8> {
+        [cmd::haptic(2, 0, 160), cmd::haptic(3, 0, 160)].concat()
+    }
+
+    /// A started dongle, with what its start wrote forgotten.
     fn started(fake: &Arc<Fake>) -> Dongle {
         fake.feed(&identity(KNOWN_FIRMWARE));
-        Dongle::start(
+        let dongle = Dongle::start(
             Box::new(fake.clone()),
             hooks().0,
             Duration::from_millis(400),
         )
-        .unwrap()
+        .unwrap();
+        assert_eq!(*fake.written.lock().unwrap(), haptics_stopped());
+        fake.written.lock().unwrap().clear();
+        dongle
     }
 
     fn until(what: impl Fn() -> bool) {
@@ -732,13 +802,72 @@ mod tests {
         assert!(!named_freetouch("TinyUSB Device") && named_freetouch("FreeTouch dongle"));
     }
 
-    /// The identity sent when the port opens is enough: nothing is written to identify it.
+    /// The identity sent when the port opens is enough: nothing is written to identify it, and
+    /// once identified, the first write stops both hands' vibration.
     #[test]
     fn a_dongle_is_known_by_its_identity_without_a_write() {
         let fake = Arc::new(Fake::default());
-        let dongle = started(&fake);
+        fake.feed(&identity(KNOWN_FIRMWARE));
+        let dongle = Dongle::start(
+            Box::new(fake.clone()),
+            hooks().0,
+            Duration::from_millis(400),
+        )
+        .unwrap();
         assert_eq!(dongle.identity.address, ADDRESS);
-        assert!(fake.written.lock().unwrap().is_empty());
+        assert_eq!(*fake.written.lock().unwrap(), haptics_stopped());
+    }
+
+    /// A dongle whose first write fails is refused as unreadable.
+    #[test]
+    fn a_failed_first_write_refuses_the_dongle() {
+        struct Unwritable(Arc<Fake>);
+        impl Link for Unwritable {
+            fn read(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+                self.0.read(buf, timeout)
+            }
+            fn write_all(&self, _: &[u8]) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let fake = Arc::new(Fake::default());
+        fake.feed(&identity(KNOWN_FIRMWARE));
+        let result = Dongle::start(
+            Box::new(Unwritable(fake)),
+            hooks().0,
+            Duration::from_millis(400),
+        );
+        assert!(matches!(result, Err(Refusal::Io(_))));
+    }
+
+    /// Each refusal reads as a clause of its own, names no port, and says what to do.
+    #[test]
+    fn refusals_name_no_port_and_say_what_to_do() {
+        let texts = [
+            Refusal::Silent.to_string(),
+            Refusal::NoIdentity.to_string(),
+            Refusal::Old(0).to_string(),
+            Refusal::Old(0x0300).to_string(),
+            Refusal::Io(io::ErrorKind::PermissionDenied.into()).to_string(),
+            Refusal::Io(io::ErrorKind::ResourceBusy.into()).to_string(),
+            Refusal::Io(io::ErrorKind::NotFound.into()).to_string(),
+        ];
+        for t in &texts {
+            assert!(t.starts_with("it "), "{t}");
+            assert!(!t.contains("/dev/") && !t.contains("COM"), "{t}");
+            assert!(!t.contains('\u{2014}') && !t.contains('\u{2013}'), "{t}");
+        }
+        assert!(texts[0].contains("nothing was sent to it"));
+        for t in &texts[1..4] {
+            assert!(t.contains("FreeTouch 3.1 or later"), "{t}");
+        }
+        assert!(texts[3].contains("firmware 3.0,"), "{}", texts[3]);
+        #[cfg(unix)]
+        assert!(texts[4].ends_with("then unplug the dongle and plug it back in"));
+        #[cfg(windows)]
+        assert!(texts[4].ends_with("another cv1touch): close it"));
+        assert!(texts[5].ends_with("holds the port exclusively: close it"));
+        assert!(texts[6].starts_with("it could not be opened: ") && !texts[6].contains(';'));
     }
 
     /// A dongle that has shown a FreeTouch status but no identity is asked for it, once.
@@ -761,7 +890,10 @@ mod tests {
             Duration::from_millis(200),
         );
         assert!(dongle.is_ok());
-        assert_eq!(&*fake.written.lock().unwrap(), b"I");
+        assert_eq!(
+            *fake.written.lock().unwrap(),
+            [&b"I"[..], &haptics_stopped()].concat()
+        );
         // without an identity ever: firmware before 3.0
         let fake = Arc::new(Fake::default());
         fake.feed(&status(2, 0, 0, &[]));
@@ -1008,7 +1140,14 @@ mod tests {
         assert!(waited < Duration::from_secs(2), "{waited:?}");
     }
 
-    /// Faults the radio recovered from are counted and logged; drops are the dongle's own count.
+    /// A status record carrying the dongle's drop count `drops`.
+    fn with_drops(mut record: [u8; RECORD_SIZE], drops: u32) -> [u8; RECORD_SIZE] {
+        record[16..20].copy_from_slice(&drops.to_le_bytes());
+        record
+    }
+
+    /// Faults the radio recovered from are counted and logged; drops count from the first status
+    /// record, not from the dongle's power-up.
     #[test]
     fn faults_and_drops_are_counted() {
         let fake = Arc::new(Fake::default());
@@ -1016,29 +1155,69 @@ mod tests {
         let (hooks, _, logs) = hooks();
         let dongle =
             Dongle::start(Box::new(fake.clone()), hooks, Duration::from_millis(400)).unwrap();
-        let mut fault = status(1, 0, 3, &[]);
-        fault[16..20].copy_from_slice(&5u32.to_le_bytes());
-        fake.feed(&fault);
-        fake.feed(&status(1, 1, 0, &[])); // not a fault
-        fake.feed(&status(1, 0, 4, &[]));
+        // the first status record's count is the baseline
+        fake.feed(&with_drops(status(1, 0, 3, &[]), 5));
+        fake.feed(&with_drops(status(1, 1, 0, &[]), 7)); // not a fault
+        fake.feed(&with_drops(status(1, 0, 4, &[]), 7));
         until(|| dongle.stats().faults == 2);
         assert_eq!(
             dongle.stats(),
             DongleStats {
-                drops: 0,
+                drops: 2,
                 faults: 2
             }
         );
-        let mut clock = status(7, 1000, 19200, &[]);
-        clock[16..20].copy_from_slice(&9u32.to_le_bytes());
-        fake.feed(&clock);
-        until(|| dongle.stats().drops == 9);
+        fake.feed(&with_drops(status(7, 1000, 19200, &[]), 9));
+        until(|| dongle.stats().drops == 4);
         let logs = logs.lock().unwrap();
         assert_eq!(
             logs.iter().filter(|l| l.contains("faulted")).count(),
             2,
             "{logs:?}"
         );
+    }
+
+    /// Drops the dongle counted before this host opened it are not this session's, and a count
+    /// that falls (the dongle restarted counting) adds what it has counted since.
+    #[test]
+    fn drops_are_this_sessions_across_a_counter_reset() {
+        let fake = Arc::new(Fake::default());
+        let dongle = started(&fake);
+        for (i, drops) in [100, 103, 2, 6, 6].into_iter().enumerate() {
+            fake.feed(&with_drops(status(7, 1000 + i as u32, 19200, &[]), drops));
+        }
+        until(|| dongle.shared.drops_last.load(Ordering::Relaxed) == 6);
+        until(|| dongle.stats().drops == 3 + 2 + 4);
+        assert!(dongle.shared.drops_seen.load(Ordering::Relaxed));
+    }
+
+    /// The freshest report of a hand gives its slot and signal strength; older reports than the
+    /// age asked for, and the other hand's, do not.
+    #[test]
+    fn the_newest_report_of_a_hand_is_found() {
+        let fake = Arc::new(Fake::default());
+        let dongle = started(&fake);
+        let input = |slot: u8, rssi: u8| {
+            let mut r = freetouch::encode_input(&KEY, 1, 5000, 0, 3, slot, &[0; 25]);
+            r[15] = rssi;
+            fake.feed(&r);
+            until(|| dongle.seen().iter().any(|s| s.1 == slot));
+            let ns = dongle.seen().iter().find(|s| s.1 == slot).unwrap().2;
+            std::thread::sleep(Duration::from_millis(2));
+            ns
+        };
+        let first = input(1, 60);
+        let second = input(2, 45);
+        assert!(second > first);
+        let now = second + 1_000;
+        assert_eq!(dongle.newest(3, now, 1_000_000_000), Some((2, 45)));
+        assert_eq!(dongle.newest(2, now, 1_000_000_000), None);
+        assert_eq!(
+            dongle.newest(3, second + 2_000_000_000, 1_000_000_000),
+            None
+        );
+        assert_eq!(dongle.newest(3, now, now - first - 1), Some((2, 45)));
+        assert_eq!(dongle.seen().len(), 2);
     }
 
     /// With two controllers of one hand, a calibration's reads keep to the one that answered its
