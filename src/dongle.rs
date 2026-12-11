@@ -69,9 +69,10 @@ const COLLISION_MIN_HITS: u32 = 4;
 const COLLISION_HOLD_NS: u64 = 10_000_000_000;
 /// How long same-slot dozing-spare protection stays latched after the last interleaved empty flip.
 const DOZING_SPARE_HOLD_NS: u64 = 60_000_000_000;
-/// After sending `Z` (`PowerState(0)`), suppress motionless buttonless shutdown blips for this
-/// long so powering off idle controllers does not falsely wake sensor video.
-const SLEEP_HUSH_NS: u64 = 3_000_000_000;
+/// How long after `Z` (`PowerState(0)`) motionless, buttonless reports are held back: a Touch keeps
+/// reporting for about a minute before it powers off, and those reports must not look like a
+/// controller waking (or two jamming one slot). Motion or a button ends it at once.
+pub const SLEEP_HUSH_NS: u64 = 70_000_000_000;
 /// Raw gyro count threshold for motion (0.25 rad/s, matching OpenHMD's `CV1TOUCH_MOVING_GYRO`).
 const MOVING_GYRO_RAW: u16 = 235;
 
@@ -289,6 +290,27 @@ struct SeenReport {
     rssi: u8,
 }
 
+impl SeenReport {
+    fn new(arrival_ns: u64, rssi: u8) -> Self {
+        Self {
+            started_ns: arrival_ns,
+            last_ns: arrival_ns,
+            last_active_ns: 0,
+            last_moving_ns: 0,
+            last_mcu_ts: None,
+            last_was_empty: None,
+            doze_hits: 0,
+            doze_window_ns: 0,
+            dozing_spare_until_ns: 0,
+            active_hits: 0,
+            active_window_ns: 0,
+            active_collision_until_ns: 0,
+            seen_shared_slot: false,
+            rssi,
+        }
+    }
+}
+
 /// The controller's 32-bit microsecond MCU clock in a decrypted Touch report.
 fn report_mcu_ts(report: &[u8; freetouch::REPORT_SIZE]) -> u32 {
     u32::from_le_bytes([report[0], report[1], report[2], report[3]])
@@ -428,6 +450,18 @@ impl Shared {
                     if arrival_ns > hush_until || (!empty && (moving || buttons != 0)) {
                         self.sleep_hush_until_ns.store(0, Ordering::Release);
                     } else {
+                        // Only that the controller is still there, for `newest`: neither input
+                        // nor a collision.
+                        let mut seen = self.seen.lock().unwrap();
+                        let entry = seen
+                            .entry((input.session, input.slot))
+                            .or_insert_with(|| SeenReport::new(arrival_ns, input.rssi));
+                        if arrival_ns.saturating_sub(entry.last_ns) > STREAM_GAP_NS {
+                            entry.started_ns = arrival_ns;
+                        }
+                        entry.last_ns = arrival_ns;
+                        entry.last_was_empty = None;
+                        entry.rssi = input.rssi;
                         return;
                     }
                 }
@@ -435,22 +469,7 @@ impl Shared {
                     let mut seen = self.seen.lock().unwrap();
                     let entry = seen
                         .entry((input.session, input.slot))
-                        .or_insert(SeenReport {
-                            started_ns: arrival_ns,
-                            last_ns: arrival_ns,
-                            last_active_ns: 0,
-                            last_moving_ns: 0,
-                            last_mcu_ts: None,
-                            last_was_empty: None,
-                            doze_hits: 0,
-                            doze_window_ns: 0,
-                            dozing_spare_until_ns: 0,
-                            active_hits: 0,
-                            active_window_ns: 0,
-                            active_collision_until_ns: 0,
-                            seen_shared_slot: false,
-                            rssi: input.rssi,
-                        });
+                        .or_insert_with(|| SeenReport::new(arrival_ns, input.rssi));
                     if arrival_ns.saturating_sub(entry.last_ns) > STREAM_GAP_NS {
                         entry.started_ns = arrival_ns;
                     }
@@ -954,6 +973,16 @@ impl Dongle {
         let seen = self.shared.seen.lock().unwrap();
         seen.iter()
             .map(|(&(s, slot), r)| (s, slot, r.started_ns, r.last_ns))
+            .collect()
+    }
+
+    /// Like `seen_streams`, for the controllers that have sent input (not only doze beacons), as
+    /// `(session, reply slot, stream_start_ns, last_active_ns)`.
+    pub fn active_streams(&self) -> Vec<(u8, u8, u64, u64)> {
+        let seen = self.shared.seen.lock().unwrap();
+        seen.iter()
+            .filter(|(_, r)| r.last_active_ns != 0)
+            .map(|(&(s, slot), r)| (s, slot, r.started_ns, r.last_active_ns))
             .collect()
     }
 
@@ -1570,6 +1599,8 @@ mod tests {
             dongle.seen_streams(),
             [(3, 2, 10 * s, 10 * s + 100_000_000)]
         );
+        // doze beacons alone are not input
+        assert_eq!(dongle.active_streams(), []);
         // silence > STREAM_GAP_NS starts a fresh stream on the same slot
         p.push(&report(3));
         dongle.shared.dispatch(p.next_event().unwrap(), 12 * s);
@@ -2081,8 +2112,10 @@ mod tests {
         assert_eq!(out, [0xbb; 16]);
     }
 
-    /// `sleep_controllers` (`Z`) suppresses motionless buttonless shutdown blips for
-    /// `SLEEP_HUSH_NS`, while a button press or motion breaks the hush immediately.
+    /// `sleep_controllers` (`Z`) holds back motionless buttonless reports for `SLEEP_HUSH_NS`,
+    /// the minute a Touch keeps reporting before it powers off, even from two controllers sharing
+    /// a slot, while still noting that a controller is there; a button press or motion breaks
+    /// the hush immediately.
     #[test]
     fn sleep_controllers_hushes_motionless_shutdown_blips_but_passes_button_or_motion() {
         let fake = Arc::new(Fake::default());
@@ -2109,6 +2142,29 @@ mod tests {
             dongle.read_report(&mut [0; 64], Duration::ZERO).unwrap(),
             None
         );
+        // Most of a minute later, two motionless controllers interleave clocks on one slot:
+        // still held back, still heard, and no collision.
+        let late = now + 50_000_000_000;
+        for i in 0..8u32 {
+            let ts = if i % 2 == 0 { 500_000 } else { 9_000_000 } + i * 2000;
+            dongle.shared.dispatch(
+                Event::Report {
+                    input: input(10 + i),
+                    report: active_report(ts, 0),
+                },
+                late + u64::from(i) * 2_000_000,
+            );
+        }
+        assert_eq!(
+            dongle.read_report(&mut [0; 64], Duration::ZERO).unwrap(),
+            None
+        );
+        assert_eq!(
+            dongle.newest(2, late + 20_000_000, 2_000_000_000),
+            Some((1, 50))
+        );
+        assert_eq!(dongle.slot_collision(2, late + 20_000_000), None);
+        assert!(!dongle.same_slot_spare(2, late + 20_000_000));
         // Button press wakes immediately and clears the hush.
         let mut pressed = active_report(102_000, 0);
         pressed[16] = 0x01;
@@ -2117,7 +2173,7 @@ mod tests {
                 input: input(2),
                 report: pressed,
             },
-            now + 600_000_000,
+            late + 30_000_000,
         );
         assert!(dongle
             .read_report(&mut [0; 64], Duration::ZERO)

@@ -7841,6 +7841,54 @@ fn keep_controllers_awake(e: &Engine, controller_sleep_s: u32) {
 /// controllers on a FreeTouch dongle, so short breaks keep fast wake while long idle saves
 /// batteries and silences unused spares.
 const DONGLE_POWER_OFF_MIN_NS: u64 = 5 * 60 * 1_000_000_000;
+/// Power-off requests per idle stretch: a controller dozing on a slot it shares can miss one.
+const DONGLE_POWER_OFF_TRIES: u8 = 3;
+
+/// When to ask the controllers on a FreeTouch dongle to power off (`Z`) while nothing wants
+/// video: once idle for the wait, then again each `dongle::SLEEP_HUSH_NS` (the minute a Touch
+/// takes to power off) while one is still heard, up to `DONGLE_POWER_OFF_TRIES` requests.
+#[derive(Default)]
+struct DonglePowerOff {
+    idle_since: Option<u64>,
+    sent: u8,
+    last_ns: u64,
+}
+
+impl DonglePowerOff {
+    /// Which request (1 the first) to send now, if any; `heard` says whether a controller is
+    /// still on.
+    fn step(
+        &mut self,
+        idle: bool,
+        wait_ns: u64,
+        now: u64,
+        heard: impl FnOnce() -> bool,
+    ) -> Option<u8> {
+        if !idle {
+            *self = Self::default();
+            return None;
+        }
+        if self.sent >= DONGLE_POWER_OFF_TRIES {
+            return None;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        let due = if self.sent == 0 {
+            since.saturating_add(wait_ns)
+        } else {
+            self.last_ns.saturating_add(dongle::SLEEP_HUSH_NS)
+        };
+        if now < due {
+            return None;
+        }
+        if !heard() {
+            self.sent = DONGLE_POWER_OFF_TRIES;
+            return None;
+        }
+        self.sent += 1;
+        self.last_ns = now;
+        Some(self.sent)
+    }
+}
 
 /// The engine thread's loop for one open engine: OpenHMD's update (its own filter, the acquisition
 /// the tracker relies on, the headset, haptics), each controller's engine view for the radio
@@ -7870,8 +7918,7 @@ fn engine_loop(
     let mut video_idle = VideoIdle::default();
     let mut video_started = 0u64;
     let mut controller_sleep = opts.controller_idle_timeout_s;
-    let mut dongle_idle_since: Option<u64> = None;
-    let mut dongle_slept = false;
+    let mut dongle_power_off = DonglePowerOff::default();
     let mut logged_collision: [Option<u8>; 2] = [None; 2];
     keep_controllers_awake(e, controller_sleep);
     d.video_suspended.store(false, Ordering::Release);
@@ -8086,25 +8133,25 @@ fn engine_loop(
                 next_sensors = 0;
             }
             if let Some(dongle) = e.dongle() {
-                if wanted || controller_sleep == 0 {
-                    dongle_idle_since = None;
-                    dongle_slept = false;
-                } else if !dongle_slept {
-                    let since = *dongle_idle_since.get_or_insert(now);
-                    let wait_ns =
-                        (u64::from(controller_sleep) * 1_000_000_000).max(DONGLE_POWER_OFF_MIN_NS);
-                    if now.saturating_sub(since) >= wait_ns {
-                        let heard = dongle.newest(2, now, 2_000_000_000).is_some()
-                            || dongle.newest(3, now, 2_000_000_000).is_some();
-                        if heard {
-                            if let Err(err) = dongle.sleep_controllers() {
-                                log!("controller sleep: the FreeTouch dongle: {err}");
-                            } else {
-                                log!("controllers idle on FreeTouch dongle: powering them off");
-                            }
-                        }
-                        dongle_slept = true;
+                let wait_ns =
+                    (u64::from(controller_sleep) * 1_000_000_000).max(DONGLE_POWER_OFF_MIN_NS);
+                let heard = || {
+                    dongle.newest(2, now, 2_000_000_000).is_some()
+                        || dongle.newest(3, now, 2_000_000_000).is_some()
+                };
+                let idle = !wanted && controller_sleep != 0;
+                match dongle_power_off
+                    .step(idle, wait_ns, now, heard)
+                    .map(|n| (n, dongle.sleep_controllers()))
+                {
+                    Some((_, Err(err))) => log!("controller sleep: the FreeTouch dongle: {err}"),
+                    Some((1, Ok(()))) => {
+                        log!("controllers idle on FreeTouch dongle: powering them off")
                     }
+                    Some((_, Ok(()))) => {
+                        log!("a controller on the FreeTouch dongle is still on: powering it off again")
+                    }
+                    None => {}
                 }
             }
         }
@@ -31775,6 +31822,36 @@ mod tests {
             "invalidated startup verified accel bias must not be resurrected when controller A returns"
         );
         assert_eq!(biases.file.controllers[&key_a].verified_accel, None);
+    }
+
+    /// The controllers on a FreeTouch dongle are asked to power off once idle long enough, and
+    /// again each hush while one is still heard, at most `DONGLE_POWER_OFF_TRIES` times; anything
+    /// wanting video starts over.
+    #[test]
+    fn dongle_power_off_retries_while_a_controller_is_still_heard() {
+        let s = 1_000_000_000;
+        let hush = dongle::SLEEP_HUSH_NS;
+        let wait = 300 * s;
+        let mut p = DonglePowerOff::default();
+        assert_eq!(p.step(true, wait, 0, || true), None);
+        assert_eq!(p.step(true, wait, wait - 1, || true), None);
+        assert_eq!(p.step(true, wait, wait, || true), Some(1));
+        assert_eq!(p.step(true, wait, wait + hush - 1, || true), None);
+        assert_eq!(p.step(true, wait, wait + hush, || true), Some(2));
+        assert_eq!(p.step(true, wait, wait + 2 * hush, || true), Some(3));
+        assert_eq!(p.step(true, wait, wait + 9 * hush, || true), None);
+        // Wanted again: a fresh idle stretch; all off after the first request: no second one.
+        assert_eq!(p.step(false, wait, wait + 9 * hush, || true), None);
+        let t = wait + 10 * hush;
+        assert_eq!(p.step(true, wait, t, || true), None);
+        assert_eq!(p.step(true, wait, t + wait, || true), Some(1));
+        assert_eq!(p.step(true, wait, t + wait + hush, || false), None);
+        assert_eq!(p.step(true, wait, t + wait + 5 * hush, || true), None);
+        // Nothing heard when the wait ends: nothing sent.
+        let mut p = DonglePowerOff::default();
+        assert_eq!(p.step(true, wait, 0, || false), None);
+        assert_eq!(p.step(true, wait, wait, || false), None);
+        assert_eq!(p.step(true, wait, wait + hush, || true), None);
     }
 
     /// While `overlap` or `slot_ambiguous` is active, new verified biases are blocked from saving,

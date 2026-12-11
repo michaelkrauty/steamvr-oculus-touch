@@ -364,7 +364,7 @@ fn open_dongle() -> Result<(Dongle, PathBuf), String> {
 /// How long a dongle pairing is waited for: its own 60 s window, and some slack.
 const DONGLE_PAIR_LIMIT: Duration = Duration::from_secs(65);
 /// How long a newly paired controller is given to show which hand and slot it is.
-const DONGLE_SEEN_WAIT: Duration = Duration::from_secs(3);
+const DONGLE_SEEN_WAIT: Duration = Duration::from_secs(5);
 /// Slack before `STATUS_PAIRING = 2` when matching a freshly started controller stream, in case
 /// its first input report arrived just before the status record.
 const DONGLE_PAIR_SLACK_NS: u64 = 250_000_000;
@@ -401,32 +401,26 @@ fn session_hand(session: u8) -> Option<&'static str> {
     }
 }
 
-/// The one controller `(session, slot)` whose report stream started around or after `paired_ns`
-/// (when the dongle reported pairing success); None when none or several. Controllers that were
-/// already streaming before pairing are excluded, while a re-paired controller that went silent in
-/// pairing mode and reconnected on its old slot starts a new stream and matches. When
-/// `preferred_slot` was explicitly assigned with `Q`, prefer the unique newly active stream on
-/// that slot so already-paired controllers reconnecting after the pairing pause cannot mask the
-/// new controller.
+/// The one controller `(session, slot)` sending input on a stream that started around or after
+/// `paired_ns` (when the dongle reported pairing success); None when none or several. `streams`
+/// come from `Dongle::active_streams`, so a dozing controller's beacons never count. When `slot`
+/// was assigned with `Q`, only that slot counts: the controllers already paired reconnect after
+/// the pairing pause too, and a dozing one can be what ends the dongle's link search, so another
+/// slot never names the new controller.
 fn newly_active(
     streams: &[(u8, u8, u64, u64)],
     paired_ns: u64,
-    preferred_slot: Option<u8>,
+    slot: Option<u8>,
 ) -> Option<(&'static str, u8)> {
     let since = paired_ns.saturating_sub(DONGLE_PAIR_SLACK_NS);
-    if let Some(target) = preferred_slot {
-        let mut matched = streams.iter().filter(|&&(s, slot, started, last)| {
-            slot == target && session_hand(s).is_some() && started >= since && last >= since
-        });
-        if let (Some(&(s, slot, _, _)), None) = (matched.next(), matched.next()) {
-            return session_hand(s).map(|hand| (hand, slot));
-        }
-    }
-    let mut new = streams.iter().filter(|&&(s, _, started, last)| {
-        session_hand(s).is_some() && started >= since && last >= since
+    let mut new = streams.iter().filter(|&&(s, on, started, last_active)| {
+        session_hand(s).is_some()
+            && slot.is_none_or(|want| want == on)
+            && started >= since
+            && last_active >= since
     });
     match (new.next(), new.next()) {
-        (Some(&(s, slot, _, _)), None) => session_hand(s).map(|hand| (hand, slot)),
+        (Some(&(s, on, _, _)), None) => session_hand(s).map(|hand| (hand, on)),
         _ => None,
     }
 }
@@ -512,7 +506,7 @@ fn dongle_pair(
                 let seen = Instant::now();
                 let mut found = None;
                 while found.is_none() && seen.elapsed() < DONGLE_SEEN_WAIT {
-                    found = newly_active(&dongle.seen_streams(), paired_ns, slot);
+                    found = newly_active(&dongle.active_streams(), paired_ns, slot);
                     if found.is_none() {
                         thread::sleep(Duration::from_millis(50));
                     }
@@ -1074,8 +1068,9 @@ mod tests {
         assert_eq!(newly_active(&old, 10 * s, None), None);
         let both_new = [(2, 1, 10 * s, 11 * s), (3, 2, 10 * s, 11 * s)];
         assert_eq!(newly_active(&both_new, 10 * s, None), None);
-        // When an explicit slot was assigned with Q, already-paired controllers reconnecting on
-        // other slots after the pairing pause do not mask the newly paired controller.
+        // With a slot assigned by Q, only that slot names the new controller: an already-paired
+        // controller reconnecting on another slot after the pairing pause never does, even when
+        // it comes back first.
         let with_existing = [
             (2, 1, 10 * s, 11 * s),
             (3, 2, 10 * s, 11 * s),
@@ -1085,6 +1080,8 @@ mod tests {
             newly_active(&with_existing, 10 * s, Some(3)),
             Some(("left", 3))
         );
+        let right_came_first = [(3, 2, 10 * s, 10 * s + 50_000_000)];
+        assert_eq!(newly_active(&right_came_first, 10 * s, Some(3)), None);
     }
 
     #[test]
