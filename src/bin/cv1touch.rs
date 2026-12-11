@@ -1005,7 +1005,7 @@ fn daemon_checks(
         _ => {}
     }
     if let Some(note) = status::dongle_slot_collision_note(status) {
-        checks.push(("radio_slots", false, note));
+        checks.push(("radio_slots", true, format!("warning: {note}")));
     }
     if let Some(note) = status::other_headset_note(status) {
         checks.push(("headset", true, format!("warning: {note}")));

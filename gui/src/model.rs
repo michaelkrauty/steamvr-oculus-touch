@@ -168,11 +168,11 @@ pub const NOT_PAIRED: (&str, &str, Level) = (
     Level::Quiet,
 );
 
-/// Shown when two controllers of one hand are colliding on the same FreeTouch dongle reply slot.
+/// Shown while two awake controllers of one hand share one FreeTouch dongle reply slot.
 pub const SLOT_COLLISION: (&str, &str, Level) = (
     "Slot collision",
-    "Two controllers of this hand share one dongle slot.",
-    Level::Bad,
+    "Two controllers of this hand are awake on the same dongle slot.",
+    Level::Warning,
 );
 
 /// Whether two controllers of this hand are colliding on the same FreeTouch dongle reply slot.

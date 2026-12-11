@@ -483,11 +483,13 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 		return true;
 	}
 	if (ret < 0) {
-		state->retry_delay = state->retry_delay ? OHMD_MIN(state->retry_delay * 2, 60) : 1;
+		const unsigned int prev_delay = state->retry_delay;
+		const unsigned int max_delay = (overlap || overlap_read) ? 2 : 60;
+		state->retry_delay = prev_delay ? OHMD_MIN(prev_delay * 2, max_delay) : 1;
 		state->retry_time = completed + second * state->retry_delay;
 		/* A missed answer on wake-up is normal. Warn on the second failure,
 		 * then only when the failure changes. Keep the backoff even when quiet. */
-		if (state->retry_delay > 1 && (state->retry_delay == 2 || state->error != ret || state->reported_source != state->source ||
+		if (prev_delay > 0 && (prev_delay == 1 || state->error != ret || state->reported_source != state->source ||
 		    state->reported_failure.field != state->failure.field || state->reported_failure.reason != state->failure.reason)) {
 			LOGW("%s controller %s calibration: %s: %s; retrying in %u s. If this keeps happening, run cv1touch report and attach the file it writes to your bug report.",
 				touch->base.id == 1 ? "Right" : "Left", state->source ? state->source : "radio",

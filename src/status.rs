@@ -402,7 +402,7 @@ pub fn dongle_slot_collision_note(value: &serde_json::Value) -> Option<String> {
         .collect();
     (!parts.is_empty()).then(|| {
         format!(
-            "two controllers are colliding on the same FreeTouch dongle slot ({}); re-pair one with cv1touch pair so each gets its own slot, or remove the spare's battery",
+            "two controllers are awake on the same FreeTouch dongle slot ({}); tracking settles once the spare sleeps (~1 min), or re-pair one with cv1touch pair so each gets its own slot",
             parts.join(" and ")
         )
     })

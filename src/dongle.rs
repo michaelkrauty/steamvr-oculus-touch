@@ -34,9 +34,14 @@ pub const OLDEST_FIRMWARE: u32 = 0x0301;
 /// How long a dongle is given to show itself: it sends its identity when the port opens and its
 /// poll clock every 10 ms.
 const IDENTIFY_WAIT: Duration = Duration::from_secs(2);
-/// The dongle sends a read once and watches 50 polls (100 ms) for the reply; the host retries.
-const REPLY_WAIT: Duration = Duration::from_millis(100);
-const READ_TRIES: u32 = 10;
+/// The dongle sends one read per `R` command; re-send after 35 ms without a reply (up to ~1 s
+/// total) so contested slots recover quickly instead of sitting idle for 100 ms per missed poll.
+const REPLY_WAIT: Duration = Duration::from_millis(35);
+const READ_TRIES: u32 = 30;
+/// Minimum spacing between two matching calibration-hash reads when a dozing spare shares the
+/// active controller's reply slot: a dozing Touch only listens every 750 ms, so it cannot answer
+/// two reads 20 ms apart.
+const HASH_CONFIRM_GAP: Duration = Duration::from_millis(20);
 /// Reports kept for a reader that fell behind, about 1.2 s at both controllers' rate.
 const QUEUE: usize = 512;
 /// A silence longer than this starts a new report stream for a (session, slot) pair, so a
@@ -45,15 +50,28 @@ const STREAM_GAP_NS: u64 = 500_000_000;
 /// How long a slot with non-empty IMU reports counts as the active controller of its hand
 /// (suppressing dozing spares on other slots and pinning calibration reads to it).
 const ACTIVE_SLOT_HOLD_NS: u64 = 2_000_000_000;
+/// How long after a non-empty IMU report on the same slot empty doze beacons are suppressed.
+/// Long enough to drop 100% of a same-slot dozing spare's beacons with no warmup or expiry leaks,
+/// and short enough that a single controller entering doze still forwards a beacon within
+/// `hand::SLEEP_BEACON_WAIT_NS` (1.25 s; worst case 350 ms + 750 ms beacon period = 1.1 s).
+const EMPTY_SUPPRESS_HOLD_NS: u64 = 350_000_000;
 /// Maximum interval between opposite report kinds (active vs empty doze) on one `(session, slot)`
-/// that counts as a same-slot collision flip.
+/// or between consecutive non-empty reports checked for MCU clock interleaving.
 const COLLISION_FLIP_GAP_NS: u64 = 150_000_000;
-/// Window in which `COLLISION_MIN_HITS` rapid active/empty flips on one `(session, slot)` confirm
-/// two same-hand controllers are colliding on that reply slot.
+/// Tolerance (us) between MCU clock advance and host elapsed time for a single awake controller
+/// stream, matching OpenHMD's `touch_stream_continues`.
+const ACTIVE_CLOCK_TOL_US: i64 = 25_000;
+/// Window in which `COLLISION_MIN_HITS` interleaved events on one `(session, slot)` confirm two
+/// same-hand controllers share that reply slot.
 const COLLISION_WINDOW_NS: u64 = 2_000_000_000;
 const COLLISION_MIN_HITS: u32 = 4;
-/// How long a detected same-slot collision stays latched after the last colliding flip.
+/// How long an active two-controller same-slot collision stays latched after the last clock jump.
 const COLLISION_HOLD_NS: u64 = 10_000_000_000;
+/// How long same-slot dozing-spare protection stays latched after the last interleaved empty flip.
+const DOZING_SPARE_HOLD_NS: u64 = 60_000_000_000;
+/// After sending `Z` (`PowerState(0)`), suppress motionless buttonless shutdown blips for this
+/// long so powering off idle controllers does not falsely wake sensor video.
+const SLEEP_HUSH_NS: u64 = 3_000_000_000;
 /// Raw gyro count threshold for motion (0.25 rad/s, matching OpenHMD's `CV1TOUCH_MOVING_GYRO`).
 const MOVING_GYRO_RAW: u16 = 235;
 
@@ -238,6 +256,10 @@ struct FlashRead {
     request: (u8, u16, u16),
     sent: Instant,
     tries: u32,
+    /// When a dozing spare shares the active slot, hold the first 16-byte hash candidate until a
+    /// second read spaced at least `HASH_CONFIRM_GAP` later returns the same bytes.
+    confirm_hash: Option<([u8; 16], Instant)>,
+    confirm_sent: bool,
 }
 
 /// What the dongle's status records have counted.
@@ -255,11 +277,21 @@ struct SeenReport {
     last_ns: u64,
     last_active_ns: u64,
     last_moving_ns: u64,
+    last_mcu_ts: Option<u32>,
     last_was_empty: Option<bool>,
-    collision_hits: u32,
-    collision_window_ns: u64,
-    collision_until_ns: u64,
+    doze_hits: u32,
+    doze_window_ns: u64,
+    dozing_spare_until_ns: u64,
+    active_hits: u32,
+    active_window_ns: u64,
+    active_collision_until_ns: u64,
+    seen_shared_slot: bool,
     rssi: u8,
+}
+
+/// The controller's 32-bit microsecond MCU clock in a decrypted Touch report.
+fn report_mcu_ts(report: &[u8; freetouch::REPORT_SIZE]) -> u32 {
+    u32::from_le_bytes([report[0], report[1], report[2], report[3]])
 }
 
 /// Whether a decrypted 25-byte Touch report is an empty doze beacon (no timestamp, IMU, or
@@ -303,6 +335,9 @@ struct Shared {
     drops_last: AtomicU32,
     drops_session: AtomicU32,
     faults: AtomicU32,
+    /// Until this host monotonic timestamp (ns), motionless buttonless reports are suppressed so
+    /// `Z` (`PowerState(0)`) shutdown blips do not wake idle sensors.
+    sleep_hush_until_ns: std::sync::atomic::AtomicU64,
     stop: AtomicBool,
     gone: AtomicBool,
     reply_unread: AtomicBool,
@@ -360,6 +395,26 @@ impl Shared {
         (active.len() == 1).then(|| active[0].0)
     }
 
+    /// Whether `session` (2 left, 3 right) has a dozing spare on its active slot without two
+    /// awake controllers actively colliding on that slot: calibration hash reads then require two
+    /// agreeing replies spaced apart so the 750 ms dozing spare cannot hijack calibration.
+    fn needs_hash_confirm(&self, session: u8, slot: Option<u8>, now_ns: u64) -> bool {
+        let seen = self.seen.lock().unwrap();
+        let has_dozing_spare = seen.iter().any(|(&(s, sl), r)| {
+            s == session
+                && slot.is_none_or(|want| want == sl)
+                && (r.seen_shared_slot || now_ns <= r.dozing_spare_until_ns)
+                && r.last_active_ns != 0
+                && now_ns.saturating_sub(r.last_active_ns) <= ACTIVE_SLOT_HOLD_NS
+        });
+        let active_colliding = seen.iter().any(|(&(s, sl), r)| {
+            s == session
+                && slot.is_none_or(|want| want == sl)
+                && now_ns <= r.active_collision_until_ns
+        });
+        has_dozing_spare && !active_colliding
+    }
+
     /// One record, read from bytes that arrived at `arrival_ns`.
     fn dispatch(&self, event: Event, arrival_ns: u64) {
         match event {
@@ -367,6 +422,15 @@ impl Shared {
                 (self.hooks.clock)(arrival_ns, input.poll_us, None);
                 let empty = report_empty(&report);
                 let moving = report_moving(&report);
+                let buttons = report[16] & 0x0f;
+                let hush_until = self.sleep_hush_until_ns.load(Ordering::Acquire);
+                if hush_until != 0 {
+                    if arrival_ns > hush_until || (!empty && (moving || buttons != 0)) {
+                        self.sleep_hush_until_ns.store(0, Ordering::Release);
+                    } else {
+                        return;
+                    }
+                }
                 let suppress = {
                     let mut seen = self.seen.lock().unwrap();
                     let entry = seen
@@ -376,10 +440,15 @@ impl Shared {
                             last_ns: arrival_ns,
                             last_active_ns: 0,
                             last_moving_ns: 0,
+                            last_mcu_ts: None,
                             last_was_empty: None,
-                            collision_hits: 0,
-                            collision_window_ns: 0,
-                            collision_until_ns: 0,
+                            doze_hits: 0,
+                            doze_window_ns: 0,
+                            dozing_spare_until_ns: 0,
+                            active_hits: 0,
+                            active_window_ns: 0,
+                            active_collision_until_ns: 0,
+                            seen_shared_slot: false,
                             rssi: input.rssi,
                         });
                     if arrival_ns.saturating_sub(entry.last_ns) > STREAM_GAP_NS {
@@ -388,18 +457,48 @@ impl Shared {
                     if entry.last_was_empty.is_some_and(|prev| prev != empty)
                         && arrival_ns.saturating_sub(entry.last_ns) <= COLLISION_FLIP_GAP_NS
                     {
-                        if entry.collision_hits == 0
-                            || arrival_ns.saturating_sub(entry.collision_window_ns)
-                                > COLLISION_WINDOW_NS
+                        if entry.doze_hits == 0
+                            || arrival_ns.saturating_sub(entry.doze_window_ns) > COLLISION_WINDOW_NS
                         {
-                            entry.collision_window_ns = arrival_ns;
-                            entry.collision_hits = 1;
+                            entry.doze_window_ns = arrival_ns;
+                            entry.doze_hits = 1;
                         } else {
-                            entry.collision_hits = entry.collision_hits.saturating_add(1);
+                            entry.doze_hits = entry.doze_hits.saturating_add(1);
                         }
-                        if entry.collision_hits >= COLLISION_MIN_HITS {
-                            entry.collision_until_ns = arrival_ns.saturating_add(COLLISION_HOLD_NS);
+                        if entry.doze_hits >= COLLISION_MIN_HITS {
+                            entry.dozing_spare_until_ns =
+                                arrival_ns.saturating_add(DOZING_SPARE_HOLD_NS);
+                            entry.seen_shared_slot = true;
                         }
+                    }
+                    if !empty {
+                        let mcu_ts = report_mcu_ts(&report);
+                        if let Some(prev_ts) = entry.last_mcu_ts {
+                            let host_dt_ns = arrival_ns.saturating_sub(entry.last_active_ns);
+                            if entry.last_active_ns != 0 && host_dt_ns <= COLLISION_FLIP_GAP_NS {
+                                let dt_us = mcu_ts.wrapping_sub(prev_ts) as i32 as i64;
+                                let host_dt_us = (host_dt_ns / 1000) as i64;
+                                let is_repeat = dt_us == 0 && host_dt_us <= ACTIVE_CLOCK_TOL_US;
+                                let skew = (dt_us - host_dt_us).abs();
+                                if !is_repeat && (dt_us < 0 || skew > ACTIVE_CLOCK_TOL_US) {
+                                    if entry.active_hits == 0
+                                        || arrival_ns.saturating_sub(entry.active_window_ns)
+                                            > COLLISION_WINDOW_NS
+                                    {
+                                        entry.active_window_ns = arrival_ns;
+                                        entry.active_hits = 1;
+                                    } else {
+                                        entry.active_hits = entry.active_hits.saturating_add(1);
+                                    }
+                                    if entry.active_hits >= COLLISION_MIN_HITS {
+                                        entry.active_collision_until_ns =
+                                            arrival_ns.saturating_add(COLLISION_HOLD_NS);
+                                        entry.seen_shared_slot = true;
+                                    }
+                                }
+                            }
+                        }
+                        entry.last_mcu_ts = Some(mcu_ts);
                     }
                     entry.last_ns = arrival_ns;
                     entry.last_was_empty = Some(empty);
@@ -410,9 +509,9 @@ impl Shared {
                     if moving {
                         entry.last_moving_ns = arrival_ns;
                     }
-                    let same_slot_colliding = arrival_ns <= entry.collision_until_ns
-                        && entry.last_active_ns != 0
-                        && arrival_ns.saturating_sub(entry.last_active_ns) <= ACTIVE_SLOT_HOLD_NS;
+                    let same_slot_active = entry.last_active_ns != 0
+                        && arrival_ns.saturating_sub(entry.last_active_ns)
+                            <= EMPTY_SUPPRESS_HOLD_NS;
                     let other_slot_active = seen.iter().any(|(&(s, slot), other)| {
                         s == input.session
                             && slot != input.slot
@@ -420,7 +519,7 @@ impl Shared {
                             && arrival_ns.saturating_sub(other.last_active_ns)
                                 <= ACTIVE_SLOT_HOLD_NS
                     });
-                    empty && (other_slot_active || same_slot_colliding)
+                    empty && (other_slot_active || same_slot_active)
                 };
                 if !suppress {
                     if let Some(r) = freetouch::radio_report(input.session, &report) {
@@ -550,6 +649,7 @@ impl Dongle {
             drops_last: AtomicU32::new(0),
             drops_session: AtomicU32::new(0),
             faults: AtomicU32::new(0),
+            sleep_hush_until_ns: std::sync::atomic::AtomicU64::new(0),
             stop: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             reply_unread: AtomicBool::new(false),
@@ -622,25 +722,74 @@ impl Dongle {
                 request,
                 sent: Instant::now(),
                 tries: 1,
+                confirm_hash: None,
+                confirm_sent: false,
             });
             return Flash::Pending;
         };
         let replies: Vec<Reply> = self.shared.replies.lock().unwrap().drain(..).collect();
         let mut slots = self.shared.read_slot.lock().unwrap();
-        for reply in &replies {
-            if let Some(data) = flash_reply(reply.frame(), device_type, offset, length) {
-                if *slots[hand].get_or_insert(reply.slot) != reply.slot {
-                    continue;
+        let needs_confirm = offset == CALIBRATION_HASH_AT
+            && length == 16
+            && self
+                .shared
+                .needs_hash_confirm(device_type, slots[hand], crate::platform::now_ns());
+        if let Some((expected, first_at)) = r.confirm_hash {
+            if !r.confirm_sent {
+                if first_at.elapsed() < HASH_CONFIRM_GAP {
+                    return Flash::Pending;
                 }
-                out[..data.len()].copy_from_slice(data);
-                *read = None;
-                return Flash::Done;
+                if r.tries >= READ_TRIES || send().is_err() {
+                    *read = None;
+                    slots[hand] = None;
+                    return Flash::Failed;
+                }
+                r.tries += 1;
+                r.sent = Instant::now();
+                r.confirm_sent = true;
+                return Flash::Pending;
             }
-            if reply.frame().get(2) == Some(&device_type)
-                && !self.shared.reply_unread.swap(true, Ordering::Relaxed)
-            {
-                let hex: Vec<String> = reply.frame().iter().map(|b| format!("{b:02x}")).collect();
-                (self.shared.hooks.log)(&format!("FreeTouch dongle: a controller's reply to a calibration read is not laid out as cv1touch expects ({}); run cv1touch report and attach the file it writes to your bug report", hex.join(" ")));
+            for reply in &replies {
+                if let Some(data) = flash_reply(reply.frame(), device_type, offset, length) {
+                    if *slots[hand].get_or_insert(reply.slot) != reply.slot {
+                        continue;
+                    }
+                    if data == expected {
+                        out[..data.len()].copy_from_slice(data);
+                        *read = None;
+                        return Flash::Done;
+                    }
+                    if let Ok(next_hash) = <[u8; 16]>::try_from(data) {
+                        r.confirm_hash = Some((next_hash, Instant::now()));
+                        r.confirm_sent = false;
+                        return Flash::Pending;
+                    }
+                }
+            }
+        } else {
+            for reply in &replies {
+                if let Some(data) = flash_reply(reply.frame(), device_type, offset, length) {
+                    if *slots[hand].get_or_insert(reply.slot) != reply.slot {
+                        continue;
+                    }
+                    if needs_confirm {
+                        if let Ok(hash) = <[u8; 16]>::try_from(data) {
+                            r.confirm_hash = Some((hash, Instant::now()));
+                            r.confirm_sent = false;
+                            return Flash::Pending;
+                        }
+                    }
+                    out[..data.len()].copy_from_slice(data);
+                    *read = None;
+                    return Flash::Done;
+                }
+                if reply.frame().get(2) == Some(&device_type)
+                    && !self.shared.reply_unread.swap(true, Ordering::Relaxed)
+                {
+                    let hex: Vec<String> =
+                        reply.frame().iter().map(|b| format!("{b:02x}")).collect();
+                    (self.shared.hooks.log)(&format!("FreeTouch dongle: a controller's reply to a calibration read is not laid out as cv1touch expects ({}); run cv1touch report and attach the file it writes to your bug report", hex.join(" ")));
+                }
             }
         }
         if r.sent.elapsed() >= REPLY_WAIT {
@@ -726,7 +875,15 @@ impl Dongle {
 
     /// Asks the controllers on the dongle to power off (`Z`); a button wakes each.
     pub fn sleep_controllers(&self) -> io::Result<()> {
-        self.shared.send(&[&cmd::SLEEP])
+        let hush_until = crate::platform::now_ns().saturating_add(SLEEP_HUSH_NS);
+        self.shared
+            .sleep_hush_until_ns
+            .store(hush_until, Ordering::Release);
+        let res = self.shared.send(&[&cmd::SLEEP]);
+        if res.is_err() {
+            self.shared.sleep_hush_until_ns.store(0, Ordering::Release);
+        }
+        res
     }
 
     /// The dongle's counts of lost records and radio faults.
@@ -823,14 +980,28 @@ impl Dongle {
             .map(|(&(_, slot), r)| (slot, r.rssi))
     }
 
-    /// If two controllers of `session` (2 left, 3 right) were recently heard colliding on the
-    /// same reply slot, returns that slot.
+    /// If two awake controllers of `session` (2 left, 3 right) were recently heard actively
+    /// jamming the same reply slot, returns that slot. A dozing spare on the same slot is isolated
+    /// automatically and does not report a collision.
     pub fn slot_collision(&self, session: u8, now_ns: u64) -> Option<u8> {
         let seen = self.shared.seen.lock().unwrap();
         seen.iter()
-            .filter(|((s, _), r)| *s == session && now_ns <= r.collision_until_ns)
-            .max_by_key(|(_, r)| r.collision_until_ns)
+            .filter(|((s, _), r)| *s == session && now_ns <= r.active_collision_until_ns)
+            .max_by_key(|(_, r)| r.active_collision_until_ns)
             .map(|(&(_, slot), _)| slot)
+    }
+
+    /// Whether `session` (2 left, 3 right) recently saw another controller on the same reply slot
+    /// (either actively awake or a dozing spare), so calibration/bias verification should hold off.
+    pub fn same_slot_spare(&self, session: u8, now_ns: u64) -> bool {
+        let seen = self.shared.seen.lock().unwrap();
+        seen.iter().any(|(&(s, _), r)| {
+            s == session
+                && (now_ns <= r.active_collision_until_ns
+                    || (now_ns <= r.dozing_spare_until_ns
+                        && r.last_active_ns != 0
+                        && now_ns.saturating_sub(r.last_active_ns) <= ACTIVE_SLOT_HOLD_NS))
+        })
     }
 
     /// The radio thread's reader: its own copy of every report.
@@ -1721,16 +1892,17 @@ mod tests {
         assert_eq!(out, [0x33; 16]);
     }
 
-    /// Rapid active/empty interleaving on one `(session, slot)` detects a same-slot collision and
-    /// suppresses the spare's empty doze packets; a single controller going to sleep does not.
+    /// A dozing spare on the same `(session, slot)` is isolated silently from the very first empty
+    /// beacon (without triggering a user-facing `slot_collision`), enables `same_slot_spare` for
+    /// hash double-checking, and still lets a single controller going to sleep forward its beacon
+    /// after `EMPTY_SUPPRESS_HOLD_NS`. Two awake controllers with distinct MCU clocks on one slot
+    /// trigger `slot_collision`.
     #[test]
-    fn same_slot_collision_is_detected_and_suppresses_interleaved_doze_packets() {
+    fn same_slot_dozing_spare_is_isolated_silently_and_active_jamming_reports_collision() {
         let fake = Arc::new(Fake::default());
         let dongle = started(&fake);
-        let active = active_report(100_000, 400);
         let empty = [0u8; freetouch::REPORT_SIZE];
         let t0 = 1_000_000_000_000u64;
-        // Single controller transitioning active -> empty once: no collision.
         let input = |seq, poll_us| freetouch::Input {
             sequence: seq,
             poll_us,
@@ -1739,13 +1911,19 @@ mod tests {
             session: 2,
             uplink: [0; 34],
         };
+        // Active controller streams on slot 1; an empty beacon from a dozing spare on the SAME
+        // slot 2 ms later is dropped immediately (zero warmup leak).
         dongle.shared.dispatch(
             Event::Report {
                 input: input(1, 1000),
-                report: active,
+                report: active_report(100_000, 400),
             },
             t0,
         );
+        assert!(dongle
+            .read_report(&mut [0; 64], Duration::ZERO)
+            .unwrap()
+            .is_some());
         dongle.shared.dispatch(
             Event::Report {
                 input: input(2, 3000),
@@ -1753,11 +1931,25 @@ mod tests {
             },
             t0 + 2_000_000,
         );
+        assert_eq!(
+            dongle.read_report(&mut [0; 64], Duration::ZERO).unwrap(),
+            None,
+            "first same-slot empty beacon while active must be suppressed"
+        );
         assert_eq!(dongle.slot_collision(2, t0 + 2_000_000), None);
-        // Interleave active and empty on the same slot 4 more times (two controllers colliding).
+        assert!(!dongle.same_slot_spare(2, t0 + 2_000_000));
+
+        // Repeated active/empty interleaving marks `same_slot_spare` (for hash confirmation and
+        // bias-verification guarding) without raising a user-facing `slot_collision`.
         let mut t = t0 + 4_000_000;
+        let mut mcu_a = 104_000u32;
         for i in 0..6u32 {
-            let rep = if i % 2 == 0 { active } else { empty };
+            let rep = if i % 2 == 0 {
+                mcu_a += 4_000;
+                active_report(mcu_a, 400)
+            } else {
+                empty
+            };
             dongle.shared.dispatch(
                 Event::Report {
                     input: input(3 + i, 5000 + i * 2000),
@@ -1767,8 +1959,11 @@ mod tests {
             );
             t += 2_000_000;
         }
-        assert_eq!(dongle.slot_collision(2, t), Some(1));
-        // Drain queued reports, then verify another empty packet while active is fresh is dropped.
+        assert!(dongle.same_slot_spare(2, t));
+        assert_eq!(dongle.slot_collision(2, t), None);
+
+        // Once active stops for > EMPTY_SUPPRESS_HOLD_NS, a single controller entering sleep still
+        // forwards its empty beacon well within `SLEEP_BEACON_WAIT_NS`.
         while dongle
             .read_report(&mut [0; 64], Duration::ZERO)
             .unwrap()
@@ -1779,25 +1974,154 @@ mod tests {
                 input: input(20, 40_000),
                 report: empty,
             },
-            t + 2_000_000,
-        );
-        assert_eq!(
-            dongle.read_report(&mut [0; 64], Duration::ZERO).unwrap(),
-            None
-        );
-        // Once the active controller stops for > ACTIVE_SLOT_HOLD_NS, empty packets pass again so
-        // standby/sleep still works, and collision clears after COLLISION_HOLD_NS.
-        dongle.shared.dispatch(
-            Event::Report {
-                input: input(21, 50_000),
-                report: empty,
-            },
-            t + ACTIVE_SLOT_HOLD_NS + 10_000_000,
+            t + EMPTY_SUPPRESS_HOLD_NS + 10_000_000,
         );
         assert!(dongle
             .read_report(&mut [0; 64], Duration::ZERO)
             .unwrap()
             .is_some());
-        assert_eq!(dongle.slot_collision(2, t + COLLISION_HOLD_NS + 1), None);
+
+        // Two awake controllers with distinct MCU clocks interleaving on slot 1 trigger
+        // `slot_collision(2, ...) == Some(1)`, which clears after `COLLISION_HOLD_NS`.
+        let mut t2 = t + 1_000_000_000;
+        for i in 0..6u32 {
+            let ts = if i % 2 == 0 {
+                500_000 + i * 2_000
+            } else {
+                9_000_000 + i * 2_000
+            };
+            dongle.shared.dispatch(
+                Event::Report {
+                    input: input(30 + i, 60_000 + i * 2000),
+                    report: active_report(ts, 300),
+                },
+                t2,
+            );
+            t2 += 2_000_000;
+        }
+        assert_eq!(dongle.slot_collision(2, t2), Some(1));
+        assert!(dongle.same_slot_spare(2, t2));
+        assert_eq!(dongle.slot_collision(2, t2 + COLLISION_HOLD_NS + 1), None);
+    }
+
+    /// When a dozing spare shares the active controller's slot, a calibration-hash read requires
+    /// two matching replies spaced at least `HASH_CONFIRM_GAP` apart so a one-off reply from the
+    /// dozing spare cannot hijack calibration.
+    #[test]
+    fn same_slot_dozing_spare_hash_read_requires_spaced_confirmation() {
+        let fake = Arc::new(Fake::default());
+        let dongle = started(&fake);
+        let now = crate::platform::now_ns();
+        let empty = [0u8; freetouch::REPORT_SIZE];
+        let input = |seq, poll_us| freetouch::Input {
+            sequence: seq,
+            poll_us,
+            rssi: 50,
+            slot: 2,
+            session: 3,
+            uplink: [0; 34],
+        };
+        // Latch dozing-spare state on right slot 2 (without active two-controller clock jumps).
+        let mut t = now;
+        for i in 0..6u32 {
+            let rep = if i % 2 == 0 {
+                active_report(200_000 + i * 2_000, 300)
+            } else {
+                empty
+            };
+            dongle.shared.dispatch(
+                Event::Report {
+                    input: input(i, i * 2000),
+                    report: rep,
+                },
+                t,
+            );
+            t += 2_000_000;
+        }
+        assert!(dongle.same_slot_spare(3, t));
+        assert_eq!(dongle.slot_collision(3, t), None);
+
+        let mut out = [0u8; 16];
+        assert_eq!(
+            dongle.read_flash(3, CALIBRATION_HASH_AT, 16, &mut out),
+            Flash::Pending
+        );
+        // First reply is a lucky hijack from the dozing spare (0xaa): must NOT finish yet.
+        fake.feed(&reply_on_slot(3, 2, CALIBRATION_HASH_AT, 16, &[0xaa; 16]));
+        until(|| !dongle.shared.replies.lock().unwrap().is_empty());
+        assert_eq!(
+            dongle.read_flash(3, CALIBRATION_HASH_AT, 16, &mut out),
+            Flash::Pending
+        );
+        // Wait past HASH_CONFIRM_GAP so a fresh confirmation read goes out; active controller
+        // answers 0xbb (disagrees with 0xaa -> becomes new candidate).
+        std::thread::sleep(HASH_CONFIRM_GAP + Duration::from_millis(5));
+        assert_eq!(
+            dongle.read_flash(3, CALIBRATION_HASH_AT, 16, &mut out),
+            Flash::Pending
+        );
+        fake.feed(&reply_on_slot(3, 2, CALIBRATION_HASH_AT, 16, &[0xbb; 16]));
+        until(|| !dongle.shared.replies.lock().unwrap().is_empty());
+        assert_eq!(
+            dongle.read_flash(3, CALIBRATION_HASH_AT, 16, &mut out),
+            Flash::Pending
+        );
+        // Wait past HASH_CONFIRM_GAP again; active controller confirms 0xbb -> Done!
+        std::thread::sleep(HASH_CONFIRM_GAP + Duration::from_millis(5));
+        assert_eq!(
+            dongle.read_flash(3, CALIBRATION_HASH_AT, 16, &mut out),
+            Flash::Pending
+        );
+        fake.feed(&reply_on_slot(3, 2, CALIBRATION_HASH_AT, 16, &[0xbb; 16]));
+        until(|| !dongle.shared.replies.lock().unwrap().is_empty());
+        assert_eq!(
+            dongle.read_flash(3, CALIBRATION_HASH_AT, 16, &mut out),
+            Flash::Done
+        );
+        assert_eq!(out, [0xbb; 16]);
+    }
+
+    /// `sleep_controllers` (`Z`) suppresses motionless buttonless shutdown blips for
+    /// `SLEEP_HUSH_NS`, while a button press or motion breaks the hush immediately.
+    #[test]
+    fn sleep_controllers_hushes_motionless_shutdown_blips_but_passes_button_or_motion() {
+        let fake = Arc::new(Fake::default());
+        let dongle = started(&fake);
+        dongle.sleep_controllers().unwrap();
+        let now = crate::platform::now_ns();
+        let input = |seq| freetouch::Input {
+            sequence: seq,
+            poll_us: seq * 2000,
+            rssi: 50,
+            slot: 1,
+            session: 2,
+            uplink: [0; 34],
+        };
+        // Motionless, buttonless shutdown blip during Z burst is suppressed.
+        dongle.shared.dispatch(
+            Event::Report {
+                input: input(1),
+                report: active_report(100_000, 0),
+            },
+            now + 500_000_000,
+        );
+        assert_eq!(
+            dongle.read_report(&mut [0; 64], Duration::ZERO).unwrap(),
+            None
+        );
+        // Button press wakes immediately and clears the hush.
+        let mut pressed = active_report(102_000, 0);
+        pressed[16] = 0x01;
+        dongle.shared.dispatch(
+            Event::Report {
+                input: input(2),
+                report: pressed,
+            },
+            now + 600_000_000,
+        );
+        assert!(dongle
+            .read_report(&mut [0; 64], Duration::ZERO)
+            .unwrap()
+            .is_some());
     }
 }

@@ -406,6 +406,9 @@ struct Daemon {
     battery_logged: Mutex<[BatteryLog; 2]>,
     /// Per hand: another controller of the hand is sending too, so neither's biases are saved.
     stream_overlap: [AtomicBool; 2],
+    /// Per hand: another controller shares the FreeTouch dongle slot (awake or dozing spare), so
+    /// neither online bias verification nor new bias saves run while ambiguous.
+    slot_ambiguous: [AtomicBool; 2],
     overlap_bridges: [Mutex<cv1touch::track::overlap_bridge::OverlapBridge>; 2],
     /// Wakes the radio thread: new camera frames or bodies, or time to stop. It lives as long as
     /// the daemon, so a sensor thread never signals a closed (or reused) handle.
@@ -675,17 +678,17 @@ impl BiasMemory {
 
     /// Snapshots any tracking hand's current biases (and verified/invalidated accelerometer bias),
     /// except a hand with two controllers sending, whose tracker cannot be told whose they are.
+    /// Clearing a stale `verified_accel` is always recorded so a poisoned bias never returns.
     fn record(&mut self, p: &Pipeline, overlap: [bool; 2]) {
         for h in [HAND_LEFT, HAND_RIGHT] {
-            if !overlap[h] {
-                self.record_hand(p, h);
-            }
+            self.record_hand(p, h, !overlap[h]);
         }
     }
 
     /// Snapshots one non-overlapping hand's current biases into both the in-memory `file` snapshot
-    /// (used when reseeding a returning controller) and `pending` (for engine-thread disk merge).
-    fn record_hand(&mut self, p: &Pipeline, h: usize) {
+    /// (used when reseeding a returning controller) and `pending` (for engine-thread disk merge);
+    /// when `allow_save` is false, persists only stale `verified_accel` invalidations.
+    fn record_hand(&mut self, p: &Pipeline, h: usize, allow_save: bool) {
         let Some(key) = self.keys[h].clone() else {
             return;
         };
@@ -694,22 +697,25 @@ impl BiasMemory {
             .map_or(0, |d| d.as_secs());
         let verified = p.verified_accel_bias(h).map(|v| [v.x, v.y, v.z]);
         let invalidated = p.accel_bias_invalidated(h);
-        if let Some(v) = verified {
-            let changed_log = self.logged_verified[h].is_none_or(|prev| {
-                (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
-            });
-            if changed_log {
-                log!(
-                    "{}: verified accelerometer bias ({:+.3} {:+.3} {:+.3} m/s^2)",
-                    ["left", "right"][h],
-                    v[0],
-                    v[1],
-                    v[2]
-                );
-                self.logged_verified[h] = Some(v);
-                self.logged_invalidated[h] = false;
+        if allow_save {
+            if let Some(v) = verified {
+                let changed_log = self.logged_verified[h].is_none_or(|prev| {
+                    (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
+                });
+                if changed_log {
+                    log!(
+                        "{}: verified accelerometer bias ({:+.3} {:+.3} {:+.3} m/s^2)",
+                        ["left", "right"][h],
+                        v[0],
+                        v[1],
+                        v[2]
+                    );
+                    self.logged_verified[h] = Some(v);
+                    self.logged_invalidated[h] = false;
+                }
             }
-        } else if invalidated && !self.logged_invalidated[h] {
+        }
+        if verified.is_none() && invalidated && !self.logged_invalidated[h] {
             log!(
                 "{}: cleared stale verified accelerometer bias",
                 ["left", "right"][h]
@@ -719,9 +725,10 @@ impl BiasMemory {
         }
         let (verified_change, invalidated_from) = match verified {
             Some(v)
-                if self.saved_verified[h].is_none_or(|prev| {
-                    (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
-                }) =>
+                if allow_save
+                    && self.saved_verified[h].is_none_or(|prev| {
+                        (nalgebra::Vector3::from(v) - nalgebra::Vector3::from(prev)).norm() > 0.05
+                    }) =>
             {
                 self.saved_verified[h] = Some(v);
                 (Some(Some(v)), None)
@@ -731,10 +738,14 @@ impl BiasMemory {
             }
             _ => (None, None),
         };
-        let tracking = p.latest(h).filter(|s| s.output.tracking).map(|s| {
-            let (g, a) = (s.output.gyro_bias, s.output.accel_bias);
-            ([g.x, g.y, g.z], [a.x, a.y, a.z])
-        });
+        let tracking = allow_save
+            .then(|| {
+                p.latest(h).filter(|s| s.output.tracking).map(|s| {
+                    let (g, a) = (s.output.gyro_bias, s.output.accel_bias);
+                    ([g.x, g.y, g.z], [a.x, a.y, a.z])
+                })
+            })
+            .flatten();
         if tracking.is_some() || verified_change.is_some() {
             let update = track::biases::Update {
                 tracking,
@@ -750,6 +761,17 @@ impl BiasMemory {
                 }
             }
         }
+    }
+
+    /// Immediately queues any newly invalidated `verified_accel` (without waiting for the 30 s
+    /// periodic save or gating on overlap), so a poisoned bias is cleared on disk at once.
+    fn flush_invalidations(&mut self, p: &Pipeline) -> Option<BiasUpdates> {
+        for h in [HAND_LEFT, HAND_RIGHT] {
+            if self.saved_verified[h].is_some() && p.accel_bias_invalidated(h) {
+                self.record_hand(p, h, false);
+            }
+        }
+        self.take_changed()
     }
 
     fn forget_hand(&mut self, h: usize) {
@@ -4172,6 +4194,9 @@ fn begin_engine_session(d: &Daemon) {
     d.rec.write(recorder::ENGINE_SESSION, shm::now_ns(), &[]);
     for overlap in &d.stream_overlap {
         overlap.store(false, Ordering::Release);
+    }
+    for ambiguous in &d.slot_ambiguous {
+        ambiguous.store(false, Ordering::Release);
     }
     d.hmd_clock
         .lock()
@@ -7880,6 +7905,13 @@ fn engine_loop(
         let mut arrived = [None; 2];
         let mut published = false;
         for h in [HAND_LEFT, HAND_RIGHT] {
+            if let Some(dongle) = e.dongle() {
+                let session = if h == HAND_LEFT { 2 } else { 3 };
+                let ambiguous = dongle.same_slot_spare(session, now);
+                if d.slot_ambiguous[h].swap(ambiguous, Ordering::AcqRel) != ambiguous && radio {
+                    d.wake_radio();
+                }
+            }
             let read_from = shm::now_ns();
             let Some(c) = e.controller(h) else { continue };
             d.battery_reading(h, read_from, c.battery);
@@ -8085,7 +8117,7 @@ fn engine_loop(
                         let hand_name = ["left", "right"][h];
                         if let Some(slot) = col {
                             log!(
-                                "{hand_name}: two controllers are colliding on FreeTouch dongle slot {slot}; re-pair one with cv1touch pair so each gets its own slot, or remove the spare's battery"
+                                "{hand_name}: two controllers are awake on the same FreeTouch dongle slot ({slot}); tracking settles once the spare sleeps (~1 min), or re-pair one with cv1touch pair so each gets its own slot"
                             );
                         } else {
                             log!("{hand_name}: FreeTouch dongle slot collision cleared");
@@ -9003,12 +9035,19 @@ fn radio_main(
                     .stream_overlap
                     .each_ref()
                     .map(|o| o.load(Ordering::Acquire));
+                let ambiguous = d
+                    .slot_ambiguous
+                    .each_ref()
+                    .map(|a| a.load(Ordering::Acquire));
                 for h in [HAND_LEFT, HAND_RIGHT] {
-                    if overlap[h] && !pipe.overlap(h) {
-                        biases.record_hand(pipe, h);
+                    let was_blocked = pipe.overlap(h) || pipe.slot_ambiguous(h);
+                    let now_blocked = overlap[h] || ambiguous[h];
+                    if now_blocked && !was_blocked {
+                        biases.record_hand(pipe, h, true);
                     }
                     record_stream_overlap(d, h, overlap[h]);
                     pipe.set_overlap(h, overlap[h]);
+                    pipe.set_slot_ambiguous(h, ambiguous[h]);
                 }
                 if let Some(u) = biases.take_changed() {
                     queue_bias_updates(link, u);
@@ -9167,7 +9206,15 @@ fn radio_main(
                     .stream_overlap
                     .each_ref()
                     .map(|o| o.load(Ordering::Acquire));
-                if let Some(u) = biases.update(pipe, now, overlap) {
+                let ambiguous = d
+                    .slot_ambiguous
+                    .each_ref()
+                    .map(|a| a.load(Ordering::Acquire));
+                let blocked = [overlap[0] || ambiguous[0], overlap[1] || ambiguous[1]];
+                if let Some(u) = biases.flush_invalidations(pipe) {
+                    queue_bias_updates(link, u);
+                }
+                if let Some(u) = biases.update(pipe, now, blocked) {
                     queue_bias_updates(link, u);
                 }
                 sensors.reposing.tick(d, link, pipe, sensors.watch, now);
@@ -9200,11 +9247,17 @@ fn radio_main(
             next_stats = now + SENSOR_PUBLISH_NS;
         }
     }
+    let overlap = d
+        .stream_overlap
+        .each_ref()
+        .map(|o| o.load(Ordering::Acquire));
+    let ambiguous = d
+        .slot_ambiguous
+        .each_ref()
+        .map(|a| a.load(Ordering::Acquire));
     biases.record(
         pipe,
-        d.stream_overlap
-            .each_ref()
-            .map(|o| o.load(Ordering::Acquire)),
+        [overlap[0] || ambiguous[0], overlap[1] || ambiguous[1]],
     );
     if let Some(u) = biases.take_changed() {
         queue_bias_updates(link, u);
@@ -9387,8 +9440,12 @@ fn apply_body_change(
     match change {
         BodyChange::Install(b) => {
             let swapped = pipe.has_body(b.hand);
-            if swapped && !pipe.overlap(b.hand) {
-                biases.record_hand(pipe, b.hand);
+            if swapped {
+                biases.record_hand(
+                    pipe,
+                    b.hand,
+                    !pipe.overlap(b.hand) && !pipe.slot_ambiguous(b.hand),
+                );
                 if let Some(u) = biases.take_changed() {
                     queue_bias_updates(link, u);
                 }
@@ -9443,11 +9500,13 @@ fn apply_body_change(
             link.hands.request(b.hand);
         }
         BodyChange::Release { hand } => {
-            if !pipe.overlap(hand) {
-                biases.record_hand(pipe, hand);
-                if let Some(u) = biases.take_changed() {
-                    queue_bias_updates(link, u);
-                }
+            biases.record_hand(
+                pipe,
+                hand,
+                !pipe.overlap(hand) && !pipe.slot_ambiguous(hand),
+            );
+            if let Some(u) = biases.take_changed() {
+                queue_bias_updates(link, u);
             }
             biases.forget_hand(hand);
             pipe.remove_body(hand);
@@ -12457,6 +12516,7 @@ fn main() {
         ],
         battery_logged: Mutex::new([BatteryLog::EMPTY; 2]),
         stream_overlap: Default::default(),
+        slot_ambiguous: Default::default(),
         overlap_bridges: Default::default(),
         radio_wake: hid::Waker::new().expect("radio waker"),
         radio_on: AtomicBool::new(false),
@@ -15263,6 +15323,7 @@ mod tests {
             ],
             battery_logged: Mutex::new([BatteryLog::EMPTY; 2]),
             stream_overlap: Default::default(),
+            slot_ambiguous: Default::default(),
             overlap_bridges: Default::default(),
             radio_wake: hid::Waker::new().unwrap(),
             radio_on: AtomicBool::new(false),
@@ -31685,7 +31746,7 @@ mod tests {
         assert_eq!(pipe.verified_accel_bias(HAND_LEFT), None);
 
         // Pre-overlap transition records A's invalidation even if B arrives during overlap.
-        biases.record_hand(&pipe, HAND_LEFT);
+        biases.record_hand(&pipe, HAND_LEFT, true);
         pipe.set_overlap(HAND_LEFT, true);
         apply_body_change(
             &d,
@@ -31714,6 +31775,130 @@ mod tests {
             "invalidated startup verified accel bias must not be resurrected when controller A returns"
         );
         assert_eq!(biases.file.controllers[&key_a].verified_accel, None);
+    }
+
+    /// While `overlap` or `slot_ambiguous` is active, new verified biases are blocked from saving,
+    /// but clearing a stale verified accelerometer bias is flushed immediately so it cannot return.
+    #[test]
+    fn bias_memory_flushes_invalidation_while_blocking_saves_during_slot_ambiguity() {
+        use pipeline::HMD_SENSORS_REPORT;
+        let leds = synthetic_touch_leds();
+        let key = track::biases::key(HAND_LEFT, &leds);
+        let stale = [3.0, 0.0, 0.0];
+        let mut file = track::biases::BiasFile::default();
+        file.controllers.insert(
+            key.clone(),
+            track::biases::Entry {
+                gyro: [0.0; 3],
+                accel: stale,
+                verified_accel: Some(stale),
+                updated_unix_s: 100,
+            },
+        );
+        let mut pipe = Pipeline::new(pipeline::Options::default());
+        let target = nalgebra::Vector3::new(0.0, 1.0, 0.0);
+        let cam0_pose = test_look_at(nalgebra::Vector3::new(-2.0, 2.3, 1.8), target, true);
+        let cam1_pose = test_look_at(nalgebra::Vector3::new(2.0, 2.3, 1.8), target, false);
+        let cam_model = test_camera_model();
+        pipe.sensor("CAM0", cam_model, cam0_pose);
+        pipe.sensor("CAM1", cam_model, cam1_pose);
+        pipe.body(calib::DEVICE_LEFT, leds.clone(), nalgebra::Vector3::zeros());
+        pipe.set_slot_ambiguous(HAND_LEFT, true);
+        pipe.seed_verified_accel(HAND_LEFT, nalgebra::Vector3::from(stale));
+
+        let mut biases = BiasMemory {
+            file,
+            keys: [Some(key.clone()), None],
+            saved_verified: [Some(stale), None],
+            logged_verified: [Some(stale), None],
+            logged_invalidated: [false, false],
+            pending: BiasUpdates::new(),
+            next_save: 0,
+        };
+
+        // While ambiguous and not yet invalidated, `record` must not emit a new save.
+        biases.record(&pipe, [true, false]);
+        assert!(biases.take_changed().is_none());
+
+        // Drive tilt-gate refusals until the stale verified accel bias invalidates while ambiguous.
+        let pose = nalgebra::Isometry3::translation(0.0, 1.0, 0.0);
+        let make_frame = |serial: &str, cam_pose: &nalgebra::Isometry3<f64>, exp_ns: u64| {
+            let cam_from_obj = cam_pose.inverse() * pose;
+            let blobs: Vec<engine::Blob> = leds
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let pc = cam_from_obj * nalgebra::Point3::from(l.pos);
+                    if (cam_from_obj.rotation * l.dir).dot(&(-pc.coords)) / pc.coords.norm() < 0.3 {
+                        return None;
+                    }
+                    let uv = cam_model.project(&pc.coords)?;
+                    Some(engine::Blob {
+                        x: uv.x as f32,
+                        y: uv.y as f32,
+                        width: 3,
+                        height: 3,
+                        area: 9,
+                        led_id: (calib::DEVICE_LEFT << 8) | i as i32,
+                    })
+                })
+                .collect();
+            let mut serial_bytes = [0 as std::ffi::c_char; 32];
+            for (dst, b) in serial_bytes.iter_mut().zip(serial.bytes()) {
+                *dst = b as std::ffi::c_char;
+            }
+            let mut info = engine::FrameInfo {
+                serial: serial_bytes,
+                frame_start_host_ns: exp_ns,
+                exposure_valid: 1,
+                exposure_count: 1,
+                exposure_hmd_ts: (exp_ns / 1000) as u32,
+                n_devices: 1,
+                ..Default::default()
+            };
+            let (o, q) = calib::iso_to_xyzw(&cam_from_obj);
+            info.devices[0].device_id = calib::DEVICE_LEFT;
+            info.devices[0].match_flags = calib::capture::MATCH_GOOD | calib::capture::MATCH_STRONG;
+            info.devices[0].pose_valid = 1;
+            info.devices[0].cam_orient = o;
+            info.devices[0].cam_pos = q;
+            (info, blobs)
+        };
+        let mut cur_t = 1_000_000_000u64;
+        let mut next_frame = cur_t + 200_000_000;
+        for _ in 0..3000 {
+            cur_t += 2_000_000;
+            let mut raw = [0u8; 64];
+            raw[0] = HMD_SENSORS_REPORT;
+            raw[8..12].copy_from_slice(&((cur_t / 1000) as u32).to_le_bytes());
+            pipe.hmd_report(cur_t, &raw);
+            pipe.imu(
+                HAND_LEFT,
+                cur_t,
+                cur_t,
+                nalgebra::Vector3::zeros(),
+                nalgebra::Vector3::new(0.0, 9.80665, 0.0),
+            );
+            if cur_t >= next_frame {
+                let (info0, blobs0) = make_frame("CAM0", &cam0_pose, cur_t - 4_000_000);
+                let (info1, blobs1) = make_frame("CAM1", &cam1_pose, cur_t - 4_000_000);
+                pipe.frame(&info0, &blobs0);
+                pipe.frame(&info1, &blobs1);
+                next_frame += 20_000_000;
+                if pipe.accel_bias_invalidated(HAND_LEFT) {
+                    break;
+                }
+            }
+        }
+        assert!(pipe.accel_bias_invalidated(HAND_LEFT));
+
+        // Even though `slot_ambiguous` is still true, `flush_invalidations` clears the stale bias.
+        let flushed = biases
+            .flush_invalidations(&pipe)
+            .expect("stale verified bias invalidation must flush even while ambiguous");
+        assert_eq!(flushed[&key].verified_accel, Some(None));
+        assert_eq!(biases.file.controllers[&key].verified_accel, None);
+        assert!(biases.flush_invalidations(&pipe).is_none());
     }
 
     #[test]

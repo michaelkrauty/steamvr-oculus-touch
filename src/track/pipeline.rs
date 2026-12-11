@@ -513,6 +513,7 @@ pub struct Pipeline {
     clocks: [LinearClock; 2],
     trackers: [Option<Tracker>; 2],
     overlap: [bool; 2],
+    slot_ambiguous: [bool; 2],
     body_leds: [Option<std::sync::Arc<[Led]>>; 2],
     cams: BTreeMap<String, RegisteredCamera>,
     camera_slots: usize,
@@ -563,6 +564,7 @@ impl Pipeline {
             clocks: [LinearClock::default(), LinearClock::default()],
             trackers: [None, None],
             overlap: [false; 2],
+            slot_ambiguous: [false; 2],
             last_tracked: [None; 2],
             last_received: [0; 2],
             last_device_ns: [0; 2],
@@ -910,6 +912,23 @@ impl Pipeline {
         }
     }
 
+    /// Whether a spare controller shares this hand's radio slot (including a dozing spare).
+    pub fn slot_ambiguous(&self, hand: usize) -> bool {
+        self.slot_ambiguous.get(hand).copied().unwrap_or(false)
+    }
+
+    /// Marks whether another controller shares this hand's radio slot so online accelerometer
+    /// bias verification does not lock onto a mismatched factory calibration.
+    pub fn set_slot_ambiguous(&mut self, hand: usize, ambiguous: bool) {
+        if hand >= 2 {
+            return;
+        }
+        self.slot_ambiguous[hand] = ambiguous;
+        if let Some(tr) = &mut self.trackers[hand] {
+            tr.set_slot_ambiguous(ambiguous);
+        }
+    }
+
     /// A controller's LED model and factory IMU position; replaces any existing tracker for that hand.
     pub fn body(&mut self, device_id: i32, leds: Vec<Led>, imu_pos: Vector3<f64>) {
         let Some(hand) = device_hand(device_id) else {
@@ -940,6 +959,7 @@ impl Pipeline {
             tr.set_camera_active(cam.id, self.is_tracking_camera(cam.id));
         }
         tr.set_overlap(self.overlap[hand]);
+        tr.set_slot_ambiguous(self.slot_ambiguous[hand]);
         tr.parked_pose = parked;
         tr.parked_body = parked_body;
         tr.debug = self.opts.trace;

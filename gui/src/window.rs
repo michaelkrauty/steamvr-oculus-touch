@@ -289,9 +289,9 @@ pub fn alerts(snap: &Snapshot, daemon: Daemon, windows: bool) -> Vec<Alert> {
             .collect();
         if !colliding.is_empty() {
             out.push((
-                Level::Bad,
+                Level::Warning,
                 format!(
-                    "Two controllers are colliding on the same FreeTouch dongle slot ({}). Re-pair one so each gets its own slot, or remove the spare's battery.",
+                    "Two controllers are awake on the same FreeTouch dongle slot ({}). Tracking settles once the spare sleeps (~1 min), or re-pair one so each gets its own slot.",
                     colliding.join(" and ")
                 ),
                 Some(Fix::PairControllers),
@@ -2402,7 +2402,7 @@ mod tests {
     }
 
     #[test]
-    fn dongle_slot_collision_surfaces_bad_state_and_pair_fix() {
+    fn dongle_slot_collision_surfaces_warning_state_and_pair_fix() {
         let mut snap = Snapshot::default();
         snap.status = Some(json!({
             "mode": "calibrated",
@@ -2416,7 +2416,7 @@ mod tests {
         }));
         snap.doctor = Some(json!({
             "checks": [
-                {"name": "radio_slots", "ok": false, "detail": "two controllers are colliding on the same FreeTouch dongle slot (left (slot 1))"}
+                {"name": "radio_slots", "ok": true, "detail": "warning: two controllers are awake on the same FreeTouch dongle slot (left (slot 1))"}
             ]
         }));
         let status = snap.status.as_ref().unwrap();
@@ -2427,7 +2427,7 @@ mod tests {
             1,
             "doctor radio_slots check must not duplicate live alert: {list:?}"
         );
-        assert_eq!(list[0].0, Level::Bad);
+        assert_eq!(list[0].0, Level::Warning);
         assert!(list[0].1.contains("left (slot 1)"), "{}", list[0].1);
         assert_eq!(list[0].2, Some(Fix::PairControllers));
         assert_eq!(Fix::PairControllers.action(), Action::Pair);

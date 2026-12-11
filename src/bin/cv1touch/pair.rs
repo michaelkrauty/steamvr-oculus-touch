@@ -404,9 +404,24 @@ fn session_hand(session: u8) -> Option<&'static str> {
 /// The one controller `(session, slot)` whose report stream started around or after `paired_ns`
 /// (when the dongle reported pairing success); None when none or several. Controllers that were
 /// already streaming before pairing are excluded, while a re-paired controller that went silent in
-/// pairing mode and reconnected on its old slot starts a new stream and matches.
-fn newly_active(streams: &[(u8, u8, u64, u64)], paired_ns: u64) -> Option<(&'static str, u8)> {
+/// pairing mode and reconnected on its old slot starts a new stream and matches. When
+/// `preferred_slot` was explicitly assigned with `Q`, prefer the unique newly active stream on
+/// that slot so already-paired controllers reconnecting after the pairing pause cannot mask the
+/// new controller.
+fn newly_active(
+    streams: &[(u8, u8, u64, u64)],
+    paired_ns: u64,
+    preferred_slot: Option<u8>,
+) -> Option<(&'static str, u8)> {
     let since = paired_ns.saturating_sub(DONGLE_PAIR_SLACK_NS);
+    if let Some(target) = preferred_slot {
+        let mut matched = streams.iter().filter(|&&(s, slot, started, last)| {
+            slot == target && session_hand(s).is_some() && started >= since && last >= since
+        });
+        if let (Some(&(s, slot, _, _)), None) = (matched.next(), matched.next()) {
+            return session_hand(s).map(|hand| (hand, slot));
+        }
+    }
     let mut new = streams.iter().filter(|&&(s, _, started, last)| {
         session_hand(s).is_some() && started >= since && last >= since
     });
@@ -497,7 +512,7 @@ fn dongle_pair(
                 let seen = Instant::now();
                 let mut found = None;
                 while found.is_none() && seen.elapsed() < DONGLE_SEEN_WAIT {
-                    found = newly_active(&dongle.seen_streams(), paired_ns);
+                    found = newly_active(&dongle.seen_streams(), paired_ns, slot);
                     if found.is_none() {
                         thread::sleep(Duration::from_millis(50));
                     }
@@ -1046,19 +1061,30 @@ mod tests {
         let s = 1_000_000_000;
         // Left (session 2) streamed since t=2 s; right (session 3) starts right after pairing at 10 s.
         let streams = [(2, 1, 2 * s, 11 * s), (3, 2, 10 * s + 200_000_000, 11 * s)];
-        assert_eq!(newly_active(&streams, 10 * s), Some(("right", 2)));
+        assert_eq!(newly_active(&streams, 10 * s, None), Some(("right", 2)));
         // A re-paired controller that went silent during pairing and reconnected just before
         // STATUS_PAIRING = 2 (within slack) matches too.
         let streams = [(2, 1, 2 * s, 10 * s), (3, 2, 10 * s - 100_000_000, 10 * s)];
-        assert_eq!(newly_active(&streams, 10 * s), Some(("right", 2)));
+        assert_eq!(newly_active(&streams, 10 * s, None), Some(("right", 2)));
         // Another controller woken earlier during the 60 s pairing wait (t=6 s) is excluded.
         let streams = [(2, 1, 6 * s, 11 * s), (3, 2, 10 * s + 500_000_000, 11 * s)];
-        assert_eq!(newly_active(&streams, 10 * s), Some(("right", 2)));
+        assert_eq!(newly_active(&streams, 10 * s, None), Some(("right", 2)));
         // Nothing new, or more than one: unknown.
         let old = [(2, 1, 2 * s, 10 * s), (3, 2, 2 * s, 10 * s)];
-        assert_eq!(newly_active(&old, 10 * s), None);
+        assert_eq!(newly_active(&old, 10 * s, None), None);
         let both_new = [(2, 1, 10 * s, 11 * s), (3, 2, 10 * s, 11 * s)];
-        assert_eq!(newly_active(&both_new, 10 * s), None);
+        assert_eq!(newly_active(&both_new, 10 * s, None), None);
+        // When an explicit slot was assigned with Q, already-paired controllers reconnecting on
+        // other slots after the pairing pause do not mask the newly paired controller.
+        let with_existing = [
+            (2, 1, 10 * s, 11 * s),
+            (3, 2, 10 * s, 11 * s),
+            (2, 3, 10 * s + 100_000_000, 11 * s),
+        ];
+        assert_eq!(
+            newly_active(&with_existing, 10 * s, Some(3)),
+            Some(("left", 3))
+        );
     }
 
     #[test]

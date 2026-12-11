@@ -22,7 +22,7 @@ On the 5199, hold its button while plugging it in; when the drive `MDBT50QBOOT` 
 
 ## Pair the controllers
 
-Pair each controller with `cv1touch pair` or with **Settings → Pair controllers** in the desktop app (`cv1touch-gui`), as described in [setup](setup.md#pair-controllers). Pairing a controller to the dongle unpairs it from its headset. cv1touch remembers which controllers are paired to each radio and which reply slot (`1` to `4`) each uses on a dongle, in `radios.json` in its state directory, so pairing a spare pair assigns unused slots automatically and `auto` chooses the right radio. If two controllers of the same hand were previously paired onto the same slot, status, `cv1touch doctor` and the desktop app warn about the collision; re-pairing one controller moves it to a free slot.
+Pair each controller with `cv1touch pair` or with **Settings → Pair controllers** in the desktop app (`cv1touch-gui`), as described in [setup](setup.md#pair-controllers). Pairing a controller to the dongle unpairs it from its headset. cv1touch remembers which controllers are paired to each radio and which reply slot (`1` to `4`) each uses on a dongle, in `radios.json` in its state directory, so pairing a spare pair assigns unused slots automatically and `auto` chooses the right radio. If two controllers of the same hand were previously paired onto the same slot, cv1touch isolates a dozing spare automatically and settles once a second awake controller goes to sleep (~60 s); re-pairing one controller moves it to a free slot so both can stay awake together.
 
 ## Choose the radio
 
