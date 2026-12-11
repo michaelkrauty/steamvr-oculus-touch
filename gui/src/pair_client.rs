@@ -129,6 +129,8 @@ pub enum Event {
     Listening(Option<String>),
     Broadcast(Controller, String, bool, bool),
     Paired(Paired),
+    /// The controller a dongle paired on this slot connected and showed its hand.
+    Named(&'static str, u64),
     Error(String, bool),
     Done,
     Finished,
@@ -178,6 +180,7 @@ fn parse_event(line: &str) -> Option<Event> {
             })
         }
         "error" => Event::Error(text("message")?, v["recovery"].as_bool().unwrap_or(false)),
+        "named" => Event::Named(hand(&v["hand"])?, v["slot"].as_u64()?),
         "done" => Event::Done,
         _ => return None,
     })
@@ -456,6 +459,10 @@ fn run(
                     stopping = true;
                     stdin.take();
                     deadline = Instant::now() + cleanup;
+                } else if dongle.get() {
+                    // A dongle has no listening limit: its session ends once left idle, never
+                    // while controllers are still being paired.
+                    deadline = Instant::now() + Duration::from_secs(180) + cleanup;
                 }
             }
         } else if !warned_slow_cleanup && Instant::now() >= deadline {
@@ -681,5 +688,13 @@ mod tests {
         );
         assert_eq!(p.result, Err("timed out".into()));
         assert_eq!(parse_event(r#"{"event":"paired","hand":"left"}"#), None);
+        assert_eq!(
+            parse_event(r#"{"event":"named","hand":"left","slot":3}"#),
+            Some(Event::Named("left", 3))
+        );
+        assert_eq!(
+            parse_event(r#"{"event":"named","hand":"up","slot":3}"#),
+            None
+        );
     }
 }

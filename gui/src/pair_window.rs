@@ -18,6 +18,9 @@ pub const SIZE: [f32; 2] = [560.0, 400.0];
 pub const MIN_SIZE: [f32; 2] = [460.0, 340.0];
 /// How long a dongle waits for a controller in pairing mode.
 const DONGLE_WAIT: Duration = Duration::from_secs(60);
+/// How long a controller a dongle paired is shown connecting: it connects within seconds, or
+/// once the next pairing ends.
+const DONGLE_CONNECTING: Duration = Duration::from_secs(30);
 /// How long the headset listens before the session ends by itself.
 const HEADSET_LISTEN: Duration = Duration::from_secs(180);
 
@@ -98,8 +101,8 @@ pub(crate) struct State {
     pending: bool,
     /// When the dongle stops waiting for a controller in pairing mode.
     wait_until: Option<Instant>,
-    /// Controllers paired to a dongle in this session, with their slots when known.
-    paired: Vec<(String, Option<u64>)>,
+    /// Controllers paired to a dongle in this session: their hands once known, slots, and when.
+    paired: Vec<(Option<&'static str>, Option<u64>, Instant)>,
 }
 
 struct Offer {
@@ -108,14 +111,14 @@ struct Offer {
     also_paired: bool,
 }
 
-/// A controller a dongle paired, by the hand it names when it does.
-fn paired_line(hand: Option<&str>) -> String {
+/// A controller a dongle paired, by its hand once known, or as `connecting` until then.
+fn paired_line(hand: Option<&str>, connecting: bool) -> &'static str {
     match hand {
         Some("left") => "Left controller paired",
         Some(_) => "Right controller paired",
+        None if connecting => "Controller paired, connecting…",
         None => "Controller paired",
     }
-    .into()
 }
 
 fn choice(radio: &Radio) -> RadioChoice {
@@ -281,11 +284,21 @@ impl State {
                             }
                         }
                     }
-                    (Ok(()), None) => self.paired.push((paired_line(hand), slot)),
+                    (Ok(()), None) => self.paired.push((hand, slot, Instant::now())),
                     (Err(error), _) => self.errors.push(error),
                 }
                 if self.dongle() {
                     self.ready_for_dongle();
+                }
+            }
+            Event::Named(hand, slot) => {
+                if let Some(line) = self
+                    .paired
+                    .iter_mut()
+                    .rev()
+                    .find(|(named, on, _)| named.is_none() && *on == Some(slot))
+                {
+                    line.0 = Some(hand);
                 }
             }
             Event::Error(error, recovery) => {
@@ -659,10 +672,14 @@ fn dongle(ui: &mut Ui, state: &mut State, session: bool, action: &mut Option<Pai
         {
             *action = Some(PairAction::Send(state.send(Request::PairNext)));
         }
-        for (line, slot) in &state.paired {
+        for &(hand, slot, at) in &state.paired {
+            let connecting = hand.is_none() && session && at.elapsed() < DONGLE_CONNECTING;
             let row = ui.horizontal(|ui| {
                 dot(ui, Level::Good);
-                ui.label(line);
+                ui.label(paired_line(hand, connecting));
+                if connecting {
+                    ui.add(egui::Spinner::new());
+                }
             });
             if let Some(slot) = slot {
                 row.response.on_hover_text(format!("Radio slot {slot}"));
@@ -822,10 +839,36 @@ mod tests {
             result: Ok(()),
         }));
         assert!(!state.pending && state.listening && state.wait_until.is_none());
+        let lines = |state: &State| -> Vec<_> {
+            state
+                .paired
+                .iter()
+                .map(|&(hand, slot, _)| (hand, slot))
+                .collect()
+        };
+        assert_eq!(lines(&state), [(Some("right"), Some(1))]);
+        // A controller is paired before it connects; its line names its hand once it does,
+        // even after later pairings, and only the line of its own slot.
+        for slot in [2, 3] {
+            state.receive(Event::Paired(Paired {
+                controller: None,
+                hand: None,
+                slot: Some(slot),
+                result: Ok(()),
+            }));
+        }
+        state.receive(Event::Named("left", 2));
+        state.receive(Event::Named("left", 4));
         assert_eq!(
-            state.paired,
-            [("Right controller paired".to_owned(), Some(1))]
+            lines(&state),
+            [
+                (Some("right"), Some(1)),
+                (Some("left"), Some(2)),
+                (None, Some(3))
+            ]
         );
+        assert_eq!(paired_line(None, true), "Controller paired, connecting…");
+        assert_eq!(paired_line(None, false), "Controller paired");
         state.receive(Event::Paired(Paired {
             controller: None,
             hand: None,

@@ -111,7 +111,24 @@ fn note_event(note: Option<String>) -> Result<(), String> {
     })
 }
 
-/// Pairs controllers to a FreeTouch dongle, one `pair` command at a time.
+/// Tells the client the hand of each controller paired that has since connected. With `finish`,
+/// first gives the ones paired last until `DONGLE_CONNECT_NS` after their pairing to connect.
+fn emit_named(dongle: &Dongle, session: &mut DongleSession, finish: bool) -> Result<(), String> {
+    loop {
+        for (hand, slot) in session.name(dongle) {
+            emit(json!({"event":"named", "hand":hand, "slot":slot}))?;
+        }
+        if !finish || interrupted() || !session.connecting(cv1touch::platform::now_ns()) {
+            return Ok(());
+        }
+        dongle
+            .wait_pairing_event(Duration::from_millis(250))
+            .map_err(|e| format!("Lost the FreeTouch dongle: {e}"))?;
+    }
+}
+
+/// Pairs controllers to a FreeTouch dongle, one `pair` command at a time, and names each once it
+/// connects.
 fn dongle_events(
     commands: &mut Commands,
     usb: (bool, bool),
@@ -127,25 +144,30 @@ fn dongle_events(
     emit(json!({"event":"status", "message":DONGLE_REPLACES}))?;
     let invalid =
         || emit(json!({"event":"error", "fatal":false, "message":"Invalid pairing command."}));
+    let mut session = DongleSession::default();
     loop {
         if interrupted() {
             return Err("Pairing was interrupted.".into());
         }
-        let slot = match commands.next() {
-            Ok(Some(Command::Stop)) | Err(TryRecvError::Disconnected) => return Ok(()),
+        let requested = match commands.next() {
+            Ok(Some(Command::Stop)) | Err(TryRecvError::Disconnected) => {
+                return emit_named(&dongle, &mut session, true);
+            }
             Ok(Some(Command::PairNext(slot))) => slot,
             Ok(_) => {
                 invalid()?;
                 continue;
             }
             Err(TryRecvError::Empty) => {
-                // Waits for the next command, and notices an unplug.
+                // Waits for the next command and notices an unplug.
                 dongle
                     .wait_pairing_event(Duration::from_millis(250))
                     .map_err(|e| format!("Lost the FreeTouch dongle: {e}"))?;
+                emit_named(&dongle, &mut session, false)?;
                 continue;
             }
         };
+        let slot = session.slot(&dongle, requested);
         let mut stopping = false;
         let cancelled = || loop {
             if interrupted() {
@@ -163,14 +185,9 @@ fn dongle_events(
         };
         let listening = || emit(json!({"event":"listening", "message":DONGLE_ASK}));
         match dongle_pair(&dongle, slot, cancelled, listening)? {
-            DonglePairing::Paired(found) => {
-                let mut event = json!({"event":"paired", "ok":true});
-                if let Some((hand, slot)) = found {
-                    record_dongle(&dongle, hand, slot);
-                    event["hand"] = json!(hand);
-                    event["slot"] = json!(slot);
-                }
-                emit(event)?;
+            DonglePairing::Paired(paired_ns) => {
+                session.paired(slot, paired_ns);
+                emit(json!({"event":"paired", "ok":true, "slot":slot}))?;
             }
             DonglePairing::Failed(why) => emit(json!({"event":"paired", "ok":false, "error":why}))?,
             DonglePairing::Cancelled => {

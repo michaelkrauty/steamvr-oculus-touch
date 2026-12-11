@@ -71,8 +71,10 @@ const COLLISION_HOLD_NS: u64 = 10_000_000_000;
 const DOZING_SPARE_HOLD_NS: u64 = 60_000_000_000;
 /// How long after `Z` (`PowerState(0)`) motionless, buttonless reports are held back: a Touch keeps
 /// reporting for about a minute before it powers off, and those reports must not look like a
-/// controller waking (or two jamming one slot). Motion or a button ends it at once.
-pub const SLEEP_HUSH_NS: u64 = 70_000_000_000;
+/// controller waking (or two jamming one slot). A button ends it at once, and so does motion
+/// that lasts `HUSH_MOTION_NS`; a controller the request woke can report a moment of it.
+const SLEEP_HUSH_NS: u64 = 70_000_000_000;
+const HUSH_MOTION_NS: u64 = 150_000_000;
 /// Raw gyro count threshold for motion (0.25 rad/s, matching OpenHMD's `CV1TOUCH_MOVING_GYRO`).
 const MOVING_GYRO_RAW: u16 = 235;
 
@@ -288,6 +290,8 @@ struct SeenReport {
     active_collision_until_ns: u64,
     seen_shared_slot: bool,
     rssi: u8,
+    /// When the run of motion this controller is in began, while a hush is on.
+    hush_motion_ns: u64,
 }
 
 impl SeenReport {
@@ -307,6 +311,7 @@ impl SeenReport {
             active_collision_until_ns: 0,
             seen_shared_slot: false,
             rssi,
+            hush_motion_ns: 0,
         }
     }
 }
@@ -447,15 +452,21 @@ impl Shared {
                 let buttons = report[16] & 0x0f;
                 let hush_until = self.sleep_hush_until_ns.load(Ordering::Acquire);
                 if hush_until != 0 {
-                    if arrival_ns > hush_until || (!empty && (moving || buttons != 0)) {
-                        self.sleep_hush_until_ns.store(0, Ordering::Release);
-                    } else {
+                    let mut seen = self.seen.lock().unwrap();
+                    let entry = seen
+                        .entry((input.session, input.slot))
+                        .or_insert_with(|| SeenReport::new(arrival_ns, input.rssi));
+                    if !moving {
+                        entry.hush_motion_ns = 0;
+                    } else if entry.hush_motion_ns == 0 {
+                        entry.hush_motion_ns = arrival_ns;
+                    }
+                    let woken = buttons != 0
+                        || (moving
+                            && arrival_ns.saturating_sub(entry.hush_motion_ns) >= HUSH_MOTION_NS);
+                    if arrival_ns <= hush_until && !woken {
                         // Only that the controller is still there, for `newest`: neither input
                         // nor a collision.
-                        let mut seen = self.seen.lock().unwrap();
-                        let entry = seen
-                            .entry((input.session, input.slot))
-                            .or_insert_with(|| SeenReport::new(arrival_ns, input.rssi));
                         if arrival_ns.saturating_sub(entry.last_ns) > STREAM_GAP_NS {
                             entry.started_ns = arrival_ns;
                         }
@@ -464,6 +475,15 @@ impl Shared {
                         entry.rssi = input.rssi;
                         return;
                     }
+                    entry.hush_motion_ns = 0;
+                    drop(seen);
+                    // Unless a newer `Z` set another hush meanwhile.
+                    let _ = self.sleep_hush_until_ns.compare_exchange(
+                        hush_until,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                 }
                 let suppress = {
                     let mut seen = self.seen.lock().unwrap();
@@ -976,16 +996,6 @@ impl Dongle {
             .collect()
     }
 
-    /// Like `seen_streams`, for the controllers that have sent input (not only doze beacons), as
-    /// `(session, reply slot, stream_start_ns, last_active_ns)`.
-    pub fn active_streams(&self) -> Vec<(u8, u8, u64, u64)> {
-        let seen = self.shared.seen.lock().unwrap();
-        seen.iter()
-            .filter(|(_, r)| r.last_active_ns != 0)
-            .map(|(&(s, slot), r)| (s, slot, r.started_ns, r.last_active_ns))
-            .collect()
-    }
-
     /// The reply slot and signal strength (-dBm) of the newest report from the controllers of
     /// `session` (2 left, 3 right), if one arrived within `max_age_ns` of `now_ns`.
     /// Prefers an active (non-empty IMU) slot over a dozing spare when both are heard.
@@ -1009,15 +1019,32 @@ impl Dongle {
             .map(|(&(_, slot), r)| (slot, r.rssi))
     }
 
-    /// If two awake controllers of `session` (2 left, 3 right) were recently heard actively
-    /// jamming the same reply slot, returns that slot. A dozing spare on the same slot is isolated
+    /// If two awake controllers were recently heard on the reply slot of the controllers of
+    /// `session` (2 left, 3 right), returns that slot: two of that hand jamming it, or one of each
+    /// hand, whose replies collide just the same. A dozing spare on the same slot is isolated
     /// automatically and does not report a collision.
     pub fn slot_collision(&self, session: u8, now_ns: u64) -> Option<u8> {
         let seen = self.shared.seen.lock().unwrap();
-        seen.iter()
+        let awake = |r: &SeenReport| {
+            r.last_active_ns != 0 && now_ns.saturating_sub(r.last_active_ns) <= ACTIVE_SLOT_HOLD_NS
+        };
+        let jammed = seen
+            .iter()
             .filter(|((s, _), r)| *s == session && now_ns <= r.active_collision_until_ns)
             .max_by_key(|(_, r)| r.active_collision_until_ns)
-            .map(|(&(_, slot), _)| slot)
+            .map(|(&(_, slot), _)| slot);
+        jammed.or_else(|| {
+            let other = match session {
+                2 => 3,
+                3 => 2,
+                _ => return None,
+            };
+            seen.iter()
+                .find(|&(&(s, slot), r)| {
+                    s == session && awake(r) && seen.get(&(other, slot)).is_some_and(awake)
+                })
+                .map(|(&(_, slot), _)| slot)
+        })
     }
 
     /// Whether `session` (2 left, 3 right) recently saw another controller on the same reply slot
@@ -1599,8 +1626,6 @@ mod tests {
             dongle.seen_streams(),
             [(3, 2, 10 * s, 10 * s + 100_000_000)]
         );
-        // doze beacons alone are not input
-        assert_eq!(dongle.active_streams(), []);
         // silence > STREAM_GAP_NS starts a fresh stream on the same slot
         p.push(&report(3));
         dongle.shared.dispatch(p.next_event().unwrap(), 12 * s);
@@ -2112,6 +2137,36 @@ mod tests {
         assert_eq!(out, [0xbb; 16]);
     }
 
+    /// A left and a right controller awake on one reply slot collide like two of one hand: both
+    /// hands report it. Awake on different slots, or one of them dozing, they do not.
+    #[test]
+    fn awake_controllers_of_both_hands_on_one_slot_report_a_collision() {
+        let fake = Arc::new(Fake::default());
+        let dongle = started(&fake);
+        let t0 = 1_000_000_000_000u64;
+        let send = |session, slot, report, at| {
+            let input = freetouch::Input {
+                sequence: 1,
+                poll_us: 1000,
+                rssi: 50,
+                slot,
+                session,
+                uplink: [0; 34],
+            };
+            dongle.shared.dispatch(Event::Report { input, report }, at);
+        };
+        send(2, 3, active_report(100_000, 0), t0);
+        send(3, 2, active_report(200_000, 0), t0 + 1_000_000);
+        send(3, 3, [0; freetouch::REPORT_SIZE], t0 + 2_000_000);
+        assert_eq!(dongle.slot_collision(2, t0 + 3_000_000), None);
+        assert_eq!(dongle.slot_collision(3, t0 + 3_000_000), None);
+        send(3, 3, active_report(300_000, 0), t0 + 4_000_000);
+        assert_eq!(dongle.slot_collision(2, t0 + 5_000_000), Some(3));
+        assert_eq!(dongle.slot_collision(3, t0 + 5_000_000), Some(3));
+        // Once one of them has been quiet for a while, it is over.
+        assert_eq!(dongle.slot_collision(2, t0 + 3_000_000_000), None);
+    }
+
     /// `sleep_controllers` (`Z`) holds back motionless buttonless reports for `SLEEP_HUSH_NS`,
     /// the minute a Touch keeps reporting before it powers off, even from two controllers sharing
     /// a slot, while still noting that a controller is there; a button press or motion breaks
@@ -2165,6 +2220,18 @@ mod tests {
         );
         assert_eq!(dongle.slot_collision(2, late + 20_000_000), None);
         assert!(!dongle.same_slot_spare(2, late + 20_000_000));
+        // A moment of motion, as a controller the request woke can report, is held back too.
+        dongle.shared.dispatch(
+            Event::Report {
+                input: input(20),
+                report: active_report(520_000, 2000),
+            },
+            late + 25_000_000,
+        );
+        assert_eq!(
+            dongle.read_report(&mut [0; 64], Duration::ZERO).unwrap(),
+            None
+        );
         // Button press wakes immediately and clears the hush.
         let mut pressed = active_report(102_000, 0);
         pressed[16] = 0x01;
@@ -2179,5 +2246,28 @@ mod tests {
             .read_report(&mut [0; 64], Duration::ZERO)
             .unwrap()
             .is_some());
+        // Motion that lasts, as when a controller is picked up, ends the hush too.
+        dongle.sleep_controllers().unwrap();
+        let now = crate::platform::now_ns();
+        let mut passed = None;
+        for i in 0..20u32 {
+            let at = now + u64::from(i) * 10_000_000;
+            dongle.shared.dispatch(
+                Event::Report {
+                    input: input(30 + i),
+                    report: active_report(600_000 + i * 10_000, 2000),
+                },
+                at,
+            );
+            if dongle
+                .read_report(&mut [0; 64], Duration::ZERO)
+                .unwrap()
+                .is_some()
+            {
+                passed = Some(at - now);
+                break;
+            }
+        }
+        assert_eq!(passed, Some(HUSH_MOTION_NS));
     }
 }

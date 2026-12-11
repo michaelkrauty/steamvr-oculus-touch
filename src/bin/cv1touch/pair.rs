@@ -363,11 +363,12 @@ fn open_dongle() -> Result<(Dongle, PathBuf), String> {
 
 /// How long a dongle pairing is waited for: its own 60 s window, and some slack.
 const DONGLE_PAIR_LIMIT: Duration = Duration::from_secs(65);
-/// How long a newly paired controller is given to show which hand and slot it is.
-const DONGLE_SEEN_WAIT: Duration = Duration::from_secs(5);
 /// Slack before `STATUS_PAIRING = 2` when matching a freshly started controller stream, in case
-/// its first input report arrived just before the status record.
+/// its first report arrived just before the status record.
 const DONGLE_PAIR_SLACK_NS: u64 = 250_000_000;
+/// How long a newly paired controller can take to connect: after a pairing the dongle sweeps
+/// its channels for up to about 11 s before it hears a controller again.
+const DONGLE_CONNECT_NS: u64 = 15_000_000_000;
 
 const DONGLE_NORMAL: &str = "nothing to do: a FreeTouch dongle does not stay in pairing mode";
 const DONGLE_UNLISTED: &str = "A FreeTouch dongle does not list the controllers paired to it.";
@@ -385,8 +386,8 @@ const DONGLE_STILL_LISTENING: &str =
 /// How one dongle pairing ended.
 #[derive(Debug, PartialEq, Eq)]
 enum DonglePairing {
-    /// Paired; the hand and reply slot of the controller, when it showed itself.
-    Paired(Option<(&'static str, u8)>),
+    /// Paired, as the dongle said at this host time (`platform::now_ns`).
+    Paired(u64),
     Failed(&'static str),
     /// Given up before the dongle said how it ended.
     Cancelled,
@@ -401,26 +402,18 @@ fn session_hand(session: u8) -> Option<&'static str> {
     }
 }
 
-/// The one controller `(session, slot)` sending input on a stream that started around or after
-/// `paired_ns` (when the dongle reported pairing success); None when none or several. `streams`
-/// come from `Dongle::active_streams`, so a dozing controller's beacons never count. When `slot`
-/// was assigned with `Q`, only that slot counts: the controllers already paired reconnect after
-/// the pairing pause too, and a dozing one can be what ends the dongle's link search, so another
-/// slot never names the new controller.
-fn newly_active(
-    streams: &[(u8, u8, u64, u64)],
-    paired_ns: u64,
-    slot: Option<u8>,
-) -> Option<(&'static str, u8)> {
+/// The hand of the controller paired on `slot` when the dongle said so at `paired_ns`, once it
+/// shows up there: the one hand heard on that slot since (`streams` from `Dongle::seen_streams`).
+/// No other slot counts, since every controller drops off during a pairing and comes back in its
+/// own time, which for the new one can take seconds.
+fn hand_on_slot(streams: &[(u8, u8, u64, u64)], slot: u8, paired_ns: u64) -> Option<&'static str> {
     let since = paired_ns.saturating_sub(DONGLE_PAIR_SLACK_NS);
-    let mut new = streams.iter().filter(|&&(s, on, started, last_active)| {
-        session_hand(s).is_some()
-            && slot.is_none_or(|want| want == on)
-            && started >= since
-            && last_active >= since
-    });
-    match (new.next(), new.next()) {
-        (Some(&(s, on, _, _)), None) => session_hand(s).map(|hand| (hand, on)),
+    let mut hands = streams
+        .iter()
+        .filter(|&&(_, on, started, _)| on == slot && started >= since)
+        .filter_map(|&(session, ..)| session_hand(session));
+    match (hands.next(), hands.next()) {
+        (Some(hand), None) => Some(hand),
         _ => None,
     }
 }
@@ -429,19 +422,20 @@ fn newly_active(
 /// slot for the next pairing.
 const DONGLE_LIVE_SLOT_NS: u64 = 5_000_000_000;
 
-/// Picks a FreeTouch reply slot (`1..=4`, or `None` for the firmware's hand default `Q 0`) for
-/// the next pairing so two controllers on the same dongle never collide on one slot.
+/// Picks the FreeTouch reply slot (`1..=4`) for the next pairing. Every controller on a dongle,
+/// either hand, answers each poll at its slot's delay, so two on one slot drown each other out.
 ///
-/// - With no controllers known in `registry_slots` or currently heard on the dongle, returns
-///   `None` (`Q 0`, so left gets slot 1 and right gets slot 2).
-/// - Otherwise picks the first unused slot in `1..=4`, avoiding both recorded and live slots.
-/// - When all four slots are occupied, prefers a slot not heard live right now, breaking ties by
-///   oldest recorded timestamp.
+/// Slots `given` earlier in this pairing session (oldest first) are taken by the controllers
+/// just paired, so pairing up to four in one session gives each its own slot whatever the order.
+/// Among the rest: one no controller in `registry_slots` has and none is heard on right now,
+/// then one not heard on, least recently recorded first, then one heard on. Only a fifth
+/// pairing in one session reuses a slot it gave, the oldest.
 fn choose_dongle_slot(
     registry_slots: &std::collections::BTreeMap<u8, u64>,
     seen: &[(u8, u8, u64, u64)],
+    given: &[u8],
     now_ns: u64,
-) -> Option<u8> {
+) -> u8 {
     let mut live = [false; 5];
     for &(session, slot, _, last_ns) in seen {
         if session_hand(session).is_some()
@@ -451,47 +445,99 @@ fn choose_dongle_slot(
             live[usize::from(slot)] = true;
         }
     }
-    let is_occupied = |s: u8| registry_slots.contains_key(&s) || live[usize::from(s)];
-    if !(1u8..=4).any(is_occupied) {
-        return None;
-    }
-    if let Some(free) = (1u8..=4).find(|&s| !is_occupied(s)) {
-        return Some(free);
-    }
-    (1u8..=4).min_by_key(|&s| {
-        (
-            live[usize::from(s)],
-            registry_slots.get(&s).copied().unwrap_or(0),
-            s,
-        )
-    })
+    (1u8..=4)
+        .min_by_key(|&s| {
+            (
+                given.iter().position(|&g| g == s).map_or(0, |at| at + 1),
+                live[usize::from(s)],
+                registry_slots.get(&s).map_or((false, 0), |&t| (true, t)),
+                s,
+            )
+        })
+        .unwrap_or(1)
 }
 
-/// Pairs the next controller put in pairing mode to `dongle`, on reply slot `slot` if given.
+/// One run of pairings to a dongle: the reply slots it gave, oldest first, and the pairings not
+/// yet named, by slot and when each was paired.
+#[derive(Default)]
+struct DongleSession {
+    given: Vec<u8>,
+    unnamed: Vec<(u8, u64)>,
+}
+
+impl DongleSession {
+    /// The reply slot for the next pairing: `requested`, else `choose_dongle_slot`'s.
+    fn slot(&self, dongle: &Dongle, requested: Option<u8>) -> u8 {
+        if let Some(slot) = requested {
+            return slot;
+        }
+        // Give controllers already awake or dozing a moment to report in if the port just
+        // opened, so the slots they answer in count.
+        if dongle.seen_streams().is_empty() {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let registry = radios::load(&radios::default_path());
+        choose_dongle_slot(
+            &registry.dongle_slot_ages(&dongle.identity.address),
+            &dongle.seen_streams(),
+            &self.given,
+            cv1touch::platform::now_ns(),
+        )
+    }
+
+    /// A controller was paired on `slot` at `paired_ns`.
+    fn paired(&mut self, slot: u8, paired_ns: u64) {
+        self.given.retain(|&s| s != slot);
+        self.given.push(slot);
+        self.unnamed.retain(|&(s, _)| s != slot);
+        self.unnamed.push((slot, paired_ns));
+    }
+
+    /// Whether a controller paired less than `DONGLE_CONNECT_NS` before `now_ns` has yet to
+    /// connect.
+    fn connecting(&self, now_ns: u64) -> bool {
+        self.unnamed
+            .iter()
+            .any(|&(_, at)| now_ns < at.saturating_add(DONGLE_CONNECT_NS))
+    }
+
+    /// The pairings whose controller has since shown its hand in `streams`, as (hand, slot).
+    fn named(&mut self, streams: &[(u8, u8, u64, u64)]) -> Vec<(&'static str, u8)> {
+        let mut named = Vec::new();
+        self.unnamed.retain(
+            |&(slot, paired_ns)| match hand_on_slot(streams, slot, paired_ns) {
+                Some(hand) => {
+                    named.push((hand, slot));
+                    false
+                }
+                None => true,
+            },
+        );
+        named
+    }
+
+    /// `named` from what `dongle` hears, recorded in `radios.json`.
+    fn name(&mut self, dongle: &Dongle) -> Vec<(&'static str, u8)> {
+        let named = self.named(&dongle.seen_streams());
+        for &(hand, slot) in &named {
+            record_dongle(dongle, hand, slot);
+        }
+        named
+    }
+}
+
+/// Pairs the next controller put in pairing mode to `dongle`, on reply slot `slot`.
 /// `cancelled` is asked every 250 ms; `listening` is told when the dongle starts listening.
 /// An error when the dongle is gone.
 fn dongle_pair(
     dongle: &Dongle,
-    slot: Option<u8>,
+    slot: u8,
     mut cancelled: impl FnMut() -> Result<bool, String>,
     mut listening: impl FnMut() -> Result<(), String>,
 ) -> Result<DonglePairing, String> {
     let gone = |e: io::Error| format!("lost the FreeTouch dongle: {e}");
-    let slot = match slot {
-        Some(s) => Some(s),
-        None => {
-            // Give any already-awake or dozing controllers a moment to report in if the port
-            // just opened, so live slot occupancy is visible before picking a free reply slot.
-            if dongle.seen_streams().is_empty() {
-                thread::sleep(Duration::from_millis(100));
-            }
-            let registry = radios::load(&radios::default_path());
-            let used = registry.dongle_slot_ages(&dongle.identity.address);
-            choose_dongle_slot(&used, &dongle.seen_streams(), cv1touch::platform::now_ns())
-        }
-    };
     dongle.clear_pairing_events();
-    dongle.start_pairing(slot).map_err(gone)?;
+    dongle.start_pairing(Some(slot)).map_err(gone)?;
     let start = Instant::now();
     while start.elapsed() < DONGLE_PAIR_LIMIT {
         if cancelled()? {
@@ -502,17 +548,7 @@ fn dongle_pair(
             .map_err(gone)?
         {
             Some((1, _)) => listening()?,
-            Some((2, paired_ns)) => {
-                let seen = Instant::now();
-                let mut found = None;
-                while found.is_none() && seen.elapsed() < DONGLE_SEEN_WAIT {
-                    found = newly_active(&dongle.active_streams(), paired_ns, slot);
-                    if found.is_none() {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                }
-                return Ok(DonglePairing::Paired(found));
-            }
+            Some((2, paired_ns)) => return Ok(DonglePairing::Paired(paired_ns)),
             Some((3, _)) => return Ok(DonglePairing::Failed(DONGLE_FAILED)),
             Some((4, _)) => return Ok(DonglePairing::Failed(DONGLE_TIMED_OUT)),
             _ => {}
@@ -560,14 +596,21 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
         _ => {}
     }
     println!("{}\n{DONGLE_REPLACES}", dongle_summary(&dongle));
+    let mut session = DongleSession::default();
     loop {
         human_action("Press Enter to pair a controller (q: quit).");
-        let Some(line) = read_prompt_line()? else {
+        let Some(line) = read_prompt_line_with(|| {
+            for (hand, slot) in session.name(&dongle) {
+                println!("Slot {slot} is the {hand} controller.");
+            }
+        })?
+        else {
             break;
         };
         if line.trim().eq_ignore_ascii_case("q") {
             break;
         }
+        let slot = session.slot(&dongle, None);
         println!("Pairing (press Enter to stop)...");
         let cancelled = || {
             Ok(interrupted() || matches!(next_line(Duration::ZERO), Line::Typed(_) | Line::Closed))
@@ -576,12 +619,11 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
             human_action(DONGLE_ASK);
             Ok(())
         };
-        match dongle_pair(&dongle, None, cancelled, listening)? {
-            DonglePairing::Paired(Some((hand, slot))) => {
-                record_dongle(&dongle, hand, slot);
-                println!("Paired the {hand} controller (slot {slot}).")
+        match dongle_pair(&dongle, slot, cancelled, listening)? {
+            DonglePairing::Paired(paired_ns) => {
+                session.paired(slot, paired_ns);
+                println!("Paired a controller on slot {slot}; it shows its hand once it connects.");
             }
-            DonglePairing::Paired(None) => println!("Paired a controller."),
             DonglePairing::Failed(why) => println!("{why}"),
             DonglePairing::Cancelled => {
                 println!("{DONGLE_STILL_LISTENING}");
@@ -597,6 +639,11 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
 
 /// Reads one line from the terminal, returning early on Ctrl+C (`Err`) or EOF (`Ok(None)`).
 fn read_prompt_line() -> Result<Option<String>, String> {
+    read_prompt_line_with(|| {})
+}
+
+/// Like `read_prompt_line`, calling `tick` about every 100 ms while it waits.
+fn read_prompt_line_with(mut tick: impl FnMut()) -> Result<Option<String>, String> {
     loop {
         if interrupted() {
             return Err("interrupted".into());
@@ -604,7 +651,7 @@ fn read_prompt_line() -> Result<Option<String>, String> {
         match next_line(Duration::from_millis(100)) {
             Line::Typed(s) => return Ok(Some(s)),
             Line::Closed => return Ok(None),
-            Line::NotYet => {}
+            Line::NotYet => tick(),
         }
     }
 }
@@ -1051,37 +1098,59 @@ mod tests {
     }
 
     #[test]
-    fn a_newly_paired_controller_is_the_one_that_just_came() {
+    fn a_paired_controller_is_named_by_what_shows_up_on_its_own_slot() {
         let s = 1_000_000_000;
-        // Left (session 2) streamed since t=2 s; right (session 3) starts right after pairing at 10 s.
-        let streams = [(2, 1, 2 * s, 11 * s), (3, 2, 10 * s + 200_000_000, 11 * s)];
-        assert_eq!(newly_active(&streams, 10 * s, None), Some(("right", 2)));
-        // A re-paired controller that went silent during pairing and reconnected just before
-        // STATUS_PAIRING = 2 (within slack) matches too.
-        let streams = [(2, 1, 2 * s, 10 * s), (3, 2, 10 * s - 100_000_000, 10 * s)];
-        assert_eq!(newly_active(&streams, 10 * s, None), Some(("right", 2)));
-        // Another controller woken earlier during the 60 s pairing wait (t=6 s) is excluded.
-        let streams = [(2, 1, 6 * s, 11 * s), (3, 2, 10 * s + 500_000_000, 11 * s)];
-        assert_eq!(newly_active(&streams, 10 * s, None), Some(("right", 2)));
-        // Nothing new, or more than one: unknown.
-        let old = [(2, 1, 2 * s, 10 * s), (3, 2, 2 * s, 10 * s)];
-        assert_eq!(newly_active(&old, 10 * s, None), None);
-        let both_new = [(2, 1, 10 * s, 11 * s), (3, 2, 10 * s, 11 * s)];
-        assert_eq!(newly_active(&both_new, 10 * s, None), None);
-        // With a slot assigned by Q, only that slot names the new controller: an already-paired
-        // controller reconnecting on another slot after the pairing pause never does, even when
-        // it comes back first.
-        let with_existing = [
-            (2, 1, 10 * s, 11 * s),
-            (3, 2, 10 * s, 11 * s),
-            (2, 3, 10 * s + 100_000_000, 11 * s),
-        ];
+        // Paired on slot 3 at 10 s: a right reconnecting on slot 2 first never names it.
+        let right_first = [(3, 2, 10 * s, 10 * s + 50_000_000)];
+        assert_eq!(hand_on_slot(&right_first, 3, 10 * s), None);
+        // The new controller shows up on slot 3 seconds later, doze beacons or input alike.
+        let later = [(3, 2, 10 * s, 15 * s), (2, 3, 18 * s, 18 * s)];
+        assert_eq!(hand_on_slot(&later, 3, 10 * s), Some("left"));
+        // A stream on the slot from before the pairing is not it; one just before, within the
+        // slack, is.
+        assert_eq!(hand_on_slot(&[(2, 3, 9 * s, 18 * s)], 3, 10 * s), None);
+        let just_before = [(2, 3, 10 * s - 100_000_000, 18 * s)];
+        assert_eq!(hand_on_slot(&just_before, 3, 10 * s), Some("left"));
+        // Both hands on the slot: unknown.
+        let both = [(2, 3, 11 * s, 12 * s), (3, 3, 11 * s, 12 * s)];
+        assert_eq!(hand_on_slot(&both, 3, 10 * s), None);
+    }
+
+    /// Re-pairing all four controllers in one session, each showing up only after the next
+    /// pairing and over stale slots in `radios.json`, gives each its own slot and names each.
+    #[test]
+    fn four_pairings_in_one_session_get_four_slots_and_four_names() {
+        use std::collections::BTreeMap;
+        let s = 1_000_000_000u64;
+        // Recorded: a left on 1, both rights on 2, the other left on 3.
+        let registry = BTreeMap::from([(1, 300), (2, 100), (3, 200)]);
+        let mut session = DongleSession::default();
+        let mut streams: Vec<(u8, u8, u64, u64)> = Vec::new();
+        let mut names = Vec::new();
+        for (i, hand_session) in [2u8, 3, 2, 3].into_iter().enumerate() {
+            let at = (i as u64 + 1) * 20 * s;
+            let slot = choose_dongle_slot(&registry, &streams, &session.given, at);
+            session.paired(slot, at);
+            // Every controller drops off during a pairing: the ones paired before come back now,
+            // and this one shows up only after this check.
+            for stream in &mut streams {
+                stream.2 = at + s;
+                stream.3 = at + s;
+            }
+            names.extend(session.named(&streams));
+            streams.push((hand_session, slot, at + 2 * s, at + 2 * s));
+        }
+        for stream in &mut streams {
+            stream.2 = 100 * s;
+        }
+        assert!(session.connecting(82 * s) && !session.connecting(80 * s + DONGLE_CONNECT_NS));
+        names.extend(session.named(&streams));
+        assert_eq!(session.given, [4, 2, 3, 1]);
         assert_eq!(
-            newly_active(&with_existing, 10 * s, Some(3)),
-            Some(("left", 3))
+            names,
+            [("left", 4), ("right", 2), ("left", 3), ("right", 1)]
         );
-        let right_came_first = [(3, 2, 10 * s, 10 * s + 50_000_000)];
-        assert_eq!(newly_active(&right_came_first, 10 * s, Some(3)), None);
+        assert!(session.unnamed.is_empty() && !session.connecting(82 * s));
     }
 
     #[test]
@@ -1098,36 +1167,27 @@ mod tests {
         use std::collections::BTreeMap;
         let s = 1_000_000_000u64;
         let now = 20 * s;
-        // Fresh dongle with nothing recorded or heard: let firmware pick by hand (Q 0).
-        assert_eq!(choose_dongle_slot(&BTreeMap::new(), &[], now), None);
+        let choose = |registry: &BTreeMap<u8, u64>, seen: &[(u8, u8, u64, u64)]| {
+            choose_dongle_slot(registry, seen, &[], now)
+        };
+        // Fresh dongle with nothing recorded or heard: slot 1.
+        assert_eq!(choose(&BTreeMap::new(), &[]), 1);
         // Slot 1 known -> pick 2; slot 2 known -> pick 1.
-        assert_eq!(
-            choose_dongle_slot(&BTreeMap::from([(1, 10)]), &[], now),
-            Some(2)
-        );
-        assert_eq!(
-            choose_dongle_slot(&BTreeMap::from([(2, 10)]), &[], now),
-            Some(1)
-        );
+        assert_eq!(choose(&BTreeMap::from([(1, 10)]), &[]), 2);
+        assert_eq!(choose(&BTreeMap::from([(2, 10)]), &[]), 1);
         // First pair on slots 1 and 2 -> third gets slot 3, fourth gets slot 4.
-        assert_eq!(
-            choose_dongle_slot(&BTreeMap::from([(1, 10), (2, 10)]), &[], now),
-            Some(3)
-        );
-        assert_eq!(
-            choose_dongle_slot(&BTreeMap::from([(1, 10), (2, 10), (3, 20)]), &[], now),
-            Some(4)
-        );
+        assert_eq!(choose(&BTreeMap::from([(1, 10), (2, 10)]), &[]), 3);
+        assert_eq!(choose(&BTreeMap::from([(1, 10), (2, 10), (3, 20)]), &[]), 4);
         // Live streams also reserve slots even with an empty registry.
         let live = [(2, 1, 10 * s, now - s), (3, 2, 10 * s, now - s)];
-        assert_eq!(choose_dongle_slot(&BTreeMap::new(), &live, now), Some(3));
+        assert_eq!(choose(&BTreeMap::new(), &live), 3);
         // Stale streams older than DONGLE_LIVE_SLOT_NS do not block a slot.
         let stale = [(2, 1, s, now - DONGLE_LIVE_SLOT_NS - 1)];
-        assert_eq!(choose_dongle_slot(&BTreeMap::new(), &stale, now), None);
+        assert_eq!(choose(&BTreeMap::new(), &stale), 1);
         // All 4 recorded: prefer a slot not currently heard live, oldest timestamp first.
         let full = BTreeMap::from([(1, 10), (2, 40), (3, 20), (4, 30)]);
         let live_1_2 = [(2, 1, 10 * s, now - s), (3, 2, 10 * s, now - s)];
-        assert_eq!(choose_dongle_slot(&full, &live_1_2, now), Some(3));
+        assert_eq!(choose(&full, &live_1_2), 3);
         // All 4 live: reuse the oldest timestamp.
         let live_all = [
             (2, 1, 10 * s, now - s),
@@ -1135,6 +1195,10 @@ mod tests {
             (2, 3, 10 * s, now - s),
             (3, 4, 10 * s, now - s),
         ];
-        assert_eq!(choose_dongle_slot(&full, &live_all, now), Some(1));
+        assert_eq!(choose(&full, &live_all), 1);
+        // Slots given earlier in the session are never reused while another is left, even a
+        // live one; a fifth pairing reuses the oldest given.
+        assert_eq!(choose_dongle_slot(&full, &live_1_2, &[3, 4, 1], now), 2);
+        assert_eq!(choose_dongle_slot(&full, &[], &[2, 4, 1, 3], now), 2);
     }
 }
