@@ -1808,6 +1808,7 @@ fn pair_scenes() -> Vec<(&'static str, pair_window::State, bool)> {
     let dongle = Radio::Dongle(Some("3.1".into()));
     let headset = Radio::Headset(Some("4a 1c 90 2e 77".into()));
     let right_paired = Event::Paired(Paired {
+        connecting: false,
         controller: None,
         hand: Some("right"),
         slot: Some(1),
@@ -1833,6 +1834,7 @@ fn pair_scenes() -> Vec<(&'static str, pair_window::State, bool)> {
     let mut after = listening();
     after.extend([
         Event::Paired(Paired {
+            connecting: false,
             controller: Some(left.clone()),
             hand: Some("left"),
             slot: None,
@@ -1887,7 +1889,10 @@ fn pair_screens_explain_each_step_without_overlapping_text() {
             "Done",
             "Cancel",
         ],
-        &["FreeTouch dongle (firmware 3.1)", "Cancel"],
+        &[
+            "FreeTouch dongle (firmware 3.1)",
+            "Finish when listening ends",
+        ],
         &[
             "Rift CV1 headset (4a 1c 90 2e 77)",
             "Paired before",

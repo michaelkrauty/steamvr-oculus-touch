@@ -112,6 +112,7 @@ pub struct Paired {
     pub controller: Option<Controller>,
     pub hand: Option<&'static str>,
     pub slot: Option<u64>,
+    pub connecting: bool,
     pub result: Result<(), String>,
 }
 
@@ -170,6 +171,7 @@ fn parse_event(line: &str) -> Option<Event> {
                 hand: controller.as_ref().map(|c| c.hand).or(hand(&v["hand"])),
                 controller,
                 slot: v["slot"].as_u64(),
+                connecting: v["connecting"].as_bool().unwrap_or(true),
                 result: if v["ok"].as_bool()? {
                     Ok(())
                 } else {
@@ -677,6 +679,8 @@ mod tests {
             ("000000ab", Some("right"), None, Ok(()))
         );
         let p = paired(r#"{"event":"paired","ok":true,"hand":"left","slot":2}"#);
+        assert!(p.connecting);
+        assert!(!paired(r#"{"event":"paired","ok":true,"slot":2,"connecting":false}"#).connecting);
         assert_eq!(
             (p.controller, p.hand, p.slot, p.result),
             (None, Some("left"), Some(2), Ok(()))

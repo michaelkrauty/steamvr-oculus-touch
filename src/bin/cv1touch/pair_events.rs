@@ -133,8 +133,8 @@ fn dongle_events(
     commands: &mut Commands,
     usb: (bool, bool),
     note: Option<String>,
+    dongle: Dongle,
 ) -> Result<(), String> {
-    let (dongle, _) = open_dongle()?;
     emit(dongle_ready_event(
         &dongle.identity.address,
         dongle.identity.firmware,
@@ -168,14 +168,9 @@ fn dongle_events(
             }
         };
         let slot = session.slot(&dongle, requested);
-        let mut stopping = false;
         let cancelled = || loop {
-            if interrupted() {
-                return Ok(true);
-            }
             match commands.next() {
                 Ok(Some(Command::Stop)) | Err(TryRecvError::Disconnected) => {
-                    stopping = true;
                     return Ok(true);
                 }
                 Err(TryRecvError::Empty) => return Ok(false),
@@ -184,25 +179,18 @@ fn dongle_events(
             }
         };
         let listening = || emit(json!({"event":"listening", "message":DONGLE_ASK}));
-        match dongle_pair(&dongle, slot, cancelled, listening)? {
+        let finishing = || emit(json!({"event":"status", "message":DONGLE_FINISHING}));
+        match dongle_pair(&dongle, slot, cancelled, listening, finishing)? {
             DonglePairing::Paired(paired_ns) => {
-                session.paired(slot, paired_ns, &dongle.seen_streams());
+                let connecting = session.paired(slot, paired_ns, &dongle.pairing_streams());
                 let saved = reserve_dongle_slot(&dongle, slot);
-                emit(json!({"event":"paired", "ok":true, "slot":slot}))?;
+                emit(json!({"event":"paired", "ok":true, "slot":slot, "connecting":connecting}))?;
                 if saved.is_err() {
                     emit(json!({"event":"error", "fatal":false, "message":RESERVATION_WARNING}))?;
                 }
             }
             DonglePairing::Failed(why) => emit(json!({"event":"paired", "ok":false, "error":why}))?,
-            DonglePairing::Cancelled => {
-                emit(json!({"event":"status", "message":DONGLE_STILL_LISTENING}))?;
-                if interrupted() {
-                    return Err("Pairing was interrupted.".into());
-                }
-                if stopping {
-                    return Ok(());
-                }
-            }
+            DonglePairing::Cancelled => return Ok(()),
         }
     }
 }
@@ -350,13 +338,18 @@ fn work(
     recovery: &mut bool,
     forced: Option<Radio>,
 ) -> Result<(), String> {
-    let Chosen { radio, usb, note } = radio(forced)?;
+    let Chosen {
+        radio,
+        usb,
+        note,
+        opened,
+    } = radio(forced)?;
     if daemon_is_running() {
         return Err(stop_daemon_hint().into());
     }
     let mut commands = Commands::new(commands);
     if radio == Radio::Dongle {
-        return dongle_events(&mut commands, usb, note);
+        return dongle_events(&mut commands, usb, note, open_dongle(opened)?.0);
     }
     let mut dev = open_control()?;
     emit(headset_ready_event(usb))?;

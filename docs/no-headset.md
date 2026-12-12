@@ -22,7 +22,9 @@ On the 5199, hold its button while plugging it in; when the drive `MDBT50QBOOT` 
 
 ## Pair the controllers
 
-Pair each controller with `cv1touch pair` or with **Settings → Pair controllers** in the desktop app (`cv1touch-gui`), as described in [setup](setup.md#pair-controllers). Pairing a controller to the dongle unpairs it from its headset. cv1touch remembers which controllers are paired to each radio and which reply slot (`1` to `4`) each uses on a dongle, in `radios.json` in its state directory, so pairing gives each controller an unused slot automatically (pair all four in one session to redo every slot) and `auto` chooses the right radio. A dongle has four slots, so a fifth controller shares one: paired last in a session, it shares the first controller's slot, so start that session with a controller of the same hand. If two controllers of the same hand were previously paired onto the same slot, cv1touch isolates a dozing spare automatically and settles once a second awake controller goes to sleep (~60 s); re-pairing one controller moves it to a free slot so both can stay awake together.
+Use `cv1touch pair --radio dongle` or choose **Settings → Pair controllers** in the desktop app, as described in [setup](setup.md#pair-controllers). Pairing a controller to the dongle unpairs it from its headset. The dongle confirms pairing before the controller connects. The app adds the hand once it can tell which controller connected. On a shared slot it may simply say “Controller paired”.
+
+cv1touch remembers the radio and reply slots in `radios.json` in its state directory. The first four controllers paired in one session get separate slots automatically. A fifth shares the first controller's slot, so pair two controllers of the same hand first and last. Two awake controllers on the same slot interfere even if they're different hands. Tracking settles once one sleeps (about a minute). If you have four or fewer controllers and see a slot warning, pair them all in one session to give each its own slot.
 
 ## Choose the radio
 

@@ -184,6 +184,27 @@ impl RadioRegistry {
         true
     }
 
+    /// A new active stream and two matching reads identified the controller after pairing.
+    /// Consume its reservation even if this was a re-pair on the same slot.
+    pub fn confirm_dongle_slot(
+        &mut self,
+        addr: &[u8; 5],
+        slot: u8,
+        hand: usize,
+        id: &str,
+        now: u64,
+    ) -> bool {
+        if hand > 1 || !(1..=4).contains(&slot) {
+            return false;
+        }
+        let reserved = self
+            .radios
+            .get_mut(&address_key(addr))
+            .and_then(|e| e.reserved_slots.remove(&slot))
+            .is_some();
+        self.record_observed_slot(addr, RadioKind::Freetouch, hand, id, Some(slot), now) || reserved
+    }
+
     /// `hand`'s list on the radio at `addr`, which is made `kind`; None for an unknown hand.
     fn hand_list(
         &mut self,
@@ -278,7 +299,10 @@ impl RadioRegistry {
         } else if let Some(idx) = list
             .iter()
             .position(|p| p.controller.is_none() && (slot.is_none() || p.slot == slot))
-            .or_else(|| list.iter().position(|p| p.controller.is_none()))
+            .or_else(|| {
+                list.iter()
+                    .position(|p| p.controller.is_none() && p.slot.is_none())
+            })
         {
             let p = &mut list[idx];
             p.controller = Some(controller_id.to_owned());
@@ -462,6 +486,36 @@ impl RadioRegistry {
             .get(&address_key(addr))
             .and_then(|e| e.hand(hand))
             .is_some_and(|l| !l.is_empty())
+    }
+
+    /// History for another device of the same kind does not belong to this radio.
+    pub fn known_radio(&self, addr: &[u8; 5], kind: RadioKind) -> bool {
+        self.radios
+            .get(&address_key(addr))
+            .is_some_and(|e| e.kind == kind && !e.is_empty())
+    }
+
+    /// With both radios connected, check a preferred headset only if there is a paired
+    /// dongle to try instead. A failed read leaves the original preference intact. The
+    /// dongle's own address is checked when its port identifies itself.
+    pub fn preference_on_usb(&self) -> Option<RadioKind> {
+        self.preference_with_headset(|| {
+            use crate::platform::hid;
+            let mut dev = hid::FeatureDevice::open(&hid::headset_interface(0)?).ok()?;
+            crate::pairing::headset_address(&mut dev).ok()
+        })
+    }
+
+    fn preference_with_headset(&self, read: impl FnOnce() -> Option<[u8; 5]>) -> Option<RadioKind> {
+        let preferred = self.preferred_kind();
+        if preferred == Some(RadioKind::Headset)
+            && self.paired_kinds().1
+            && read().is_some_and(|addr| !self.known_radio(&addr, RadioKind::Headset))
+        {
+            Some(RadioKind::Freetouch)
+        } else {
+            preferred
+        }
     }
 
     /// Whether any headset, and whether any FreeTouch dongle, has a controller paired to it.
@@ -776,6 +830,45 @@ mod tests {
         // Controllers known by ID: l1, r1 and l2, not the right paired without one.
         assert_eq!(r.dongle_controllers(&DONGLE), 3);
         assert_eq!(r.dongle_controllers(&HMD), 0);
+    }
+
+    #[test]
+    fn automatic_uses_the_history_of_the_connected_radios() {
+        let mut r = RadioRegistry::default();
+        r.record_observed(&HMD, Headset, HAND_LEFT, "left", 10);
+        assert_eq!(r.preference_with_headset(|| panic!()), Some(Headset));
+        r.reserve_dongle_slot(&DONGLE, 1, 20);
+        assert_eq!(r.preference_with_headset(|| panic!()), Some(Freetouch));
+        assert!(r.known_radio(&DONGLE, Freetouch));
+        assert!(!r.known_radio(&[99; 5], Freetouch));
+        assert!(!r.known_radio(&HMD, Freetouch));
+        r.record_observed(&HMD, Headset, HAND_LEFT, "left", 30);
+        assert_eq!(r.preference_with_headset(|| Some(HMD)), Some(Headset));
+        assert_eq!(r.preference_with_headset(|| None), Some(Headset));
+        assert_eq!(r.preference_with_headset(|| Some([99; 5])), Some(Freetouch));
+    }
+
+    #[test]
+    fn a_confirmed_repair_preserves_other_slots_and_releases_its_reservation() {
+        let mut r = RadioRegistry::default();
+        r.reserve_dongle_slot(&DONGLE, 1, 10);
+        r.reconcile_dongle_slot(&DONGLE, 1, HAND_LEFT);
+        r.record_observed(&HMD, Headset, HAND_LEFT, "moved", 11);
+        r.reserve_dongle_slot(&DONGLE, 2, 12);
+        assert!(r.confirm_dongle_slot(&DONGLE, 2, HAND_LEFT, "moved", 13));
+        assert_eq!(r.paired_kinds(), (false, true));
+        assert_eq!(
+            r.dongle_slot_ages(&DONGLE),
+            BTreeMap::from([(1, 10), (2, 13)])
+        );
+        r.reserve_dongle_slot(&DONGLE, 2, 14);
+        assert!(r.confirm_dongle_slot(&DONGLE, 2, HAND_LEFT, "moved", 14));
+        assert!(r.radios[&address_key(&DONGLE)].reserved_slots.is_empty());
+        r.record_observed_slot(&DONGLE, Freetouch, HAND_LEFT, "moved", Some(3), 15);
+        assert_eq!(
+            r.dongle_slot_ages(&DONGLE),
+            BTreeMap::from([(1, 10), (3, 15)])
+        );
     }
 
     #[test]

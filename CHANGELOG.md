@@ -16,6 +16,8 @@ All notable user-facing changes are recorded here. Version numbers follow semant
 
 ### Changed
 
+- Automatic checks the connected radio's address so a replacement dongle does not inherit another dongle's pairings. Finishing a FreeTouch pairing session waits for the dongle's current 60-second window to close and saves any controller paired in the meantime.
+- On Linux, cv1touch also looks for versioned `libmonado` libraries installed by distribution packages.
 - `cv1touch sleep controllers` also sets whether the dongle keeps controllers awake; with the dongle, a timeout means the controllers' own, about 60 s, and `cv1touch sleep` says so. Opening the dongle and stopping the daemon stop its vibration, and firmware 3.2 and later also stops it when the port closes and recovers from radio faults on its own.
 - The dongle's USB drop count in `status` (`radio.drops`) counts from when `cv1touchd` opened it.
 - Linux: `udev/70-cv1touch.rules` gives the logged-in user the dongle's serial port (`cafe:4001`) and keeps ModemManager from probing it, so the rule needs installing again. The installer and `cv1touch doctor` check it.

@@ -91,15 +91,17 @@ cv1touch pair
 systemctl --user start cv1touchd
 ```
 
-`--check` shows what is paired and changes nothing (add `--json` for machine-readable output); wake each controller first (press any button). `cv1touch pair` puts the radio in pairing mode and lists each controller that asks to be paired; to make one ask, hold Menu (☰) and Y on the left controller, or the Oculus button and B on the right one, until its light blinks.
+To enter pairing mode, hold Menu (☰) and Y on the left controller, or the Oculus button and B on the right one, until its light blinks. Pairing replaces that controller's previous radio pairing. Other controllers stay paired. To choose the radio for this session, use `cv1touch pair --radio headset` or `cv1touch pair --radio dongle`.
 
-Pairing writes the radio's address into the controller, which unpairs it from any other radio. Other controllers stay paired, so several controllers for one hand can share one radio. Two of them answer in the same radio slot and drown each other out while both are awake, so cv1touchd has the one you set down fall asleep within a few seconds; until it does, the one you picked up tracks poorly and misses button presses. A controller set down this way keeps falling asleep after a second of stillness until cv1touchd next sees it wake or its battery is taken out.
+With a [FreeTouch dongle](no-headset.md), click **Pair controller** or press Enter in the terminal for each controller. The dongle pairs the next controller that asks. It cannot list pairings, so `--check` shows the dongle's details instead. Once the dongle starts listening, it cannot stop early. If you finish the session while it is listening, keep controllers out of pairing mode until the 60-second window closes. The app waits for the result before restarting tracking.
 
-`--listen` lists the controllers that ask without pairing any, `--events` runs pairing for a graphical front end with one JSON object per line, and `--normal` returns a radio left in pairing mode back to normal mode. The radio returns to normal mode at the end, or on Ctrl+C, and every run saves what was paired before and after in `$XDG_STATE_HOME/cv1touch/pairing/` (on Windows, `%LOCALAPPDATA%\cv1touch\state\pairing\`).
+With a CV1 headset, `--check` shows which controllers answer (wake them first), `--listen` lists requests without pairing, and `--normal` returns a headset left in pairing mode to normal. `cv1touch pair` asks before pairing each controller, returns the headset to normal at the end or on Ctrl+C, and saves before and after records in `$XDG_STATE_HOME/cv1touch/pairing/` (on Windows, `%LOCALAPPDATA%\cv1touch\state\pairing\`). Two awake controllers of the same hand interfere on a headset. The daemon puts the one you set down to sleep within a few seconds. Until the daemon sees it wake or its battery is removed, it will sleep after a second of stillness.
+
+Both radios support `--check --json` for machine-readable output and `--events` for graphical front ends.
 
 ### Controller radio
 
-cv1touch uses a CV1 headset if one is plugged in and otherwise a [FreeTouch dongle](no-headset.md). To choose, run `cv1touch radio auto|headset|dongle`, use the desktop app's **Settings** tab, or set `CV1TOUCH_RADIO=auto|headset|dongle`. `cv1touch status` shows the radio in use.
+Automatic uses the connected radio. With both connected, it prefers the one most recently paired or used with your controllers, defaulting to the headset. If the first radio cannot open, the daemon tries the other. To choose, run `cv1touch radio auto|headset|dongle`, use the desktop app's **Settings** tab, or set `CV1TOUCH_RADIO=auto|headset|dongle`. `cv1touch radio` shows the radio in use.
 
 ## Guided setup
 
@@ -200,7 +202,7 @@ Solvers reject captures that are too short or inconsistent and keep the previous
 
 A controller left still sleeps after 60 seconds. While both controllers sleep and nothing else uses the sensors, cv1touchd puts the sensors to sleep too: fast sleep wakes them within about 50 ms of a controller waking, and after 10 minutes they step down to deep sleep, which frees their USB bandwidth and takes about a second to wake. `cv1touch sleep` shows the settings, and these change them at once and keep them:
 
-- `cv1touch sleep controllers SECONDS` (5 to 86400), or `never` to keep still controllers awake.
+- `cv1touch sleep controllers SECONDS` (5 to 86400), or `never` to keep still controllers awake. A FreeTouch dongle supports `never` but uses the controller's own timeout (about 60 seconds) for any number of seconds.
 - `cv1touch sleep sensors fast|deep|off`: `deep` goes straight to deep sleep, `off` keeps sensor video running.
 - `cv1touch sleep deep MINUTES` (up to 1440), or `never` to stay in fast sleep.
 

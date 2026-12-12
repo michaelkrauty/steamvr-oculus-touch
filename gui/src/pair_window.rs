@@ -85,8 +85,6 @@ pub(crate) struct State {
     choice: Option<RadioChoice>,
     started: bool,
     status: String,
-    /// A cancelled dongle operation can keep listening after the session ends.
-    warning: Option<String>,
     errors: Vec<String>,
     radio: Option<Radio>,
     /// The session's CLI found both radios, so it can switch.
@@ -104,7 +102,7 @@ pub(crate) struct State {
     /// When the dongle stops waiting for a controller in pairing mode.
     wait_until: Option<Instant>,
     /// Controllers paired to a dongle in this session: their hands once known, slots, and when.
-    paired: Vec<(Option<&'static str>, Option<u64>, Instant)>,
+    paired: Vec<(Option<&'static str>, Option<u64>, Option<Instant>)>,
 }
 
 struct Offer {
@@ -209,13 +207,6 @@ impl State {
         match event {
             // The window explains this itself, without the CLI's commands.
             Event::Status(status) if self.dongle() && status.contains("replaces") => {}
-            Event::Status(status)
-                if self.dongle()
-                    && status
-                        .starts_with("The dongle's 60 s pairing window may still be open:") =>
-            {
-                self.warning = Some(status);
-            }
             Event::Status(status) => {
                 // A dongle keeps taking commands between its notes.
                 self.listening &= self.dongle();
@@ -254,6 +245,9 @@ impl State {
             }
             Event::Listening(message) => {
                 self.listening = !self.finishing;
+                if self.dongle() && self.pending {
+                    self.wait_until = Some(Instant::now() + DONGLE_WAIT);
+                }
                 if !self.dongle() && self.listen_until.is_none() {
                     self.listen_until = Some(Instant::now() + HEADSET_LISTEN);
                 }
@@ -277,6 +271,7 @@ impl State {
                 controller,
                 hand,
                 slot,
+                connecting,
                 result,
             }) => {
                 self.pending = false;
@@ -293,10 +288,20 @@ impl State {
                             }
                         }
                     }
-                    (Ok(()), None) => self.paired.push((hand, slot, Instant::now())),
+                    (Ok(()), None) => {
+                        for (_, on, at) in &mut self.paired {
+                            if *on == slot {
+                                *at = None;
+                            }
+                        }
+                        self.paired
+                            .push((hand, slot, connecting.then(Instant::now)));
+                    }
                     (Err(error), _) => self.errors.push(error),
                 }
-                if self.dongle() {
+                if self.dongle() && self.finishing {
+                    self.status = "Ending the pairing session…".into();
+                } else if self.dongle() {
                     self.ready_for_dongle();
                 }
             }
@@ -419,7 +424,13 @@ fn footer(ui: &mut Ui, state: &mut State, session: bool, action: &mut Option<Pai
             if !state.finishing {
                 for request in [Request::Done, Request::Cancel] {
                     let done = request == Request::Done;
-                    let label = if done { "Done" } else { "Cancel" };
+                    let label = if done {
+                        "Done"
+                    } else if state.dongle() && state.pending {
+                        "Finish when listening ends"
+                    } else {
+                        "Cancel"
+                    };
                     if ui
                         .add_enabled(
                             !done || (state.listening && !state.pending),
@@ -504,9 +515,6 @@ fn body(ui: &mut Ui, state: &mut State, session: bool, action: &mut Option<PairA
             dot(ui, level);
             ui.colored_label(color(ui, level), &state.status);
         });
-        if let Some(warning) = &state.warning {
-            ui.colored_label(color(ui, Level::Warning), warning);
-        }
         for error in &state.errors {
             ui.colored_label(color(ui, Level::Bad), error);
         }
@@ -642,7 +650,7 @@ fn dongle(ui: &mut Ui, state: &mut State, session: bool, action: &mut Option<Pai
         return;
     }
     card(ui, |ui| {
-        if session {
+        if session && !state.finishing {
             rich(
                 ui,
                 &[
@@ -662,21 +670,26 @@ fn dongle(ui: &mut Ui, state: &mut State, session: bool, action: &mut Option<Pai
                 ],
             );
             ui.add_space(4.0);
-        } else {
+        } else if !session {
             title(ui, "Paired in this session");
         }
         if let Some(until) = state.wait_until.filter(|_| state.pending && session) {
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::Spinner::new());
-                ui.label(format!(
-                    "Waiting for a controller in pairing mode ({} s)…",
-                    left(until)
-                ));
+                let seconds = left(until);
+                ui.label(if seconds == 0 {
+                    "Waiting for the dongle's result…".to_owned()
+                } else if state.finishing {
+                    format!("Listening ends in {seconds} s.")
+                } else {
+                    format!("Waiting for a controller in pairing mode ({seconds} s)…")
+                });
             });
         } else if session
+            && !state.finishing
             && ui
                 .add_enabled(
-                    state.listening && !state.pending && !state.finishing,
+                    state.listening && !state.pending,
                     egui::Button::new(RichText::new("Pair controller").strong()),
                 )
                 .on_hover_text("Pair the next controller put in pairing mode.")
@@ -685,7 +698,8 @@ fn dongle(ui: &mut Ui, state: &mut State, session: bool, action: &mut Option<Pai
             *action = Some(PairAction::Send(state.send(Request::PairNext)));
         }
         for &(hand, slot, at) in &state.paired {
-            let connecting = hand.is_none() && session && at.elapsed() < DONGLE_CONNECTING;
+            let connecting =
+                hand.is_none() && session && at.is_some_and(|at| at.elapsed() < DONGLE_CONNECTING);
             let row = ui.horizontal(|ui| {
                 dot(ui, Level::Good);
                 ui.label(paired_line(hand, connecting));
@@ -703,6 +717,7 @@ fn dongle(ui: &mut Ui, state: &mut State, session: bool, action: &mut Option<Pai
 
 struct App {
     client: Option<Client>,
+    close_when_finished: bool,
     state: State,
     plan: Option<Receiver<client::StatusResult>>,
 }
@@ -715,6 +730,15 @@ impl eframe::App for App {
             self.plan = None;
         }
         if let Some(client) = &self.client {
+            // FreeTouch cannot cancel a running window. Keep painting the countdown
+            // instead of blocking in the client's destructor on a window close.
+            if self.state.dongle() && ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_when_finished = true;
+                if !self.state.finishing {
+                    client.request(self.state.send(Request::Cancel));
+                }
+            }
             let mut finished = false;
             for event in client.events.try_iter() {
                 finished |= matches!(event, Event::Finished);
@@ -722,6 +746,9 @@ impl eframe::App for App {
             }
             if finished {
                 self.client = None;
+                if self.close_when_finished && self.state.errors.is_empty() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
         // The countdowns tick.
@@ -772,6 +799,7 @@ pub fn run() {
             });
             Ok(Box::new(App {
                 client: None,
+                close_when_finished: false,
                 state: State::default(),
                 plan: Some(plan),
             }))
@@ -800,6 +828,7 @@ mod tests {
         state.receive(Event::Broadcast(first.clone(), "1".into(), false, false));
         state.receive(Event::Broadcast(second.clone(), "1".into(), false, false));
         state.receive(Event::Paired(Paired {
+            connecting: false,
             controller: Some(first.clone()),
             hand: Some("left"),
             slot: None,
@@ -845,6 +874,7 @@ mod tests {
         assert_eq!(state.status, "Pairing a controller…");
         assert_eq!(state.listen_until, None, "a dongle has no session limit");
         state.receive(Event::Paired(Paired {
+            connecting: false,
             controller: None,
             hand: Some("right"),
             slot: Some(1),
@@ -863,6 +893,7 @@ mod tests {
         // even after later pairings, and only the line of its own slot.
         for slot in [2, 3] {
             state.receive(Event::Paired(Paired {
+                connecting: true,
                 controller: None,
                 hand: None,
                 slot: Some(slot),
@@ -882,6 +913,7 @@ mod tests {
         assert_eq!(paired_line(None, true), "Controller paired, connecting…");
         assert_eq!(paired_line(None, false), "Controller paired");
         state.receive(Event::Paired(Paired {
+            connecting: false,
             controller: None,
             hand: None,
             slot: None,
@@ -896,19 +928,28 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_dongle_warning_survives_daemon_restart_and_finish() {
+    fn finishing_a_dongle_window_keeps_the_countdown_and_any_late_success() {
         let mut state = State::default();
         state.receive(ready(Radio::Dongle(None), None));
         state.send(Request::PairNext);
         state.send(Request::Cancel);
-        let warning = "The dongle's 60 s pairing window may still be open: a controller put in pairing mode before it ends is still paired.";
+        let warning = "The dongle is still listening.";
         state.receive(Event::Status(warning.into()));
+        assert!(state.finishing && state.wait_until.is_some());
+        assert_eq!(state.status, warning);
+        state.receive(Event::Paired(Paired {
+            connecting: false,
+            controller: None,
+            hand: None,
+            slot: Some(2),
+            result: Ok(()),
+        }));
+        assert!(!state.pending && !state.listening && state.wait_until.is_none());
+        assert_eq!(state.paired, [(None, Some(2), None)]);
         state.receive(Event::Status("Starting the daemon again…".into()));
-        assert_eq!(state.warning.as_deref(), Some(warning));
         assert_eq!(state.status, "Starting the daemon again…");
         state.receive(Event::Done);
         state.receive(Event::Finished);
-        assert_eq!(state.warning.as_deref(), Some(warning));
         assert_eq!(state.status, "Finished.");
     }
 

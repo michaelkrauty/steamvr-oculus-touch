@@ -3867,20 +3867,39 @@ fn choose_dongle(
     });
     let first = if retry {
         Some(RadioPick::Dongle)
+    } else if mode == settings::RadioMode::Auto && headset && named {
+        let registry = d.radio_registry.lock().unwrap().clone();
+        auto_first(mode, headset, named, registry.preference_on_usb())
     } else {
-        let preferred = d.radio_registry.lock().unwrap().preferred_kind();
-        auto_first(mode, headset, named, preferred)
+        None
     };
     let headset_first =
         mode == settings::RadioMode::Auto && headset && first != Some(RadioPick::Dongle);
     let (tries, mut notes) = dongle_candidates(mode, headset_first, &ports);
     let mut found = None;
+    let mut replacement = false;
     let mut refusals: Vec<String> = Vec::new();
     for port in tries {
         let refusal = match probe.refused.get(&port.path) {
             Some((_, why)) => why.clone(),
-            None => match open_dongle(d, &port.path) {
-                Ok(found_one) => {
+            None => match dongle::Probe::open(&port.path).and_then(|radio| {
+                if !retry
+                    && first == Some(RadioPick::Dongle)
+                    && !d
+                        .radio_registry
+                        .lock()
+                        .unwrap()
+                        .known_radio(radio.address(), radios::RadioKind::Freetouch)
+                {
+                    return Ok(None);
+                }
+                open_dongle(d, radio).map(Some)
+            }) {
+                Ok(None) => {
+                    replacement = true;
+                    continue;
+                }
+                Ok(Some(found_one)) => {
                     notes.push(dongle_note(found_one.identity.firmware));
                     found = Some(Arc::new(found_one));
                     break;
@@ -3901,6 +3920,9 @@ fn choose_dongle(
     }
     if found.is_none() {
         *d.dongle_timing.lock().unwrap() = None;
+        if replacement {
+            notes.push("no remembered pairings on the connected FreeTouch dongle; trying the Rift headset first".into());
+        }
     }
     notes.extend(
         refusals
@@ -3924,7 +3946,7 @@ fn choose_dongle(
         }),
         None => without_dongle(mode, headset, error).map(|()| RadioChoice {
             dongle: None,
-            fallback: first == Some(RadioPick::Headset),
+            fallback: replacement || first == Some(RadioPick::Headset),
         }),
     }
 }
@@ -3947,8 +3969,8 @@ fn without_dongle(
     }
 }
 
-/// Opens the FreeTouch dongle at `path`, its clock feeding the daemon's exposure timing.
-fn open_dongle(d: &Arc<Daemon>, path: &Path) -> Result<dongle::Dongle, dongle::Refusal> {
+/// Starts the selected FreeTouch dongle, its clock feeding the daemon's exposure timing.
+fn open_dongle(d: &Arc<Daemon>, radio: dongle::Probe) -> Result<dongle::Dongle, dongle::Refusal> {
     *d.dongle_timing.lock().unwrap() = Some(DongleTiming::default());
     let hooks = dongle::Hooks {
         clock: Box::new({
@@ -3961,7 +3983,7 @@ fn open_dongle(d: &Arc<Daemon>, path: &Path) -> Result<dongle::Dongle, dongle::R
         }),
         log: Box::new(|line| log!("{line}")),
     };
-    dongle::Dongle::open(path, hooks)
+    radio.start(hooks)
 }
 
 /// The log line for a dongle opened with `firmware`.

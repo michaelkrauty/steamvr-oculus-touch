@@ -278,6 +278,7 @@ pub struct DongleStats {
 struct SeenReport {
     started_ns: u64,
     last_ns: u64,
+    first_active_ns: u64,
     last_active_ns: u64,
     last_moving_ns: u64,
     last_mcu_ts: Option<u32>,
@@ -299,6 +300,7 @@ impl SeenReport {
         Self {
             started_ns: arrival_ns,
             last_ns: arrival_ns,
+            first_active_ns: 0,
             last_active_ns: 0,
             last_moving_ns: 0,
             last_mcu_ts: None,
@@ -543,6 +545,9 @@ impl Shared {
                     entry.last_was_empty = Some(empty);
                     entry.rssi = input.rssi;
                     if !empty {
+                        if entry.first_active_ns == 0 {
+                            entry.first_active_ns = arrival_ns;
+                        }
                         entry.last_active_ns = arrival_ns;
                     }
                     if moving {
@@ -651,17 +656,42 @@ pub struct Dongle {
     pub identity: Identity,
 }
 
-impl Dongle {
-    /// Opens the serial port at `path` and uses it once it shows itself to be a usable FreeTouch
-    /// dongle (`identify`).
-    pub fn open(path: &Path, hooks: Hooks) -> Result<Dongle, Refusal> {
-        let port = serial::Port::open(path).map_err(Refusal::Io)?;
-        Dongle::start(Box::new(port), hooks, IDENTIFY_WAIT)
+/// A port that has identified itself, before any vibration or power settings are changed.
+/// Automatic can check the radio address and keep the same port open if it matches.
+pub struct Probe {
+    link: Box<dyn Link>,
+    parser: Parser,
+    identity: Identity,
+}
+
+impl Probe {
+    pub fn open(path: &Path) -> Result<Self, Refusal> {
+        Self::from_link(
+            Box::new(serial::Port::open(path).map_err(Refusal::Io)?),
+            IDENTIFY_WAIT,
+        )
     }
 
-    pub fn start(link: Box<dyn Link>, hooks: Hooks, wait: Duration) -> Result<Dongle, Refusal> {
+    fn from_link(link: Box<dyn Link>, wait: Duration) -> Result<Self, Refusal> {
         let mut parser = Parser::new();
         let identity = identify(link.as_ref(), &mut parser, wait)?;
+        Ok(Self {
+            link,
+            parser,
+            identity,
+        })
+    }
+
+    pub fn address(&self) -> &[u8; 5] {
+        &self.identity.address
+    }
+
+    pub fn start(self, hooks: Hooks) -> Result<Dongle, Refusal> {
+        let Self {
+            link,
+            parser,
+            identity,
+        } = self;
         // A FreeTouch dongle from here on: stop any vibration a host that crashed left on
         // (firmware 3.1 repeats the last) and clear the firmware's default keep-alive so
         // opening or pairing does not extend controllers' idle timeout to an hour.
@@ -706,6 +736,16 @@ impl Dongle {
             reader: Some(reader),
             identity,
         })
+    }
+}
+
+impl Dongle {
+    pub fn open(path: &Path, hooks: Hooks) -> Result<Dongle, Refusal> {
+        Probe::open(path)?.start(hooks)
+    }
+
+    pub fn start(link: Box<dyn Link>, hooks: Hooks, wait: Duration) -> Result<Dongle, Refusal> {
+        Probe::from_link(link, wait)?.start(hooks)
     }
 
     /// The engine's next report into `buf` (its length), waiting up to `wait` for one: None when
@@ -857,6 +897,17 @@ impl Dongle {
         slot: u8,
         wait: Duration,
     ) -> Option<String> {
+        // A dozing controller can answer one read on the same slot. Require a matching
+        // response to a separate request, well inside the 750 ms between doze beacons.
+        let wait = wait.min(Duration::from_millis(300));
+        let start = Instant::now();
+        let first = self.read_identity_once(session, slot, wait)?;
+        std::thread::sleep(HASH_CONFIRM_GAP);
+        let second = self.read_identity_once(session, slot, wait.checked_sub(start.elapsed())?)?;
+        (first == second && start.elapsed() <= wait).then_some(first)
+    }
+
+    fn read_identity_once(&self, session: u8, slot: u8, wait: Duration) -> Option<String> {
         self.shared.replies.lock().unwrap().clear();
         let req = cmd::config_read(session, CALIBRATION_HASH_AT, 16);
         let start = Instant::now();
@@ -993,6 +1044,16 @@ impl Dongle {
         let seen = self.shared.seen.lock().unwrap();
         seen.iter()
             .map(|(&(s, slot), r)| (s, slot, r.started_ns, r.last_ns))
+            .collect()
+    }
+
+    /// First and last real input on each (session, slot) since opening this port. Unlike
+    /// `seen_streams`, neither a doze beacon nor a pause for pairing can reset this history.
+    pub fn pairing_streams(&self) -> Vec<(u8, u8, u64, u64)> {
+        let seen = self.shared.seen.lock().unwrap();
+        seen.iter()
+            .filter(|(_, r)| r.first_active_ns != 0)
+            .map(|(&(s, slot), r)| (s, slot, r.first_active_ns, r.last_active_ns))
             .collect()
     }
 
@@ -1211,6 +1272,16 @@ mod tests {
             &cmd::keep_awake(false),
         ]
         .concat()
+    }
+
+    #[test]
+    fn checking_a_replacement_radio_does_not_start_it() {
+        let fake = Arc::new(Fake::default());
+        fake.feed(&identity(KNOWN_FIRMWARE));
+        let probe = Probe::from_link(Box::new(fake.clone()), Duration::from_millis(400)).unwrap();
+        assert_eq!(probe.address(), &ADDRESS);
+        drop(probe);
+        assert!(fake.written.lock().unwrap().is_empty());
     }
 
     /// A started dongle, with what its start wrote forgotten.
@@ -1630,6 +1701,20 @@ mod tests {
         p.push(&report(3));
         dongle.shared.dispatch(p.next_event().unwrap(), 12 * s);
         assert_eq!(dongle.seen_streams(), [(3, 2, 12 * s, 12 * s)]);
+        assert!(dongle.pairing_streams().is_empty());
+        for time in [13 * s, 20 * s] {
+            p.push(&freetouch::encode_input(
+                &KEY,
+                4,
+                5000,
+                0,
+                3,
+                2,
+                &active_report(5000, 0),
+            ));
+            dongle.shared.dispatch(p.next_event().unwrap(), time);
+        }
+        assert_eq!(dongle.pairing_streams(), [(3, 2, 13 * s, 20 * s)]);
     }
 
     /// A status record carrying the dongle's drop count `drops`.
@@ -1758,28 +1843,49 @@ mod tests {
     /// `read_controller_identity` reads the calibration hash of the requested slot only.
     #[test]
     fn controller_identity_reads_the_requested_slot_only() {
-        let fake = Arc::new(Fake::default());
-        let dongle = started(&fake);
-        let on_slot = |slot: u8, hash: &[u8; 16]| {
-            let mut r = reply(2, 0x1bf0, 16, hash);
-            r[53] = slot;
-            r
-        };
-        // a reply on another slot arrives first and is ignored; the requested slot answers
-        let reader = Arc::clone(&fake);
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            reader.feed(&on_slot(1, &[0x11; 16]));
-            reader.feed(&on_slot(2, &[0xab; 16]));
+        let fake = Arc::new(Fake {
+            answer: Some(|cmd| {
+                if cmd == cmd::config_read(2, CALIBRATION_HASH_AT, 16) {
+                    return [
+                        reply_on_slot(2, 1, CALIBRATION_HASH_AT, 16, &[0x11; 16]),
+                        reply_on_slot(2, 2, CALIBRATION_HASH_AT, 16, &[0xab; 16]),
+                    ]
+                    .concat();
+                }
+                Vec::new()
+            }),
+            ..Fake::default()
         });
+        let dongle = started(&fake);
+        let start = Instant::now();
         let id = dongle.read_controller_identity(2, 2, Duration::from_secs(1));
-        t.join().unwrap();
+        assert!(start.elapsed() >= HASH_CONFIRM_GAP);
+        assert!(
+            fake.written.lock().unwrap().len()
+                >= 2 * cmd::config_read(2, CALIBRATION_HASH_AT, 16).len()
+        );
         assert_eq!(id.as_deref(), Some("abababababababababababababababab"));
         // no answer within the timeout returns None
         assert_eq!(
             dongle.read_controller_identity(2, 3, Duration::from_millis(25)),
             None
         );
+    }
+
+    #[test]
+    fn one_spare_reply_cannot_identify_a_new_pairing() {
+        let fake = Arc::new(Fake::default());
+        let dongle = started(&fake);
+        let reader = fake.clone();
+        let send = std::thread::spawn(move || {
+            until(|| !reader.written.lock().unwrap().is_empty());
+            reader.feed(&reply_on_slot(2, 1, CALIBRATION_HASH_AT, 16, &[0x11; 16]));
+        });
+        assert_eq!(
+            dongle.read_controller_identity(2, 1, Duration::from_millis(150)),
+            None
+        );
+        send.join().unwrap();
     }
 
     /// The read's argument is where the header ends: data that happens to hold it is no reply.
