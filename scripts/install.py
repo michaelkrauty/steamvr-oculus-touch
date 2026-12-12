@@ -717,22 +717,44 @@ def devices_usable(sysfs=Path("/sys"), dev=Path("/dev"), usable=lambda node: os.
         except (OSError, ValueError):
             continue
 
-    def usb_attributes(node, *names):
-        parent = (node / "device").resolve()
-        while parent != parent.parent and not (parent / "idVendor").is_file():
-            parent = parent.parent
-        try:
-            return tuple((parent / name).read_text().strip() for name in names)
-        except OSError:
-            return None
-
     for hid in (sysfs / "class/hidraw").glob("hidraw*"):
         if usb_attributes(hid, "idVendor") == (OCULUS_USB_VENDOR,):
             nodes.append(dev / hid.name)
-    for tty in (sysfs / "class/tty").glob("ttyACM*"):
-        if usb_attributes(tty, "idVendor", "idProduct", "product") == ("cafe", "4001", "FreeTouch dongle"):
-            nodes.append(dev / tty.name)
+    nodes += [dev / tty.name for tty in freetouch_ttys(sysfs)]
     return bool(nodes) and all(usable(node) for node in nodes)
+
+
+def usb_attributes(node, *names):
+    # The attributes of the USB device a sysfs class node belongs to, or None.
+    parent = (node / "device").resolve()
+    while parent != parent.parent and not (parent / "idVendor").is_file():
+        parent = parent.parent
+    try:
+        return tuple((parent / name).read_text().strip() for name in names)
+    except OSError:
+        return None
+
+
+def freetouch_ttys(sysfs=Path("/sys")):
+    # The sysfs tty entries of connected FreeTouch dongles.
+    return [tty for tty in (sysfs / "class/tty").glob("ttyACM*")
+            if usb_attributes(tty, "idVendor", "idProduct", "product") == ("cafe", "4001", "FreeTouch dongle")]
+
+
+def dongles_unshielded(sysfs=Path("/sys"), udev_data=Path("/run/udev/data")):
+    # Whether a connected FreeTouch dongle lacks ID_MM_DEVICE_IGNORE, so ModemManager may probe it
+    # as a modem. False when udev's database is absent (no udev, as in a container): unknown.
+    if not udev_data.is_dir():
+        return False
+    for tty in freetouch_ttys(sysfs):
+        try:
+            number = (tty / "dev").read_text().strip()
+            lines = (udev_data / f"c{number}").read_text().splitlines()
+        except OSError:
+            lines = []
+        if "E:ID_MM_DEVICE_IGNORE=1" not in lines:
+            return True
+    return False
 
 
 def limits_installed(root=Path("/etc/systemd")):
@@ -741,7 +763,7 @@ def limits_installed(root=Path("/etc/systemd")):
                for unit in ("user/cv1touchd.service.d", f"system/user@{os.getuid()}.service.d"))
 
 
-def next_steps(prefix, no_service, upgrade=False, unit=None, path=None, rule_dirs=UDEV_RULE_DIRS, usable=devices_usable, limits=limits_installed, gui=False, gui_skipped_rust=None):
+def next_steps(prefix, no_service, upgrade=False, unit=None, path=None, rule_dirs=UDEV_RULE_DIRS, usable=devices_usable, unshielded=dongles_unshielded, limits=limits_installed, gui=False, gui_skipped_rust=None):
     lines = [""]
     binaries = prefix / "bin"
     path = os.environ.get("PATH", "") if path is None else path
@@ -755,9 +777,15 @@ def next_steps(prefix, no_service, upgrade=False, unit=None, path=None, rule_dir
             f"(found {gui_skipped_rust[0]}.{gui_skipped_rust[1]}). Update Rust with rustup and rerun this installer to include it.",
             "",
         ]
-    if not (udev_rule_installed(rule_dirs) or usable()):
+    exposed = unshielded()
+    if udev_rule_installed(rule_dirs):
+        if exposed:
+            lines += ["Unplug the FreeTouch dongle and plug it back in so the udev rule applies "
+                      "(or run: sudo udevadm trigger --subsystem-match=tty).", ""]
+    elif exposed or not usable():
         rule = ROOT / "udev/70-cv1touch.rules"
         lines += ["cv1touch needs permission to use the headset (or FreeTouch dongle) and sensors over USB.",
+                  *(["The rule also keeps ModemManager from probing the FreeTouch dongle as a modem."] if exposed else []),
                   "Run these two commands once (they ask for your password):",
                   f"  sudo install -m 0644 {shlex.quote(str(rule))} /etc/udev/rules.d/70-cv1touch.rules",
                   "  sudo udevadm control --reload-rules",

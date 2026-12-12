@@ -140,14 +140,8 @@ fn counters(value: &Value) -> HashMap<String, (String, u64)> {
 
 /// A controller's state from its status flags: a short label, what it means, and its level.
 pub fn controller(flags: u64) -> (&'static str, &'static str, Level) {
-    if flags & 1 == 0 {
-        (
-            "Not heard from",
-            "Press a button to wake it. If that does nothing, pair it: choose Pair controllers… in the tray menu.",
-            Level::Quiet,
-        )
-    } else if flags & 16 != 0 {
-        ("Asleep", "Press a button to wake it.", Level::Quiet)
+    if flags & 1 == 0 || flags & 16 != 0 {
+        ("Asleep", "Press a button to wake.", Level::Quiet)
     } else if flags & 2 == 0 {
         (
             "Out of range",
@@ -155,24 +149,73 @@ pub fn controller(flags: u64) -> (&'static str, &'static str, Level) {
             Level::Warning,
         )
     } else if flags & 8 != 0 {
-        (
-            "Radio gap",
-            "Its radio signal dropped for a moment.",
-            Level::Warning,
-        )
+        ("Radio gap", "Signal dropped briefly.", Level::Warning)
     } else if flags & 4 != 0 {
-        (
-            "Tracking",
-            "Position tracked: a sensor sees it.",
-            Level::Good,
-        )
+        ("Tracking", "Position tracked.", Level::Good)
     } else {
         (
             "Rotation only",
-            "No sensor sees it: only its rotation is tracked.",
+            "No sensor sees this controller.",
             Level::Warning,
         )
     }
+}
+
+/// Shown for a hand known to have no controller paired to the radio in use.
+pub const NOT_PAIRED: (&str, &str, Level) = (
+    "Not paired",
+    "No controller paired to this radio yet.",
+    Level::Quiet,
+);
+
+/// Shown while two awake controllers of one hand share one FreeTouch dongle reply slot.
+pub const SLOT_COLLISION: (&str, &str, Level) = (
+    "Slot collision",
+    "Two controllers are awake on the same dongle slot.",
+    Level::Warning,
+);
+
+/// Whether two controllers of this hand are colliding on the same FreeTouch dongle reply slot.
+pub fn hand_slot_collision(hand: &Value) -> bool {
+    hand["slot_collision"] == true
+}
+
+/// A controller's state from its `status.hands[i]` entry: as `controller`, except that a
+/// silent hand the daemon knows has no controller paired to this radio reads "Not paired".
+/// That is only said when another radio has paired controllers or the setup is not yet
+/// calibrated (`calibrated_setup`): otherwise a silent controller is almost surely asleep.
+pub fn hand_state(
+    hand: &Value,
+    status: &Value,
+    calibrated_setup: bool,
+) -> Option<(&'static str, &'static str, Level)> {
+    if hand_slot_collision(hand) {
+        return Some(SLOT_COLLISION);
+    }
+    let flags = hand["flags"].as_u64()?;
+    let other_radio = status["radio"]["paired_radios"]
+        .as_array()
+        .is_some_and(|r| !r.is_empty());
+    let unpaired = flags & 1 == 0 && hand["paired"] == false && (other_radio || !calibrated_setup);
+    Some(if unpaired {
+        NOT_PAIRED
+    } else {
+        controller(flags)
+    })
+}
+
+/// Which hands have a controller paired to the radio in use, as "Left, Right", or "None
+/// recorded"; `None` from a daemon that does not say.
+pub fn paired_hands(status: &Value) -> Option<&'static str> {
+    let paired: Vec<bool> = (0..2)
+        .map(|i| status["hands"][i]["paired"].as_bool())
+        .collect::<Option<_>>()?;
+    Some(match paired[..] {
+        [true, true] => "Left, Right",
+        [true, false] => "Left",
+        [false, true] => "Right",
+        _ => "None recorded",
+    })
 }
 
 /// The controllers' radio the daemon uses (`radio.kind`): `headset` or `freetouch`.
@@ -214,9 +257,62 @@ pub fn radio_faults(status: &Value) -> Option<u64> {
     status["radio"]["faults"].as_u64()
 }
 
-/// Whether the daemon does without the Rift headset: a dongle is the radio, or one is chosen.
+/// The radio choice in effect: `CV1TOUCH_RADIO` when set, else the saved one.
+pub fn effective_radio_mode(status: &Value) -> Option<&str> {
+    radio_mode_override(status).or_else(|| radio_mode(status))
+}
+
+/// Which radios are plugged in, `(headset, dongle)`, from `radio.detected`; None from an
+/// older daemon that does not report it.
+pub fn radio_detected(status: &Value) -> Option<(bool, bool)> {
+    let detected = status["radio"]["detected"].as_array()?;
+    let has = |name: &str| detected.iter().any(|d| d == name);
+    Some((has("headset"), has("dongle")))
+}
+
+/// Why a plugged-in FreeTouch dongle could not be opened.
+pub fn radio_dongle_error(status: &Value) -> Option<&str> {
+    status["radio"]["dongle_error"].as_str()
+}
+
+/// The open radio's plain name: `Rift CV1 headset` or `FreeTouch dongle`.
+pub fn radio_name(status: &Value) -> Option<&'static str> {
+    match radio_kind(status)? {
+        "freetouch" => Some("FreeTouch dongle"),
+        "headset" => Some("Rift CV1 headset"),
+        _ => None,
+    }
+}
+
+/// The plain name of a radio choice (`auto`, `headset` or `dongle`).
+pub fn radio_mode_label(mode: &str) -> &str {
+    match mode {
+        "auto" => "Automatic",
+        "headset" => "Rift CV1 headset",
+        "dongle" => "FreeTouch dongle",
+        other => other,
+    }
+}
+
+/// A hand's radio slot on a FreeTouch dongle (1 to 4), while it is active.
+pub fn hand_slot(hand: &Value) -> Option<u64> {
+    hand["slot"].as_u64()
+}
+
+/// A hand's received signal strength in dBm on a FreeTouch dongle, while it is active.
+pub fn hand_rssi(hand: &Value) -> Option<i64> {
+    hand["rssi_dbm"].as_i64()
+}
+
+/// Whether the daemon does without the Rift headset: a dongle is the radio, the dongle is
+/// chosen, or the choice is automatic and only a dongle is plugged in.
 pub fn headset_unused(status: &Value) -> bool {
-    is_freetouch_dongle(status) || radio_mode(status) == Some("dongle")
+    is_freetouch_dongle(status)
+        || match effective_radio_mode(status) {
+            Some("dongle") => true,
+            Some("auto") => radio_detected(status) == Some((false, true)),
+            _ => false,
+        }
 }
 
 /// The active radio for display, and a note when something about it needs attention.
@@ -244,24 +340,56 @@ pub fn radio_summary(status: &Value) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Whether a doctor check only fails for want of the Rift headset while the daemon does
-/// without it.
+/// Whether a failing doctor check only fails for want of the Rift headset while the daemon
+/// does without it: a working dongle makes both headset checks moot, and a headset that is not
+/// used makes its USB check moot. The `headset` check also carries dongle errors, so it is
+/// never moot while no radio is open.
 pub fn headset_check_moot(check: &Value, status: Option<&Value>) -> bool {
+    let Some(status) = status else {
+        return false;
+    };
     check["ok"] == false
-        && matches!(check["name"].as_str(), Some("headset_usb" | "headset"))
-        && status.is_some_and(headset_unused)
+        && match check["name"].as_str() {
+            Some("headset") => is_freetouch_dongle(status),
+            Some("headset_usb") => headset_unused(status),
+            _ => false,
+        }
+}
+
+/// The controllers' radio's state when none can be used, for the headline. None while one is
+/// open.
+pub fn radio_problem(snap: &Snapshot) -> Option<&'static str> {
+    if let Some(status) = &snap.status {
+        if matches!(radio_kind(status), Some("headset" | "freetouch"))
+            || status["rift"]["open"] == true
+        {
+            return None;
+        }
+        let detected = radio_detected(status);
+        match effective_radio_mode(status) {
+            Some("dongle") => {
+                return Some(
+                    if matches!(detected, Some((_, true))) || radio_dongle_error(status).is_some() {
+                        "Dongle unavailable"
+                    } else {
+                        "Dongle unplugged"
+                    },
+                );
+            }
+            Some("auto") => match detected {
+                Some((false, false)) => return Some("No controller radio"),
+                Some((false, true)) => return Some("Dongle unavailable"),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    headset_problem(snap)
 }
 
 /// The headset's state when it can't be used: unplugged (doctor's USB check failed), or the
-/// daemon's last open of it failed (`rift` in its status). None while the daemon does without it.
-pub fn headset_problem(snap: &Snapshot) -> Option<&'static str> {
-    if snap
-        .status
-        .as_ref()
-        .is_some_and(|s| s["rift"]["open"] == true || headset_unused(s))
-    {
-        return None;
-    }
+/// daemon's last open of it failed (`rift` in its status).
+fn headset_problem(snap: &Snapshot) -> Option<&'static str> {
     let unplugged = snap.doctor.as_ref().is_some_and(|d| {
         d["checks"]
             .as_array()
@@ -643,27 +771,52 @@ mod tests {
         assert_eq!(sensor(&v, Some(0.0), None).0, "Replug");
     }
 
-    /// Never heard from also suggests pairing; asleep is no fault.
+    /// A silent controller is asleep unless the daemon knows this radio has none paired, and
+    /// even then only says so when another radio has them or the setup is new.
     #[test]
-    fn controllers_never_heard_suggest_pairing_and_asleep_is_no_fault() {
-        assert!(controller(0).1.contains("pair it"));
-        assert!(!controller(17).1.contains("pair"));
+    fn silent_controllers_are_asleep_unless_known_unpaired() {
+        assert_eq!(controller(0), controller(17));
+        assert!(!controller(0).1.contains("pair"));
+        let hand = |paired: Value| json!({"flags": 0, "paired": paired});
+        let status = json!({"radio": {"paired_radios": []}});
+        let other = json!({"radio": {"paired_radios": ["headset"]}});
+        let state = |h: &Value, s: &Value, c| hand_state(h, s, c).unwrap().0;
+        assert_eq!(state(&hand(json!(true)), &other, false), "Asleep");
+        assert_eq!(state(&hand(Value::Null), &other, false), "Asleep");
+        assert_eq!(state(&hand(json!(false)), &status, true), "Asleep");
+        assert_eq!(state(&hand(json!(false)), &json!({}), true), "Asleep");
+        assert_eq!(state(&hand(json!(false)), &status, false), "Not paired");
+        assert_eq!(state(&hand(json!(false)), &other, true), "Not paired");
+        let awake = json!({"flags": 7, "paired": false});
+        assert_eq!(state(&awake, &other, true), "Tracking");
+        assert_eq!(hand_state(&json!({}), &other, true), None);
+    }
+
+    #[test]
+    fn paired_hands_from_status() {
+        let s = |l: Value, r: Value| json!({"hands": [{"paired": l}, {"paired": r}]});
+        assert_eq!(
+            paired_hands(&s(json!(true), json!(true))),
+            Some("Left, Right")
+        );
+        assert_eq!(paired_hands(&s(json!(false), json!(true))), Some("Right"));
+        assert_eq!(
+            paired_hands(&s(json!(false), json!(false))),
+            Some("None recorded")
+        );
+        assert_eq!(paired_hands(&s(json!(true), Value::Null)), None);
     }
 
     #[test]
     fn headset_problem_from_doctor_or_status() {
         let mut snap = Snapshot::default();
-        assert_eq!(headset_problem(&snap), None);
+        assert_eq!(radio_problem(&snap), None);
         snap.status = Some(json!({"rift": {"open": false, "error": "no Rift CV1 found"}}));
-        assert_eq!(headset_problem(&snap), Some("Headset unavailable"));
+        assert_eq!(radio_problem(&snap), Some("Headset unavailable"));
         snap.doctor = Some(json!({"checks": [{"name": "headset_usb", "ok": false}]}));
-        assert_eq!(headset_problem(&snap), Some("Headset unplugged"));
+        assert_eq!(radio_problem(&snap), Some("Headset unplugged"));
         snap.status = Some(json!({"rift": {"open": true, "error": null}}));
-        assert_eq!(
-            headset_problem(&snap),
-            None,
-            "open now outranks older checks"
-        );
+        assert_eq!(radio_problem(&snap), None, "open now outranks older checks");
     }
 
     /// With a FreeTouch dongle as the radio, a missing headset is no problem.
@@ -700,7 +853,7 @@ mod tests {
             doctor: Some(doctor.clone()),
             ..Default::default()
         };
-        assert_eq!(headset_problem(&snap), None);
+        assert_eq!(radio_problem(&snap), None);
         assert!(problems(&doctor, Some(&status)).is_empty());
         let pending = json!({"radio": {"kind": null, "mode": "auto"},
             "sensor_hotplug": {"pending": [{"serial": "A", "state": "waiting_headset"}]}});
@@ -715,9 +868,119 @@ mod tests {
         );
         assert_eq!(problems(&doctor, Some(&rift)).len(), 2);
         snap.status = Some(rift);
-        assert_eq!(headset_problem(&snap), Some("Headset unplugged"));
+        assert_eq!(radio_problem(&snap), None, "the headset is open");
+        snap.status =
+            Some(json!({"rift": {"open": false}, "radio": {"kind": null, "mode": "headset"}}));
+        assert_eq!(radio_problem(&snap), Some("Headset unplugged"));
         snap.status = Some(json!({"radio": {"kind": null, "mode": "dongle"}}));
-        assert_eq!(headset_problem(&snap), None, "the dongle is chosen");
+        assert_eq!(
+            radio_problem(&snap),
+            Some("Dongle unplugged"),
+            "the dongle is chosen"
+        );
+    }
+
+    #[test]
+    fn radio_problem_follows_the_effective_choice_and_detection() {
+        let snap = |radio: Value| Snapshot {
+            status: Some(json!({"rift": {"open": false}, "radio": radio})),
+            doctor: Some(json!({"checks": [{"name": "headset_usb", "ok": false}]})),
+            ..Default::default()
+        };
+        for (radio, expected) in [
+            (json!({"kind": "freetouch", "mode": "dongle"}), None),
+            (json!({"kind": "headset", "mode": "auto"}), None),
+            (
+                json!({"kind": null, "mode": "dongle", "detected": []}),
+                Some("Dongle unplugged"),
+            ),
+            (
+                json!({"kind": null, "mode": "dongle", "detected": ["dongle"]}),
+                Some("Dongle unavailable"),
+            ),
+            (
+                json!({"kind": null, "mode": "dongle", "dongle_error": "permission denied"}),
+                Some("Dongle unavailable"),
+            ),
+            (
+                json!({"kind": null, "mode": "headset", "mode_override": "dongle"}),
+                Some("Dongle unplugged"),
+            ),
+            (
+                json!({"kind": null, "mode": "auto", "detected": []}),
+                Some("No controller radio"),
+            ),
+            (
+                json!({"kind": null, "mode": "auto", "detected": ["dongle"]}),
+                Some("Dongle unavailable"),
+            ),
+            (
+                json!({"kind": null, "mode": "auto", "detected": ["headset", "dongle"]}),
+                Some("Headset unplugged"),
+            ),
+            (
+                json!({"kind": null, "mode": "auto"}),
+                Some("Headset unplugged"),
+            ),
+            (
+                json!({"kind": null, "mode": "headset", "detected": ["dongle"]}),
+                Some("Headset unplugged"),
+            ),
+        ] {
+            assert_eq!(radio_problem(&snap(radio.clone())), expected, "{radio}");
+        }
+    }
+
+    #[test]
+    fn effective_mode_and_headset_use_respect_the_override() {
+        let status = |radio: Value| json!({"radio": radio});
+        let forced = status(json!({"kind": null, "mode": "headset", "mode_override": "dongle"}));
+        assert_eq!(effective_radio_mode(&forced), Some("dongle"));
+        assert!(headset_unused(&forced));
+        let forced = status(json!({"kind": null, "mode": "dongle", "mode_override": "headset"}));
+        assert_eq!(effective_radio_mode(&forced), Some("headset"));
+        assert!(!headset_unused(&forced));
+        let auto = status(json!({"kind": null, "mode": "auto", "detected": ["dongle"]}));
+        assert_eq!(radio_detected(&auto), Some((false, true)));
+        assert!(headset_unused(&auto));
+        let auto = status(json!({"kind": null, "mode": "auto", "detected": ["headset", "dongle"]}));
+        assert_eq!(radio_detected(&auto), Some((true, true)));
+        assert!(!headset_unused(&auto));
+        assert_eq!(radio_detected(&status(json!({"mode": "auto"}))), None);
+        assert_eq!(effective_radio_mode(&json!({})), None);
+    }
+
+    /// The `headset` check carries dongle errors: with no radio open it is never hidden.
+    #[test]
+    fn headset_check_moot_keeps_real_dongle_errors() {
+        let headset = |detail: &str| json!({"name": "headset", "ok": false, "detail": detail});
+        let usb = json!({"name": "headset_usb", "ok": false});
+        let waiting = json!({"radio": {"kind": null, "mode": "dongle", "dongle_error": "busy"}});
+        for detail in [
+            "waiting for a FreeTouch dongle",
+            "cannot open the FreeTouch dongle: busy",
+        ] {
+            assert!(!headset_check_moot(&headset(detail), Some(&waiting)));
+            assert_eq!(
+                problems(&json!({"checks": [headset(detail)]}), Some(&waiting)).len(),
+                1
+            );
+        }
+        assert!(
+            headset_check_moot(&usb, Some(&waiting)),
+            "the headset is not used"
+        );
+        let open = json!({"radio": {"kind": "freetouch", "mode": "auto"}});
+        assert!(headset_check_moot(
+            &headset("no Rift CV1 found"),
+            Some(&open)
+        ));
+        assert!(headset_check_moot(&usb, Some(&open)));
+        let rift = json!({"radio": {"kind": null, "mode": "headset"}});
+        assert!(!headset_check_moot(&usb, Some(&rift)));
+        assert!(!headset_check_moot(&usb, None));
+        let passing = json!({"name": "headset_usb", "ok": true});
+        assert!(!headset_check_moot(&passing, Some(&open)));
     }
 
     #[test]
@@ -781,17 +1044,13 @@ mod tests {
     }
     #[test]
     fn flags_and_checks() {
-        assert_eq!(controller(0).0, "Not heard from");
+        assert_eq!(controller(0).0, "Asleep");
         assert_eq!(controller(17).0, "Asleep");
         assert_eq!(controller(3).0, "Rotation only");
         assert_eq!(controller(11).0, "Radio gap");
         assert_eq!(
             controller(7),
-            (
-                "Tracking",
-                "Position tracked: a sensor sees it.",
-                Level::Good
-            )
+            ("Tracking", "Position tracked.", Level::Good)
         );
         assert_eq!(problems(&json!({"checks":[{"ok":false,"detail":"failed"},{"ok":true,"detail":"warning: check"}]}), None).len(), 2);
     }

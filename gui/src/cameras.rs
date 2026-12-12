@@ -5,6 +5,7 @@
 //! and see which LEDs they match. Images flow only while the window is open.
 
 use crate::{
+    actions::{self, ServiceAction},
     icon::Tint,
     preview_client::{Feed, Mode, Preview, PreviewError, SensorFrame},
     window,
@@ -38,6 +39,7 @@ pub struct Settings {
     pub hud: bool,
     /// The sensor shown alone, by serial.
     pub zoom: Option<String>,
+    pub(crate) start_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Default for Settings {
@@ -47,6 +49,7 @@ impl Default for Settings {
             enhance: true,
             hud: true,
             zoom: None,
+            start_error: Default::default(),
         }
     }
 }
@@ -124,14 +127,24 @@ impl Textures {
     }
 }
 
-/// Grid columns for `n` sensors.
-pub fn columns(n: usize) -> usize {
-    match n {
-        0..=1 => 1,
-        2..=4 => 2,
-        5..=9 => 3,
-        n => n.isqrt() + usize::from(n.isqrt().pow(2) < n),
-    }
+/// Choose the grid that gives each image the largest area, including gaps.
+fn columns(n: usize, area: Vec2, aspect: f32, gap: f32) -> usize {
+    (1..=n.max(1))
+        .max_by(|&a, &b| {
+            let tile_area = |cols: usize| {
+                let rows = n.max(1).div_ceil(cols);
+                let cell = Vec2::new(
+                    ((area.x - gap * (cols - 1) as f32) / cols as f32).max(0.0),
+                    ((area.y - gap * (rows - 1) as f32) / rows as f32).max(0.0),
+                );
+                let size = fit(cell, aspect);
+                size.x * size.y
+            };
+            tile_area(a)
+                .total_cmp(&tile_area(b))
+                .then_with(|| b.cmp(&a))
+        })
+        .unwrap_or(1)
 }
 
 fn short_serial(serial: &str) -> String {
@@ -168,11 +181,39 @@ pub fn draw(ui: &mut Ui, feed: &Feed, textures: &Textures, settings: &mut Settin
         )
         .show(ui, |ui| match feed {
             Feed::Connecting => message(ui, "Connecting to the daemon…", ""),
-            Feed::Failed(PreviewError::DaemonStopped) => message(
-                ui,
-                "The daemon is not running.",
-                "Start it from the status window or the tray menu.",
-            ),
+            Feed::Failed(PreviewError::DaemonStopped) => {
+                let rect = ui.available_rect_before_wrap();
+                ui.vertical_centered(|ui| {
+                    ui.add_space((rect.height() / 2.0 - 40.0).max(0.0));
+                    ui.label(
+                        RichText::new("The daemon is not running.")
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    if ui
+                        .add_enabled(!actions::busy(), egui::Button::new("Start daemon"))
+                        .clicked()
+                    {
+                        let error = settings.start_error.clone();
+                        let ctx = ui.ctx().clone();
+                        *error.lock().unwrap() = None;
+                        let result = actions::control(ServiceAction::Start, {
+                            let error = error.clone();
+                            move |result| {
+                                *error.lock().unwrap() = result.err().map(|e| e.to_string());
+                                ctx.request_repaint();
+                            }
+                        });
+                        if let Err(e) = result {
+                            *error.lock().unwrap() = Some(e.to_string());
+                        }
+                    }
+                    if let Some(error) = settings.start_error.lock().unwrap().as_ref() {
+                        ui.label(RichText::new(error).color(AMBER));
+                    }
+                });
+            }
             Feed::Failed(PreviewError::UnsupportedDaemon) => message(
                 ui,
                 "The running daemon does not support live sensor views yet.",
@@ -264,7 +305,7 @@ fn toolbar(ui: &mut Ui, feed: &Feed, sensors: &[SensorFrame], settings: &mut Set
             for (value, label, tip) in [
                 (
                     &mut settings.hud,
-                    "HUD",
+                    "Labels",
                     "Show per-sensor frame rate, age, matched LED count, and infrared glare warnings.",
                 ),
                 (
@@ -282,6 +323,31 @@ fn toolbar(ui: &mut Ui, feed: &Feed, sensors: &[SensorFrame], settings: &mut Set
             }
         });
     });
+    if settings.blobs {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for (label, color, filled) in [
+                ("Left", LEFT, true),
+                ("Right", RIGHT, true),
+                ("Headset", HEADSET, true),
+                ("Unmatched", UNMATCHED, false),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                    let center = rect.center();
+                    if filled {
+                        ui.painter().circle_filled(center, 3.5, color);
+                    } else {
+                        ui.painter()
+                            .circle_stroke(center, 3.5, egui::Stroke::new(1.3, color));
+                    }
+                    ui.label(RichText::new(label).color(color));
+                });
+            }
+        });
+    }
 }
 
 fn message(ui: &mut Ui, title: &str, hint: &str) {
@@ -306,19 +372,19 @@ fn message(ui: &mut Ui, title: &str, hint: &str) {
 fn grid(ui: &mut Ui, sensors: &[SensorFrame], textures: &Textures, settings: &mut Settings) {
     let area = ui.available_rect_before_wrap();
     let gap = 8.0;
-    let cols = columns(sensors.len());
+    // One tile size for all, at the sensors' common aspect.
+    let aspect = sensors
+        .iter()
+        .find(|s| s.raw_width > 0 && s.raw_height > 0)
+        .map_or(SENSOR_SIZE.0 / SENSOR_SIZE.1, |s| {
+            s.raw_width as f32 / s.raw_height as f32
+        });
+    let cols = columns(sensors.len(), area.size(), aspect, gap);
     let rows = sensors.len().div_ceil(cols);
     let cell = Vec2::new(
         (area.width() - gap * (cols - 1) as f32) / cols as f32,
         (area.height() - gap * (rows - 1) as f32) / rows as f32,
     );
-    // One tile size for all, at the sensors' common aspect.
-    let aspect = sensors
-        .iter()
-        .find(|s| s.raw_height > 0)
-        .map_or(SENSOR_SIZE.0 / SENSOR_SIZE.1, |s| {
-            s.raw_width as f32 / s.raw_height as f32
-        });
     let size = fit(cell, aspect);
     let grid = Vec2::new(
         cols as f32 * cell.x + gap * (cols - 1) as f32,
@@ -421,6 +487,15 @@ fn tile(
     painter.rect_stroke(rect, 6, border, egui::StrokeKind::Inside);
     if settings.blobs {
         let scale = rect.width() / raw_w;
+        let mut centroids: HashMap<u8, (Vec2, usize)> = HashMap::new();
+        for blob in &sensor.blobs {
+            if let Some((device, _)) = blob.led {
+                let entry = centroids.entry(device).or_default();
+                entry.0 += Vec2::new(blob.x, blob.y);
+                entry.1 += 1;
+            }
+        }
+        let mut label_rects: Vec<Rect> = Vec::new();
         for blob in &sensor.blobs {
             let center = rect.min + Vec2::new(blob.x, blob.y) * scale;
             let radius = (blob.w.max(blob.h) * scale / 2.0 + 3.0).max(4.0);
@@ -429,13 +504,32 @@ fn tile(
                     let color = device_color(device);
                     painter.circle_stroke(center, radius, Stroke::new(2.0, color));
                     if zoomed {
-                        painter.text(
-                            center + Vec2::new(radius + 2.0, -radius),
-                            Align2::LEFT_BOTTOM,
+                        let (sum, count) = centroids[&device];
+                        let direction = Vec2::new(blob.x, blob.y) - sum / count as f32;
+                        let direction = if direction == Vec2::ZERO {
+                            Vec2::new(0.0, -1.0)
+                        } else {
+                            direction.normalized()
+                        };
+                        let label = painter.layout_no_wrap(
                             led.to_string(),
                             egui::FontId::monospace(11.0),
                             color,
                         );
+                        let mut distance = radius + 10.0;
+                        let mut label_rect =
+                            Rect::from_center_size(center + direction * distance, label.size());
+                        while label_rects
+                            .iter()
+                            .any(|r| r.intersects(label_rect.expand(1.0)))
+                            && distance < rect.width().max(rect.height())
+                        {
+                            distance += 8.0;
+                            label_rect =
+                                Rect::from_center_size(center + direction * distance, label.size());
+                        }
+                        painter.galley(label_rect.min, label, color);
+                        label_rects.push(label_rect);
                     }
                 }
                 None => {
@@ -445,7 +539,16 @@ fn tile(
         }
     }
     if settings.hud {
-        hud(ui, rect, number, sensor);
+        hud(ui, rect, number, sensor, zoomed);
+    } else if sensor.age_ms > 1000 {
+        let label = galley(ui, RichText::new("Stale").size(12.0).color(TEXT));
+        pill(
+            ui,
+            label,
+            Align2::LEFT_TOP,
+            rect.shrink(6.0).left_top(),
+            Color32::from_rgba_unmultiplied(8, 10, 14, 190),
+        );
     }
     response
 }
@@ -475,7 +578,7 @@ fn pill(
     ui.put(rect, egui::Label::new(galley).selectable(false))
 }
 
-fn hud(ui: &mut Ui, rect: Rect, number: usize, sensor: &SensorFrame) {
+fn hud(ui: &mut Ui, rect: Rect, number: usize, sensor: &SensorFrame, zoomed: bool) {
     let dark = Color32::from_rgba_unmultiplied(8, 10, 14, 190);
     let inset = rect.shrink(6.0);
     let glare = (sensor.bright_permille >= GLARE_PERMILLE).then(|| {
@@ -494,15 +597,25 @@ fn hud(ui: &mut Ui, rect: Rect, number: usize, sensor: &SensorFrame) {
         .fps
         .map_or("– fps".to_owned(), |fps| format!("{fps:.0} fps"));
     let number = format!("Sensor {number}");
-    let labels = [
-        format!(
-            "{number} · {} · {fps} · {} ms",
-            short_serial(&sensor.serial),
-            sensor.age_ms
-        ),
-        format!("{number} · {fps}"),
-        number,
-    ]
+    let stale = if sensor.age_ms > 1000 {
+        " · Stale"
+    } else {
+        ""
+    };
+    let labels = if zoomed {
+        let label = format!("{fps} · {} ms{stale}", sensor.age_ms);
+        [label.clone(), label.clone(), label]
+    } else {
+        [
+            format!(
+                "{number} · {} · {fps} · {} ms{stale}",
+                short_serial(&sensor.serial),
+                sensor.age_ms
+            ),
+            format!("{number} · {fps}{stale}"),
+            format!("{number}{stale}"),
+        ]
+    }
     .map(|text| galley(ui, RichText::new(text).size(12.0).color(TEXT)));
     let [.., shortest] = &labels;
     let label = labels
@@ -655,11 +768,12 @@ mod tests {
     }
 
     #[test]
-    fn grid_columns_follow_the_sensor_count() {
-        let cols: Vec<usize> = (1..=10).map(columns).collect();
-        assert_eq!(cols, [1, 2, 2, 2, 3, 3, 3, 3, 3, 4]);
-        assert_eq!(columns(16), 4);
-        assert_eq!(columns(17), 5);
+    fn grid_columns_maximize_tile_area() {
+        let choose = |n, w, h| columns(n, Vec2::new(w, h), 4.0 / 3.0, 8.0);
+        assert_eq!(choose(5, 1400.0, 500.0), 3);
+        assert_eq!(choose(5, 500.0, 1400.0), 1);
+        assert_eq!(choose(1, 500.0, 1400.0), 1);
+        assert_eq!(choose(4, 800.0, 600.0), 2);
     }
 
     #[test]

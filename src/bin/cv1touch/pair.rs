@@ -9,7 +9,80 @@ use super::*;
 use cv1touch::dongle::{self, Dongle};
 use cv1touch::pairing::{self, BootMode, Broadcast, Offer, Record};
 use cv1touch::platform::hid::{self, Device as RadioDevice, FeatureDevice, Waker};
+use cv1touch::radios::{self, RadioKind};
 use cv1touch::settings::{self, RadioMode};
+
+/// Notes in `radios.json` that a controller is paired to `hand` of the radio at `addr`, for the
+/// daemon's Automatic radio. Best effort: pairing never fails on it.
+fn record_paired(addr: &[u8; 5], kind: RadioKind, hand: usize, radio_id: Option<&str>) {
+    let _ = radios::update_file(&radios::default_path(), |r| {
+        r.record_paired(addr, kind, hand, radio_id, unix_now())
+    });
+}
+
+fn device_hand(device: pairing::Device) -> usize {
+    match device {
+        pairing::Device::LeftTouch => cv1touch::shm::HAND_LEFT,
+        pairing::Device::RightTouch => cv1touch::shm::HAND_RIGHT,
+    }
+}
+
+/// A controller (its radio address `controller`) paired to the headset at `addr`.
+fn record_headset(addr: &[u8; 5], device: pairing::Device, controller: u32) {
+    record_paired(
+        addr,
+        RadioKind::Headset,
+        device_hand(device),
+        Some(&format!("{controller:08x}")),
+    );
+}
+
+/// A controller paired to `hand` ("left", "right") on `slot` of `dongle`. Reads its calibration
+/// hash so `radios.json` moves it off any previous radio at once, falling back to a placeholder
+/// when the read times out.
+fn record_dongle(dongle: &Dongle, hand: &str, slot: u8) {
+    let (hand, session) = match hand {
+        "left" => (cv1touch::shm::HAND_LEFT, 2),
+        "right" => (cv1touch::shm::HAND_RIGHT, 3),
+        _ => return,
+    };
+    let id = dongle.read_controller_identity(session, slot, Duration::from_millis(1200));
+    let addr = dongle.identity.address;
+    let now = unix_now();
+    let _ = radios::update_file(&radios::default_path(), |r| match id.as_deref() {
+        Some(id) => r.record_observed_slot(&addr, RadioKind::Freetouch, hand, id, Some(slot), now),
+        None => r.record_paired_slot(&addr, RadioKind::Freetouch, hand, None, Some(slot), now),
+    });
+}
+
+/// The controllers answering the headset in `record`, as `--check` found them.
+fn record_checked(record: &Record) {
+    let addr: Option<Vec<u8>> = record
+        .headset
+        .split_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).ok())
+        .collect();
+    let Some(addr) = addr.and_then(|a| <[u8; 5]>::try_from(a).ok()) else {
+        return;
+    };
+    let now = unix_now();
+    let _ = radios::update_file(&radios::default_path(), |r| {
+        let mut changed = false;
+        for slot in &record.devices {
+            if let Some(info) = &slot.info {
+                let rid = format!("{:08x}", info.address);
+                changed |= r.record_checked(
+                    &addr,
+                    RadioKind::Headset,
+                    device_hand(slot.device),
+                    Some(&rid),
+                    now,
+                );
+            }
+        }
+        changed
+    });
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -25,8 +98,24 @@ pub(super) enum Mode {
     Events,
 }
 
-/// Parses `cv1touch pair`'s flags, or None when they do not match.
-pub(super) fn flags(args: &[&str]) -> Option<Mode> {
+/// Parses `cv1touch pair`'s flags, with any `--radio headset|dongle` among them. An error, with
+/// why when there is more to say than the usage, when they do not match.
+pub(super) fn flags(args: &[&str]) -> Result<(Mode, Option<Radio>), Option<&'static str>> {
+    let Some(at) = args.iter().position(|a| *a == "--radio") else {
+        return mode_flags(args).map(|mode| (mode, None)).ok_or(None);
+    };
+    let radio = match args.get(at + 1) {
+        Some(&"headset") => Radio::Headset,
+        Some(&"dongle") => Radio::Dongle,
+        _ => return Err(Some("--radio takes headset or dongle")),
+    };
+    let rest: Vec<&str> = args[..at].iter().chain(&args[at + 2..]).copied().collect();
+    mode_flags(&rest)
+        .map(|mode| (mode, Some(radio)))
+        .ok_or(None)
+}
+
+fn mode_flags(args: &[&str]) -> Option<Mode> {
     match args {
         [] => Some(Mode::Pair),
         ["--check"] => Some(Mode::Check { json: false }),
@@ -124,14 +213,19 @@ fn start_daemon_hint() -> &'static str {
 
 /// The radio `cv1touch pair` pairs controllers to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Radio {
+pub(super) enum Radio {
     Headset,
     Dongle,
 }
 
 /// The radio to pair to under `mode`, given whether a Rift CV1 headset and a FreeTouch dongle
 /// are plugged in. Only auto falls back from one to the other.
-fn choose_radio(mode: RadioMode, headset: bool, dongle: bool) -> Result<Radio, String> {
+fn choose_radio(
+    mode: RadioMode,
+    headset: bool,
+    dongle: bool,
+    preferred: Option<RadioKind>,
+) -> Result<Radio, String> {
     match mode {
         RadioMode::Headset if headset => Ok(Radio::Headset),
         RadioMode::Headset => Err(format!(
@@ -145,6 +239,9 @@ fn choose_radio(mode: RadioMode, headset: bool, dongle: bool) -> Result<Radio, S
              (cv1touch radio, or {})",
             settings::RADIO_ENV
         )),
+        RadioMode::Auto if headset && dongle && preferred == Some(RadioKind::Freetouch) => {
+            Ok(Radio::Dongle)
+        }
         RadioMode::Auto if headset => Ok(Radio::Headset),
         RadioMode::Auto if dongle => Ok(Radio::Dongle),
         RadioMode::Auto => Err(
@@ -160,18 +257,82 @@ fn dongle_ports() -> Vec<platform::serial::Candidate> {
     ports
 }
 
-/// The radio the effective radio mode picks from what is plugged in.
-fn radio() -> Result<Radio, String> {
-    let mode = settings::radio_mode_override().unwrap_or_else(|| {
-        settings::load(&settings::default_path())
-            .map(|s| s.radio_mode)
-            .unwrap_or_default()
-    });
-    let headset = hid::headset_interface(0).is_some() || hid::headset_interface(1).is_some();
-    let dongle = mode != RadioMode::Headset
-        && !(mode == RadioMode::Auto && headset)
-        && !dongle_ports().is_empty();
-    choose_radio(mode, headset, dongle)
+/// What `cv1touch pair` pairs to: the radio, the radios on USB as (headset, dongle), and a note
+/// when cv1touchd uses the other radio.
+struct Chosen {
+    radio: Radio,
+    usb: (bool, bool),
+    note: Option<String>,
+}
+
+/// The radio `forced` names, which must be on USB, else the one the effective radio mode picks
+/// from what is plugged in.
+fn radio(forced: Option<Radio>) -> Result<Chosen, String> {
+    let usb = dongle::radios_on_usb();
+    let Some(radio) = forced else {
+        let preferred = radios::load(&radios::default_path()).preferred_kind();
+        let radio = choose_radio(local_radio_mode(), usb.0, usb.1, preferred)?;
+        return Ok(Chosen {
+            radio,
+            usb,
+            note: None,
+        });
+    };
+    match radio {
+        Radio::Headset if !usb.0 => {
+            return Err(
+                "--radio headset: no Rift CV1 headset found on USB (is it plugged in?)".into(),
+            )
+        }
+        Radio::Dongle if !usb.1 => {
+            return Err(
+                "--radio dongle: no FreeTouch dongle found on USB (is it plugged in?)".into(),
+            )
+        }
+        _ => {}
+    }
+    let mode = daemon_status(Duration::from_secs(2), DaemonPurpose::Check)
+        .ok()
+        .flatten()
+        .and_then(|s| {
+            let r = &s["radio"];
+            r["mode_override"]
+                .as_str()
+                .or_else(|| r["mode"].as_str())
+                .and_then(RadioMode::parse)
+        })
+        .unwrap_or_else(local_radio_mode);
+    Ok(Chosen {
+        radio,
+        usb,
+        note: other_radio_note(radio, mode),
+    })
+}
+
+/// The note for pairing to `radio` while cv1touchd is explicitly set to the other radio; None in
+/// auto mode (which follows the newly paired radio) or when it already uses this one.
+fn other_radio_note(radio: Radio, mode: RadioMode) -> Option<String> {
+    let daemon = match mode {
+        RadioMode::Headset => Radio::Headset,
+        RadioMode::Dongle => Radio::Dongle,
+        RadioMode::Auto => return None,
+    };
+    let name = |r| match r {
+        Radio::Headset => "the Rift CV1 headset",
+        Radio::Dongle => "the FreeTouch dongle",
+    };
+    let word = match radio {
+        Radio::Headset => "headset",
+        Radio::Dongle => "dongle",
+    };
+    (daemon != radio).then(|| {
+        format!(
+            "Note: cv1touchd uses {} as the controllers' radio, not {} paired here; to switch it: \
+             cv1touch radio {word}, or Settings -> Controller radio.",
+            name(daemon),
+            name(radio)
+        )
+    })
 }
 
 /// The first FreeTouch dongle that opens, and its port.
@@ -185,7 +346,12 @@ fn open_dongle() -> Result<(Dongle, PathBuf), String> {
         };
         match Dongle::open(&port.path, hooks) {
             Ok(d) => return Ok((d, port.path)),
-            Err(e) => refused.push(format!("{} {e}", port.path.display())),
+            Err(e) => {
+                let why = format!("the FreeTouch dongle: {e}");
+                if !refused.contains(&why) {
+                    refused.push(why);
+                }
+            }
         }
     }
     Err(if refused.is_empty() {
@@ -197,8 +363,12 @@ fn open_dongle() -> Result<(Dongle, PathBuf), String> {
 
 /// How long a dongle pairing is waited for: its own 60 s window, and some slack.
 const DONGLE_PAIR_LIMIT: Duration = Duration::from_secs(65);
-/// How long a newly paired controller is given to show which hand and slot it is.
-const DONGLE_SEEN_WAIT: Duration = Duration::from_millis(1500);
+/// Slack before `STATUS_PAIRING = 2` when matching a freshly started controller stream, in case
+/// its first report arrived just before the status record.
+const DONGLE_PAIR_SLACK_NS: u64 = 250_000_000;
+/// How long a newly paired controller can take to connect: after a pairing the dongle sweeps
+/// its channels for up to about 11 s before it hears a controller again.
+const DONGLE_CONNECT_NS: u64 = 15_000_000_000;
 
 const DONGLE_NORMAL: &str = "nothing to do: a FreeTouch dongle does not stay in pairing mode";
 const DONGLE_UNLISTED: &str = "A FreeTouch dongle does not list the controllers paired to it.";
@@ -216,8 +386,8 @@ const DONGLE_STILL_LISTENING: &str =
 /// How one dongle pairing ended.
 #[derive(Debug, PartialEq, Eq)]
 enum DonglePairing {
-    /// Paired; the hand and reply slot of the controller, when it showed itself.
-    Paired(Option<(&'static str, u8)>),
+    /// Paired, as the dongle said at this host time (`platform::now_ns`).
+    Paired(u64),
     Failed(&'static str),
     /// Given up before the dongle said how it ended.
     Cancelled,
@@ -232,73 +402,164 @@ fn session_hand(session: u8) -> Option<&'static str> {
     }
 }
 
-/// The one controller (session, slot) heard from since `since_ns` that was not heard from in
-/// the second before `before_ns`, when `before` was taken; None when none or several.
-fn newly_active(
-    before: &[(u8, u8, u64)],
-    before_ns: u64,
-    now: &[(u8, u8, u64)],
-    since_ns: u64,
-) -> Option<(&'static str, u8)> {
-    let active = |s: u8, slot: u8| {
-        before
-            .iter()
-            .any(|b| (b.0, b.1) == (s, slot) && b.2.saturating_add(1_000_000_000) >= before_ns)
-    };
-    let mut new = now
+/// The hand of the controller paired on `slot` when the dongle said so at `paired_ns`, once it
+/// shows up there: the one hand heard on that slot since (`streams` from `Dongle::seen_streams`).
+/// No other slot counts, since every controller drops off during a pairing and comes back in its
+/// own time, which for the new one can take seconds.
+fn hand_on_slot(streams: &[(u8, u8, u64, u64)], slot: u8, paired_ns: u64) -> Option<&'static str> {
+    let since = paired_ns.saturating_sub(DONGLE_PAIR_SLACK_NS);
+    let mut hands = streams
         .iter()
-        .filter(|n| n.2 >= since_ns && session_hand(n.0).is_some() && !active(n.0, n.1));
-    match (new.next(), new.next()) {
-        (Some(n), None) => session_hand(n.0).map(|hand| (hand, n.1)),
+        .filter(|&&(_, on, started, _)| on == slot && started >= since)
+        .filter_map(|&(session, ..)| session_hand(session));
+    match (hands.next(), hands.next()) {
+        (Some(hand), None) => Some(hand),
         _ => None,
     }
 }
 
-/// Pairs the next controller put in pairing mode to `dongle`, on reply slot `slot` if given.
+/// How long a controller seen on the dongle counts as live when picking a non-colliding reply
+/// slot for the next pairing.
+const DONGLE_LIVE_SLOT_NS: u64 = 5_000_000_000;
+
+/// Picks the FreeTouch reply slot (`1..=4`) for the next pairing. Every controller on a dongle,
+/// either hand, answers each poll at its slot's delay, so two on one slot drown each other out.
+///
+/// Slots `given` earlier in this pairing session (oldest first) are taken by the controllers
+/// just paired, so pairing up to four in one session gives each its own slot whatever the order.
+/// Among the rest: one no controller in `registry_slots` has and none is heard on right now,
+/// then one not heard on, least recently recorded first, then one heard on. Only a fifth
+/// pairing in one session reuses a slot it gave, the oldest.
+fn choose_dongle_slot(
+    registry_slots: &std::collections::BTreeMap<u8, u64>,
+    seen: &[(u8, u8, u64, u64)],
+    given: &[u8],
+    now_ns: u64,
+) -> u8 {
+    let mut live = [false; 5];
+    for &(session, slot, _, last_ns) in seen {
+        if session_hand(session).is_some()
+            && (1..=4).contains(&slot)
+            && now_ns.saturating_sub(last_ns) <= DONGLE_LIVE_SLOT_NS
+        {
+            live[usize::from(slot)] = true;
+        }
+    }
+    (1u8..=4)
+        .min_by_key(|&s| {
+            (
+                given.iter().position(|&g| g == s).map_or(0, |at| at + 1),
+                live[usize::from(s)],
+                registry_slots.get(&s).map_or((false, 0), |&t| (true, t)),
+                s,
+            )
+        })
+        .unwrap_or(1)
+}
+
+/// One run of pairings to a dongle: the reply slots it gave, oldest first, and the pairings not
+/// yet named, by slot and when each was paired.
+#[derive(Default)]
+struct DongleSession {
+    given: Vec<u8>,
+    unnamed: Vec<(u8, u64)>,
+}
+
+impl DongleSession {
+    /// The reply slot for the next pairing: `requested`, else `choose_dongle_slot`'s.
+    fn slot(&self, dongle: &Dongle, requested: Option<u8>) -> u8 {
+        if let Some(slot) = requested {
+            return slot;
+        }
+        // Give controllers already awake or dozing a moment to report in if the port just
+        // opened, so the slots they answer in count.
+        if dongle.seen_streams().is_empty() {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let registry = radios::load(&radios::default_path());
+        choose_dongle_slot(
+            &registry.dongle_slot_ages(&dongle.identity.address),
+            &dongle.seen_streams(),
+            &self.given,
+            cv1touch::platform::now_ns(),
+        )
+    }
+
+    /// A controller was paired on `slot` at `paired_ns`.
+    fn paired(&mut self, slot: u8, paired_ns: u64) {
+        self.given.retain(|&s| s != slot);
+        self.given.push(slot);
+        self.unnamed.retain(|&(s, _)| s != slot);
+        self.unnamed.push((slot, paired_ns));
+    }
+
+    /// Whether a controller paired less than `DONGLE_CONNECT_NS` before `now_ns` has yet to
+    /// connect.
+    fn connecting(&self, now_ns: u64) -> bool {
+        self.unnamed
+            .iter()
+            .any(|&(_, at)| now_ns < at.saturating_add(DONGLE_CONNECT_NS))
+    }
+
+    /// The pairings whose controller has since shown its hand in `streams`, as (hand, slot).
+    fn named(&mut self, streams: &[(u8, u8, u64, u64)]) -> Vec<(&'static str, u8)> {
+        let mut named = Vec::new();
+        self.unnamed.retain(
+            |&(slot, paired_ns)| match hand_on_slot(streams, slot, paired_ns) {
+                Some(hand) => {
+                    named.push((hand, slot));
+                    false
+                }
+                None => true,
+            },
+        );
+        named
+    }
+
+    /// `named` from what `dongle` hears, recorded in `radios.json`.
+    fn name(&mut self, dongle: &Dongle) -> Vec<(&'static str, u8)> {
+        let named = self.named(&dongle.seen_streams());
+        for &(hand, slot) in &named {
+            record_dongle(dongle, hand, slot);
+        }
+        named
+    }
+}
+
+/// Pairs the next controller put in pairing mode to `dongle`, on reply slot `slot`.
 /// `cancelled` is asked every 250 ms; `listening` is told when the dongle starts listening.
 /// An error when the dongle is gone.
 fn dongle_pair(
     dongle: &Dongle,
-    slot: Option<u8>,
+    slot: u8,
     mut cancelled: impl FnMut() -> Result<bool, String>,
     mut listening: impl FnMut() -> Result<(), String>,
 ) -> Result<DonglePairing, String> {
     let gone = |e: io::Error| format!("lost the FreeTouch dongle: {e}");
     dongle.clear_pairing_events();
-    let before = dongle.seen();
-    let before_ns = platform::now_ns();
-    dongle.start_pairing(slot).map_err(gone)?;
+    dongle.start_pairing(Some(slot)).map_err(gone)?;
     let start = Instant::now();
     while start.elapsed() < DONGLE_PAIR_LIMIT {
         if cancelled()? {
             return Ok(DonglePairing::Cancelled);
         }
         match dongle
-            .wait_pairing_event(Duration::from_millis(250))
+            .wait_pairing_outcome(Duration::from_millis(250))
             .map_err(gone)?
         {
-            Some(1) => listening()?,
-            Some(2) => {
-                let seen = Instant::now();
-                let mut found = None;
-                while found.is_none() && seen.elapsed() < DONGLE_SEEN_WAIT {
-                    thread::sleep(Duration::from_millis(50));
-                    found = newly_active(&before, before_ns, &dongle.seen(), before_ns);
-                }
-                return Ok(DonglePairing::Paired(found));
-            }
-            Some(3) => return Ok(DonglePairing::Failed(DONGLE_FAILED)),
-            Some(4) => return Ok(DonglePairing::Failed(DONGLE_TIMED_OUT)),
+            Some((1, _)) => listening()?,
+            Some((2, paired_ns)) => return Ok(DonglePairing::Paired(paired_ns)),
+            Some((3, _)) => return Ok(DonglePairing::Failed(DONGLE_FAILED)),
+            Some((4, _)) => return Ok(DonglePairing::Failed(DONGLE_TIMED_OUT)),
             _ => {}
         }
     }
     Ok(DonglePairing::Failed(DONGLE_TIMED_OUT))
 }
 
-fn dongle_summary(dongle: &Dongle, path: &Path) -> String {
+fn dongle_summary(dongle: &Dongle) -> String {
     format!(
-        "FreeTouch dongle at {}: radio address {}, firmware {}",
-        path.display(),
+        "FreeTouch dongle: radio address {}, firmware {}",
         pairing::hex(&dongle.identity.address),
         dongle::firmware_text(dongle.identity.firmware)
     )
@@ -322,7 +583,7 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
             return Ok(());
         }
         Mode::Check { json: false } => {
-            println!("{}\n{DONGLE_UNLISTED}", dongle_summary(&dongle, &path));
+            println!("{}\n{DONGLE_UNLISTED}", dongle_summary(&dongle));
             return Ok(());
         }
         Mode::Listen => {
@@ -334,15 +595,22 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
         }
         _ => {}
     }
-    println!("{}\n{DONGLE_REPLACES}", dongle_summary(&dongle, &path));
+    println!("{}\n{DONGLE_REPLACES}", dongle_summary(&dongle));
+    let mut session = DongleSession::default();
     loop {
         human_action("Press Enter to pair a controller (q: quit).");
-        let Some(line) = read_prompt_line()? else {
+        let Some(line) = read_prompt_line_with(|| {
+            for (hand, slot) in session.name(&dongle) {
+                println!("Slot {slot} is the {hand} controller.");
+            }
+        })?
+        else {
             break;
         };
         if line.trim().eq_ignore_ascii_case("q") {
             break;
         }
+        let slot = session.slot(&dongle, None);
         println!("Pairing (press Enter to stop)...");
         let cancelled = || {
             Ok(interrupted() || matches!(next_line(Duration::ZERO), Line::Typed(_) | Line::Closed))
@@ -351,11 +619,11 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
             human_action(DONGLE_ASK);
             Ok(())
         };
-        match dongle_pair(&dongle, None, cancelled, listening)? {
-            DonglePairing::Paired(Some((hand, slot))) => {
-                println!("Paired the {hand} controller (slot {slot}).")
+        match dongle_pair(&dongle, slot, cancelled, listening)? {
+            DonglePairing::Paired(paired_ns) => {
+                session.paired(slot, paired_ns);
+                println!("Paired a controller on slot {slot}; it shows its hand once it connects.");
             }
-            DonglePairing::Paired(None) => println!("Paired a controller."),
             DonglePairing::Failed(why) => println!("{why}"),
             DonglePairing::Cancelled => {
                 println!("{DONGLE_STILL_LISTENING}");
@@ -371,6 +639,11 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
 
 /// Reads one line from the terminal, returning early on Ctrl+C (`Err`) or EOF (`Ok(None)`).
 fn read_prompt_line() -> Result<Option<String>, String> {
+    read_prompt_line_with(|| {})
+}
+
+/// Like `read_prompt_line`, calling `tick` about every 100 ms while it waits.
+fn read_prompt_line_with(mut tick: impl FnMut()) -> Result<Option<String>, String> {
     loop {
         if interrupted() {
             return Err("interrupted".into());
@@ -378,7 +651,7 @@ fn read_prompt_line() -> Result<Option<String>, String> {
         match next_line(Duration::from_millis(100)) {
             Line::Typed(s) => return Ok(Some(s)),
             Line::Closed => return Ok(None),
-            Line::NotYet => {}
+            Line::NotYet => tick(),
         }
     }
 }
@@ -529,11 +802,11 @@ fn pair_question(device: pairing::Device, also_paired: Option<u32>) -> String {
     }
 }
 
-pub(super) fn run(mode: Mode) -> i32 {
+pub(super) fn run(mode: Mode, forced: Option<Radio>) -> i32 {
     if mode == Mode::Events {
-        return event_mode();
+        return event_mode(forced);
     }
-    match work(mode) {
+    match work(mode, forced) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("cv1touch: {e}");
@@ -542,15 +815,21 @@ pub(super) fn run(mode: Mode) -> i32 {
     }
 }
 
-fn work(mode: Mode) -> Result<(), String> {
+fn work(mode: Mode, forced: Option<Radio>) -> Result<(), String> {
     catch_interrupts();
-    let radio = radio()?;
+    let Chosen { radio, note, .. } = radio(forced)?;
     if radio == Radio::Dongle && mode == Mode::Normal {
         println!("{DONGLE_NORMAL}");
         return Ok(());
     }
     if daemon_is_running() {
         return Err(stop_daemon_hint().into());
+    }
+    match note {
+        // stdout is the JSON
+        Some(note) if mode == (Mode::Check { json: true }) => eprintln!("{note}"),
+        Some(note) => println!("{note}"),
+        None => {}
     }
     if radio == Radio::Dongle {
         return dongle_work(mode);
@@ -587,6 +866,9 @@ fn work(mode: Mode) -> Result<(), String> {
         }
     }
     let before = read_record(&mut dev)?;
+    if matches!(mode, Mode::Check { .. }) {
+        record_checked(&before);
+    }
     let saved = save(
         &before,
         if matches!(mode, Mode::Check { .. }) {
@@ -673,6 +955,7 @@ fn work(mode: Mode) -> Result<(), String> {
                 let dev = guard.0.as_mut().ok_or("the headset is gone")?;
                 pairing::pair(dev, b, headset_address)
                     .map_err(|e| format!("pairing the {} failed: {e}", b.device.name()))?;
+                record_headset(&headset_address, b.device, b.address);
                 println!(
                     "  paired (put another controller in pairing mode, or press Enter when done)"
                 );
@@ -717,60 +1000,157 @@ mod tests {
 
     #[test]
     fn pair_flags_parse_all_modes_and_reject_unknown_arguments() {
-        assert_eq!(flags(&[]), Some(Mode::Pair));
-        assert_eq!(flags(&["--check"]), Some(Mode::Check { json: false }));
+        let plain = |args: &[&str]| flags(args).ok().map(|(mode, _)| mode);
+        assert_eq!(plain(&[]), Some(Mode::Pair));
+        assert_eq!(plain(&["--check"]), Some(Mode::Check { json: false }));
         assert_eq!(
-            flags(&["--check", "--json"]),
+            plain(&["--check", "--json"]),
             Some(Mode::Check { json: true })
         );
         assert_eq!(
-            flags(&["--json", "--check"]),
+            plain(&["--json", "--check"]),
             Some(Mode::Check { json: true })
         );
-        assert_eq!(flags(&["--listen"]), Some(Mode::Listen));
-        assert_eq!(flags(&["--normal"]), Some(Mode::Normal));
-        assert_eq!(flags(&["--json"]), None);
-        assert_eq!(flags(&["--bogus"]), None);
+        assert_eq!(plain(&["--listen"]), Some(Mode::Listen));
+        assert_eq!(plain(&["--normal"]), Some(Mode::Normal));
+        assert_eq!(flags(&["--events"]), Ok((Mode::Events, None)));
+        assert_eq!(flags(&["--json"]), Err(None));
+        assert_eq!(flags(&["--bogus"]), Err(None));
+    }
+
+    #[test]
+    fn pair_takes_a_radio_anywhere_and_refuses_a_bad_one() {
+        assert_eq!(
+            flags(&["--radio", "dongle"]),
+            Ok((Mode::Pair, Some(Radio::Dongle)))
+        );
+        assert_eq!(
+            flags(&["--events", "--radio", "headset"]),
+            Ok((Mode::Events, Some(Radio::Headset)))
+        );
+        assert_eq!(
+            flags(&["--check", "--radio", "dongle", "--json"]),
+            Ok((Mode::Check { json: true }, Some(Radio::Dongle)))
+        );
+        let bad = Err(Some("--radio takes headset or dongle"));
+        assert_eq!(flags(&["--radio"]), bad);
+        assert_eq!(flags(&["--radio", "auto"]), bad);
+        assert_eq!(flags(&["--radio", "--events"]), bad);
+        assert_eq!(
+            flags(&["--radio", "dongle", "--radio", "dongle"]),
+            Err(None)
+        );
+        assert_eq!(flags(&["--radio", "dongle", "--bogus"]), Err(None));
+    }
+
+    #[test]
+    fn a_forced_radio_notes_when_cv1touchd_uses_the_other() {
+        use RadioMode::*;
+        assert_eq!(other_radio_note(Radio::Headset, Headset), None);
+        assert_eq!(other_radio_note(Radio::Headset, Auto), None);
+        assert_eq!(other_radio_note(Radio::Dongle, Dongle), None);
+        assert_eq!(other_radio_note(Radio::Dongle, Auto), None);
+        assert_eq!(
+            other_radio_note(Radio::Dongle, Headset).as_deref(),
+            Some(
+                "Note: cv1touchd uses the Rift CV1 headset as the controllers' radio, not the \
+                 FreeTouch dongle paired here; to switch it: cv1touch radio dongle, or Settings \
+                 -> Controller radio."
+            )
+        );
+        let note = other_radio_note(Radio::Headset, Dongle).unwrap();
+        assert!(
+            note.contains("uses the FreeTouch dongle") && note.contains("cv1touch radio headset"),
+            "{note}"
+        );
     }
 
     #[test]
     fn radio_choice_falls_back_only_in_auto() {
         use RadioMode::*;
-        assert_eq!(choose_radio(Auto, true, true), Ok(Radio::Headset));
-        assert_eq!(choose_radio(Auto, false, true), Ok(Radio::Dongle));
-        assert!(choose_radio(Auto, false, false)
+        assert_eq!(choose_radio(Auto, true, true, None), Ok(Radio::Headset));
+        assert_eq!(
+            choose_radio(Auto, true, true, Some(RadioKind::Headset)),
+            Ok(Radio::Headset)
+        );
+        assert_eq!(
+            choose_radio(Auto, true, true, Some(RadioKind::Freetouch)),
+            Ok(Radio::Dongle)
+        );
+        assert_eq!(choose_radio(Auto, false, true, None), Ok(Radio::Dongle));
+        assert!(choose_radio(Auto, false, false, None)
             .unwrap_err()
             .starts_with("no controller radio found"));
-        assert_eq!(choose_radio(Headset, true, true), Ok(Radio::Headset));
-        assert!(choose_radio(Headset, false, true)
+        assert_eq!(
+            choose_radio(Headset, true, true, Some(RadioKind::Freetouch)),
+            Ok(Radio::Headset)
+        );
+        assert!(choose_radio(Headset, false, true, None)
             .unwrap_err()
             .contains("set to headset"));
-        assert_eq!(choose_radio(Dongle, true, true), Ok(Radio::Dongle));
-        assert!(choose_radio(Dongle, true, false)
+        assert_eq!(
+            choose_radio(Dongle, true, true, Some(RadioKind::Headset)),
+            Ok(Radio::Dongle)
+        );
+        assert!(choose_radio(Dongle, true, false, None)
             .unwrap_err()
             .contains("set to dongle"));
     }
 
     #[test]
-    fn a_newly_paired_controller_is_the_one_that_just_came() {
+    fn a_paired_controller_is_named_by_what_shows_up_on_its_own_slot() {
         let s = 1_000_000_000;
-        // The right controller (session 3) answered all along; the left one is new on slot 2.
-        let before = [(3, 1, 9 * s), (2, 1, 2 * s)];
-        let now = [(3, 1, 11 * s), (2, 1, 2 * s), (2, 2, 11 * s)];
+        // Paired on slot 3 at 10 s: a right reconnecting on slot 2 first never names it.
+        let right_first = [(3, 2, 10 * s, 10 * s + 50_000_000)];
+        assert_eq!(hand_on_slot(&right_first, 3, 10 * s), None);
+        // The new controller shows up on slot 3 seconds later, doze beacons or input alike.
+        let later = [(3, 2, 10 * s, 15 * s), (2, 3, 18 * s, 18 * s)];
+        assert_eq!(hand_on_slot(&later, 3, 10 * s), Some("left"));
+        // A stream on the slot from before the pairing is not it; one just before, within the
+        // slack, is.
+        assert_eq!(hand_on_slot(&[(2, 3, 9 * s, 18 * s)], 3, 10 * s), None);
+        let just_before = [(2, 3, 10 * s - 100_000_000, 18 * s)];
+        assert_eq!(hand_on_slot(&just_before, 3, 10 * s), Some("left"));
+        // Both hands on the slot: unknown.
+        let both = [(2, 3, 11 * s, 12 * s), (3, 3, 11 * s, 12 * s)];
+        assert_eq!(hand_on_slot(&both, 3, 10 * s), None);
+    }
+
+    /// Re-pairing all four controllers in one session, each showing up only after the next
+    /// pairing and over stale slots in `radios.json`, gives each its own slot and names each.
+    #[test]
+    fn four_pairings_in_one_session_get_four_slots_and_four_names() {
+        use std::collections::BTreeMap;
+        let s = 1_000_000_000u64;
+        // Recorded: a left on 1, both rights on 2, the other left on 3.
+        let registry = BTreeMap::from([(1, 300), (2, 100), (3, 200)]);
+        let mut session = DongleSession::default();
+        let mut streams: Vec<(u8, u8, u64, u64)> = Vec::new();
+        let mut names = Vec::new();
+        for (i, hand_session) in [2u8, 3, 2, 3].into_iter().enumerate() {
+            let at = (i as u64 + 1) * 20 * s;
+            let slot = choose_dongle_slot(&registry, &streams, &session.given, at);
+            session.paired(slot, at);
+            // Every controller drops off during a pairing: the ones paired before come back now,
+            // and this one shows up only after this check.
+            for stream in &mut streams {
+                stream.2 = at + s;
+                stream.3 = at + s;
+            }
+            names.extend(session.named(&streams));
+            streams.push((hand_session, slot, at + 2 * s, at + 2 * s));
+        }
+        for stream in &mut streams {
+            stream.2 = 100 * s;
+        }
+        assert!(session.connecting(82 * s) && !session.connecting(80 * s + DONGLE_CONNECT_NS));
+        names.extend(session.named(&streams));
+        assert_eq!(session.given, [4, 2, 3, 1]);
         assert_eq!(
-            newly_active(&before, 10 * s, &now, 10 * s),
-            Some(("left", 2))
+            names,
+            [("left", 4), ("right", 2), ("left", 3), ("right", 1)]
         );
-        // A controller asleep before pairing that wakes on its old slot is new too.
-        let now = [(3, 1, 11 * s), (2, 1, 11 * s)];
-        assert_eq!(
-            newly_active(&before, 10 * s, &now, 10 * s),
-            Some(("left", 1))
-        );
-        // Nothing new, or more than one: unknown.
-        assert_eq!(newly_active(&before, 10 * s, &before, 10 * s), None);
-        let now = [(3, 2, 11 * s), (2, 2, 11 * s)];
-        assert_eq!(newly_active(&before, 10 * s, &now, 10 * s), None);
+        assert!(session.unnamed.is_empty() && !session.connecting(82 * s));
     }
 
     #[test]
@@ -780,5 +1160,45 @@ mod tests {
         let shared = pair_question(pairing::Device::LeftTouch, Some(0xe976_a15d));
         assert!(shared.contains("e976a15d"));
         assert!(shared.contains("does not unpair it"));
+    }
+
+    #[test]
+    fn choose_dongle_slot_avoids_recorded_and_live_slots() {
+        use std::collections::BTreeMap;
+        let s = 1_000_000_000u64;
+        let now = 20 * s;
+        let choose = |registry: &BTreeMap<u8, u64>, seen: &[(u8, u8, u64, u64)]| {
+            choose_dongle_slot(registry, seen, &[], now)
+        };
+        // Fresh dongle with nothing recorded or heard: slot 1.
+        assert_eq!(choose(&BTreeMap::new(), &[]), 1);
+        // Slot 1 known -> pick 2; slot 2 known -> pick 1.
+        assert_eq!(choose(&BTreeMap::from([(1, 10)]), &[]), 2);
+        assert_eq!(choose(&BTreeMap::from([(2, 10)]), &[]), 1);
+        // First pair on slots 1 and 2 -> third gets slot 3, fourth gets slot 4.
+        assert_eq!(choose(&BTreeMap::from([(1, 10), (2, 10)]), &[]), 3);
+        assert_eq!(choose(&BTreeMap::from([(1, 10), (2, 10), (3, 20)]), &[]), 4);
+        // Live streams also reserve slots even with an empty registry.
+        let live = [(2, 1, 10 * s, now - s), (3, 2, 10 * s, now - s)];
+        assert_eq!(choose(&BTreeMap::new(), &live), 3);
+        // Stale streams older than DONGLE_LIVE_SLOT_NS do not block a slot.
+        let stale = [(2, 1, s, now - DONGLE_LIVE_SLOT_NS - 1)];
+        assert_eq!(choose(&BTreeMap::new(), &stale), 1);
+        // All 4 recorded: prefer a slot not currently heard live, oldest timestamp first.
+        let full = BTreeMap::from([(1, 10), (2, 40), (3, 20), (4, 30)]);
+        let live_1_2 = [(2, 1, 10 * s, now - s), (3, 2, 10 * s, now - s)];
+        assert_eq!(choose(&full, &live_1_2), 3);
+        // All 4 live: reuse the oldest timestamp.
+        let live_all = [
+            (2, 1, 10 * s, now - s),
+            (3, 2, 10 * s, now - s),
+            (2, 3, 10 * s, now - s),
+            (3, 4, 10 * s, now - s),
+        ];
+        assert_eq!(choose(&full, &live_all), 1);
+        // Slots given earlier in the session are never reused while another is left, even a
+        // live one; a fifth pairing reuses the oldest given.
+        assert_eq!(choose_dongle_slot(&full, &live_1_2, &[3, 4, 1], now), 2);
+        assert_eq!(choose_dongle_slot(&full, &[], &[2, 4, 1, 3], now), 2);
     }
 }

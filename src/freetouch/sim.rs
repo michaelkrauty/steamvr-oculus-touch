@@ -1218,18 +1218,22 @@ mod tests {
                         && w[1].device_us.wrapping_sub(w[0].device_us) == sim.period_us())
             );
             assert_eq!(served.opens, 2);
-            assert!(sim.commands.contains(&(
-                sim.commands
-                    .iter()
-                    .find(|c| matches!(c.1, Command::Haptic { .. }))
-                    .unwrap()
-                    .0,
-                Command::Haptic {
-                    session: 3,
-                    amplitude: 255,
-                    frequency_hz: 160
-                }
-            )));
+            // each open first stops both hands' vibration; then the one asked for
+            let haptic = |session, amplitude| Command::Haptic {
+                session,
+                amplitude,
+                frequency_hz: 160,
+            };
+            let haptics: Vec<&Command> = sim
+                .commands
+                .iter()
+                .map(|c| &c.1)
+                .filter(|c| matches!(c, Command::Haptic { .. }))
+                .collect();
+            assert!(
+                haptics.starts_with(&[&haptic(2, 0), &haptic(3, 0), &haptic(3, 255)]),
+                "{haptics:?}"
+            );
         }
 
         /// Another device on the same port, sending text: refused, and sent nothing.

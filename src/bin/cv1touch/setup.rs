@@ -389,16 +389,18 @@ fn sensors_streaming(first: Option<&Value>, second: Option<&Value>) -> bool {
     })
 }
 
-/// How to wake the controllers: press a button on each, and while one has never been heard from
-/// (`hands[].flags` without the calibrated flag), pair it when pressing does nothing.
+/// How to wake the controllers: press a button on each, and while one is neither known paired to
+/// the open radio (`hands[].paired`) nor has ever been heard from (`hands[].flags` without the
+/// calibrated flag), pair it when pressing does nothing.
 fn wake_advice(status: Option<&Value>) -> &'static str {
     let never_heard = status
         .and_then(|v| v["hands"].as_array())
         .is_some_and(|hands| {
             hands.iter().any(|h| {
-                h["flags"]
-                    .as_u64()
-                    .is_some_and(|f| f & u64::from(cv1touch::hand::FLAG_CALIBRATED) == 0)
+                h["paired"].as_bool() != Some(true)
+                    && h["flags"]
+                        .as_u64()
+                        .is_some_and(|f| f & u64::from(cv1touch::hand::FLAG_CALIBRATED) == 0)
             })
         });
     if never_heard {
@@ -2718,6 +2720,18 @@ mod tests {
             "press a button on each controller"
         );
         assert!(wake_advice(Some(&flags(heard, 0))).contains("pair the controllers"));
+        let paired = serde_json::json!({"hands": [{"flags": 0, "paired": true}, {"flags": 0, "paired": true}]});
+        assert_eq!(
+            wake_advice(Some(&paired)),
+            "press a button on each controller"
+        );
+        let mixed = serde_json::json!({"hands": [{"flags": heard}, {"flags": 0, "paired": true}]});
+        assert_eq!(
+            wake_advice(Some(&mixed)),
+            "press a button on each controller"
+        );
+        let unpaired = serde_json::json!({"hands": [{"flags": 0, "paired": true}, {"flags": 0, "paired": false}]});
+        assert!(wake_advice(Some(&unpaired)).contains("pair the controllers"));
         assert_eq!(wake_advice(None), "press a button on each controller");
     }
 

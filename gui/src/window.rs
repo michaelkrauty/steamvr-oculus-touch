@@ -112,6 +112,8 @@ pub enum Action {
     Sensors,
     /// Windows: `finish-setup`.
     FinishSetup,
+    /// Show another tab of this window.
+    Tab(Tab),
     Tilt(f64),
     /// Change the sleep settings from the first to the second.
     Sleep(actions::Sleep, actions::Sleep),
@@ -129,7 +131,7 @@ pub enum ReportState {
     Failed(String),
 }
 
-/// A one-click fix the "What to do" card offers for its first problem.
+/// A one-click fix the "What to do" card offers with its first alert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fix {
     StartDaemon,
@@ -137,6 +139,8 @@ pub enum Fix {
     OpenSetup,
     LineUpHeadset,
     CalibrateSensors,
+    OpenSettings,
+    PairControllers,
 }
 
 impl Fix {
@@ -145,8 +149,10 @@ impl Fix {
             Self::StartDaemon => "Start daemon",
             Self::FinishWindowsSetup => "Finish driver & SteamVR setup",
             Self::OpenSetup => "Set up…",
-            Self::LineUpHeadset => "Align controllers to headset (15 s)",
+            Self::LineUpHeadset => "Align controllers to headset (15 s)…",
             Self::CalibrateSensors => "Calibrate sensors",
+            Self::OpenSettings => "Controller radio…",
+            Self::PairControllers => "Pair controllers…",
         }
     }
 
@@ -157,6 +163,8 @@ impl Fix {
             Self::OpenSetup => "Open the guided setup, which walks you through the steps that are not done yet.",
             Self::LineUpHeadset => "Wear the headset and hold both controllers to it for about 15 seconds to align the controllers with SteamVR's headset tracking.",
             Self::CalibrateSensors => "Work out where every sensor is again, so that a moved or new sensor is used for tracking. Takes about 2 minutes.",
+            Self::OpenSettings => "Choose which radio the controllers use, in Settings.",
+            Self::PairControllers => "Pair a controller again so each controller uses its own FreeTouch dongle slot.",
         }
     }
 
@@ -167,60 +175,208 @@ impl Fix {
             Self::OpenSetup => Action::Setup(Request::default()),
             Self::LineUpHeadset => Action::Setup(Request::HEADSET),
             Self::CalibrateSensors => Action::Setup(Request::stage(Stage::Sensors)),
+            Self::OpenSettings => Action::Tab(Tab::Settings),
+            Self::PairControllers => Action::Pair,
         }
     }
 }
 
-/// The fix for the most pressing problem in the status and checks, if one button fixes it.
-/// `windows` is whether the Windows-only steps apply.
-pub fn inline_fix(snap: &Snapshot, daemon: Daemon, windows: bool) -> Option<Fix> {
+/// One line of the "What to do" card: how pressing it is, what to do, and the button that
+/// does it.
+pub type Alert = (Level, String, Option<Fix>);
+
+const STOPPED: &str = "Tracking service is stopped.";
+
+/// Everything that needs the user, most pressing first: problems before warnings before
+/// notes, and within each, one a button fixes first, so the card's button always fits its
+/// first line. `windows` is whether the Windows-only steps apply.
+pub fn alerts(snap: &Snapshot, daemon: Daemon, windows: bool) -> Vec<Alert> {
+    let status = snap.status.as_ref();
     let checks = snap
         .doctor
         .as_ref()
-        .and_then(|d| d["checks"].as_array().cloned())
+        .and_then(|d| d["checks"].as_array())
+        .map_or(&[][..], Vec::as_slice);
+    let radio = status.and(model::radio_problem(snap));
+    let recalibrate = status.is_some_and(needs_calibration);
+    let mut out: Vec<Alert> = Vec::new();
+    match &snap.status_error {
+        Some(error) if error.down => {
+            out.push((Level::Bad, STOPPED.into(), Some(Fix::StartDaemon)));
+        }
+        Some(error) => out.push((Level::Bad, error.message.clone(), None)),
+        None => {}
+    }
+    if let (Some(problem), Some(status)) = (radio, status) {
+        out.push((Level::Bad, radio_advice(status, problem), radio_fix(status)));
+    }
+    if let Some(error) = &snap.doctor_error {
+        out.push((Level::Warning, format!("Checks unavailable: {error}"), None));
+    }
+    let problems = snap
+        .doctor
+        .as_ref()
+        .map(|doctor| model::problems(doctor, status))
         .unwrap_or_default();
-    let failed = |names: &[&str]| {
-        checks
-            .iter()
-            .any(|c| c["ok"] == false && names.contains(&c["name"].as_str().unwrap_or("")))
-    };
-    // A failing sensor check needs the installer only when a sensor lacks a driver it can bind,
-    // not when none is plugged in or one is merely not ready.
-    let driver_installable = checks.iter().any(|c| {
-        c["name"] == "sensor_drivers"
-            && c["ok"] == false
-            && c["detail"]
+    for (level, text) in problems {
+        let check = checks.iter().find(|c| {
+            c["detail"]
                 .as_str()
-                .is_some_and(|d| d.contains("the WinUSB driver"))
-    });
-    let status = snap.status.as_ref();
-    let alignment = status.map(|s| &s["alignment"]);
-    if daemon == Daemon::Stopped {
-        Some(Fix::StartDaemon)
-    } else if windows && (failed(&["driver_assets", "input_profile"]) || driver_installable) {
-        Some(Fix::FinishWindowsSetup)
-    } else if checks.iter().any(|c| {
-        c["detail"]
-            .as_str()
-            .is_some_and(|d| d.starts_with("todo: "))
-    }) {
-        Some(Fix::OpenSetup)
-    } else if alignment.is_some_and(|a| {
-        matches!(a["headset"].as_str(), Some("other" | "universe_changed"))
-            || a["unmeasured_base"].is_string()
-    }) {
-        Some(Fix::LineUpHeadset)
-    } else if status
-        .and_then(|s| s["sensors"].as_array())
-        .is_some_and(|sensors| {
-            sensors
+                .is_some_and(|d| d.ends_with(text.as_str()))
+        });
+        let name = check.and_then(|c| c["name"].as_str()).unwrap_or("");
+        let detail = check.and_then(|c| c["detail"].as_str()).unwrap_or("");
+        let text = plain(&text);
+        let fix = match name {
+            _ if out.iter().any(|(_, said, _)| *said == text) => continue,
+            // Said from the live status instead.
+            "headset" | "headset_usb" if radio.is_some() => continue,
+            "headset" | "headset_alignment" if level == Level::Warning => continue,
+            "radio_slots" => continue,
+            "daemon" => (daemon == Daemon::Stopped).then_some(Fix::StartDaemon),
+            _ if detail.starts_with("todo: ") => Some(Fix::OpenSetup),
+            // The installer helps a sensor only when it lacks a driver it can bind, not when
+            // none is plugged in or one is merely not ready.
+            "driver_assets" | "input_profile" if windows && level == Level::Bad => {
+                Some(Fix::FinishWindowsSetup)
+            }
+            "sensor_drivers" if windows && detail.contains("the WinUSB driver") => {
+                Some(Fix::FinishWindowsSetup)
+            }
+            "sensor_poses" if recalibrate => Some(Fix::CalibrateSensors),
+            _ => None,
+        };
+        out.push((level, text, fix));
+    }
+    if let Some(status) = status {
+        for (name, text) in alignment_warnings(status) {
+            if name != "Waiting for base" {
+                out.push((Level::Warning, text, Some(Fix::LineUpHeadset)));
+            }
+        }
+        if recalibrate
+            && !out
                 .iter()
-                .any(|s| s["pose"]["state"] == "given_up" || s["placed"].as_u64() == Some(0))
-        })
-    {
-        Some(Fix::CalibrateSensors)
+                .any(|a| matches!(a.2, Some(Fix::CalibrateSensors | Fix::OpenSetup)))
+        {
+            out.push((
+                Level::Warning,
+                "A sensor is left out of tracking until the sensors are calibrated again.".into(),
+                Some(Fix::CalibrateSensors),
+            ));
+        }
+        if let Some(faults) = model::radio_faults(status).filter(|n| *n > 0) {
+            out.push((
+                Level::Warning,
+                format!(
+                    "FreeTouch dongle recovered from {faults} radio fault{}. Replug the dongle if this keeps rising.",
+                    if faults == 1 { "" } else { "s" }
+                ),
+                None,
+            ));
+        }
+        let colliding: Vec<String> = (0..2)
+            .filter_map(|i| {
+                let hand = &status["hands"][i];
+                model::hand_slot_collision(hand).then(|| {
+                    let name = if i == 0 { "left" } else { "right" };
+                    match model::hand_slot(hand) {
+                        Some(slot) => format!("{name} (slot {slot})"),
+                        None => name.to_owned(),
+                    }
+                })
+            })
+            .collect();
+        if !colliding.is_empty() {
+            let colliding = colliding.join(" and ");
+            out.push(if status["radio"]["slots_shared"] == true {
+                (
+                    Level::Warning,
+                    format!(
+                        "Two controllers are awake on the same FreeTouch dongle slot ({colliding}). The dongle has more controllers than its four slots, so some share one; tracking settles once one of them sleeps (~1 min)."
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    Level::Warning,
+                    format!(
+                        "Two controllers are awake on the same FreeTouch dongle slot ({colliding}). Tracking settles once the spare sleeps (~1 min), or re-pair one so each gets its own slot."
+                    ),
+                    Some(Fix::PairControllers),
+                )
+            });
+        }
+    }
+    out.sort_by_key(|(level, _, fix)| {
+        let rank = match level {
+            Level::Bad => 0,
+            Level::Warning => 1,
+            _ => 2,
+        };
+        (rank, fix.is_none())
+    });
+    out
+}
+
+/// Whether a sensor is out of tracking until the sensors are calibrated again.
+fn needs_calibration(status: &Value) -> bool {
+    status["sensors"].as_array().is_some_and(|sensors| {
+        sensors
+            .iter()
+            .any(|s| s["pose"]["state"] == "given_up" || s["placed"].as_u64() == Some(0))
+    })
+}
+
+/// The doctor's advice in the window's words, which name buttons rather than commands.
+fn plain(text: &str) -> String {
+    if text.starts_with("cv1touchd isn't running") {
+        return STOPPED.into();
+    }
+    let text = text
+        .replace(" (or run cv1touch setup)", "")
+        .replace("Run cv1touch setup", "Open Set up…")
+        .replace("run cv1touch setup", "open Set up…");
+    let mut out = if text.starts_with("cv1touch") {
+        text
     } else {
-        None
+        let mut chars = text.chars();
+        let first: String = chars
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_default();
+        first + chars.as_str()
+    };
+    if !out.ends_with(['.', '!', '?', '…']) {
+        out.push('.');
+    }
+    out
+}
+
+/// What to do when no controller radio can be used, for `model::radio_problem`'s `problem`.
+fn radio_advice(status: &Value, problem: &str) -> String {
+    let mut text = match (problem, model::radio_dongle_error(status), status["rift"]["error"].as_str()) {
+        ("Dongle unplugged", ..) => "The FreeTouch dongle is not plugged in. Plug it in, or choose another controller radio.".into(),
+        ("Dongle unavailable", Some(error), _) => format!("The FreeTouch dongle could not be opened: {error}"),
+        ("Dongle unavailable", ..) => "The FreeTouch dongle could not be opened. Unplug it and plug it in again.".into(),
+        ("No controller radio", ..) => "No controller radio is plugged in. Plug in the Rift CV1 headset or a FreeTouch dongle.".into(),
+        ("Headset unplugged", ..) => "The Rift CV1 headset is not plugged in. Plug in its USB cable.".into(),
+        (_, _, Some(error)) => format!("The Rift CV1 headset could not be opened: {error}."),
+        _ => "The Rift CV1 headset could not be opened. Unplug it and plug it in again.".into(),
+    };
+    if problem.starts_with("Headset") && model::radio_detected(status) == Some((false, true)) {
+        text += " Or choose the FreeTouch dongle that is plugged in as the controller radio.";
+    }
+    text
+}
+
+/// Settings' radio choice, when choosing another radio there would help.
+fn radio_fix(status: &Value) -> Option<Fix> {
+    let only_dongle = model::radio_detected(status) == Some((false, true));
+    match model::effective_radio_mode(status) {
+        Some("dongle") => Some(Fix::OpenSettings),
+        Some("headset") if only_dongle => Some(Fix::OpenSettings),
+        _ => None,
     }
 }
 
@@ -364,9 +520,13 @@ impl App {
                     self.client.poll();
                 }
                 Done::Radio(result) => {
-                    if let Err(error) = result {
+                    if let Err(error) = &result {
+                        local.message = Some((Level::Bad, error.clone()));
+                    }
+                    // With the daemon stopped the CLI saved the choice: show the saved file.
+                    if result.is_err() || self.snapshot.status.is_none() {
                         local.radio = None;
-                        local.message = Some((Level::Bad, error));
+                        self.config.settings = ConfigStats::load().settings;
                     }
                     self.client.poll();
                 }
@@ -506,6 +666,10 @@ impl App {
             },
             Action::DismissReport => {
                 self.report = None;
+                Ok(())
+            }
+            Action::Tab(tab) => {
+                self.tab = tab;
                 Ok(())
             }
             Action::FinishSetup => {
@@ -667,8 +831,9 @@ fn tint(snap: &Snapshot, level: Level) -> Tint {
     }
 }
 
-/// The headline and its level.
-fn headline(snap: &Snapshot, problems: &[(Level, String)]) -> (&'static str, Level) {
+/// The headline and its level, which agree with the first of `alerts`.
+fn headline(snap: &Snapshot, alerts: &[Alert]) -> (&'static str, Level) {
+    let first = alerts.first().map(|a| a.0);
     if let Some(error) = &snap.status_error {
         if error.down {
             ("Daemon stopped", Level::Bad)
@@ -677,22 +842,22 @@ fn headline(snap: &Snapshot, problems: &[(Level, String)]) -> (&'static str, Lev
         }
     } else if snap.status.is_none() {
         ("Checking…", Level::Quiet)
-    } else if let Some(headset) = model::headset_problem(snap) {
+    } else if let Some(headset) = model::radio_problem(snap) {
         (headset, Level::Bad)
-    } else if snap.doctor.as_ref().is_some_and(|v| {
-        v["checks"].as_array().is_some_and(|checks| {
-            checks.iter().any(|c| {
-                c["detail"]
-                    .as_str()
-                    .is_some_and(|d| d.starts_with("todo: "))
-            })
-        })
-    }) {
+    } else if first == Some(Level::Bad) {
+        ("Needs attention", Level::Bad)
+    } else if alerts.iter().any(|a| a.2 == Some(Fix::OpenSetup)) {
         ("Not set up yet", Level::Warning)
-    } else if snap.doctor_error.is_some() || !problems.is_empty() {
+    } else if first == Some(Level::Warning) {
         ("Needs attention", Level::Warning)
     } else if snap.doctor.is_none() {
         ("Checking setup…", Level::Quiet)
+    } else if snap
+        .status
+        .as_ref()
+        .is_some_and(|s| (0..2).any(|i| hand_state(s, i) == Some(model::NOT_PAIRED)))
+    {
+        ("Controllers not paired", Level::Warning)
     } else {
         match live_level(snap) {
             Level::Good => ("Ready to play", Level::Good),
@@ -793,16 +958,12 @@ fn alignment_warnings(status: &Value) -> Vec<(&'static str, String)> {
 }
 
 pub fn draw(ui: &mut Ui, view: &View, tab: &mut Tab) -> Drawn {
-    let problems = view
-        .snap
-        .doctor
-        .as_ref()
-        .map(|doctor| model::problems(doctor, view.snap.status.as_ref()))
-        .unwrap_or_default();
+    let alerts = alerts(view.snap, view.daemon, cfg!(windows));
+    let headline = headline(view.snap, &alerts);
     let mut action = None;
     egui::Panel::top("header")
         .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 8)))
-        .show(ui, |ui| header(ui, view, &problems, tab));
+        .show(ui, |ui| header(ui, view, headline, tab));
     egui::Panel::bottom("footer")
         .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 8)))
         .show(ui, |ui| footer(ui, view, &mut action));
@@ -811,7 +972,7 @@ pub fn draw(ui: &mut Ui, view: &View, tab: &mut Tab) -> Drawn {
             let scroll = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| match tab {
-                    Tab::Overview => overview_tab(ui, view, &problems, &mut action),
+                    Tab::Overview => overview_tab(ui, view, &alerts, &mut action),
                     Tab::Stats => stats::tab(ui, view),
                     Tab::Settings => settings_tab::tab(ui, view, &mut action),
                 });
@@ -820,40 +981,45 @@ pub fn draw(ui: &mut Ui, view: &View, tab: &mut Tab) -> Drawn {
         .inner;
     Drawn {
         action,
-        tint: tint(view.snap, headline(view.snap, &problems).1),
+        tint: tint(view.snap, headline.1),
         content,
     }
 }
 
-fn header(ui: &mut Ui, view: &View, problems: &[(Level, String)], tab: &mut Tab) {
-    let (text, level) = headline(view.snap, problems);
-    ui.horizontal(|ui| {
-        ui.add(egui::Image::new((
-            view.icons.get(tint(view.snap, level)).id(),
-            egui::vec2(32.0, 32.0),
-        )));
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(
-                RichText::new(text)
-                    .size(18.0)
-                    .strong()
-                    .color(color(ui, level)),
-            );
-            ui.label(weak(subtitle(view)));
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::Frame::new()
-                .fill(ui.visuals().extreme_bg_color)
-                .corner_radius(8)
-                .inner_margin(egui::Margin::same(3))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    // Right to left: add the tabs in reverse so they read left to right.
-                    for (value, label) in Tab::ALL.iter().rev() {
-                        ui.selectable_value(tab, *value, RichText::new(*label).size(14.0));
+fn header(ui: &mut Ui, view: &View, (text, level): (&str, Level), tab: &mut Tab) {
+    let size = egui::vec2(ui.available_width(), 40.0);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    // The tabs first, so that the headline and subtitle shorten to the room left of them.
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        egui::Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                // Right to left: add the tabs in reverse so they read left to right.
+                for (value, label) in Tab::ALL.iter().rev() {
+                    let mut text = RichText::new(*label).size(14.0);
+                    if tab == value {
+                        text = text.color(ui.visuals().strong_text_color());
                     }
-                });
+                    ui.selectable_value(tab, *value, text);
+                }
+            });
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(egui::Image::new((
+                view.icons.get(tint(view.snap, level)).id(),
+                egui::vec2(32.0, 32.0),
+            )));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let headline = RichText::new(text).size(18.0).strong();
+                ui.add(egui::Label::new(headline.color(color(ui, level))).truncate());
+                let subtitle = ui.add(egui::Label::new(weak(subtitle(view))).truncate());
+                if let Some(tip) = view.snap.status.as_ref().and_then(radio_tip) {
+                    subtitle.on_hover_text(tip);
+                }
+            });
         });
     });
 }
@@ -861,24 +1027,41 @@ fn header(ui: &mut Ui, view: &View, problems: &[(Level, String)], tab: &mut Tab)
 fn subtitle(view: &View) -> String {
     let state = match (&view.snap.status, view.daemon) {
         (_, Daemon::Busy(action)) => action.progress().to_owned(),
-        (Some(status), _) => {
-            let sensors = status["sensors"].as_array().map_or(0, Vec::len);
-            let mode = match status["mode"].as_str() {
-                Some("calibrated") => "calibrated",
-                Some("capture") => "calibration capture",
-                Some("provisional") => "provisional calibration",
-                _ => "starting",
-            };
-            format!(
-                "Daemon running · {mode} · {sensors} sensor{}",
-                if sensors == 1 { "" } else { "s" }
-            )
-        }
+        (Some(status), _) => match model::radio_kind(status) {
+            Some("headset") => "Daemon running · via Rift headset".to_owned(),
+            Some("freetouch") => "Daemon running · via FreeTouch dongle".to_owned(),
+            _ => "Daemon running".to_owned(),
+        },
         (None, Daemon::Stopped) => "Daemon stopped".to_owned(),
         (None, Daemon::Running) => "Daemon not answering".to_owned(),
         (None, _) => "Looking for daemon".to_owned(),
     };
     format!("{VERSION} · {state}")
+}
+
+/// The controller radio's details, for the subtitle's tooltip; None from a daemon that does
+/// not report its radio.
+fn radio_tip(status: &Value) -> Option<String> {
+    if !status["radio"].is_object() {
+        return None;
+    }
+    let mut tip = format!(
+        "Controller radio: {}",
+        model::radio_name(status).unwrap_or("none in use")
+    );
+    if let Some(firmware) = model::radio_firmware(status) {
+        tip += &format!(", firmware {firmware}");
+        if model::radio_firmware_newer(status) {
+            tip += " (newer than cv1touch was tested with)";
+        }
+    }
+    if let Some(mode) = model::effective_radio_mode(status) {
+        tip += &format!("\nRadio choice: {}", model::radio_mode_label(mode));
+        if model::radio_mode_override(status).is_some() {
+            tip += " (set by CV1TOUCH_RADIO)";
+        }
+    }
+    Some(tip)
 }
 
 /// The saved report's banner above the footer's buttons.
@@ -901,35 +1084,46 @@ fn report_banner(ui: &mut Ui, report: &ReportState, action: &mut Option<Action>)
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                dot(ui, level);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let label = ui.label(RichText::new(&text).color(tint));
-                    if let ReportState::Saved(saved) = report {
-                        label.on_hover_text(saved.path.display().to_string());
-                        ui.label(weak(
-                            "Contains calibration and logs; review before sharing.",
-                        ))
-                        .on_hover_text(&saved.notice);
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("×")
-                        .on_hover_text("Dismiss this message")
+            let saved = matches!(report, ReportState::Saved(_));
+            let height = ui.text_style_height(&egui::TextStyle::Body)
+                + if saved {
+                    ui.text_style_height(&egui::TextStyle::Small)
+                } else {
+                    0.0
+                };
+            let size = egui::vec2(ui.available_width(), height);
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            // The buttons first, so that the text shortens to the room left of them.
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Dismiss this message")
+                    .clicked()
+                {
+                    *action = Some(Action::DismissReport);
+                }
+                if saved
+                    && ui
+                        .button("Open folder")
+                        .on_hover_text("Show the report in your file manager")
                         .clicked()
-                    {
-                        *action = Some(Action::DismissReport);
-                    }
-                    if matches!(report, ReportState::Saved(_))
-                        && ui
-                            .button("Open folder")
-                            .on_hover_text("Show the report in your file manager")
-                            .clicked()
-                    {
-                        *action = Some(Action::OpenFolder);
-                    }
+                {
+                    *action = Some(Action::OpenFolder);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    dot(ui, level);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let label = RichText::new(&text).color(tint);
+                        let label = ui.add(egui::Label::new(label).truncate());
+                        if let ReportState::Saved(saved) = report {
+                            label.on_hover_text(saved.path.display().to_string());
+                            let note =
+                                weak("Contains calibration and logs; review before sharing.");
+                            ui.add(egui::Label::new(note).truncate())
+                                .on_hover_text(&saved.notice);
+                        }
+                    });
                 });
             });
         });
@@ -942,10 +1136,10 @@ fn footer(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
     if let Some((level, text)) = view.notice {
         ui.horizontal(|ui| {
             dot(ui, *level);
-            ui.label(RichText::new(text).color(color(ui, *level)));
+            ui.add(egui::Label::new(RichText::new(text).color(color(ui, *level))).wrap());
         });
     }
-    ui.horizontal(|ui| {
+    let fitted = ui.horizontal(|ui| {
         match view.daemon {
             Daemon::Checking => {
                 ui.add_enabled(false, egui::Button::new("Checking daemon…"));
@@ -971,60 +1165,75 @@ fn footer(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
                 }
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let saving = view.report == Some(&ReportState::Saving);
-            for (label, value, tip, enabled) in [
-                (
-                    "Save report",
-                    Action::Report,
-                    "Save one zip file with cv1touch's logs, settings and status, for someone helping you. Nothing is sent anywhere.",
-                    !saving,
-                ),
-                (
-                    "Set up…",
-                    Action::Setup(Request::default()),
-                    "Open the guided setup: Sensor positions, Floor level, Controller model, Buttons and sticks, and Headset alignment.",
-                    true,
-                ),
-                (
-                    "Sensor views",
-                    Action::Sensors,
-                    "Show what each sensor sees, live, to aim the sensors and check that they see the controllers.",
-                    true,
-                ),
-            ] {
-                if ui
-                    .add_enabled(enabled, egui::Button::new(label))
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    *action = Some(value);
-                }
+        // The tools go on a row of their own when they do not fit beside the service buttons.
+        let fits = ui.available_width() >= tools_width(ui);
+        if fits {
+            tools(ui, view, action);
+        }
+        fits
+    });
+    if !fitted.inner {
+        ui.horizontal(|ui| tools(ui, view, action));
+    }
+}
+
+const TOOLS: [&str; 3] = ["Save report", "Set up…", "Sensor views"];
+
+fn tools_width(ui: &Ui) -> f32 {
+    let spacing = ui.spacing();
+    TOOLS
+        .iter()
+        .map(|label| {
+            let text = egui::WidgetText::from(*label).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            );
+            text.size().x + 2.0 * spacing.button_padding.x + spacing.item_spacing.x
+        })
+        .sum()
+}
+
+/// The footer's buttons at the right edge.
+fn tools(ui: &mut Ui, view: &View, action: &mut Option<Action>) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let saving = view.report == Some(&ReportState::Saving);
+        for (label, value, tip, enabled) in [
+            (
+                TOOLS[0],
+                Action::Report,
+                "Save one zip file with cv1touch's logs, settings and status, for someone helping you. Nothing is sent anywhere.",
+                !saving,
+            ),
+            (
+                TOOLS[1],
+                Action::Setup(Request::default()),
+                "Open the guided setup: Sensor positions, Floor level, Controller model, Buttons and sticks, and Headset alignment.",
+                true,
+            ),
+            (
+                TOOLS[2],
+                Action::Sensors,
+                "Show what each sensor sees, live, to aim the sensors and check that they see the controllers.",
+                true,
+            ),
+        ] {
+            if ui
+                .add_enabled(enabled, egui::Button::new(label))
+                .on_hover_text(tip)
+                .clicked()
+            {
+                *action = Some(value);
             }
-        });
+        }
     });
 }
 
-fn overview_tab(
-    ui: &mut Ui,
-    view: &View,
-    problems: &[(Level, String)],
-    action: &mut Option<Action>,
-) {
+fn overview_tab(ui: &mut Ui, view: &View, alerts: &[Alert], action: &mut Option<Action>) {
     let snap = view.snap;
-    let mut alerts: Vec<(Level, String)> = Vec::new();
-    if let Some(error) = &snap.doctor_error {
-        alerts.push((Level::Warning, format!("Checks unavailable: {error}")));
-    }
-    if let Some(error) = snap.status_error.as_ref().filter(|e| !e.down) {
-        alerts.push((Level::Bad, error.message.clone()));
-    }
-    alerts.extend(problems.iter().cloned());
-    if let Some((name, Some(note))) = snap.status.as_ref().and_then(model::radio_summary) {
-        alerts.push((Level::Warning, format!("{name}: {note}.")));
-    }
-    if !alerts.is_empty() {
-        let level = alerts[0].0;
+    if let Some((level, text, fix)) = alerts.first() {
+        let level = *level;
         let tint = color(ui, level);
         egui::Frame::new()
             .fill(tint.gamma_multiply(0.14))
@@ -1035,12 +1244,11 @@ fn overview_tab(
                 ui.set_width(ui.available_width());
                 let id = ui.make_persistent_id("more-problems");
                 let mut more = ui.data(|d| d.get_temp(id).unwrap_or(false));
-                let fix = inline_fix(snap, view.daemon, cfg!(windows));
                 ui.horizontal(|ui| {
                     dot(ui, level);
                     ui.label(RichText::new("What to do").strong().color(tint));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(fix) = fix {
+                        if let Some(fix) = *fix {
                             let running =
                                 fix == Fix::FinishWindowsSetup && view.local.finish == Some(None);
                             if ui
@@ -1064,9 +1272,9 @@ fn overview_tab(
                         }
                     });
                 });
-                ui.label(&alerts[0].1);
+                ui.label(text);
                 if more {
-                    for (level, text) in &alerts[1..] {
+                    for (level, text, _) in &alerts[1..] {
                         ui.horizontal_wrapped(|ui| {
                             dot(ui, *level);
                             ui.label(text);
@@ -1079,7 +1287,7 @@ fn overview_tab(
         Some(status) => {
             ui.columns(2, |columns| {
                 for (i, ui) in columns.iter_mut().enumerate() {
-                    controller_card(ui, snap, &status["hands"][i], i);
+                    controller_card(ui, snap, status, i, action);
                 }
             });
             sensors_card(ui, snap, status);
@@ -1103,39 +1311,62 @@ fn overview_tab(
     calibration_card(ui, view);
 }
 
-fn controller_card(ui: &mut Ui, snap: &Snapshot, hand: &Value, i: usize) {
+/// The state of hand `i`, as its controller card shows it.
+fn hand_state(status: &Value, i: usize) -> Option<(&'static str, &'static str, Level)> {
+    model::hand_state(&status["hands"][i], status, status["mode"] == "calibrated")
+}
+
+fn controller_card(
+    ui: &mut Ui,
+    snap: &Snapshot,
+    status: &Value,
+    i: usize,
+    action: &mut Option<Action>,
+) {
     let name = if i == 0 { "Left" } else { "Right" };
+    let hand = &status["hands"][i];
     let flags = hand["flags"].as_u64();
-    let (state, hint, level) = flags.map_or(
-        ("Unknown", "No status yet.", Level::Quiet),
-        model::controller,
-    );
+    let (state, hint, level) =
+        hand_state(status, i).unwrap_or(("Unknown", "No status yet.", Level::Quiet));
     let asleep = flags.is_some_and(|f| f & 1 == 0 || f & 16 != 0);
     card(ui, |ui| {
         ui.horizontal(|ui| {
             dot(ui, level);
             ui.label(RichText::new(name).strong());
-            if let Some(rate) = snap.hand_rates[i].filter(|_| !asleep) {
-                ui.label(weak(format!("{rate:.0} Hz")));
-            }
-            if let Some(loss) = hand["radio_lost_percent"].as_f64().filter(|_| !asleep) {
-                let text = RichText::new(format!("{loss:.1}% loss")).small();
-                ui.label(if loss > 20.0 {
-                    text.color(color(ui, Level::Warning))
-                } else {
-                    text.weak()
-                });
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(state).color(color(ui, level)));
+                // The rate and loss shorten to the room the state leaves them.
+                let rate = snap.hand_rates[i].map(|r| format!("{r:.0} Hz"));
+                let loss = hand["radio_lost_percent"].as_f64();
+                let meta = [rate, loss.map(|l| format!("{l:.1}% loss"))]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !asleep && !meta.is_empty() {
+                    let text = weak(meta);
+                    let text = if loss.is_some_and(|l| l > 20.0) {
+                        text.color(color(ui, Level::Warning))
+                    } else {
+                        text
+                    };
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(text).truncate());
+                    });
+                }
             });
         });
-        match hand["battery_percent"]
-            .as_i64()
-            .filter(|v| (0..=100).contains(v) && !asleep)
-        {
-            Some(battery) => {
-                ui.horizontal(|ui| {
+        // One row as tall for the battery as for the hint, so both cards match.
+        let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(row, layout, |ui| {
+            ui.set_min_height(row.y);
+            match hand["battery_percent"]
+                .as_i64()
+                .filter(|v| (0..=100).contains(v) && !asleep)
+            {
+                Some(battery) => {
+                    ui.label(weak("Battery"));
                     let fill = color(
                         ui,
                         if battery <= 15 {
@@ -1144,20 +1375,40 @@ fn controller_card(ui: &mut Ui, snap: &Snapshot, hand: &Value, i: usize) {
                             Level::Good
                         },
                     );
-                    ui.add(
-                        egui::ProgressBar::new(battery as f32 / 100.0)
-                            .desired_width(ui.available_width() - 44.0)
-                            .desired_height(8.0)
-                            .corner_radius(4)
-                            .fill(fill),
-                    );
+                    ui.scope(|ui| {
+                        ui.visuals_mut().extreme_bg_color = if ui.visuals().dark_mode {
+                            Color32::from_gray(42)
+                        } else {
+                            Color32::from_gray(222)
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(battery as f32 / 100.0)
+                                .desired_width(ui.available_width() - 44.0)
+                                .desired_height(8.0)
+                                .corner_radius(4)
+                                .fill(fill),
+                        );
+                    });
                     ui.label(mono(format!("{battery:>3}%")));
-                });
+                }
+                None => {
+                    let pair = (state, hint, level) == model::NOT_PAIRED;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pair
+                            && ui
+                                .link(RichText::new("Pair…").small())
+                                .on_hover_text("Pair a controller to this radio.")
+                                .clicked()
+                        {
+                            *action = Some(Action::Pair);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(weak(hint)).truncate());
+                        });
+                    });
+                }
             }
-            None => {
-                ui.label(weak(hint));
-            }
-        }
+        });
     })
     .response
     .on_hover_text(hand_tooltip(hand, hint));
@@ -1169,6 +1420,9 @@ fn hand_tooltip(hand: &Value, hint: &str) -> String {
         "{hint}\nTracker: {} updates, {} acquisitions, {} wrong locks, {} refused",
         t["updates"], t["acquisitions"], t["wrong_locks"], t["refused"]
     );
+    if let (Some(slot), Some(rssi)) = (model::hand_slot(hand), model::hand_rssi(hand)) {
+        text += &format!("\nFreeTouch dongle slot {slot}, signal {rssi} dBm");
+    }
     if let Some(bias) = vec3(&t["accel_bias"]) {
         text += &format!("\nAccelerometer bias: {:.3} m/s²", norm(bias));
     }
@@ -1222,98 +1476,179 @@ fn short_serial(serial: &str) -> String {
     format!("…{tail}")
 }
 
+/// The sensors table's name, rate and agreement widths; the status takes the rest.
+const SENSOR_COLUMNS: [f32; 3] = [132.0, 72.0, 76.0];
+
+/// One cell of the sensors table, `width` wide, its content from the right if `right`.
+fn cell(ui: &mut Ui, width: f32, right: bool, add: impl FnOnce(&mut Ui)) -> egui::Response {
+    let layout = if right {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    let size = egui::vec2(width, ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_size(size);
+        add(ui)
+    })
+    .response
+}
+
+/// One row of the sensors table: name and status from the left, rate and agreement at the
+/// right edge.
+fn sensor_row(
+    ui: &mut Ui,
+    name: impl FnOnce(&mut Ui),
+    status: impl FnOnce(&mut Ui),
+    rate: impl FnOnce(&mut Ui),
+    agreement: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let [name_w, rate_w, agreement_w] = SENSOR_COLUMNS;
+        let gaps = 3.0 * ui.spacing().item_spacing.x;
+        let status_w = (ui.available_width() - name_w - rate_w - agreement_w - gaps).max(0.0);
+        let response = cell(ui, name_w, false, name);
+        cell(ui, status_w, false, status);
+        cell(ui, rate_w, true, rate);
+        cell(ui, agreement_w, true, agreement);
+        response
+    })
+    .inner
+}
+
 fn sensors_card(ui: &mut Ui, snap: &Snapshot, status: &Value) {
     card(ui, |ui| {
-        ui.horizontal(|ui| {
-            title(ui, "Sensors");
-            // The controllers' radio, which also times the sensors with a dongle.
-            if let Some((name, _)) = model::radio_summary(status) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(weak(format!("Controller radio: {name}")))
-                        .on_hover_text(
-                            "The radio the Touch controllers talk to. Choose it in Settings.",
-                        );
-                });
-            }
-        });
+        ui.spacing_mut().item_spacing.y = 3.0;
         let sensors = status["sensors"].as_array().cloned().unwrap_or_default();
         let inactive = model::inactive_sensors(status);
-        if sensors.is_empty() && inactive.is_empty() {
+        let none = sensors.is_empty() && inactive.is_empty();
+        sensor_row(
+            ui,
+            |ui| title(ui, "Sensors"),
+            |ui| {
+                if !none {
+                    ui.label(weak("Status"));
+                }
+            },
+            |ui| {
+                if !none {
+                    ui.label(weak("Rate"));
+                }
+            },
+            |ui| {
+                if !none {
+                    ui.label(weak("Agreement")).on_hover_text(
+                        "How closely each sensor agrees with the others on the controllers' positions.",
+                    );
+                }
+            },
+        );
+        if none {
             ui.label(RichText::new("No sensors found. Check that they are plugged in.").weak());
             return;
         }
-        egui::Grid::new("sensors")
-            .num_columns(4)
-            .spacing([18.0, 3.0])
-            .min_col_width(0.0)
-            .show(ui, |ui| {
-                for (i, sensor) in sensors.iter().enumerate() {
-                    let serial = sensor["serial"].as_str().unwrap_or("unknown");
-                    let (state, hint, level) = sensor_state(snap, sensor);
-                    ui.horizontal(|ui| {
-                        dot(ui, level);
-                        ui.label(format!("Sensor {}", i + 1));
-                        ui.label(weak(short_serial(serial)));
-                    })
-                    .response
-                    .on_hover_text(format!("Serial {serial}"));
-                    ui.label(RichText::new(state).color(color(ui, level)))
-                        .on_hover_text(hint);
-                    let fps = snap.rates.get(&key(sensor)).map_or("–".to_owned(), |r| format!("{r:.1} fps"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(mono(format!("{fps:>9}")));
-                    });
-                    let a = &sensor["agreement"];
-                    match a["median_px"].as_f64() {
-                        Some(median) => {
-                            badge(ui, agreement_level(median), format!("{median:.2} px")).on_hover_text(format!(
-                                "How closely this sensor agrees with the others on the controllers' positions.\nMedian {median:.2} px, bias {:.2} px over {} checks.\nOptical fixes: left {}, right {}",
-                                a["bias_px"].as_f64().unwrap_or(f64::NAN),
-                                a["checks"],
-                                sensor["fixes"][0],
-                                sensor["fixes"][1],
-                            ));
-                        }
-                        None => {
-                            ui.label(weak("no checks yet"));
-                        }
+        let name = |ui: &mut Ui, level: Level, n: usize, serial: &str| {
+            dot(ui, level);
+            ui.label(format!("Sensor {n}"));
+            ui.label(weak(short_serial(serial)));
+        };
+        let status = |ui: &mut Ui, level: Level, state: &str, hint: &str| {
+            let text = RichText::new(state).color(color(ui, level));
+            ui.add(egui::Label::new(text).truncate())
+                .on_hover_text(hint);
+        };
+        for (i, sensor) in sensors.iter().enumerate() {
+            let serial = sensor["serial"].as_str().unwrap_or("unknown");
+            let (state, hint, level) = sensor_state(snap, sensor);
+            let fps = snap
+                .rates
+                .get(&key(sensor))
+                .map_or("–".to_owned(), |r| format!("{r:.1} fps"));
+            let a = &sensor["agreement"];
+            sensor_row(
+                ui,
+                |ui| name(ui, level, i + 1, serial),
+                |ui| status(ui, level, state, hint),
+                |ui| {
+                    ui.label(mono(fps));
+                },
+                |ui| match a["median_px"].as_f64() {
+                    Some(median) => {
+                        badge(ui, agreement_level(median), format!("{median:.2} px")).on_hover_text(format!(
+                            "How closely this sensor agrees with the others on the controllers' positions.\nMedian {median:.2} px, bias {:.2} px over {} checks.\nOptical fixes: left {}, right {}",
+                            a["bias_px"].as_f64().unwrap_or(f64::NAN),
+                            a["checks"],
+                            sensor["fixes"][0],
+                            sensor["fixes"][1],
+                        ));
                     }
-                    ui.end_row();
-                }
-                for (i, sensor) in inactive.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        dot(ui, sensor.level);
-                        ui.label(format!("Sensor {}", sensors.len() + i + 1));
-                        ui.label(weak(short_serial(sensor.serial)));
-                    }).response.on_hover_text(format!("Serial {}", sensor.serial));
-                    ui.label(RichText::new(sensor.label).color(color(ui, sensor.level)))
-                        .on_hover_text(&sensor.detail);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(mono(format!("{:>9}", "–")));
-                    });
+                    None => {
+                        ui.label(weak("–")).on_hover_text("No agreement checks yet.");
+                    }
+                },
+            )
+            .on_hover_text(format!("Serial {serial}"));
+        }
+        for (i, sensor) in inactive.iter().enumerate() {
+            sensor_row(
+                ui,
+                |ui| name(ui, sensor.level, sensors.len() + i + 1, sensor.serial),
+                |ui| status(ui, sensor.level, sensor.label, &sensor.detail),
+                |ui| {
                     ui.label(weak("–"));
-                    ui.end_row();
-                }
-            });
+                },
+                |ui| {
+                    ui.label(weak("–"));
+                },
+            )
+            .on_hover_text(format!("Serial {}", sensor.serial));
+        }
     });
 }
 
+/// A "● name value" pill, sized before it is placed so that it wraps whole and reads left to
+/// right in any layout.
 fn chip(ui: &mut Ui, level: Level, name: &str, value: &str, tip: String) {
-    egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(12)
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                dot(ui, level);
-                ui.label(RichText::new(name).strong());
-                ui.label(RichText::new(value).color(color(ui, level)));
-            });
-        })
-        .response
-        .on_hover_text(tip);
+    let tint = color(ui, level);
+    let galley = |text: RichText| {
+        egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        )
+    };
+    let mut texts = vec![galley(RichText::new(name).strong())];
+    if !value.is_empty() {
+        texts.push(galley(RichText::new(value).color(tint)));
+    }
+    let (pad, gap) = (egui::vec2(8.0, 3.0), 5.0);
+    let width = texts.iter().map(|g| gap + g.size().x).sum::<f32>();
+    let height = texts.iter().map(|g| g.size().y).fold(0.0, f32::max);
+    let size = egui::vec2(2.0 * pad.x + 10.0 + width, 2.0 * pad.y + height);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let visuals = ui.visuals();
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        12,
+        visuals.extreme_bg_color,
+        visuals.widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let mut x = rect.left() + pad.x;
+    painter.circle_filled(egui::pos2(x + 5.0, rect.center().y), 4.5, tint);
+    x += 10.0;
+    for text in texts {
+        x += gap;
+        let width = text.size().x;
+        let top = rect.center().y - text.size().y / 2.0;
+        painter.galley(egui::pos2(x, top), text, visuals.text_color());
+        x += width;
+    }
+    let label = format!("{name} {value}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label.trim_end()));
+    response.on_hover_text(tip);
 }
 
 fn calibration_card(ui: &mut Ui, view: &View) {
@@ -1339,7 +1674,7 @@ fn calibration_card(ui: &mut Ui, view: &View) {
                 });
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             // Sensors.
             let calibrated = status.map(|s| s["mode"] == "calibrated");
             match (config.sensor_fit(), calibrated) {
@@ -1402,6 +1737,17 @@ pub(crate) fn configure_style(ctx: &egui::Context) {
             .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
         s.text_styles
             .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.0));
+        s.text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+        // egui's dim grey text is hard to read on both themes: brighten it in the dark one,
+        // and give secondary text a fixed grey that still reads as text.
+        let visuals = &mut s.visuals;
+        if visuals.dark_mode {
+            visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(175);
+            visuals.weak_text_color = Some(Color32::from_gray(135));
+        } else {
+            visuals.weak_text_color = Some(Color32::from_gray(105));
+        }
     });
 }
 
@@ -1536,7 +1882,24 @@ mod tests {
         snap.status = Some(json!({"mode": "calibrated", "sensors": [{}, {}]}));
         assert_eq!(
             make(&snap, Daemon::Running),
-            format!("{VERSION} · Daemon running · calibrated · 2 sensors")
+            format!("{VERSION} · Daemon running")
+        );
+        snap.status = Some(json!({"radio": {"kind": "freetouch", "mode": "auto"}}));
+        assert_eq!(
+            make(&snap, Daemon::Running),
+            format!("{VERSION} · Daemon running · via FreeTouch dongle")
+        );
+        snap.status = Some(json!({"radio": {"kind": "headset", "mode": "auto"}}));
+        assert_eq!(
+            make(&snap, Daemon::Running),
+            format!("{VERSION} · Daemon running · via Rift headset")
+        );
+        let tip = |status: Value| radio_tip(&status);
+        assert_eq!(tip(json!({})), None, "an older daemon reports no radio");
+        assert_eq!(
+            tip(json!({"radio": {"kind": "freetouch", "mode": "auto", "mode_override": "dongle",
+                "firmware": "3.3", "firmware_newer": true}})),
+            Some("Controller radio: FreeTouch dongle, firmware 3.3 (newer than cv1touch was tested with)\nRadio choice: FreeTouch dongle (set by CV1TOUCH_RADIO)".into())
         );
     }
 
@@ -1622,16 +1985,149 @@ mod tests {
         snap.doctor = Some(
             json!({"checks":[{"name":"headset_usb","ok":false,"detail":"The Rift CV1 headset is not connected. Plug in its USB cable."}]}),
         );
-        let problems = model::problems(snap.doctor.as_ref().unwrap(), snap.status.as_ref());
-        assert_eq!(
-            headline(&snap, &problems),
-            ("Headset unplugged", Level::Bad)
-        );
+        let found = alerts(&snap, Daemon::Running, false);
+        assert_eq!(headline(&snap, &found), ("Headset unplugged", Level::Bad));
+        assert_eq!(found.len(), 1, "said once: {found:?}");
+        assert_eq!(found[0].0, Level::Bad);
         let status = snap.status.as_mut().unwrap();
         status["radio"] = json!({"kind": "freetouch", "mode": "auto", "firmware": "3.1"});
-        let problems = model::problems(snap.doctor.as_ref().unwrap(), snap.status.as_ref());
-        assert!(problems.is_empty());
-        assert_ne!(headline(&snap, &problems).0, "Headset unplugged");
+        let found = alerts(&snap, Daemon::Running, false);
+        assert!(found.is_empty(), "{found:?}");
+        assert_ne!(headline(&snap, &found).0, "Headset unplugged");
+    }
+
+    /// The card leads with the most pressing alert, one with a button before one without, and
+    /// the headline agrees with it.
+    #[test]
+    fn alerts_sort_by_severity_and_lead_with_their_fix() {
+        let mut snap = Snapshot::default();
+        snap.status = Some(json!({"engine_ready": true,
+            "alignment": {"headset": "other"},
+            "hands": [{"flags": 0}, {"flags": 7}],
+            "radio": {"kind": "freetouch", "mode": "auto", "faults": 1, "firmware_newer": true}}));
+        snap.doctor = Some(json!({"checks": [
+            {"name": "sensor_streams", "ok": true, "detail": "warning: Sensor 3 shares a USB 2 controller"},
+            {"name": "headset", "ok": true, "detail": "warning: SteamVR's headset is not the one; run cv1touch setup --stage headset"},
+            {"name": "radio", "ok": true, "detail": "the FreeTouch dongle (firmware 3.3) is the controllers' radio; its firmware is newer"}]}));
+        let all = alerts(&snap, Daemon::Running, false);
+        let levels: Vec<_> = all.iter().map(|a| (a.0, a.2)).collect();
+        assert_eq!(
+            levels,
+            [
+                (Level::Warning, Some(Fix::LineUpHeadset)),
+                (Level::Warning, None),
+                (Level::Warning, None),
+            ],
+            "{all:?}"
+        );
+        assert!(all[0].1.starts_with("SteamVR is using a different headset"));
+        assert_eq!(all[1].1, "Sensor 3 shares a USB 2 controller.");
+        assert_eq!(
+            all[2].1,
+            "FreeTouch dongle recovered from 1 radio fault. Replug the dongle if this keeps rising."
+        );
+        assert!(
+            !all.iter().any(|a| a.1.contains("firmware")),
+            "passive notes stay out"
+        );
+        assert_eq!(headline(&snap, &all), ("Needs attention", Level::Warning));
+        // A problem goes first, even one without a button, and turns the headline red.
+        snap.doctor.as_mut().unwrap()["checks"][0] = json!({"name": "steamvr_driver", "ok": false, "detail": "cv1touch is not registered with SteamVR"});
+        let all = alerts(&snap, Daemon::Running, false);
+        assert_eq!(
+            (all[0].0, all[0].1.as_str(), all[0].2),
+            (Level::Bad, "cv1touch is not registered with SteamVR.", None)
+        );
+        assert_eq!(headline(&snap, &all), ("Needs attention", Level::Bad));
+        // Silent controllers, paired or not, are no alert, and the setup stays ready.
+        snap.doctor = Some(json!({"checks": []}));
+        let status = snap.status.as_mut().unwrap();
+        status["alignment"] = json!({});
+        status["radio"]["faults"] = json!(0);
+        status["hands"][1]["flags"] = json!(0);
+        // The headline alone says when this radio has none paired.
+        for paired in [json!(true), json!(false), Value::Null] {
+            let status = snap.status.as_mut().unwrap();
+            status["hands"][0]["paired"] = paired.clone();
+            status["hands"][1]["paired"] = paired.clone();
+            status["radio"]["paired_radios"] = json!(["headset"]);
+            let all = alerts(&snap, Daemon::Running, false);
+            assert!(all.is_empty(), "{all:?}");
+            let (text, level) = headline(&snap, &all);
+            assert_eq!(text == "Controllers not paired", paired == false);
+            assert_eq!(level == Level::Warning, paired == false);
+        }
+    }
+
+    /// The doctor's command-line advice reads as the window's own.
+    #[test]
+    fn doctor_advice_names_buttons_not_commands() {
+        assert_eq!(
+            plain("cv1touchd isn't running. Choose Start daemon in cv1touch (or run systemctl --user start cv1touchd)."),
+            STOPPED
+        );
+        assert_eq!(
+            plain("not set up yet (no sensor calibration): open Set up… (or run cv1touch setup)"),
+            "Not set up yet (no sensor calibration): open Set up…"
+        );
+        assert_eq!(
+            plain("Run cv1touch setup to calibrate the sensors."),
+            "Open Set up… to calibrate the sensors."
+        );
+        // A stopped daemon is said once, with its button.
+        let mut snap = Snapshot::default();
+        snap.status(
+            Err(StatusError {
+                down: true,
+                message: "cv1touchd isn't running".into(),
+            }),
+            Instant::now(),
+        );
+        snap.doctor = Some(json!({"checks": [{"name": "daemon", "ok": false,
+            "detail": "cv1touchd isn't running. Choose Start daemon in cv1touch."}]}));
+        assert_eq!(
+            alerts(&snap, Daemon::Stopped, false),
+            [(Level::Bad, STOPPED.to_owned(), Some(Fix::StartDaemon))]
+        );
+    }
+
+    /// A missing radio is the first alert; Settings is offered when another radio choice helps.
+    #[test]
+    fn missing_radios_offer_the_radio_choice_when_it_helps() {
+        let case = |radio: Value| {
+            let mut snap = Snapshot::default();
+            snap.status = Some(json!({"engine_ready": false, "radio": radio,
+                "rift": {"open": false, "error": "no Rift CV1 found"}}));
+            snap.doctor = Some(json!({"checks": [{"name": "headset", "ok": false,
+                "detail": "cv1touchd cannot open the FreeTouch dongle: no dongle found"}]}));
+            let all = alerts(&snap, Daemon::Running, false);
+            assert_eq!(all.len(), 1, "said once: {all:?}");
+            let (level, text, fix) = all[0].clone();
+            assert_eq!(level, Level::Bad);
+            assert_eq!(headline(&snap, &all).1, Level::Bad);
+            (headline(&snap, &all).0, text, fix)
+        };
+        let (head, text, fix) =
+            case(json!({"kind": null, "mode": "dongle", "detected": ["headset"]}));
+        assert_eq!(head, "Dongle unplugged");
+        assert!(text.starts_with("The FreeTouch dongle is not plugged in."));
+        assert_eq!(fix, Some(Fix::OpenSettings));
+        assert_eq!(Fix::OpenSettings.action(), Action::Tab(Tab::Settings));
+        let (head, text, fix) = case(
+            json!({"kind": null, "mode": "auto", "mode_override": "dongle",
+            "detected": ["dongle"], "dongle_error": "permission denied"}),
+        );
+        assert_eq!(head, "Dongle unavailable");
+        assert_eq!(
+            text,
+            "The FreeTouch dongle could not be opened: permission denied"
+        );
+        assert_eq!(fix, Some(Fix::OpenSettings));
+        let (head, _, fix) = case(json!({"kind": null, "mode": "auto", "detected": []}));
+        assert_eq!((head, fix), ("No controller radio", None));
+        let (_, text, fix) = case(json!({"kind": null, "mode": "headset", "detected": ["dongle"]}));
+        assert!(text.contains("choose the FreeTouch dongle"), "{text}");
+        assert_eq!(fix, Some(Fix::OpenSettings));
     }
 
     /// The size comes from the content rect, so it is known without a viewport inner rect, as on
@@ -1724,7 +2220,11 @@ mod tests {
                 {"name": "sensor_streams", "ok": true, "detail": "fine"}]}));
             snap
         };
-        let fix = |snap: &Snapshot, windows| inline_fix(snap, Daemon::from(snap, None), windows);
+        let fix = |snap: &Snapshot, windows| {
+            alerts(snap, Daemon::from(snap, None), windows)
+                .first()
+                .and_then(|a| a.2)
+        };
         assert_eq!(fix(&healthy(), true), None);
         let mut snap = healthy();
         snap.status(
@@ -1868,7 +2368,7 @@ mod tests {
             let out = run_frame(Vec::new());
             alert_rect = out.shapes.iter().find_map(|clipped| {
                 if let egui::Shape::Text(text) = &clipped.shape {
-                    (text.galley.text() == "Sensor 1 has no video")
+                    (text.galley.text() == "Sensor 1 has no video.")
                         .then_some(clipped.shape.visual_bounding_rect())
                 } else {
                     None
@@ -1909,5 +2409,42 @@ mod tests {
             selected.is_some_and(|text| text.contains("Sensor 1")),
             "expected selected alert text on Copy event, got {selected:?}"
         );
+    }
+
+    #[test]
+    fn dongle_slot_collision_surfaces_warning_state_and_pair_fix() {
+        let mut snap = Snapshot::default();
+        snap.status = Some(json!({
+            "mode": "calibrated",
+            "engine_ready": true,
+            "radio": {"kind": "freetouch", "firmware": "3.1"},
+            "hands": [
+                {"hand": "left", "flags": 7, "slot": 1, "slot_collision": true},
+                {"hand": "right", "flags": 7, "slot": 2, "slot_collision": false},
+            ],
+            "sensors": [],
+        }));
+        snap.doctor = Some(json!({
+            "checks": [
+                {"name": "radio_slots", "ok": true, "detail": "warning: two controllers are awake on the same FreeTouch dongle slot (left (slot 1))"}
+            ]
+        }));
+        let status = snap.status.as_ref().unwrap();
+        assert_eq!(hand_state(status, 0), Some(model::SLOT_COLLISION));
+        let list = alerts(&snap, Daemon::Running, false);
+        assert_eq!(
+            list.len(),
+            1,
+            "doctor radio_slots check must not duplicate live alert: {list:?}"
+        );
+        assert_eq!(list[0].0, Level::Warning);
+        assert!(list[0].1.contains("left (slot 1)"), "{}", list[0].1);
+        assert_eq!(list[0].2, Some(Fix::PairControllers));
+        assert_eq!(Fix::PairControllers.action(), Action::Pair);
+        // With more controllers than slots, re-pairing cannot help: no Pair fix.
+        snap.status.as_mut().unwrap()["radio"]["slots_shared"] = json!(true);
+        let list = alerts(&snap, Daemon::Running, false);
+        assert!(list[0].1.contains("four slots"), "{}", list[0].1);
+        assert_eq!(list[0].2, None);
     }
 }

@@ -10,7 +10,9 @@ fn tip(key: &str) -> &'static str {
     match key {
         // Controllers.
         "Optical rate" => "How many times a second the sensors' video updates this controller's position. It follows the sensors' frame rate while a sensor sees the controller, and drops to 0 when none does or the controller sleeps.",
-        "Flags" => "The controller's state bits from the daemon: 0x01 heard from, 0x02 in radio range, 0x04 position tracked, 0x08 radio gap, 0x10 asleep. 0x07 means awake, in range and tracked.",
+        "Flags" => "The controller states currently reported by the daemon, including whether it is in range, tracked, or asleep.",
+        "Radio slot" => "The slot on the FreeTouch dongle assigned to this controller.",
+        "Signal" => "The strength of the controller's radio signal at the dongle. A value closer to zero means a stronger signal.",
         "Battery" => "The battery level the controller last reported. It is only known while the controller is awake; replace the AA battery when it gets low.",
         "Radio loss" => "The share of the controller's radio packets that did not arrive in the last minute. Under 20% is normal; higher loss can cause stutter, so move closer to the radio or clear the path between them.",
         "Tracking" => "Whether the tracker holds the controller's position from the sensors' video right now. No while it is out of every sensor's view or asleep.",
@@ -62,12 +64,11 @@ fn tip(key: &str) -> &'static str {
         "Universe" => "SteamVR's ID for the tracked space. If your headset starts a new tracking space or Room Setup runs again, the headset alignment may need redoing.",
         "Base pin" => "The base station cv1touch has SteamVR track the headset from, so that the alignment stays valid, and who set it.",
         // Controller calibration.
-        "Left model offset" | "Right model offset" => "How well the controller's 3D model lines up with its tracked LEDs, as an RMS in millimeters, and how many LEDs the fit used. Lower is better.",
+        "Left model" | "Right model" => "The controller model offset: how well the controller's 3D model lines up with its tracked LEDs, as an RMS in millimeters, and how many LEDs the fit used. Lower is better.",
         "Left input" | "Right input" => "Whether the controller's trigger, grip and thumbstick ranges use your input calibration or the factory values.",
         // Daemon.
         "Mode" => "What the daemon tracks with: calibrated is the saved room calibration, provisional a rough placement of the sensors before there is one, and capture is setup logging calibration data.",
         "Tracker" => "Whose controller poses the daemon publishes: cv1touch's own tracker (Rust) or OpenHMD's.",
-        "Tilt" => "The angle the controllers are tilted by as games see them (positive: front end up). Change it in Settings under Controller angle; tracking itself is unchanged.",
         "Shared memory" => "The shared memory name through which the daemon hands poses to the SteamVR driver.",
         "Generation" => "A random number the daemon picks each time it starts. It changes when the daemon restarts.",
         "Queued frames" => "Sensor frames waiting to be processed now. 0 to a few means tracking keeps up with the video.",
@@ -78,12 +79,46 @@ fn tip(key: &str) -> &'static str {
         "Logging" => "A tracking log the daemon is writing, for diagnosis.",
         // Radio.
         "Radio" => "The radio the Touch controllers talk to: the Rift CV1 headset or a FreeTouch USB dongle.",
-        "Radio choice" => "Which radio the daemon looks for: automatic takes whichever is plugged in. Change it in Settings under Controller radio.",
+        "Radio choice" => "Which radio the daemon looks for. Automatic uses whichever is plugged in; with both, it prefers the one with paired controllers, else the Rift headset. Change it in Settings under Controller radio.",
+        "Connected" => "Which radios are plugged in, whether or not the daemon is using them.",
+        "Paired" => "Which hands have a controller paired to the radio in use, as seen this session or remembered from earlier ones.",
+        "Dongle error" => "Why the daemon could not open a connected FreeTouch dongle.",
         "Firmware" => "The FreeTouch dongle's firmware version, and whether it is newer than the versions cv1touch was tested with.",
-        "USB drops" => "Reports from the dongle lost on the USB connection. A few are normal; a rising count points to a USB port or cable problem.",
+        "USB drops" => "Reports lost on the USB connection since the dongle was opened. A few are normal; a rising count points to a USB port or cable problem.",
         "Radio faults" => "Faults the dongle's radio reported. This should stay 0; replug the dongle if it rises.",
         "Exposure grid" => "The sensors' exposure timing, taken from the dongle's clock: its period, how often it was anchored, and how often it jumped. Controller position starts once it is anchored.",
         _ => "",
+    }
+}
+
+fn check_title(name: &str) -> &'static str {
+    match name {
+        "steamvr_runtime" => "SteamVR runtime",
+        "openvr_library" => "OpenVR library",
+        "input_profile" => "Controller input profile",
+        "render_models" => "Controller models",
+        "driver_assets" | "steamvr_driver" => "SteamVR driver",
+        "openxr_runtime" => "OpenXR runtime",
+        "calibration" => "Room calibration",
+        "calibration_loaded" => "Active calibration",
+        "registration" | "headset_alignment" => "Headset alignment",
+        "render_offsets" => "Controller model offsets",
+        "setup" => "Setup",
+        "sensors" => "Sensors",
+        "sensor_drivers" => "Sensor drivers",
+        "daemon" => "Tracking service",
+        "sensor_streams" => "Sensor video",
+        "sensor_poses" => "Sensor placement",
+        "sensor_hotplug" => "Sensor connections",
+        "sensor_stream_health" => "Sensor video health",
+        "sensor_pair" => "Sensor placement agreement",
+        "headset" => "Headset",
+        "headset_usb" => "Headset USB",
+        "base_station_pin" => "Base station pin",
+        "base_stations" => "Base stations",
+        "radio" => "Controller radio",
+        "radio_slots" => "Dongle reply slots",
+        _ => "System check",
     }
 }
 
@@ -94,22 +129,28 @@ fn check_tip(name: &str) -> &'static str {
         "openvr_library" => "Whether SteamVR's OpenVR library, which cv1touch uses to talk to SteamVR, is there.",
         "input_profile" => "Whether cv1touch's controller input profile, made from SteamVR's Oculus Touch profile, is installed.",
         "render_models" => "Whether SteamVR's Rift CV1 controller models, which games show for your hands, are there.",
-        "driver_assets" => "Whether cv1touch's SteamVR driver is installed completely.",
+        "driver_assets" | "steamvr_driver" => "Whether cv1touch's SteamVR driver is installed completely.",
         "openxr_runtime" => "Whether the active OpenXR runtime, such as Monado, can give the headset's pose for headset alignment without SteamVR.",
         "calibration" => "Whether the room calibration of the sensors exists and can be used.",
+        "calibration_loaded" => "Whether the running tracker has loaded the room calibration.",
         "registration" => "Whether the alignment of cv1touch's tracking with the headset's exists and can be used.",
         "render_offsets" => "Whether the fit of the controller models to their tracked LEDs exists and can be used.",
         "setup" => "Which parts of setup have not been done yet.",
+        "sensors" => "Whether the system can see the tracking sensors.",
         "sensor_drivers" => "Whether the sensors have the USB driver cv1touch needs on Windows.",
         "daemon" => "Whether the cv1touchd daemon is running and answering.",
         "sensor_streams" => "Whether every sensor's video started and is running without trouble.",
         "sensor_poses" => "Whether every sensor has a usable place in the room.",
         "sensor_hotplug" => "Whether sensors plugged in or out have been picked up or let go.",
         "sensor_stream_health" => "Whether every open sensor is delivering usable images.",
-        "headset" => "Whether SteamVR uses the headset cv1touch was aligned with.",
+        "sensor_pair" => "Whether the sensors agree about where they are placed in the room.",
+        "headset" => "Whether the Rift headset can be used as a radio or SteamVR uses the headset cv1touch was aligned with.",
+        "headset_usb" => "Whether the Rift headset is connected over USB and can be accessed.",
         "headset_alignment" => "Whether SteamVR tracks the headset from a base station the headset alignment measured.",
         "base_station_pin" => "Whether SteamVR tracks the headset from the base station cv1touch asked for.",
+        "base_stations" => "Whether the base stations appear to have moved since headset alignment.",
         "radio" => "Which radio the Touch controllers talk to: the Rift headset or a FreeTouch USB dongle.",
+        "radio_slots" => "Whether two controllers of the same hand are colliding on one FreeTouch dongle reply slot.",
         _ => "One of cv1touch doctor's checks of the installation and the daemon.",
     }
 }
@@ -120,28 +161,51 @@ fn badge_tip(label: &str) -> &'static str {
         "FAIL" => "Failed: this needs fixing before cv1touch can work fully.",
         "TODO" => "Not done yet: run setup.",
         "WARN" => "Works, but something needs your attention.",
+        "N/A" => "Not needed: the FreeTouch dongle is the controllers' radio.",
         _ => "Passed: nothing to do here.",
     }
 }
 
+const KEY_WIDTH: f32 = 115.0;
+const COLUMN_GAP: f32 = 8.0;
+
+fn wrap(ui: &Ui, text: impl Into<egui::WidgetText>, width: f32) -> std::sync::Arc<egui::Galley> {
+    text.into().into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        width,
+        egui::FontSelection::Default,
+    )
+}
+
 /// One row of a figures grid: its name and value, both explaining the figure.
-fn row(ui: &mut Ui, key: &str, value: RichText) {
+fn row(ui: &mut Ui, value_width: f32, key: &str, value: RichText, extra_tip: Option<String>) {
     let tip = tip(key);
     debug_assert!(!tip.is_empty(), "no tooltip for {key}");
-    ui.label(weak(key)).on_hover_text(tip);
-    ui.label(value).on_hover_text(tip);
+    let tip = extra_tip.map_or_else(|| tip.into(), |extra| format!("{tip}\n{extra}"));
+    ui.label(wrap(ui, RichText::new(key).weak(), KEY_WIDTH))
+        .on_hover_text(&tip);
+    ui.label(wrap(ui, value, value_width)).on_hover_text(tip);
     ui.end_row();
 }
 
-fn kv(ui: &mut Ui, rows: &[(&str, String)]) {
+fn figures(ui: &mut Ui, add: impl FnOnce(&mut Ui, f32)) {
+    // Measure before entering the grid: its reported width depends on the previous frame.
+    let value_width = (ui.available_width() - KEY_WIDTH - COLUMN_GAP).max(1.0);
     egui::Grid::new(ui.next_auto_id())
         .num_columns(2)
-        .spacing([16.0, 2.0])
-        .show(ui, |ui| {
-            for (k, v) in rows {
-                row(ui, k, mono(v.clone()));
-            }
-        });
+        .min_col_width(KEY_WIDTH)
+        .min_row_height(0.0)
+        .spacing([COLUMN_GAP, 2.0])
+        .show(ui, |ui| add(ui, value_width));
+}
+
+fn kv(ui: &mut Ui, rows: &[(&str, String)]) {
+    figures(ui, |ui, width| {
+        for (k, v) in rows {
+            row(ui, width, k, RichText::new(v), None);
+        }
+    });
 }
 
 fn num(value: &Value, digits: usize) -> String {
@@ -152,19 +216,34 @@ fn num(value: &Value, digits: usize) -> String {
     }
 }
 
-fn hand_stats(ui: &mut Ui, snap: &Snapshot, hand: &Value, i: usize) {
+fn flags_text(flags: Option<u64>) -> String {
+    let Some(flags) = flags else {
+        return "–".into();
+    };
+    if flags == 0 {
+        return "none".into();
+    }
+    let mut words: Vec<_> = ["heard", "in range", "tracked", "radio gap", "asleep"]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(bit, word)| (flags & (1 << bit) != 0).then_some(word))
+        .collect();
+    if flags & !0x1f != 0 {
+        words.push("unknown state");
+    }
+    words.join(" · ")
+}
+
+fn hand_stats(ui: &mut Ui, snap: &Snapshot, status: &Value, i: usize) {
+    let hand = &status["hands"][i];
     let t = &hand["tracker"];
+    let flags = hand["flags"].as_u64();
     let mut rows = vec![
         (
             "Optical rate",
             snap.hand_rates[i].map_or("–".into(), |r| format!("{r:.1} Hz")),
         ),
-        (
-            "Flags",
-            hand["flags"]
-                .as_u64()
-                .map_or("–".into(), |f| format!("{f:#04x}")),
-        ),
+        ("Flags", flags_text(flags)),
         (
             "Battery",
             hand["battery_percent"]
@@ -184,6 +263,14 @@ fn hand_stats(ui: &mut Ui, snap: &Snapshot, hand: &Value, i: usize) {
                 .map_or("–".into(), |b| if b { "yes" } else { "no" }.into()),
         ),
     ];
+    if model::is_freetouch_dongle(status) {
+        if let Some(slot) = model::hand_slot(hand) {
+            rows.push(("Radio slot", slot.to_string()));
+        }
+        if let Some(rssi) = model::hand_rssi(hand) {
+            rows.push(("Signal", format!("{rssi} dBm")));
+        }
+    }
     for (field, label) in [
         ("updates", "Updates"),
         ("frames", "Frames"),
@@ -217,29 +304,32 @@ fn hand_stats(ui: &mut Ui, snap: &Snapshot, hand: &Value, i: usize) {
             format!("Verified, {:.3} m/s²", norm(b))
         }),
     ));
-    egui::Grid::new(("hand-stats", i))
-        .num_columns(2)
-        .spacing([12.0, 2.0])
-        .show(ui, |ui| {
-            for (k, v) in rows {
-                let flag_level = match k {
-                    "Wrong locks" if t["wrong_locks"].as_u64().is_some_and(|n| n > 0) => {
-                        Some(Level::Bad)
-                    }
-                    "Refused" if t["refused"].as_u64().is_some_and(|n| n > 0) => {
-                        Some(Level::Warning)
-                    }
-                    _ => None,
-                };
-                let text = mono(v);
-                let text = if let Some(level) = flag_level {
-                    text.color(color(ui, level))
-                } else {
-                    text
-                };
-                row(ui, k, text);
-            }
-        });
+    figures(ui, |ui, width| {
+        for (k, v) in rows {
+            let flag_level = match k {
+                "Wrong locks" if t["wrong_locks"].as_u64().is_some_and(|n| n > 0) => {
+                    Some(Level::Bad)
+                }
+                "Refused" if t["refused"].as_u64().is_some_and(|n| n > 0) => Some(Level::Warning),
+                _ => None,
+            };
+            let text = if k == "Flags" {
+                RichText::new(v)
+            } else {
+                mono(v)
+            };
+            let text = if let Some(level) = flag_level {
+                text.color(color(ui, level))
+            } else {
+                text
+            };
+            let extra = (k == "Flags")
+                .then_some(flags)
+                .flatten()
+                .map(|f| format!("Raw flags: {f:#04x}"));
+            row(ui, width, k, text, extra);
+        }
+    });
 }
 
 fn sensor_stats(
@@ -317,18 +407,17 @@ fn sensor_stats(
             }),
         ),
         ("Position", position),
-        (
-            "Pose",
-            format!(
-                "{} ({})",
-                sensor["pose"]["state"].as_str().unwrap_or("placed"),
-                if sensor["placed"] == 1 {
-                    "placed"
-                } else {
-                    "not placed"
-                }
-            ),
-        ),
+        ("Pose", {
+            let placement = if sensor["placed"] == 1 {
+                "placed"
+            } else {
+                "not placed"
+            };
+            match sensor["pose"]["state"].as_str() {
+                Some(state) if state != placement => format!("{state} ({placement})"),
+                _ => placement.to_owned(),
+            }
+        }),
     ];
     if let Some(shift) = sensor["landmark_shift"].as_object() {
         rows.push((
@@ -353,20 +442,43 @@ fn sensor_stats(
     });
 }
 
+fn connected_text(detected: Option<(bool, bool)>) -> &'static str {
+    match detected {
+        Some((true, true)) => "Rift headset, FreeTouch dongle",
+        Some((true, false)) => "Rift headset",
+        Some((false, true)) => "FreeTouch dongle",
+        Some((false, false)) => "None",
+        None => "–",
+    }
+}
+
 /// The controllers' radio, and for a FreeTouch dongle its health and exposure timing.
 fn radio_stats(ui: &mut Ui, status: &Value) {
-    let Some((name, _)) = model::radio_summary(status) else {
-        return;
-    };
-    let choice = match (
-        model::radio_mode(status),
-        model::radio_mode_override(status),
-    ) {
-        (_, Some(forced)) => format!("{forced} (set by CV1TOUCH_RADIO)"),
-        (Some(mode), None) => mode.to_owned(),
-        (None, None) => "–".to_owned(),
-    };
-    let mut rows = vec![("Radio", name, None), ("Radio choice", choice, None)];
+    let mut choice = model::effective_radio_mode(status)
+        .map_or("–", model::radio_mode_label)
+        .to_owned();
+    if model::radio_mode_override(status).is_some() {
+        choice.push_str(" (set by CV1TOUCH_RADIO)");
+    }
+    let mut rows = vec![
+        (
+            "Radio",
+            model::radio_name(status).unwrap_or("–").to_owned(),
+            None,
+        ),
+        ("Radio choice", choice, None),
+        (
+            "Connected",
+            connected_text(model::radio_detected(status)).to_owned(),
+            None,
+        ),
+    ];
+    if let Some(paired) = model::paired_hands(status) {
+        rows.push(("Paired", paired.to_owned(), None));
+    }
+    if let Some(error) = model::radio_dongle_error(status) {
+        rows.push(("Dongle error", error.to_owned(), Some(Level::Warning)));
+    }
     if model::is_freetouch_dongle(status) {
         let newer = model::radio_firmware_newer(status);
         rows.push((
@@ -414,95 +526,92 @@ fn radio_stats(ui: &mut Ui, status: &Value) {
     }
     card(ui, |ui| {
         title(ui, "Radio");
-        egui::Grid::new("radio-stats")
-            .num_columns(2)
-            .spacing([16.0, 2.0])
-            .show(ui, |ui| {
-                for (key, value, level) in rows {
-                    let text = mono(value);
-                    let text = match level {
-                        Some(level) => text.color(color(ui, level)),
-                        None => text,
-                    };
-                    row(ui, key, text);
-                }
-            });
+        figures(ui, |ui, width| {
+            for (key, value, level) in rows {
+                let text = RichText::new(value);
+                let text = match level {
+                    Some(level) => text.color(color(ui, level)),
+                    None => text,
+                };
+                row(ui, width, key, text, None);
+            }
+        });
     });
 }
 
-pub(super) fn tab(ui: &mut Ui, view: &View) {
-    let snap = view.snap;
-    let config = view.config;
-    if let Some(status) = &snap.status {
+fn inactive_sensor_stats(
+    ui: &mut Ui,
+    config: &ConfigStats,
+    i: usize,
+    sensor: &model::PendingSensorRow<'_>,
+) {
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            dot(ui, sensor.level);
+            ui.label(RichText::new(format!("Sensor {}", i + 1)).strong());
+            ui.label(RichText::new(sensor.label).color(color(ui, sensor.level)));
+        })
+        .response
+        .on_hover_text(&sensor.detail);
+        let mut rows = vec![
+            ("Serial", sensor.serial.to_owned()),
+            ("Detail", sensor.detail.clone()),
+        ];
+        if let Some(fit) = config.sensor(sensor.serial) {
+            rows.push((
+                "Calibration fit",
+                format!(
+                    "{} px over {} views",
+                    num(&fit["rms_px"], 3),
+                    num(&fit["observations"], 0)
+                ),
+            ));
+        }
+        if let Some(failure) = sensor.failure {
+            let kind = failure["error_kind"].as_str().unwrap_or("unknown");
+            rows.push((
+                "Failure kind",
+                crate::model::stream_failure_label(kind)
+                    .unwrap_or(kind)
+                    .to_owned(),
+            ));
+            for (field, name) in [("error_code", "Error code"), ("os_error", "OS error")] {
+                if let Some(code) = failure[field].as_i64().filter(|code| *code != 0) {
+                    rows.push((name, code.to_string()));
+                }
+            }
+        }
+        kv(ui, &rows);
+    });
+}
+
+fn sensors(ui: &mut Ui, snap: &Snapshot, status: &Value, config: &ConfigStats) {
+    enum Sensor<'a> {
+        Active(&'a Value),
+        Inactive(&'a model::PendingSensorRow<'a>),
+    }
+    let inactive = model::inactive_sensors(status);
+    let sensors: Vec<_> = status["sensors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(Sensor::Active)
+        .chain(inactive.iter().map(Sensor::Inactive))
+        .enumerate()
+        .collect();
+    for pair in sensors.chunks(2) {
         ui.columns(2, |columns| {
-            for (i, ui) in columns.iter_mut().enumerate() {
-                card(ui, |ui| {
-                    title(
-                        ui,
-                        if i == 0 {
-                            "Left controller"
-                        } else {
-                            "Right controller"
-                        },
-                    );
-                    hand_stats(ui, snap, &status["hands"][i], i);
-                });
+            for (ui, (i, sensor)) in columns.iter_mut().zip(pair) {
+                match sensor {
+                    Sensor::Active(sensor) => sensor_stats(ui, snap, status, config, *i, sensor),
+                    Sensor::Inactive(sensor) => inactive_sensor_stats(ui, config, *i, sensor),
+                }
             }
         });
-        for (i, sensor) in status["sensors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            sensor_stats(ui, snap, status, config, i, sensor);
-        }
-        let active_count = status["sensors"].as_array().map_or(0, Vec::len);
-        for (i, sensor) in model::inactive_sensors(status).iter().enumerate() {
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    dot(ui, sensor.level);
-                    ui.label(RichText::new(format!("Sensor {}", active_count + i + 1)).strong());
-                    ui.label(RichText::new(sensor.label).color(color(ui, sensor.level)));
-                })
-                .response
-                .on_hover_text(&sensor.detail);
-                let mut rows = vec![
-                    ("Serial", sensor.serial.to_owned()),
-                    ("Detail", sensor.detail.clone()),
-                ];
-                if let Some(fit) = config.sensor(sensor.serial) {
-                    rows.push((
-                        "Calibration fit",
-                        format!(
-                            "{} px over {} views",
-                            num(&fit["rms_px"], 3),
-                            num(&fit["observations"], 0)
-                        ),
-                    ));
-                }
-                if let Some(failure) = sensor.failure {
-                    let kind = failure["error_kind"].as_str().unwrap_or("unknown");
-                    rows.push((
-                        "Failure kind",
-                        crate::model::stream_failure_label(kind)
-                            .unwrap_or(kind)
-                            .to_owned(),
-                    ));
-                    for (field, name) in [("error_code", "Error code"), ("os_error", "OS error")] {
-                        if let Some(code) = failure[field].as_i64().filter(|code| *code != 0) {
-                            rows.push((name, code.to_string()));
-                        }
-                    }
-                }
-                kv(ui, &rows);
-            });
-        }
-    } else {
-        card(ui, |ui| {
-            ui.label(RichText::new("No live status from the daemon.").weak());
-        });
     }
+}
+
+fn room_stats(ui: &mut Ui, config: &ConfigStats, status: Option<&Value>) {
     card(ui, |ui| {
         title(ui, "Room calibration");
         let c = config.calibration.as_ref();
@@ -527,10 +636,36 @@ pub(super) fn tab(ui: &mut Ui, view: &View) {
                 ),
             ],
         );
+        title(ui, "Controller calibration");
+        let fit = |hand: &str| {
+            config.render_fit(hand).map_or("–".into(), |(mm, leds)| {
+                format!("{mm:.3} mm, {leds} LEDs")
+            })
+        };
+        let input = status.map(|s| &s["input_calibration"]["calibrated"]);
+        let calibrated = |i: usize| {
+            input
+                .and_then(|c| c[i].as_bool())
+                .map_or("–", |b| if b { "calibrated" } else { "factory" })
+                .to_owned()
+        };
+        kv(
+            ui,
+            &[
+                ("Left model", fit("left")),
+                ("Right model", fit("right")),
+                ("Left input", calibrated(0)),
+                ("Right input", calibrated(1)),
+            ],
+        );
+    });
+}
+
+fn alignment_stats(ui: &mut Ui, config: &ConfigStats, status: Option<&Value>) {
+    card(ui, |ui| {
         title(ui, "Headset alignment");
         let r = config.registration.as_ref();
         let get = |name: &str, digits| r.map_or("–".into(), |r| num(&r[name], digits));
-        let status = snap.status.as_ref();
         let pin = status.map(|s| &s["alignment"]["base_pin"]);
         kv(
             ui,
@@ -582,96 +717,94 @@ pub(super) fn tab(ui: &mut Ui, view: &View) {
                 ),
             ],
         );
-        title(ui, "Controllers");
-        let fit = |hand: &str| {
-            config.render_fit(hand).map_or("–".into(), |(mm, leds)| {
-                format!("{mm:.3} mm, {leds} LEDs")
-            })
-        };
-        let input = status.map(|s| &s["input_calibration"]["calibrated"]);
-        let calibrated = |i: usize| {
-            input
-                .and_then(|c| c[i].as_bool())
-                .map_or("–", |b| if b { "calibrated" } else { "factory" })
-                .to_owned()
-        };
-        kv(
-            ui,
-            &[
-                ("Left model offset", fit("left")),
-                ("Right model offset", fit("right")),
-                ("Left input", calibrated(0)),
-                ("Right input", calibrated(1)),
-            ],
-        );
     });
-    if let Some(status) = &snap.status {
-        radio_stats(ui, status);
-        card(ui, |ui| {
-            title(ui, "Daemon");
-            let q = &status["camera_queue"];
-            let mut rows = vec![
-                ("Mode", status["mode"].as_str().unwrap_or("–").to_owned()),
-                (
-                    "Tracker",
-                    status["tracker"].as_str().unwrap_or("–").to_owned(),
-                ),
-                ("Tilt", format!("{}°", num(&status["tilt_deg"], 3))),
-                (
-                    "Shared memory",
-                    status["shm"].as_str().unwrap_or("–").to_owned(),
-                ),
-                ("Generation", num(&status["generation"], 0)),
-                ("Queued frames", num(&q["queued_frames"], 0)),
-                ("Dropped frames", num(&q["dropped_frames"], 0)),
-                ("Dropped clocks", num(&q["dropped_clocks"], 0)),
-                ("Unknown frames", num(&q["unknown_frames"], 0)),
-                ("Pending dropped", num(&q["pending_frames_dropped"], 0)),
-            ];
-            let log = &status["recording_status"];
-            if log["state"].as_str().is_some_and(|s| s != "idle") {
-                let raw = log["message"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or(log["state"].as_str())
-                    .unwrap_or("–");
-                let text = raw
-                    .strip_prefix("Recording")
-                    .map(|rest| format!("Logging{rest}"))
-                    .or_else(|| {
-                        raw.strip_prefix("recording")
-                            .map(|rest| format!("logging{rest}"))
-                    })
-                    .unwrap_or_else(|| raw.to_owned());
-                rows.push(("Logging", text));
-            }
-            kv(ui, &rows);
-        });
+}
+
+fn daemon_stats(ui: &mut Ui, status: &Value) {
+    card(ui, |ui| {
+        title(ui, "Daemon");
+        let q = &status["camera_queue"];
+        let mut rows = vec![
+            ("Mode", status["mode"].as_str().unwrap_or("–").to_owned()),
+            (
+                "Tracker",
+                status["tracker"].as_str().unwrap_or("–").to_owned(),
+            ),
+            (
+                "Shared memory",
+                status["shm"].as_str().unwrap_or("–").to_owned(),
+            ),
+            ("Generation", num(&status["generation"], 0)),
+            ("Queued frames", num(&q["queued_frames"], 0)),
+            ("Dropped frames", num(&q["dropped_frames"], 0)),
+            ("Dropped clocks", num(&q["dropped_clocks"], 0)),
+            ("Unknown frames", num(&q["unknown_frames"], 0)),
+            ("Pending dropped", num(&q["pending_frames_dropped"], 0)),
+        ];
+        let log = &status["recording_status"];
+        if log["state"].as_str().is_some_and(|s| s != "idle") {
+            let raw = log["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or(log["state"].as_str())
+                .unwrap_or("–");
+            let text = raw
+                .strip_prefix("Recording")
+                .map(|rest| format!("Logging{rest}"))
+                .or_else(|| {
+                    raw.strip_prefix("recording")
+                        .map(|rest| format!("logging{rest}"))
+                })
+                .unwrap_or_else(|| raw.to_owned());
+            rows.push(("Logging", text));
+        }
+        kv(ui, &rows);
+    });
+}
+
+fn check_state<'a>(check: &'a Value, status: Option<&Value>) -> (&'static str, Level, &'a str) {
+    let detail = check["detail"].as_str().unwrap_or("");
+    if model::headset_check_moot(check, status) {
+        ("N/A", Level::Quiet, badge_tip("N/A"))
+    } else if check["ok"] != true {
+        ("FAIL", Level::Bad, detail)
+    } else if let Some(rest) = detail.strip_prefix("todo: ") {
+        ("TODO", Level::Warning, rest)
+    } else if let Some(rest) = detail.strip_prefix("warning: ") {
+        ("WARN", Level::Warning, rest)
+    } else {
+        ("OK", Level::Good, detail)
     }
+}
+
+fn checks(snap: &Snapshot) -> impl Iterator<Item = &Value> {
+    snap.doctor
+        .as_ref()
+        .and_then(|doctor| doctor["checks"].as_array())
+        .into_iter()
+        .flatten()
+}
+
+fn diagnostics(ui: &mut Ui, snap: &Snapshot) {
     card(ui, |ui| {
         title(ui, "Diagnostic checks");
         match (&snap.doctor, &snap.doctor_error) {
-            (Some(doctor), _) => {
+            (Some(_), _) => {
+                let title_width = 145.0;
+                let detail_width = (ui.available_width() - title_width - 65.0).max(1.0);
                 egui::Grid::new("checks")
                     .num_columns(3)
-                    .spacing([10.0, 4.0])
+                    .min_row_height(0.0)
+                    .spacing([8.0, 4.0])
                     .show(ui, |ui| {
-                        for check in doctor["checks"].as_array().into_iter().flatten() {
-                            let detail = check["detail"].as_str().unwrap_or("");
-                            let (label, level, detail) = if check["ok"] != true {
-                                ("FAIL", Level::Bad, detail)
-                            } else if let Some(rest) = detail.strip_prefix("todo: ") {
-                                ("TODO", Level::Warning, rest)
-                            } else if let Some(rest) = detail.strip_prefix("warning: ") {
-                                ("WARN", Level::Warning, rest)
-                            } else {
-                                ("OK", Level::Good, detail)
-                            };
+                        for check in checks(snap) {
+                            let (label, level, detail) = check_state(check, snap.status.as_ref());
                             let name = check["name"].as_str().unwrap_or("check");
+                            let tip = format!("{}\nCheck ID: {name}", check_tip(name));
                             badge(ui, level, label).on_hover_text(badge_tip(label));
-                            ui.label(mono(name)).on_hover_text(check_tip(name));
-                            ui.add(egui::Label::new(detail).wrap())
-                                .on_hover_text(check_tip(name));
+                            ui.label(wrap(ui, check_title(name), title_width))
+                                .on_hover_text(&tip);
+                            ui.label(wrap(ui, detail, detail_width)).on_hover_text(tip);
                             ui.end_row();
                         }
                     });
@@ -684,6 +817,50 @@ pub(super) fn tab(ui: &mut Ui, view: &View) {
             }
         }
     });
+}
+
+pub(super) fn tab(ui: &mut Ui, view: &View) {
+    let snap = view.snap;
+    let config = view.config;
+    let status = snap.status.as_ref();
+    let checks_first = checks(snap)
+        .any(|check| matches!(check_state(check, status).1, Level::Bad | Level::Warning));
+    if checks_first {
+        diagnostics(ui, snap);
+    }
+    if let Some(status) = status {
+        ui.columns(2, |columns| {
+            for (i, ui) in columns.iter_mut().enumerate() {
+                card(ui, |ui| {
+                    title(
+                        ui,
+                        if i == 0 {
+                            "Left controller"
+                        } else {
+                            "Right controller"
+                        },
+                    );
+                    hand_stats(ui, snap, status, i);
+                });
+            }
+        });
+        ui.columns(2, |columns| {
+            radio_stats(&mut columns[0], status);
+            daemon_stats(&mut columns[1], status);
+        });
+        sensors(ui, snap, status, config);
+    } else {
+        card(ui, |ui| {
+            ui.label(RichText::new("No live status from the daemon.").weak());
+        });
+    }
+    ui.columns(2, |columns| {
+        room_stats(&mut columns[0], config, status);
+        alignment_stats(&mut columns[1], config, status);
+    });
+    if !checks_first {
+        diagnostics(ui, snap);
+    }
 }
 
 #[cfg(test)]
@@ -702,29 +879,82 @@ mod tests {
             "input_profile",
             "render_models",
             "driver_assets",
+            "steamvr_driver",
             "openxr_runtime",
             "calibration",
+            "calibration_loaded",
             "registration",
             "render_offsets",
             "setup",
             "sensor_drivers",
+            "sensors",
             "daemon",
             "sensor_streams",
             "sensor_poses",
             "sensor_hotplug",
             "sensor_stream_health",
+            "sensor_pair",
             "headset",
+            "headset_usb",
             "headset_alignment",
             "base_station_pin",
+            "base_stations",
             "radio",
+            "radio_slots",
         ] {
             assert!(plain(check_tip(name)), "{name}");
             assert_ne!(check_tip(name), check_tip("a future check"), "{name}");
         }
         assert!(plain(check_tip("a future check")));
-        for label in ["OK", "WARN", "TODO", "FAIL"] {
+        for label in ["OK", "WARN", "TODO", "FAIL", "N/A"] {
             assert!(plain(badge_tip(label)), "{label}");
         }
+    }
+
+    #[test]
+    fn flags_decode_known_and_unknown_states() {
+        assert_eq!(flags_text(None), "–");
+        assert_eq!(flags_text(Some(0)), "none");
+        assert_eq!(flags_text(Some(0x07)), "heard · in range · tracked");
+        assert_eq!(flags_text(Some(0x19)), "heard · radio gap · asleep");
+        assert_eq!(flags_text(Some(0x21)), "heard · unknown state");
+    }
+
+    #[test]
+    fn check_titles_translate_ids() {
+        for (id, title) in [
+            ("sensor_streams", "Sensor video"),
+            ("headset_usb", "Headset USB"),
+            ("steamvr_runtime", "SteamVR runtime"),
+            ("radio", "Controller radio"),
+            ("future_check", "System check"),
+        ] {
+            assert_eq!(check_title(id), title);
+        }
+    }
+
+    #[test]
+    fn connected_text_distinguishes_none_from_unreported() {
+        assert_eq!(connected_text(None), "–");
+        assert_eq!(connected_text(Some((false, false))), "None");
+        assert_eq!(connected_text(Some((true, false))), "Rift headset");
+        assert_eq!(connected_text(Some((false, true))), "FreeTouch dongle");
+        assert_eq!(
+            connected_text(Some((true, true))),
+            "Rift headset, FreeTouch dongle"
+        );
+    }
+
+    #[test]
+    fn moot_headset_check_does_not_count_as_a_failure() {
+        use serde_json::json;
+
+        let headset = json!({"name": "headset_usb", "ok": false});
+        let dongle = json!({"radio": {"kind": "freetouch"}});
+        let warning = json!({"name": "sensor_streams", "ok": true, "detail": "warning: Low rate"});
+        assert_eq!(check_state(&headset, Some(&dongle)).0, "N/A");
+        assert_eq!(check_state(&headset, None).0, "FAIL");
+        assert_eq!(check_state(&warning, Some(&dongle)).0, "WARN");
     }
 
     /// Every figure goes through `row`, which explains it; rendering the full Stats tab
@@ -732,7 +962,9 @@ mod tests {
     #[test]
     fn every_figure_goes_through_row() {
         let source = include_str!("stats.rs");
-        let grid_labels = source.matches(&["ui.label(", "weak("].concat()).count();
+        let grid_labels = source
+            .matches(&["RichText::new(key)", ".weak()"].concat())
+            .count();
         assert_eq!(grid_labels, 1, "a figure is labelled outside row()");
         for key in [
             "Optical rate",
@@ -746,6 +978,11 @@ mod tests {
             "OS error",
             "Radio",
             "Radio choice",
+            "Connected",
+            "Paired",
+            "Dongle error",
+            "Radio slot",
+            "Signal",
             "Firmware",
             "USB drops",
             "Radio faults",
