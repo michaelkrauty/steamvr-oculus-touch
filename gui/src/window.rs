@@ -288,14 +288,24 @@ pub fn alerts(snap: &Snapshot, daemon: Daemon, windows: bool) -> Vec<Alert> {
             })
             .collect();
         if !colliding.is_empty() {
-            out.push((
-                Level::Warning,
-                format!(
-                    "Two controllers are awake on the same FreeTouch dongle slot ({}). Tracking settles once the spare sleeps (~1 min), or re-pair one so each gets its own slot.",
-                    colliding.join(" and ")
-                ),
-                Some(Fix::PairControllers),
-            ));
+            let colliding = colliding.join(" and ");
+            out.push(if status["radio"]["slots_shared"] == true {
+                (
+                    Level::Warning,
+                    format!(
+                        "Two controllers are awake on the same FreeTouch dongle slot ({colliding}). The dongle has more controllers than its four slots, so some share one; tracking settles once one of them sleeps (~1 min)."
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    Level::Warning,
+                    format!(
+                        "Two controllers are awake on the same FreeTouch dongle slot ({colliding}). Tracking settles once the spare sleeps (~1 min), or re-pair one so each gets its own slot."
+                    ),
+                    Some(Fix::PairControllers),
+                )
+            });
         }
     }
     out.sort_by_key(|(level, _, fix)| {
@@ -2431,5 +2441,10 @@ mod tests {
         assert!(list[0].1.contains("left (slot 1)"), "{}", list[0].1);
         assert_eq!(list[0].2, Some(Fix::PairControllers));
         assert_eq!(Fix::PairControllers.action(), Action::Pair);
+        // With more controllers than slots, re-pairing cannot help: no Pair fix.
+        snap.status.as_mut().unwrap()["radio"]["slots_shared"] = json!(true);
+        let list = alerts(&snap, Daemon::Running, false);
+        assert!(list[0].1.contains("four slots"), "{}", list[0].1);
+        assert_eq!(list[0].2, None);
     }
 }

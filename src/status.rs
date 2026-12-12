@@ -388,8 +388,18 @@ pub fn dongle_check_note(value: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// Warning note when two same-hand controllers are colliding on the same FreeTouch dongle reply
-/// slot, from `status.hands[].slot_collision`.
+/// What to do about two controllers awake on one FreeTouch dongle slot. With more controllers
+/// paired to the dongle than its four slots (`shared`), some have to share one.
+pub fn slot_collision_advice(shared: bool) -> &'static str {
+    if shared {
+        "the dongle has more controllers than its four slots, so some share one; tracking settles once one of them sleeps (~1 min)"
+    } else {
+        "tracking settles once the spare sleeps (~1 min), or re-pair one with cv1touch pair so each gets its own slot"
+    }
+}
+
+/// Warning note when two controllers are colliding on the same FreeTouch dongle reply slot, from
+/// `status.hands[].slot_collision` and `status.radio.slots_shared`.
 pub fn dongle_slot_collision_note(value: &serde_json::Value) -> Option<String> {
     let parts: Vec<String> = (0..2)
         .filter_map(|h| {
@@ -402,8 +412,9 @@ pub fn dongle_slot_collision_note(value: &serde_json::Value) -> Option<String> {
         .collect();
     (!parts.is_empty()).then(|| {
         format!(
-            "two controllers are awake on the same FreeTouch dongle slot ({}); tracking settles once the spare sleeps (~1 min), or re-pair one with cv1touch pair so each gets its own slot",
-            parts.join(" and ")
+            "two controllers are awake on the same FreeTouch dongle slot ({}); {}",
+            parts.join(" and "),
+            slot_collision_advice(value["radio"]["slots_shared"] == true)
         )
     })
 }
@@ -1722,5 +1733,14 @@ mod tests {
         }))
         .unwrap();
         assert!(both.contains("left (slot 1) and right (slot 2)"), "{both}");
+        let shared = dongle_slot_collision_note(&serde_json::json!({
+            "radio": {"slots_shared": true},
+            "hands": [{"hand": "left", "slot": 1, "slot_collision": true}, {}]
+        }))
+        .unwrap();
+        assert!(
+            shared.contains("four slots") && !shared.contains("cv1touch pair"),
+            "{shared}"
+        );
     }
 }

@@ -351,6 +351,20 @@ impl RadioRegistry {
         changed
     }
 
+    /// How many controllers, known by their ID, are paired to the FreeTouch dongle at `addr`.
+    pub fn dongle_controllers(&self, addr: &[u8; 5]) -> usize {
+        self.radios
+            .get(&address_key(addr))
+            .filter(|e| e.kind == RadioKind::Freetouch)
+            .map_or(0, |e| {
+                e.left
+                    .iter()
+                    .chain(&e.right)
+                    .filter(|p| p.controller.is_some())
+                    .count()
+            })
+    }
+
     /// Reply slots (`1..=4`) known to be in use on the FreeTouch dongle at `addr`, mapped to each
     /// slot's newest update timestamp. Legacy entries with no recorded slot imply FreeTouch's
     /// hand defaults (slot 1 for left, slot 2 for right).
@@ -694,5 +708,8 @@ mod tests {
         // Headset entries never contribute dongle slots.
         r.record_observed(&HMD, Headset, HAND_LEFT, "h1", 60);
         assert!(r.dongle_slot_ages(&HMD).is_empty());
+        // Controllers known by ID: l1, r1 and l2, not the right paired without one.
+        assert_eq!(r.dongle_controllers(&DONGLE), 3);
+        assert_eq!(r.dongle_controllers(&HMD), 0);
     }
 }

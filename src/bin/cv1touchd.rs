@@ -4075,6 +4075,7 @@ fn radio_json(d: &Daemon) -> serde_json::Value {
             .unwrap_or_default();
         r.insert("drops".into(), stats.drops.into());
         r.insert("faults".into(), stats.faults.into());
+        r.insert("slots_shared".into(), dongle_slots_shared(d).into());
         if let Some(t) = d.dongle_timing.lock().unwrap().as_ref() {
             r.insert(
                 "exposure".into(),
@@ -4083,6 +4084,13 @@ fn radio_json(d: &Daemon) -> serde_json::Value {
         }
     }
     radio
+}
+
+/// Whether more controllers are paired to the open FreeTouch dongle than its four reply slots,
+/// so some have to share one.
+fn dongle_slots_shared(d: &Daemon) -> bool {
+    let addr = *d.active_radio_addr.lock().unwrap();
+    addr.is_some_and(|addr| d.radio_registry.lock().unwrap().dongle_controllers(&addr) > 4)
 }
 
 /// A FreeTouch dongle's exposure timing (`Daemon::dongle_clock`): the grid, the newest poll
@@ -8117,7 +8125,8 @@ fn engine_loop(
                         let hand_name = ["left", "right"][h];
                         if let Some(slot) = col {
                             log!(
-                                "{hand_name}: two controllers are awake on the same FreeTouch dongle slot ({slot}); tracking settles once the spare sleeps (~1 min), or re-pair one with cv1touch pair so each gets its own slot"
+                                "{hand_name}: two controllers are awake on the same FreeTouch dongle slot ({slot}); {}",
+                                cv1touch::status::slot_collision_advice(dongle_slots_shared(d))
                             );
                         } else {
                             log!("{hand_name}: FreeTouch dongle slot collision cleared");
