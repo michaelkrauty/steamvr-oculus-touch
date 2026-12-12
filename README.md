@@ -4,7 +4,7 @@ Use Oculus Rift CV1 Touch controllers in SteamVR on Linux or Windows, without Oc
 
 A Rust daemon tracks the controllers from the CV1 sensors and the controllers' IMUs, and a native SteamVR driver gives SteamVR their poses, buttons, capacitive touch, triggers, sticks and haptics.
 
-**Status:** v0.9.0. Tested and working on Linux. Untested on Windows, but it should work. This project is independent of Meta, Oculus and Valve.
+**Status:** v0.10.0. Tested and working on Linux. Untested on Windows, but it should work. This project is independent of Meta, Oculus and Valve.
 
 ## What you need
 
@@ -24,17 +24,17 @@ The desktop app (`cv1touch-gui`) is installed by default on both Windows and Lin
 
 ## Install
 
-**Windows:** download `cv1touch-setup-0.9.0.exe` from the [v0.9.0 release](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.9.0) and follow [cv1touch on Windows](docs/windows.md).
+**Windows:** download `cv1touch-setup-0.10.0.exe` from the [v0.10.0 release](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.10.0) and follow [cv1touch on Windows](docs/windows.md).
 
-**Linux:** start SteamVR once so it writes where it is installed, quit it, install the [build dependencies](docs/setup.md#build-dependencies) (Rust 1.95+ for the desktop app; Rust 1.85+ with `--no-gui`), then:
+**Linux:** if you use SteamVR, start it once so it writes where it is installed, then quit it. For [Monado](docs/monado.md), SteamVR is optional. Install the [build dependencies](docs/setup.md#build-dependencies) (Rust 1.95+ for the desktop app; Rust 1.85+ with `--no-gui`), then:
 
 ```sh
-git clone --branch v0.9.0 --depth 1 https://github.com/michaelkrauty/steamvr-oculus-touch.git
+git clone --branch v0.10.0 --depth 1 https://github.com/michaelkrauty/steamvr-oculus-touch.git
 cd steamvr-oculus-touch
 python3 scripts/install.py
 ```
 
-The installer builds `cv1touch`, `cv1touchd` and `cv1touch-gui` from source, installs them into `~/.local` with a desktop entry and icons, registers the SteamVR driver and starts a user service (pass `--no-gui` to install headless). It never runs sudo; when it finishes, it prints anything left to do, such as installing the [udev rule](docs/setup.md#device-access) or adding `~/.local/bin` to your PATH.
+The installer builds `cv1touch`, `cv1touchd` and `cv1touch-gui` from source, installs them into `~/.local` with a desktop entry and icons, registers the driver if SteamVR is installed and starts a user service (pass `--no-gui` to install headless). It never runs sudo; when it finishes, it prints anything left to do, such as installing the [udev rule](docs/setup.md#device-access) or adding `~/.local/bin` to your PATH.
 
 ## Setup
 
