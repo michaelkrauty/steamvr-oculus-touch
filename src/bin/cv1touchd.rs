@@ -7974,12 +7974,9 @@ fn engine_loop(
                     } else {
                         radios::RadioKind::Headset
                     };
-                    let slot = e.dongle().and_then(|dongle| {
-                        let session = if h == HAND_LEFT { 2 } else { 3 };
-                        dongle
-                            .newest(session, now, 5_000_000_000)
-                            .map(|(slot, _)| slot)
-                    });
+                    let slot = e
+                        .dongle()
+                        .and_then(|dongle| dongle.calibration_slot(h, id_str));
                     record_radio_controller(d, kind, h, id_str, slot);
                     last_identity_gen[h] = cal_gen;
                 }

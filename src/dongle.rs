@@ -650,9 +650,23 @@ pub fn flash_reply(frame: &[u8], session: u8, offset: u16, length: u16) -> Optio
 /// The offset of the calibration hash, the first read of every calibration read.
 const CALIBRATION_HASH_AT: u16 = 0x1bf0;
 
+fn controller_id(hash: &[u8]) -> String {
+    use std::fmt::Write;
+    hash.iter().fold(String::with_capacity(32), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+struct CalibrationReply {
+    hash: [u8; 16],
+    slot: u8,
+}
+
 pub struct Dongle {
     shared: Arc<Shared>,
     reader: Option<JoinHandle<()>>,
+    calibration: Mutex<[Option<CalibrationReply>; 2]>,
     pub identity: Identity,
 }
 
@@ -734,6 +748,7 @@ impl Probe {
         Ok(Dongle {
             shared,
             reader: Some(reader),
+            calibration: Mutex::default(),
             identity,
         })
     }
@@ -769,6 +784,14 @@ impl Dongle {
             }
             reports = q.ready.wait_timeout(reports, left).unwrap().0;
         }
+    }
+
+    /// The slot that supplied this hand's calibration hash. A newer input report can
+    /// belong to a different controller of the same hand, especially during a swap.
+    pub fn calibration_slot(&self, hand: usize, id: &str) -> Option<u8> {
+        let replies = self.calibration.lock().unwrap();
+        let reply = replies.get(hand)?.as_ref()?;
+        (controller_id(&reply.hash) == id).then_some(reply.slot)
     }
 
     /// One calibration read of `length` bytes at `offset` from the controller of session
@@ -808,6 +831,15 @@ impl Dongle {
         };
         let replies: Vec<Reply> = self.shared.replies.lock().unwrap().drain(..).collect();
         let mut slots = self.shared.read_slot.lock().unwrap();
+        let mut finish = |data: &[u8], slot| {
+            if offset == CALIBRATION_HASH_AT {
+                if let Ok(hash) = data.try_into() {
+                    self.calibration.lock().unwrap()[hand] = Some(CalibrationReply { hash, slot });
+                }
+            }
+            out[..data.len()].copy_from_slice(data);
+            Flash::Done
+        };
         let needs_confirm = offset == CALIBRATION_HASH_AT
             && length == 16
             && self
@@ -834,9 +866,8 @@ impl Dongle {
                         continue;
                     }
                     if data == expected {
-                        out[..data.len()].copy_from_slice(data);
                         *read = None;
-                        return Flash::Done;
+                        return finish(data, reply.slot);
                     }
                     if let Ok(next_hash) = <[u8; 16]>::try_from(data) {
                         r.confirm_hash = Some((next_hash, Instant::now()));
@@ -858,9 +889,8 @@ impl Dongle {
                             return Flash::Pending;
                         }
                     }
-                    out[..data.len()].copy_from_slice(data);
                     *read = None;
-                    return Flash::Done;
+                    return finish(data, reply.slot);
                 }
                 if reply.frame().get(2) == Some(&device_type)
                     && !self.shared.reply_unread.swap(true, Ordering::Relaxed)
@@ -927,11 +957,7 @@ impl Dongle {
                 if reply.slot == slot {
                     if let Some(data) = flash_reply(reply.frame(), session, CALIBRATION_HASH_AT, 16)
                     {
-                        use std::fmt::Write;
-                        return Some(data.iter().fold(String::with_capacity(32), |mut s, b| {
-                            let _ = write!(s, "{b:02x}");
-                            s
-                        }));
+                        return Some(controller_id(data));
                     }
                 }
             }
@@ -2052,6 +2078,17 @@ mod tests {
             Flash::Done
         );
         assert_eq!(out, [0x33; 16]);
+        // Newer input from the parked left must not move the moving left's pairing.
+        fake.feed(&freetouch::encode_input(&KEY, 3, 9000, 0, 2, 1, &still));
+        until(|| {
+            dongle
+                .newest(2, crate::platform::now_ns(), u64::MAX)
+                .map(|r| r.0)
+                == Some(1)
+        });
+        assert_eq!(dongle.calibration_slot(0, &"33".repeat(16)), Some(3));
+        assert_eq!(dongle.calibration_slot(0, &"11".repeat(16)), None);
+        assert_eq!(dongle.calibration_slot(1, &"33".repeat(16)), None);
     }
 
     /// A dozing spare on the same `(session, slot)` is isolated silently from the very first empty
@@ -2217,6 +2254,7 @@ mod tests {
         );
         // Wait past HASH_CONFIRM_GAP so a fresh confirmation read goes out; active controller
         // answers 0xbb (disagrees with 0xaa -> becomes new candidate).
+        assert_eq!(dongle.calibration_slot(1, &"aa".repeat(16)), None);
         std::thread::sleep(HASH_CONFIRM_GAP + Duration::from_millis(5));
         assert_eq!(
             dongle.read_flash(3, CALIBRATION_HASH_AT, 16, &mut out),
@@ -2241,6 +2279,7 @@ mod tests {
             Flash::Done
         );
         assert_eq!(out, [0xbb; 16]);
+        assert_eq!(dongle.calibration_slot(1, &"bb".repeat(16)), Some(2));
     }
 
     /// A left and a right controller awake on one reply slot collide like two of one hand: both

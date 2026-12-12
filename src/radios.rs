@@ -296,9 +296,16 @@ impl RadioRegistry {
                 p.updated_unix_s = now_unix_s;
                 changed = true;
             }
+            // Pairing may have learned the hand and slot before it could read this ID.
+            // Keep other occupants and reservations whose hand is still unknown.
+            if kind == RadioKind::Freetouch && slot.is_some() {
+                let before = list.len();
+                list.retain(|p| p.slot != slot || p.controller.is_some() || p.radio_id.is_some());
+                changed |= list.len() != before;
+            }
         } else if let Some(idx) = list
             .iter()
-            .position(|p| p.controller.is_none() && (slot.is_none() || p.slot == slot))
+            .position(|p| p.controller.is_none() && p.slot == slot)
             .or_else(|| {
                 list.iter()
                     .position(|p| p.controller.is_none() && p.slot.is_none())
@@ -846,6 +853,62 @@ mod tests {
         assert_eq!(r.preference_with_headset(|| Some(HMD)), Some(Headset));
         assert_eq!(r.preference_with_headset(|| None), Some(Headset));
         assert_eq!(r.preference_with_headset(|| Some([99; 5])), Some(Freetouch));
+    }
+
+    #[test]
+    fn a_repaired_controller_takes_its_new_slot_without_leaving_a_placeholder() {
+        let mut r = RadioRegistry::default();
+        r.record_observed_slot(&DONGLE, Freetouch, HAND_RIGHT, "known", Some(4), 10);
+        r.reserve_dongle_slot(&DONGLE, 1, 20);
+        assert!(r.reconcile_dongle_slot(&DONGLE, 1, HAND_RIGHT));
+        assert!(r.record_observed_slot(&DONGLE, Freetouch, HAND_RIGHT, "known", Some(1), 30));
+        assert_eq!(controllers(&r, &DONGLE, HAND_RIGHT).len(), 1);
+        assert_eq!(r.dongle_slot_ages(&DONGLE), BTreeMap::from([(1, 30)]));
+        r.record_observed_slot(&DONGLE, Freetouch, HAND_RIGHT, "known", Some(2), 40);
+        assert_eq!(r.dongle_slot_ages(&DONGLE), BTreeMap::from([(2, 40)]));
+    }
+
+    #[test]
+    fn an_existing_duplicate_is_removed_on_disk_without_waiting_for_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("radios.json");
+        let mut r = RadioRegistry::default();
+        r.record_observed_slot(&DONGLE, Freetouch, HAND_RIGHT, "known", Some(1), 30);
+        r.record_observed_slot(&DONGLE, Freetouch, HAND_RIGHT, "spare", Some(1), 31);
+        r.record_paired_slot(&DONGLE, Freetouch, HAND_LEFT, None, Some(1), 32);
+        r.record_paired_slot(&DONGLE, Freetouch, HAND_RIGHT, None, Some(3), 33);
+        r.reserve_dongle_slot(&DONGLE, 1, 34);
+        let expected = r.clone();
+        // Older registries can have both the identified controller and its earlier placeholder.
+        r.radios
+            .get_mut(&address_key(&DONGLE))
+            .unwrap()
+            .right
+            .push(PairedController {
+                controller: None,
+                radio_id: None,
+                slot: Some(1),
+                updated_unix_s: 20,
+            });
+        save(&path, &r).unwrap();
+        let observe = |r: &mut RadioRegistry| {
+            r.record_observed_slot(&DONGLE, Freetouch, HAND_RIGHT, "known", Some(1), 35)
+        };
+        update_file(&path, observe).unwrap();
+        let mut saved = load(&path);
+        assert_eq!(saved, expected);
+        assert!(!observe(&mut saved));
+    }
+
+    #[test]
+    fn an_unknown_slot_cannot_claim_a_specific_dongle_pairing() {
+        let mut r = RadioRegistry::default();
+        r.record_paired_slot(&DONGLE, Freetouch, HAND_LEFT, None, Some(3), 10);
+        r.record_observed(&DONGLE, Freetouch, HAND_LEFT, "other", 20);
+        assert_eq!(
+            r.dongle_slot_ages(&DONGLE),
+            BTreeMap::from([(1, 20), (3, 10)])
+        );
     }
 
     #[test]
