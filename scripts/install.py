@@ -789,7 +789,7 @@ def next_steps(prefix, no_service, upgrade=False, unit=None, path=None, rule_dir
                   "Run these two commands once (they ask for your password):",
                   f"  sudo install -m 0644 {shlex.quote(str(rule))} /etc/udev/rules.d/70-cv1touch.rules",
                   "  sudo udevadm control --reload-rules",
-                  "Then unplug the headset and the sensors and plug them back in.", ""]
+                  "Then unplug the headset, FreeTouch dongle and sensors and plug them back in.", ""]
     daemon = shlex.quote(str(binaries / "cv1touchd"))
     if no_service and unit == "own":
         lines.append(f"The installer did not change your own cv1touchd service. Make it run {daemon}, "

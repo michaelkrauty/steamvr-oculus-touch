@@ -515,7 +515,7 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(rule.is_file())
         self.assertIn(f"sudo install -m 0644 {shlex.quote(str(rule))} /etc/udev/rules.d/70-cv1touch.rules", steps)
         self.assertIn("sudo udevadm control --reload-rules", steps)
-        self.assertIn("unplug the headset and the sensors", steps)
+        self.assertIn("unplug the headset, FreeTouch dongle and sensors", steps)
         self.assertIn("cv1touch setup", steps)
         self.assertNotIn("yourself", steps)
         # a rule that names the vendor only in a comment, or for one product, opens nothing
@@ -622,6 +622,7 @@ class InstallTests(unittest.TestCase):
                                                usable=lambda: True, unshielded=unshielded, limits=lambda: True))
         self.assertIn("sudo install -m 0644", steps)
         self.assertIn("ModemManager", steps)
+        self.assertIn("Then unplug the headset, FreeTouch dongle and sensors and plug them back in.", steps)
         self.assertNotIn("udevadm trigger", steps)
         # with the rule installed, the dongle only needs replugging
         (rules / "70-cv1touch.rules").write_text((INSTALLER.ROOT / "udev/70-cv1touch.rules").read_text())

@@ -186,8 +186,12 @@ fn dongle_events(
         let listening = || emit(json!({"event":"listening", "message":DONGLE_ASK}));
         match dongle_pair(&dongle, slot, cancelled, listening)? {
             DonglePairing::Paired(paired_ns) => {
-                session.paired(slot, paired_ns);
+                session.paired(slot, paired_ns, &dongle.seen_streams());
+                let saved = reserve_dongle_slot(&dongle, slot);
                 emit(json!({"event":"paired", "ok":true, "slot":slot}))?;
+                if saved.is_err() {
+                    emit(json!({"event":"error", "fatal":false, "message":RESERVATION_WARNING}))?;
+                }
             }
             DonglePairing::Failed(why) => emit(json!({"event":"paired", "ok":false, "error":why}))?,
             DonglePairing::Cancelled => {

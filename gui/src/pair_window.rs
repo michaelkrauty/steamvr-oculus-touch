@@ -85,6 +85,8 @@ pub(crate) struct State {
     choice: Option<RadioChoice>,
     started: bool,
     status: String,
+    /// A cancelled dongle operation can keep listening after the session ends.
+    warning: Option<String>,
     errors: Vec<String>,
     radio: Option<Radio>,
     /// The session's CLI found both radios, so it can switch.
@@ -207,6 +209,13 @@ impl State {
         match event {
             // The window explains this itself, without the CLI's commands.
             Event::Status(status) if self.dongle() && status.contains("replaces") => {}
+            Event::Status(status)
+                if self.dongle()
+                    && status
+                        .starts_with("The dongle's 60 s pairing window may still be open:") =>
+            {
+                self.warning = Some(status);
+            }
             Event::Status(status) => {
                 // A dongle keeps taking commands between its notes.
                 self.listening &= self.dongle();
@@ -495,6 +504,9 @@ fn body(ui: &mut Ui, state: &mut State, session: bool, action: &mut Option<PairA
             dot(ui, level);
             ui.colored_label(color(ui, level), &state.status);
         });
+        if let Some(warning) = &state.warning {
+            ui.colored_label(color(ui, Level::Warning), warning);
+        }
         for error in &state.errors {
             ui.colored_label(color(ui, Level::Bad), error);
         }
@@ -880,6 +892,23 @@ mod tests {
         state.receive(Event::Done);
         state.receive(Event::Finished);
         assert!(!state.recovery);
+        assert_eq!(state.status, "Finished.");
+    }
+
+    #[test]
+    fn cancelled_dongle_warning_survives_daemon_restart_and_finish() {
+        let mut state = State::default();
+        state.receive(ready(Radio::Dongle(None), None));
+        state.send(Request::PairNext);
+        state.send(Request::Cancel);
+        let warning = "The dongle's 60 s pairing window may still be open: a controller put in pairing mode before it ends is still paired.";
+        state.receive(Event::Status(warning.into()));
+        state.receive(Event::Status("Starting the daemon again…".into()));
+        assert_eq!(state.warning.as_deref(), Some(warning));
+        assert_eq!(state.status, "Starting the daemon again…");
+        state.receive(Event::Done);
+        state.receive(Event::Finished);
+        assert_eq!(state.warning.as_deref(), Some(warning));
         assert_eq!(state.status, "Finished.");
     }
 

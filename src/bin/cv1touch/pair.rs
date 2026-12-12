@@ -37,22 +37,28 @@ fn record_headset(addr: &[u8; 5], device: pairing::Device, controller: u32) {
     );
 }
 
-/// A controller paired to `hand` ("left", "right") on `slot` of `dongle`. Reads its calibration
-/// hash so `radios.json` moves it off any previous radio at once, falling back to a placeholder
-/// when the read times out.
+/// Record only the hand and slot. A calibration hash read after pairing does not prove which
+/// controller paired, and recording it as observed could move an unrelated radio's identity.
 fn record_dongle(dongle: &Dongle, hand: &str, slot: u8) {
-    let (hand, session) = match hand {
-        "left" => (cv1touch::shm::HAND_LEFT, 2),
-        "right" => (cv1touch::shm::HAND_RIGHT, 3),
+    let hand = match hand {
+        "left" => cv1touch::shm::HAND_LEFT,
+        "right" => cv1touch::shm::HAND_RIGHT,
         _ => return,
     };
-    let id = dongle.read_controller_identity(session, slot, Duration::from_millis(1200));
     let addr = dongle.identity.address;
-    let now = unix_now();
-    let _ = radios::update_file(&radios::default_path(), |r| match id.as_deref() {
-        Some(id) => r.record_observed_slot(&addr, RadioKind::Freetouch, hand, id, Some(slot), now),
-        None => r.record_paired_slot(&addr, RadioKind::Freetouch, hand, None, Some(slot), now),
+    let _ = radios::update_file(&radios::default_path(), |r| {
+        r.reconcile_dongle_slot(&addr, slot, hand)
     });
+}
+
+const RESERVATION_WARNING: &str = "Paired successfully, but could not save the radio reservation; Automatic radio selection may not recognize this pairing.";
+
+fn reserve_dongle_slot(dongle: &Dongle, slot: u8) -> Result<(), String> {
+    reserve_dongle_slot_at(&radios::default_path(), &dongle.identity.address, slot)
+}
+
+fn reserve_dongle_slot_at(path: &std::path::Path, addr: &[u8; 5], slot: u8) -> Result<(), String> {
+    radios::update_file(path, |r| r.reserve_dongle_slot(addr, slot, unix_now())).map(|_| ())
 }
 
 /// The controllers answering the headset in `record`, as `--check` found them.
@@ -422,6 +428,21 @@ fn hand_on_slot(streams: &[(u8, u8, u64, u64)], slot: u8, paired_ns: u64) -> Opt
 /// slot for the next pairing.
 const DONGLE_LIVE_SLOT_NS: u64 = 5_000_000_000;
 
+/// Allow a full 750 ms doze beacon interval and time for the reader to process it.
+const DONGLE_SLOT_SCAN: Duration = Duration::from_millis(850);
+
+fn dongle_slot_after_scan(
+    requested: Option<u8>,
+    wait: impl FnOnce(Duration),
+    choose: impl FnOnce() -> u8,
+) -> u8 {
+    if let Some(slot) = requested {
+        return slot;
+    }
+    wait(DONGLE_SLOT_SCAN);
+    choose()
+}
+
 /// Picks the FreeTouch reply slot (`1..=4`) for the next pairing. Every controller on a dongle,
 /// either hand, answers each poll at its slot's delay, so two on one slot drown each other out.
 ///
@@ -463,34 +484,59 @@ fn choose_dongle_slot(
 struct DongleSession {
     given: Vec<u8>,
     unnamed: Vec<(u8, u64)>,
+    selected: Option<(u8, bool)>,
 }
 
 impl DongleSession {
     /// The reply slot for the next pairing: `requested`, else `choose_dongle_slot`'s.
-    fn slot(&self, dongle: &Dongle, requested: Option<u8>) -> u8 {
-        if let Some(slot) = requested {
-            return slot;
-        }
-        // Give controllers already awake or dozing a moment to report in if the port just
-        // opened, so the slots they answer in count.
-        if dongle.seen_streams().is_empty() {
-            thread::sleep(Duration::from_millis(100));
-        }
+    fn slot(&mut self, dongle: &Dongle, requested: Option<u8>) -> u8 {
+        let slot = dongle_slot_after_scan(requested, thread::sleep, || {
+            let registry = radios::load(&radios::default_path());
+            choose_dongle_slot(
+                &registry.dongle_slot_ages(&dongle.identity.address),
+                &dongle.seen_streams(),
+                &self.given,
+                cv1touch::platform::now_ns(),
+            )
+        });
         let registry = radios::load(&radios::default_path());
-        choose_dongle_slot(
+        self.select(
+            slot,
             &registry.dongle_slot_ages(&dongle.identity.address),
             &dongle.seen_streams(),
-            &self.given,
-            cv1touch::platform::now_ns(),
-        )
+        );
+        slot
+    }
+
+    // A known prior occupant can reconnect after pairing, even with the same hand. Seen streams
+    // remain evidence regardless of age. An entirely unseen, unrecorded spare is unavoidable:
+    // the protocol provides no unique identity in its pairing confirmation.
+    fn select(
+        &mut self,
+        slot: u8,
+        registry: &std::collections::BTreeMap<u8, u64>,
+        seen: &[(u8, u8, u64, u64)],
+    ) {
+        let unshared = !self.given.contains(&slot)
+            && !registry.contains_key(&slot)
+            && !seen
+                .iter()
+                .any(|&(session, on, _, _)| on == slot && session_hand(session).is_some());
+        self.selected = Some((slot, unshared));
     }
 
     /// A controller was paired on `slot` at `paired_ns`.
-    fn paired(&mut self, slot: u8, paired_ns: u64) {
+    fn paired(&mut self, slot: u8, paired_ns: u64, streams: &[(u8, u8, u64, u64)]) {
+        let unshared = self.selected.take() == Some((slot, true))
+            && !streams.iter().any(|&(session, on, start, _)| {
+                on == slot && session_hand(session).is_some() && start <= paired_ns
+            });
         self.given.retain(|&s| s != slot);
         self.given.push(slot);
         self.unnamed.retain(|&(s, _)| s != slot);
-        self.unnamed.push((slot, paired_ns));
+        if unshared {
+            self.unnamed.push((slot, paired_ns));
+        }
     }
 
     /// Whether a controller paired less than `DONGLE_CONNECT_NS` before `now_ns` has yet to
@@ -621,8 +667,12 @@ fn dongle_work(mode: Mode) -> Result<(), String> {
         };
         match dongle_pair(&dongle, slot, cancelled, listening)? {
             DonglePairing::Paired(paired_ns) => {
-                session.paired(slot, paired_ns);
-                println!("Paired a controller on slot {slot}; it shows its hand once it connects.");
+                session.paired(slot, paired_ns, &dongle.seen_streams());
+                let saved = reserve_dongle_slot(&dongle, slot);
+                println!("Paired a controller on slot {slot}.");
+                if saved.is_err() {
+                    eprintln!("Warning: {RESERVATION_WARNING}");
+                }
             }
             DonglePairing::Failed(why) => println!("{why}"),
             DonglePairing::Cancelled => {
@@ -1098,6 +1148,37 @@ mod tests {
     }
 
     #[test]
+    fn automatic_slot_scan_waits_for_dozing_controller_even_if_another_is_visible() {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+
+        for initially_visible in [false, true] {
+            let streams = RefCell::new(if initially_visible {
+                vec![(3, 2, 1, 1)]
+            } else {
+                vec![]
+            });
+            let slot = dongle_slot_after_scan(
+                None,
+                |duration| {
+                    assert!(duration > Duration::from_millis(750));
+                    streams.borrow_mut().push((2, 1, 1, 1));
+                },
+                || choose_dongle_slot(&BTreeMap::new(), &streams.borrow(), &[], 1),
+            );
+            assert_eq!(slot, if initially_visible { 3 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn requested_dongle_slot_does_not_scan() {
+        assert_eq!(
+            dongle_slot_after_scan(Some(4), |_| panic!("waited"), || panic!("selected")),
+            4
+        );
+    }
+
+    #[test]
     fn a_paired_controller_is_named_by_what_shows_up_on_its_own_slot() {
         let s = 1_000_000_000;
         // Paired on slot 3 at 10 s: a right reconnecting on slot 2 first never names it.
@@ -1116,10 +1197,9 @@ mod tests {
         assert_eq!(hand_on_slot(&both, 3, 10 * s), None);
     }
 
-    /// Re-pairing all four controllers in one session, each showing up only after the next
-    /// pairing and over stale slots in `radios.json`, gives each its own slot and names each.
+    /// Known occupied slots remain ambiguous even when a stream arrives after pairing.
     #[test]
-    fn four_pairings_in_one_session_get_four_slots_and_four_names() {
+    fn four_pairings_only_name_the_unshared_slot() {
         use std::collections::BTreeMap;
         let s = 1_000_000_000u64;
         // Recorded: a left on 1, both rights on 2, the other left on 3.
@@ -1130,7 +1210,8 @@ mod tests {
         for (i, hand_session) in [2u8, 3, 2, 3].into_iter().enumerate() {
             let at = (i as u64 + 1) * 20 * s;
             let slot = choose_dongle_slot(&registry, &streams, &session.given, at);
-            session.paired(slot, at);
+            session.select(slot, &registry, &streams);
+            session.paired(slot, at, &streams);
             // Every controller drops off during a pairing: the ones paired before come back now,
             // and this one shows up only after this check.
             for stream in &mut streams {
@@ -1143,14 +1224,53 @@ mod tests {
         for stream in &mut streams {
             stream.2 = 100 * s;
         }
-        assert!(session.connecting(82 * s) && !session.connecting(80 * s + DONGLE_CONNECT_NS));
+        assert!(!session.connecting(82 * s));
         names.extend(session.named(&streams));
         assert_eq!(session.given, [4, 2, 3, 1]);
-        assert_eq!(
-            names,
-            [("left", 4), ("right", 2), ("left", 3), ("right", 1)]
-        );
+        assert_eq!(names, [("left", 4)]);
         assert!(session.unnamed.is_empty() && !session.connecting(82 * s));
+    }
+
+    #[test]
+    fn reservation_write_failure_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_directory = dir.path().join("file");
+        std::fs::write(&not_directory, "x").unwrap();
+        assert!(reserve_dongle_slot_at(&not_directory.join("radios.json"), &[1; 5], 1).is_err());
+        assert!(RESERVATION_WARNING.contains("Paired successfully"));
+        assert!(!RESERVATION_WARNING.contains("radios.json"));
+    }
+
+    #[test]
+    fn occupant_seen_during_pairing_prevents_naming() {
+        let mut session = DongleSession::default();
+        session.select(1, &Default::default(), &[]);
+        session.paired(1, 100, &[(2, 1, 90, 90)]);
+        assert!(session.named(&[(2, 1, 110, 110)]).is_empty());
+        assert!(session.unnamed.is_empty());
+    }
+
+    #[test]
+    fn reused_slots_never_name_a_prior_dozing_controller() {
+        use std::collections::BTreeMap;
+        let mut session = DongleSession::default();
+        let old = [(2, 1, 1, 1)];
+        for (slot, registry, seen) in [
+            (1, BTreeMap::from([(1, 1)]), vec![]),
+            (1, BTreeMap::new(), old.to_vec()),
+        ] {
+            session.select(slot, &registry, &seen);
+            session.paired(slot, 10_000_000_000, &seen);
+            assert!(session
+                .named(&[(2, slot, 11_000_000_000, 11_000_000_000)])
+                .is_empty());
+        }
+        // Even without registry or stream evidence, a slot given earlier in this run is shared.
+        session.select(1, &BTreeMap::new(), &[]);
+        session.paired(1, 20_000_000_000, &[]);
+        assert!(session
+            .named(&[(2, 1, 21_000_000_000, 21_000_000_000)])
+            .is_empty());
     }
 
     #[test]

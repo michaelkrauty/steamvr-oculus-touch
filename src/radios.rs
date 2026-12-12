@@ -42,6 +42,9 @@ pub struct PairedController {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RadioEntry {
     pub kind: RadioKind,
+    /// Successful dongle pairings whose hand is not yet known, keyed by reply slot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reserved_slots: BTreeMap<u8, u64>,
     #[serde(default)]
     pub left: Vec<PairedController>,
     #[serde(default)]
@@ -52,6 +55,7 @@ impl RadioEntry {
     fn new(kind: RadioKind) -> Self {
         RadioEntry {
             kind,
+            reserved_slots: BTreeMap::new(),
             left: Vec::new(),
             right: Vec::new(),
         }
@@ -74,7 +78,7 @@ impl RadioEntry {
     }
 
     fn is_empty(&self) -> bool {
-        self.left.is_empty() && self.right.is_empty()
+        self.left.is_empty() && self.right.is_empty() && self.reserved_slots.is_empty()
     }
 
     /// Drops the controllers `matches` picks from both hands; true if any was dropped.
@@ -124,6 +128,62 @@ pub fn default_path() -> PathBuf {
 }
 
 impl RadioRegistry {
+    /// Record a successful dongle pairing when its hand is unknown. Several controllers may
+    /// share a slot, so existing occupants remain recorded.
+    pub fn reserve_dongle_slot(&mut self, addr: &[u8; 5], slot: u8, now_unix_s: u64) -> bool {
+        if !(1..=4).contains(&slot) {
+            return false;
+        }
+        let mut changed = false;
+        self.set_last_kind(RadioKind::Freetouch, &mut changed);
+        let entry = self.radios.entry(address_key(addr)).or_insert_with(|| {
+            changed = true;
+            RadioEntry::new(RadioKind::Freetouch)
+        });
+        if entry.kind != RadioKind::Freetouch {
+            *entry = RadioEntry::new(RadioKind::Freetouch);
+            changed = true;
+        }
+        changed |= entry.reserved_slots.insert(slot, now_unix_s) != Some(now_unix_s);
+        changed
+    }
+
+    /// Assign an existing reservation to a learned hand, without guessing a controller identity.
+    pub fn reconcile_dongle_slot(&mut self, addr: &[u8; 5], slot: u8, hand: usize) -> bool {
+        if hand > 1 || !(1..=4).contains(&slot) {
+            return false;
+        }
+        let Some(entry) = self.radios.get_mut(&address_key(addr)) else {
+            return false;
+        };
+        if entry.kind != RadioKind::Freetouch {
+            return false;
+        }
+        // A live observation may have recorded an occupant before this reconciliation.
+        // It does not establish whether that occupant is the newly paired controller.
+        if entry
+            .hand(hand)
+            .expect("known hand")
+            .iter()
+            .any(|p| p.slot == Some(slot))
+        {
+            return false;
+        }
+        let Some(updated_unix_s) = entry.reserved_slots.remove(&slot) else {
+            return false;
+        };
+        entry
+            .hand_mut(hand)
+            .expect("known hand")
+            .push(PairedController {
+                controller: None,
+                radio_id: None,
+                slot: Some(slot),
+                updated_unix_s,
+            });
+        true
+    }
+
     /// `hand`'s list on the radio at `addr`, which is made `kind`; None for an unknown hand.
     fn hand_list(
         &mut self,
@@ -375,6 +435,11 @@ impl RadioRegistry {
         };
         if entry.kind != RadioKind::Freetouch {
             return slots;
+        }
+        for (&slot, &timestamp) in &entry.reserved_slots {
+            if (1..=4).contains(&slot) {
+                slots.insert(slot, timestamp);
+            }
         }
         for (default_slot, list) in [(1u8, &entry.left), (2u8, &entry.right)] {
             for p in list {
@@ -711,5 +776,57 @@ mod tests {
         // Controllers known by ID: l1, r1 and l2, not the right paired without one.
         assert_eq!(r.dongle_controllers(&DONGLE), 3);
         assert_eq!(r.dongle_controllers(&HMD), 0);
+    }
+
+    #[test]
+    fn unknown_hand_reservation_survives_reload_and_reconciles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("radios.json");
+        let mut r = RadioRegistry::default();
+        r.record_observed_slot(&DONGLE, Freetouch, HAND_LEFT, "old", Some(3), 1);
+        assert!(r.reserve_dongle_slot(&DONGLE, 3, 20));
+        assert!(r.is_hand_paired(&DONGLE, HAND_LEFT));
+        assert!(!r.is_hand_paired(&DONGLE, HAND_RIGHT));
+        assert_eq!(r.dongle_slot_ages(&DONGLE).get(&3), Some(&20));
+        save(&path, &r).unwrap();
+        let mut r = load(&path);
+        assert_eq!(r.dongle_slot_ages(&DONGLE).get(&3), Some(&20));
+        assert!(!r.reconcile_dongle_slot(&DONGLE, 3, 2));
+        assert!(r.reconcile_dongle_slot(&DONGLE, 3, HAND_RIGHT));
+        assert!(!r.reconcile_dongle_slot(&DONGLE, 3, HAND_LEFT));
+        assert!(r.is_hand_paired(&DONGLE, HAND_RIGHT));
+        assert_eq!(r.dongle_controllers(&DONGLE), 1);
+        assert!(r.record_observed_slot(&DONGLE, Freetouch, HAND_RIGHT, "new", Some(3), 30));
+        assert_eq!(r.dongle_controllers(&DONGLE), 2);
+    }
+
+    #[test]
+    fn observed_before_reconciliation_preserves_ambiguous_reservation() {
+        let mut r = RadioRegistry::default();
+        r.reserve_dongle_slot(&DONGLE, 3, 10);
+        r.record_observed_slot(&DONGLE, Freetouch, HAND_LEFT, "known", Some(3), 11);
+        assert!(!r.reconcile_dongle_slot(&DONGLE, 3, HAND_LEFT));
+        let entry = &r.radios[&address_key(&DONGLE)];
+        assert_eq!(entry.reserved_slots.get(&3), Some(&10));
+        assert_eq!(entry.left.len(), 1);
+        assert_eq!(entry.left[0].controller.as_deref(), Some("known"));
+    }
+
+    #[test]
+    fn observation_does_not_reconcile_an_ambiguous_reservation() {
+        let mut r = RadioRegistry::default();
+        assert!(!r.reserve_dongle_slot(&DONGLE, 0, 1));
+        r.reserve_dongle_slot(&DONGLE, 3, 10);
+        r.record_observed_slot(&DONGLE, Freetouch, HAND_LEFT, "other", Some(4), 11);
+        assert_eq!(r.dongle_slot_ages(&DONGLE).get(&3), Some(&10));
+        r.record_observed_slot(&DONGLE, Freetouch, HAND_RIGHT, "new", Some(3), 12);
+        assert!(r.reconcile_dongle_slot(&DONGLE, 3, HAND_LEFT));
+        assert_eq!(
+            controllers(&r, &DONGLE, HAND_RIGHT)[0]
+                .controller
+                .as_deref(),
+            Some("new")
+        );
+        assert!(!r.reconcile_dongle_slot(&DONGLE, 3, HAND_LEFT));
     }
 }
