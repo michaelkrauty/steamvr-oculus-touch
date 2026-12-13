@@ -1023,6 +1023,19 @@ impl Engine {
         }
     }
 
+    /// The 5-byte address of the radio serving the controllers: the headset's, or the
+    /// FreeTouch dongle's. Keep it out of public logs.
+    pub fn radio_address(&self) -> Option<[u8; 5]> {
+        let mut buf = [0u8; 5];
+        // SAFETY: this engine owns the device; `buf` holds the 5 bytes written.
+        match unsafe {
+            ffi::ohmd_cv1touch_get_radio_address(self.hands[HAND_RIGHT], buf.as_mut_ptr())
+        } {
+            0 => Some(buf),
+            _ => self.dongle.as_ref().map(|d| d.identity.address),
+        }
+    }
+
     /// Seconds a motionless controller stays awake from now on (0: always, else 5..=86400).
     /// Err when the engine refuses it.
     pub fn set_controller_idle_timeout(&self, seconds: u32) -> Result<(), String> {

@@ -81,6 +81,9 @@ int main(void)
 	CHECK(ohmd_cv1touch_set_video_state(NULL, OHMD_CV1TOUCH_VIDEO_STANDBY) == -1);
 	CHECK(ohmd_cv1touch_poll_video_state(NULL, NULL) == -1);
 	CHECK(ohmd_cv1touch_get_video_state(NULL) == -1);
+	uint8_t radio_address[5];
+	CHECK(ohmd_cv1touch_get_radio_address(NULL, radio_address) == -1);
+	CHECK(ohmd_cv1touch_get_radio_address(NULL, NULL) == -1);
 	CHECK(ohmd_cv1touch_set_video_state(NULL, OHMD_CV1TOUCH_VIDEO_ACTIVE) == -1);
 	CHECK(ohmd_cv1touch_set_controller_idle_timeout(NULL, 60) == -1);
 	CHECK(ohmd_cv1touch_set_controller_idle_timeout(ctx, 4) == -1);

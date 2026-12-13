@@ -67,6 +67,36 @@ impl Radio {
     }
 }
 
+/// A radio a pairing session can be asked to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadioChoice {
+    Headset,
+    Dongle,
+}
+
+impl RadioChoice {
+    /// The CLI's name for it, in `--radio` and `detected`.
+    fn arg(self) -> &'static str {
+        match self {
+            Self::Headset => "headset",
+            Self::Dongle => "dongle",
+        }
+    }
+
+    fn parse(v: &Value) -> Option<Self> {
+        [Self::Headset, Self::Dongle]
+            .into_iter()
+            .find(|c| v.as_str() == Some(c.arg()))
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Headset => "Rift CV1 headset",
+            Self::Dongle => "FreeTouch dongle",
+        }
+    }
+}
+
 /// Which snapshot of the radio's pairings an event carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -82,6 +112,7 @@ pub struct Paired {
     pub controller: Option<Controller>,
     pub hand: Option<&'static str>,
     pub slot: Option<u64>,
+    pub connecting: bool,
     pub result: Result<(), String>,
 }
 
@@ -92,11 +123,15 @@ pub enum Event {
         stage: Stage,
         radio: Radio,
         controllers: Vec<Controller>,
+        /// The radios plugged in, from `ready`; None from an older CLI.
+        detected: Option<Vec<RadioChoice>>,
     },
     /// Listening for controllers in pairing mode, with what to do when the CLI says.
     Listening(Option<String>),
     Broadcast(Controller, String, bool, bool),
     Paired(Paired),
+    /// The controller a dongle paired on this slot connected and showed its hand.
+    Named(&'static str, u64),
     Error(String, bool),
     Done,
     Finished,
@@ -119,6 +154,9 @@ fn parse_event(line: &str) -> Option<Event> {
                 None if name == "ready" => Vec::new(),
                 None => return None,
             },
+            detected: v["detected"]
+                .as_array()
+                .map(|d| d.iter().filter_map(RadioChoice::parse).collect()),
         },
         "listening" => Event::Listening(text("message")),
         "broadcast" => Event::Broadcast(
@@ -133,6 +171,7 @@ fn parse_event(line: &str) -> Option<Event> {
                 hand: controller.as_ref().map(|c| c.hand).or(hand(&v["hand"])),
                 controller,
                 slot: v["slot"].as_u64(),
+                connecting: v["connecting"].as_bool().unwrap_or(true),
                 result: if v["ok"].as_bool()? {
                     Ok(())
                 } else {
@@ -143,15 +182,20 @@ fn parse_event(line: &str) -> Option<Event> {
             })
         }
         "error" => Event::Error(text("message")?, v["recovery"].as_bool().unwrap_or(false)),
+        "named" => Event::Named(hand(&v["hand"])?, v["slot"].as_u64()?),
         "done" => Event::Done,
         _ => return None,
     })
 }
 
+#[derive(Debug, PartialEq)]
 pub enum Request {
     Pair(Controller),
     /// A dongle: pair the next controller put in pairing mode.
     PairNext,
+    /// Switch the session to another radio, when `ready` detected both: this radio's CLI ends
+    /// as with `Done`, and one for the other starts while the daemon stays stopped.
+    Radio(RadioChoice),
     Done,
     Cancel,
 }
@@ -161,7 +205,7 @@ impl Request {
         match self {
             Self::Pair(c) => format!("pair {} {}", c.hand, c.address),
             Self::PairNext => "pair".into(),
-            Self::Done => "done".into(),
+            Self::Radio(_) | Self::Done => "done".into(),
             Self::Cancel => "cancel".into(),
         }
     }
@@ -174,7 +218,8 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn start(recovery: bool, ctx: egui::Context) -> Self {
+    /// Starts a session, on `radio` when given, else on the one the CLI picks.
+    pub fn start(recovery: bool, radio: Option<RadioChoice>, ctx: egui::Context) -> Self {
         let (send, commands) = mpsc::channel();
         let (events, receive) = mpsc::channel();
         let worker = thread::spawn(move || {
@@ -186,7 +231,13 @@ impl Client {
                 &emit,
                 || running(client::status()),
                 actions::service,
-                || run(recovery, &commands, &emit),
+                || {
+                    let mut radio = radio;
+                    while let Some(next) = run(recovery, radio, &commands, &emit)? {
+                        radio = Some(next);
+                    }
+                    Ok(())
+                },
             );
             if let Err(error) = result {
                 emit(Event::Error(error, false));
@@ -264,12 +315,31 @@ fn with_daemon_stopped(
     result
 }
 
-fn run(recovery: bool, commands: &Receiver<Request>, emit: &impl Fn(Event)) -> Result<(), String> {
+/// The CLI's arguments. `--radio` is passed only when chosen, so older CLIs keep working.
+fn args(recovery: bool, radio: Option<RadioChoice>) -> Vec<&'static str> {
+    if recovery {
+        return vec!["pair", "--radio", "headset", "--normal"];
+    }
+    let mut args = vec!["pair"];
+    if let Some(radio) = radio {
+        args.extend(["--radio", radio.arg()]);
+    }
+    args.push("--events");
+    args
+}
+
+/// One CLI session, and the radio to switch to when it ended for that.
+fn run(
+    recovery: bool,
+    radio: Option<RadioChoice>,
+    commands: &Receiver<Request>,
+    emit: &impl Fn(Event),
+) -> Result<Option<RadioChoice>, String> {
     if matches!(
         commands.try_recv(),
         Ok(Request::Cancel | Request::Done) | Err(TryRecvError::Disconnected)
     ) {
-        return Ok(());
+        return Ok(None);
     }
     emit(Event::Status(
         if recovery {
@@ -281,7 +351,7 @@ fn run(recovery: bool, commands: &Receiver<Request>, emit: &impl Fn(Event)) -> R
     ));
     let mut command = Command::new(client::executable());
     command
-        .args(["pair", if recovery { "--normal" } else { "--events" }])
+        .args(args(recovery, radio))
         .stdin(if recovery {
             Stdio::null()
         } else {
@@ -321,9 +391,14 @@ fn run(recovery: bool, commands: &Receiver<Request>, emit: &impl Fn(Event)) -> R
     let mut reported = false;
     let mut done = false;
     let dongle = std::cell::Cell::new(false);
+    let switch = std::cell::Cell::new(None);
     let mut forward = |event| {
         reported |= matches!(event, Event::Error(..));
         done |= matches!(event, Event::Done);
+        // The session goes on with the other radio.
+        if switch.get().is_some() && event == Event::Done {
+            return;
+        }
         if let Event::Snapshot { radio, .. } = &event {
             dongle.set(matches!(radio, Radio::Dongle(_)));
         }
@@ -353,7 +428,7 @@ fn run(recovery: bool, commands: &Receiver<Request>, emit: &impl Fn(Event)) -> R
                 } else if !done {
                     return Err("cv1touch did not confirm that pairing ended. Check that the command-line tool is up to date.".into());
                 }
-                return Ok(());
+                return Ok(switch.get());
             }
             if !reported {
                 let message = stderr.join().unwrap_or_default();
@@ -364,7 +439,7 @@ fn run(recovery: bool, commands: &Receiver<Request>, emit: &impl Fn(Event)) -> R
                 };
                 emit(Event::Error(message, true));
             }
-            return Ok(());
+            return Ok(None);
         }
         if !stopping {
             let request = match commands.try_recv() {
@@ -379,10 +454,17 @@ fn run(recovery: bool, commands: &Receiver<Request>, emit: &impl Fn(Event)) -> R
                         .and_then(|()| input.flush())
                         .is_ok()
                 });
-                if !sent || matches!(request, Request::Done | Request::Cancel) {
+                if let Request::Radio(radio) = request {
+                    switch.set(sent.then_some(radio));
+                }
+                if !sent || matches!(request, Request::Done | Request::Cancel | Request::Radio(_)) {
                     stopping = true;
                     stdin.take();
                     deadline = Instant::now() + cleanup;
+                } else if dongle.get() {
+                    // A dongle has no listening limit: its session ends once left idle, never
+                    // while controllers are still being paired.
+                    deadline = Instant::now() + Duration::from_secs(180) + cleanup;
                 }
             }
         } else if !warned_slow_cleanup && Instant::now() >= deadline {
@@ -501,6 +583,7 @@ mod tests {
                     stage: Stage::Before,
                     radio: Radio::Headset(Some("aa bb cc dd ee".into())),
                     controllers: vec![left.clone()],
+                    detected: None,
                 })
             );
         }
@@ -516,6 +599,7 @@ mod tests {
                     stage: Stage::After,
                     radio,
                     controllers: vec![left.clone()],
+                    detected: None,
                 })
             );
         }
@@ -527,9 +611,55 @@ mod tests {
                 stage: Stage::Ready,
                 radio: Radio::Dongle(None),
                 controllers: vec![],
+                detected: None,
             })
         );
         assert_eq!(parse_event(r#"{"event":"before","headset":"aa"}"#), None);
+    }
+
+    #[test]
+    fn a_chosen_radio_is_passed_and_switched_in_the_session() {
+        assert_eq!(args(false, None), ["pair", "--events"]);
+        assert_eq!(
+            args(false, Some(RadioChoice::Dongle)),
+            ["pair", "--radio", "dongle", "--events"]
+        );
+        assert_eq!(
+            args(false, Some(RadioChoice::Headset)),
+            ["pair", "--radio", "headset", "--events"]
+        );
+        // Only the headset has a normal mode to return to, so recovery forces it.
+        assert_eq!(args(true, None), ["pair", "--radio", "headset", "--normal"]);
+        assert_eq!(
+            args(true, Some(RadioChoice::Dongle)),
+            ["pair", "--radio", "headset", "--normal"]
+        );
+        // A switch ends this radio's CLI as Done does; the next one starts with `--radio`.
+        assert_eq!(Request::Radio(RadioChoice::Dongle).command(), "done");
+    }
+
+    #[test]
+    fn ready_reports_the_detected_radios_unless_the_cli_is_older() {
+        let detected = |line: &str| match parse_event(line) {
+            Some(Event::Snapshot { detected, .. }) => detected,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            detected(
+                r#"{"event":"ready","radio":{"kind":"headset"},"detected":["headset","dongle"]}"#
+            ),
+            Some(vec![RadioChoice::Headset, RadioChoice::Dongle])
+        );
+        assert_eq!(
+            detected(
+                r#"{"event":"ready","radio":{"kind":"freetouch"},"detected":["dongle","other"]}"#
+            ),
+            Some(vec![RadioChoice::Dongle])
+        );
+        assert_eq!(
+            detected(r#"{"event":"ready","radio":{"kind":"headset"}}"#),
+            None
+        );
     }
 
     #[test]
@@ -549,6 +679,8 @@ mod tests {
             ("000000ab", Some("right"), None, Ok(()))
         );
         let p = paired(r#"{"event":"paired","ok":true,"hand":"left","slot":2}"#);
+        assert!(p.connecting);
+        assert!(!paired(r#"{"event":"paired","ok":true,"slot":2,"connecting":false}"#).connecting);
         assert_eq!(
             (p.controller, p.hand, p.slot, p.result),
             (None, Some("left"), Some(2), Ok(()))
@@ -560,5 +692,13 @@ mod tests {
         );
         assert_eq!(p.result, Err("timed out".into()));
         assert_eq!(parse_event(r#"{"event":"paired","hand":"left"}"#), None);
+        assert_eq!(
+            parse_event(r#"{"event":"named","hand":"left","slot":3}"#),
+            Some(Event::Named("left", 3))
+        );
+        assert_eq!(
+            parse_event(r#"{"event":"named","hand":"up","slot":3}"#),
+            None
+        );
     }
 }

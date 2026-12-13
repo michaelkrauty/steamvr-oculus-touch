@@ -22,13 +22,15 @@ On the 5199, hold its button while plugging it in; when the drive `MDBT50QBOOT` 
 
 ## Pair the controllers
 
-Pair each controller with `cv1touch pair` or with **Settings → Pair controllers** in the desktop app (`cv1touch-gui`), as described in [setup](setup.md#pair-controllers). Pairing a controller to the dongle unpairs it from its headset.
+Use `cv1touch pair --radio dongle` or choose **Settings → Pair controllers** in the desktop app, as described in [setup](setup.md#pair-controllers). Pairing a controller to the dongle unpairs it from its headset. The dongle confirms pairing before the controller connects. The app adds the hand once it can tell which controller connected. On a shared slot it may simply say “Controller paired”.
+
+cv1touch remembers the radio and reply slots in `radios.json` in its state directory. The first four controllers paired in one session get separate slots automatically. A fifth shares the first controller's slot, so pair two controllers of the same hand first and last. Two awake controllers on the same slot interfere even if they're different hands. Tracking settles once one sleeps (about a minute). If you have four or fewer controllers and see a slot warning, pair them all in one session to give each its own slot.
 
 ## Choose the radio
 
 `radio` selects which radio cv1touch uses:
 
-- `auto` (default): a CV1 headset if one is plugged in, otherwise the dongle.
+- `auto` (default): whichever radio is plugged in. With both plugged in, the radio most recently paired or used with your controllers, else the headset; if the engine will not open on the first, the other is tried.
 - `headset`: only a CV1 headset.
 - `dongle`: only the dongle, even while a CV1 headset is plugged in.
 
@@ -38,7 +40,7 @@ Set it with `cv1touch radio auto|headset|dongle`, the desktop app's **Settings**
 
 Buttons, sticks, triggers, capacitive touch, battery level, vibration, orientation and position. With the dongle, cv1touch times the sensors' camera exposures from the dongle's clock; position starts a few seconds after the sensors' video does. Each controller's factory calibration is read through the dongle.
 
-`cv1touch sleep controllers` also sets the dongle's controller sleep: `never` has the dongle keep the controllers awake, and a timeout lets them sleep on their own. See [sleep](setup.md#sleep).
+A dongle can only keep the controllers awake or let them sleep on their own timeout, so with the dongle, `cv1touch sleep controllers never` keeps them awake and any number of seconds lets them sleep after about 60 s without moving; the number applies with a headset. `cv1touch sleep` says which applies. See [sleep](setup.md#sleep).
 
 ## Back to a headset
 

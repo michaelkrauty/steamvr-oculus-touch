@@ -363,7 +363,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 (MF_STRING, Some(Kind::Pair.labels()[0])),
                 (MF_STRING, Some("Save diagnostic report")),
                 (MF_SEPARATOR, None),
-                (MF_STRING, Some("Quit (cv1touchd keeps running)")),
+                (MF_STRING, Some("Quit tray (tracking keeps running)")),
             ];
             for (i, (flags, label)) in entries.iter().enumerate() {
                 let text = label.map(wide);

@@ -91,7 +91,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("radio", "radio [auto|headset|dongle]   (the controllers' radio: a Rift CV1 headset or a FreeTouch dongle; auto by default, CV1TOUCH_RADIO overrides it)"),
     ("report", "report [--out PATH] [--json] [--no-open]   (one file with the logs and settings, for someone helping you)"),
     ("stop", "stop   (stops the daemon, and its supervisor, and waits until they have ended)"),
-    ("pair", "pair [--check [--json] | --listen | --normal | --events]   (pair Touch controllers to the CV1 headset or a FreeTouch dongle)"),
+    ("pair", "pair [--check [--json] | --listen | --normal | --events] [--radio headset|dongle]   (pair Touch controllers to the CV1 headset or a FreeTouch dongle)"),
     ("sensors", "sensors | sensors install | sensors remove   (whether each sensor can be opened; install and remove: Windows, the sensors' USB driver)"),
     ("finish-setup", "finish-setup [--json]   (Windows: the sensors' driver and the SteamVR registration, as the installer does them)"),
     ("calibration", "calibration capture|provisional|load PATH"),
@@ -325,6 +325,11 @@ fn cannot_reach(socket: &Path, error: &io::Error) -> String {
 const RECORD_STOP_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn send(line: &str) -> i32 {
+    send_as(line, |reply| reply)
+}
+
+/// `send`, printing the reply as `shown` words it.
+fn send_as(line: &str, shown: impl FnOnce(String) -> String) -> i32 {
     let timeout = if matches!(
         control::parse(line),
         Ok(control::Command::RecordStop | control::Command::RecordStopIf(_))
@@ -335,6 +340,7 @@ fn send(line: &str) -> i32 {
     };
     match daemon_request(line, timeout) {
         Ok(reply) => {
+            let reply = shown(reply);
             println!("{reply}");
             if reply.starts_with("err") {
                 1
@@ -346,6 +352,43 @@ fn send(line: &str) -> i32 {
             eprintln!("{}", cannot_reach(&control::socket_path(), &e));
             1
         }
+    }
+}
+
+/// `cv1touch sleep`: the daemon's reply, with the controllers' sleep worded for a FreeTouch
+/// dongle when one is the radio and the daemon is too old to say so itself.
+fn show_sleep() -> i32 {
+    let dongle = daemon_status(Duration::from_secs(5), DaemonPurpose::Check)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s["radio"]["kind"] == "freetouch");
+    send_as("sleep", |reply| {
+        if dongle {
+            dongle_sleep_reply(&reply)
+        } else {
+            reply
+        }
+    })
+}
+
+/// An older daemon's `sleep` reply with its "controllers sleep after N s without moving" worded
+/// as a FreeTouch dongle lets them sleep; any other reply as it is.
+fn dongle_sleep_reply(reply: &str) -> String {
+    const OLD: &str = "controllers sleep after ";
+    let Some(at) = reply.find(OLD) else {
+        return reply.to_owned();
+    };
+    let rest = &reply[at + OLD.len()..];
+    match rest
+        .split_once(" s without moving")
+        .and_then(|(n, tail)| Some((n.parse::<u32>().ok().filter(|&n| n > 0)?, tail)))
+    {
+        Some((n, tail)) => format!(
+            "{}{}{tail}",
+            &reply[..at],
+            status::dongle_controller_sleep(n)
+        ),
+        None => reply.to_owned(),
     }
 }
 
@@ -425,6 +468,7 @@ fn radio(set: Option<&str>) -> i32 {
         &settings::default_path(),
         settings::radio_mode_override(),
         request,
+        cv1touch::dongle::radios_on_usb,
     ) {
         Ok(text) => {
             println!("{text}");
@@ -438,12 +482,14 @@ fn radio(set: Option<&str>) -> i32 {
 }
 
 /// `radio` with the settings file at `path`, this environment's `CV1TOUCH_RADIO` (`local`, which
-/// only a daemon started from it takes) and the daemon reached through `request`.
+/// only a daemon started from it takes), the daemon reached through `request`, and the radios on
+/// USB as `usb` lists them when the daemon does not say.
 fn radio_with(
     set: Option<cv1touch::settings::RadioMode>,
     path: &Path,
     local: Option<cv1touch::settings::RadioMode>,
     mut request: impl FnMut(&str) -> io::Result<String>,
+    usb: impl FnOnce() -> (bool, bool),
 ) -> Result<String, String> {
     use cv1touch::settings::{self, RadioMode};
     let down = |e: &io::Error| {
@@ -470,7 +516,7 @@ fn radio_with(
             Err(e) => return Err(e.to_string()),
         }
     }
-    let (mode, forced, in_use) = match request("status") {
+    let (mode, forced, in_use, detected) = match request("status") {
         Ok(reply) => {
             let status: serde_json::Value = reply
                 .strip_prefix("ok ")
@@ -491,22 +537,37 @@ fn radio_with(
                 _ => status::rift_problem(&status)
                     .map_or_else(|| "none yet".to_string(), |p| format!("none: {p}")),
             };
-            (mode, forced, in_use)
+            (mode, forced, in_use, status::radios_detected(&status))
         }
         Err(e) if down(&e) => (
             settings::load(path)?.radio_mode,
             local,
             "none (cv1touchd is not running)".to_string(),
+            None,
         ),
         Err(e) => return Err(e.to_string()),
     };
     let forced = forced.map_or_else(String::new, |f| {
         format!(", overridden by {}={}", settings::RADIO_ENV, f.name())
     });
+    let connected = radio_names(detected.unwrap_or_else(usb));
     Ok(format!(
-        "Radio: {}{forced}{note}\nIn use: {in_use}",
-        mode.name()
+        "Radio: {}{forced}{note}\nIn use: {in_use}\nConnected: {}",
+        mode.name(),
+        if connected.is_empty() {
+            "none".to_string()
+        } else {
+            connected.join(", ")
+        }
     ))
+}
+
+/// The radios on USB, as (headset, FreeTouch dongle), by the names `radio.detected` uses.
+fn radio_names((headset, dongle): (bool, bool)) -> Vec<&'static str> {
+    [(headset, "headset"), (dongle, "dongle")]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect()
 }
 
 /// `cv1touch stop`: asks the daemon to stop, then waits until it, and a supervisor running it,
@@ -678,14 +739,16 @@ const OCULUS: u16 = 0x2833;
 const RIFT_CV1: u16 = 0x0031;
 
 /// `doctor`'s first check: whether the Rift CV1 headset is on USB. When USB cannot be listed
-/// that is only a warning; the daemon's own open of the headset is checked after.
-fn rift_usb_check(devices: io::Result<Vec<platform::usb::Node>>) -> DoctorCheck {
+/// that is only a warning; the daemon's own open of the headset is checked after. With the radio
+/// on `auto`, a FreeTouch dongle would do instead, so the failure says no radio is connected.
+fn rift_usb_check(devices: io::Result<Vec<platform::usb::Node>>, auto: bool) -> DoctorCheck {
     match devices {
         Ok(nodes) if nodes.iter().any(|n| n.product == RIFT_CV1) => (
             "headset_usb",
             true,
             "the Rift CV1 headset is connected".into(),
         ),
+        Ok(_) if auto => ("headset_usb", false, status::NO_RADIO.into()),
         Ok(_) => ("headset_usb", false, status::RIFT_UNPLUGGED.into()),
         Err(e) => (
             "headset_usb",
@@ -722,10 +785,11 @@ fn newest_valid_backup(path: &Path) -> Option<PathBuf> {
 /// Why the headset can't be used now, for setup: it is not on USB, or the daemon's last open of
 /// it failed. Without a headset as the radio, only the daemon's reason it has no radio.
 fn rift_unusable(status: Option<&serde_json::Value>) -> Option<String> {
-    if headset_not_needed(status, local_radio_mode) {
+    if headset_not_needed(status, local_radio_mode, cv1touch::dongle::radios_on_usb) {
         return status.and_then(status::rift_problem);
     }
-    headset_check(status, || platform::usb::devices(OCULUS))
+    let auto = radio_mode(status, local_radio_mode) == Some(cv1touch::settings::RadioMode::Auto);
+    headset_check(status, auto, || platform::usb::devices(OCULUS))
         .filter(|(_, ok, _)| !ok)
         .map(|(_, _, detail)| detail)
         .or_else(|| status.and_then(status::rift_problem))
@@ -742,29 +806,49 @@ fn local_radio_mode() -> cv1touch::settings::RadioMode {
     })
 }
 
-/// Whether the Rift CV1 headset need not be on USB: a FreeTouch dongle is the controllers'
-/// radio, or the radio is set to one, as the daemon's status says, or without a daemon, as
-/// `local` does. A daemon too old to say needs the headset.
-fn headset_not_needed(
+/// The radio mode as the daemon's status says (its `CV1TOUCH_RADIO` first), or without a daemon,
+/// as `local` does. None from a daemon too old to say.
+fn radio_mode(
     status: Option<&serde_json::Value>,
     local: impl FnOnce() -> cv1touch::settings::RadioMode,
-) -> bool {
-    use cv1touch::settings::RadioMode;
-    let mode = match status.map(|s| &s["radio"]) {
-        Some(radio) if radio["kind"] == "freetouch" => return true,
+) -> Option<cv1touch::settings::RadioMode> {
+    match status.map(|s| &s["radio"]) {
         Some(radio) => radio["mode_override"]
             .as_str()
             .or_else(|| radio["mode"].as_str())
-            .and_then(RadioMode::parse),
+            .and_then(cv1touch::settings::RadioMode::parse),
         None => Some(local()),
-    };
-    mode == Some(RadioMode::Dongle)
+    }
+}
+
+/// Whether the Rift CV1 headset need not be on USB: a FreeTouch dongle is the controllers'
+/// radio, the radio is set to one, or it is on auto with only a dongle on USB, as the daemon's
+/// status says (`usb` lists USB when it does not), or without a daemon, as `local` and `usb` do.
+/// A daemon too old to say needs the headset.
+fn headset_not_needed(
+    status: Option<&serde_json::Value>,
+    local: impl FnOnce() -> cv1touch::settings::RadioMode,
+    usb: impl FnOnce() -> (bool, bool),
+) -> bool {
+    use cv1touch::settings::RadioMode;
+    if status.is_some_and(|s| s["radio"]["kind"] == "freetouch") {
+        return true;
+    }
+    match radio_mode(status, local) {
+        Some(RadioMode::Dongle) => true,
+        Some(RadioMode::Auto) => {
+            status.and_then(status::radios_detected).unwrap_or_else(usb) == (false, true)
+        }
+        _ => false,
+    }
 }
 
 /// The headset check for doctor and setup: passed while the daemon has the headset open, else
-/// whether USB lists it (`probe`). None for a daemon too old to say whether it has it open.
+/// whether USB lists it (`probe`), worded for the radio on `auto` or not. None for a daemon too
+/// old to say whether it has it open.
 fn headset_check(
     status: Option<&serde_json::Value>,
+    auto: bool,
     probe: impl FnOnce() -> io::Result<Vec<platform::usb::Node>>,
 ) -> Option<DoctorCheck> {
     match status.map(|s| &s["rift"]["open"]) {
@@ -773,7 +857,7 @@ fn headset_check(
             true,
             "the Rift CV1 headset is connected".into(),
         )),
-        Some(serde_json::Value::Bool(false)) | None => Some(rift_usb_check(probe())),
+        Some(serde_json::Value::Bool(false)) | None => Some(rift_usb_check(probe(), auto)),
         Some(_) => None,
     }
 }
@@ -853,8 +937,15 @@ fn doctor_checks() -> (Vec<DoctorCheck>, Option<serde_json::Value>) {
         Err(e) => e.to_string(),
     };
     let daemon = daemon.ok().flatten();
-    if !headset_not_needed(daemon.as_ref(), local_radio_mode) {
-        if let Some(check) = headset_check(daemon.as_ref(), || platform::usb::devices(OCULUS)) {
+    if !headset_not_needed(
+        daemon.as_ref(),
+        local_radio_mode,
+        cv1touch::dongle::radios_on_usb,
+    ) {
+        let auto = radio_mode(daemon.as_ref(), local_radio_mode)
+            == Some(cv1touch::settings::RadioMode::Auto);
+        if let Some(check) = headset_check(daemon.as_ref(), auto, || platform::usb::devices(OCULUS))
+        {
             checks.insert(0, check);
         }
     }
@@ -912,6 +1003,9 @@ fn daemon_checks(
             "the Rift headset is the controllers' radio".into(),
         )),
         _ => {}
+    }
+    if let Some(note) = status::dongle_slot_collision_note(status) {
+        checks.push(("radio_slots", true, format!("warning: {note}")));
     }
     if let Some(note) = status::other_headset_note(status) {
         checks.push(("headset", true, format!("warning: {note}")));
@@ -1416,6 +1510,12 @@ fn status_board(shm_name: &str) -> i32 {
             .and_then(|v| status::radio_loss_note(v, &hands))
         {
             push_line(&mut frame, &note);
+        }
+        if let Some(note) = complete
+            .as_ref()
+            .and_then(status::dongle_slot_collision_note)
+        {
+            push_line(&mut frame, &format!("warning: {note}"));
         }
         if !sensor_note.is_empty() {
             push_line(&mut frame, &sensor_note);
@@ -8123,7 +8223,15 @@ fn main() {
         ["doctor", "--json"] => doctor(true),
         ["alignment", "reload"] => send("alignment reload"),
         ["stop"] => stop(),
-        ["pair", rest @ ..] if pair::flags(rest).is_some() => pair::run(pair::flags(rest).unwrap()),
+        ["pair", rest @ ..] => match pair::flags(rest) {
+            Ok((mode, radio)) => pair::run(mode, radio),
+            Err(why) => {
+                if let Some(why) = why {
+                    eprintln!("cv1touch: {why}");
+                }
+                usage()
+            }
+        },
         ["report", flags @ ..] if report::flags(flags).is_some() => {
             let (out, json, open) = report::flags(flags).unwrap();
             report::run(out, json, open)
@@ -8297,7 +8405,7 @@ fn main() {
         ["universe-watch", on @ ("on" | "off")] => send(&format!("universe-watch {on}")),
         ["tilt"] => send("tilt"),
         ["tilt", deg] => send(&format!("tilt {deg}")),
-        ["sleep"] => send("sleep"),
+        ["sleep"] => show_sleep(),
         ["sleep", what, value] => send(&format!("sleep {what} {value}")),
         ["pin-base-station"] => pin_base_station(None),
         ["pin-base-station", "on"] => pin_base_station(Some(true)),
@@ -9646,28 +9754,38 @@ mod tests {
             problem: None,
             parent: None,
         };
-        assert!(rift_usb_check(Ok(vec![node(0x0211), node(RIFT_CV1)])).1);
+        assert!(rift_usb_check(Ok(vec![node(0x0211), node(RIFT_CV1)]), false).1);
         assert_eq!(
-            rift_usb_check(Ok(vec![node(0x0211)])),
+            rift_usb_check(Ok(vec![node(0x0211)]), false),
             ("headset_usb", false, status::RIFT_UNPLUGGED.to_string())
         );
-        let listing = rift_usb_check(Err(io::Error::other("denied")));
+        // on auto a FreeTouch dongle would do too: no radio is connected
+        assert_eq!(
+            rift_usb_check(Ok(vec![node(0x0211)]), true),
+            ("headset_usb", false, status::NO_RADIO.to_string())
+        );
+        assert!(rift_usb_check(Ok(vec![node(RIFT_CV1)]), true).1);
+        let listing = rift_usb_check(Err(io::Error::other("denied")), true);
         assert!(listing.1 && listing.2.starts_with("warning: "));
         let unlisted = || -> io::Result<Vec<platform::usb::Node>> { Ok(vec![]) };
         let open = serde_json::json!({"rift": {"open": true}});
         assert!(
-            headset_check(Some(&open), || panic!("no USB probe while open"))
+            headset_check(Some(&open), false, || panic!("no USB probe while open"))
                 .unwrap()
                 .1
         );
         let legacy = serde_json::json!({"engine_ready": false});
         assert_eq!(
-            headset_check(Some(&legacy), || panic!("no USB probe")),
+            headset_check(Some(&legacy), false, || panic!("no USB probe")),
             None
         );
-        assert!(!headset_check(None, unlisted).unwrap().1);
+        assert!(!headset_check(None, false, unlisted).unwrap().1);
+        assert_eq!(
+            headset_check(None, true, unlisted).unwrap().2,
+            status::NO_RADIO
+        );
         let closed = serde_json::json!({"rift": {"open": false, "error": null}});
-        assert!(!headset_check(Some(&closed), unlisted).unwrap().1);
+        assert!(!headset_check(Some(&closed), false, unlisted).unwrap().1);
         let failing = serde_json::json!({"rift": {"open": false, "error": "no Rift CV1 found"}, "sensors": []});
         let checks = daemon_checks(&failing, &Default::default());
         assert_eq!((checks[0].0, checks[0].1), ("headset", false));
@@ -9786,12 +9904,13 @@ mod tests {
             "the FreeTouch dongle (firmware 3.1) is the controllers' radio".into()
         )));
         let never = || panic!("the daemon says");
-        assert!(headset_not_needed(Some(&status), never));
+        let unlisted = || panic!("the daemon lists the radios on USB");
+        assert!(headset_not_needed(Some(&status), never, unlisted));
         // set to the dongle and waiting for one: no headset USB check, but the wait is said
         status["radio"] =
             serde_json::json!({"kind": null, "mode": "dongle", "mode_override": null});
         status["rift"]["error"] = "waiting for a FreeTouch dongle (radio is set to dongle)".into();
-        assert!(headset_not_needed(Some(&status), never));
+        assert!(headset_not_needed(Some(&status), never, unlisted));
         let checks = daemon_checks(&status, &none);
         assert!(checks.contains(&(
             "headset",
@@ -9800,13 +9919,36 @@ mod tests {
         )));
         // an override to the headset, auto, or a daemon too old to say: the headset is checked
         status["radio"]["mode_override"] = "headset".into();
-        assert!(!headset_not_needed(Some(&status), never));
-        status["radio"] = serde_json::json!({"kind": null, "mode": "auto", "mode_override": null});
-        assert!(!headset_not_needed(Some(&status), never));
-        assert!(!headset_not_needed(Some(&serde_json::json!({})), never));
+        assert!(!headset_not_needed(Some(&status), never, unlisted));
+        status["radio"] = serde_json::json!({"kind": null, "mode": "auto", "mode_override": null, "detected": ["headset", "dongle"]});
+        assert!(!headset_not_needed(Some(&status), never, unlisted));
+        // auto with only a dongle on USB, as the daemon lists it or, from an older one, USB does
+        status["radio"]["detected"] = serde_json::json!(["dongle"]);
+        assert!(headset_not_needed(Some(&status), never, unlisted));
+        status["radio"]["detected"] = serde_json::json!([]);
+        assert!(!headset_not_needed(Some(&status), never, unlisted));
+        status["radio"]["detected"] = serde_json::Value::Null;
+        assert!(headset_not_needed(Some(&status), never, || (false, true)));
+        assert!(!headset_not_needed(Some(&status), never, || (true, true)));
+        assert!(!headset_not_needed(
+            Some(&serde_json::json!({})),
+            never,
+            unlisted
+        ));
         // without a daemon, as this environment and the settings say
-        assert!(headset_not_needed(None, || RadioMode::Dongle));
-        assert!(!headset_not_needed(None, || RadioMode::Auto));
+        let both = || (true, true);
+        assert!(headset_not_needed(None, || RadioMode::Dongle, both));
+        assert!(!headset_not_needed(None, || RadioMode::Auto, both));
+        assert!(headset_not_needed(
+            None,
+            || RadioMode::Auto,
+            || (false, true)
+        ));
+        assert!(!headset_not_needed(
+            None,
+            || RadioMode::Headset,
+            || (false, true)
+        ));
     }
 
     /// `radio` sets the mode through a running daemon or, with none, in the settings file, and
@@ -9823,28 +9965,42 @@ mod tests {
             )
         };
         let mut sent = Vec::new();
-        let text = super::radio_with(Some(RadioMode::Dongle), &path, None, |line| {
-            sent.push(line.to_string());
-            Ok(if line == "status" {
-                status(serde_json::json!({"kind": "freetouch", "firmware": "3.1", "mode": "dongle", "mode_override": null}))
-            } else {
-                "ok dongle".into()
-            })
-        })
+        let unlisted = || panic!("the daemon lists the radios on USB");
+        let text = super::radio_with(
+            Some(RadioMode::Dongle),
+            &path,
+            None,
+            |line| {
+                sent.push(line.to_string());
+                Ok(if line == "status" {
+                    status(serde_json::json!({"kind": "freetouch", "firmware": "3.1", "mode": "dongle", "mode_override": null, "detected": ["headset", "dongle"]}))
+                } else {
+                    "ok dongle".into()
+                })
+            },
+            unlisted,
+        )
         .unwrap();
         assert_eq!(sent, ["radio dongle", "status"]);
         assert_eq!(
             text,
-            "Radio: dongle\nIn use: the FreeTouch dongle (firmware 3.1)"
+            "Radio: dongle\nIn use: the FreeTouch dongle (firmware 3.1)\nConnected: headset, dongle"
         );
         assert!(!path.exists(), "the daemon saves it, not the command");
-        let text = super::radio_with(None, &path, None, |_| {
-            Ok(status(serde_json::json!({"kind": "headset", "mode": "dongle", "mode_override": "headset"})))
-        })
+        // an older daemon does not list the radios on USB: USB is listed here
+        let text = super::radio_with(
+            None,
+            &path,
+            None,
+            |_| {
+                Ok(status(serde_json::json!({"kind": "headset", "mode": "dongle", "mode_override": "headset"})))
+            },
+            || (true, false),
+        )
         .unwrap();
         assert_eq!(
             text,
-            "Radio: dongle, overridden by CV1TOUCH_RADIO=headset\nIn use: the Rift CV1 headset"
+            "Radio: dongle, overridden by CV1TOUCH_RADIO=headset\nIn use: the Rift CV1 headset\nConnected: headset"
         );
         let down = |_: &str| Err(io::Error::new(io::ErrorKind::ConnectionRefused, "down"));
         settings::save(
@@ -9855,30 +10011,69 @@ mod tests {
             },
         )
         .unwrap();
-        let text = super::radio_with(Some(RadioMode::Headset), &path, None, down).unwrap();
+        let text = super::radio_with(Some(RadioMode::Headset), &path, None, down, || {
+            (false, false)
+        })
+        .unwrap();
         assert_eq!(
             text,
-            "Radio: headset (cv1touchd uses it when it starts)\nIn use: none (cv1touchd is not running)"
+            "Radio: headset (cv1touchd uses it when it starts)\nIn use: none (cv1touchd is not running)\nConnected: none"
         );
         assert_eq!(
             settings::load(&path).map(|s| (s.radio_mode, s.tilt_deg)),
             Ok((RadioMode::Headset, Some(5.0)))
         );
-        let text = super::radio_with(None, &path, Some(RadioMode::Auto), down).unwrap();
+        let text =
+            super::radio_with(None, &path, Some(RadioMode::Auto), down, || (false, true)).unwrap();
         assert!(
-            text.starts_with("Radio: headset, overridden by CV1TOUCH_RADIO=auto"),
+            text.starts_with("Radio: headset, overridden by CV1TOUCH_RADIO=auto")
+                && text.ends_with("\nConnected: dongle"),
             "{text}"
         );
         // an older daemon refuses the command or does not say
-        assert!(
-            super::radio_with(Some(RadioMode::Auto), &path, None, |_| Ok(
-                "err unknown command".into()
-            ))
-            .is_err()
+        assert!(super::radio_with(
+            Some(RadioMode::Auto),
+            &path,
+            None,
+            |_| Ok("err unknown command".into()),
+            unlisted
+        )
+        .is_err());
+        assert!(super::radio_with(
+            None,
+            &path,
+            None,
+            |_| Ok(status(serde_json::Value::Null)),
+            unlisted
+        )
+        .is_err());
+    }
+
+    /// `cv1touch sleep` words an older daemon's controller sleep for a FreeTouch dongle, and
+    /// leaves a reply that already does, or says never, as it is.
+    #[test]
+    fn sleep_with_a_dongle_says_the_controllers_own_timeout() {
+        let sensors = "; sensors sleep after 300 s";
+        assert_eq!(
+            dongle_sleep_reply(&format!(
+                "ok sleep: controllers sleep after 120 s without moving{sensors}"
+            )),
+            format!(
+                "ok sleep: {}{sensors}",
+                status::dongle_controller_sleep(120)
+            )
         );
-        assert!(
-            super::radio_with(None, &path, None, |_| Ok(status(serde_json::Value::Null))).is_err()
-        );
+        for kept in [
+            format!(
+                "ok sleep: {}{sensors}",
+                status::dongle_controller_sleep(120)
+            ),
+            format!("ok sleep: controllers never sleep{sensors}"),
+            format!("ok sleep: controllers sleep after 0 s without moving{sensors}"),
+            "err unknown command".to_string(),
+        ] {
+            assert_eq!(dongle_sleep_reply(&kept), kept);
+        }
     }
 
     /// Setup files never made are one "todo" line that passes; one that is there but unusable

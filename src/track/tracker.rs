@@ -39,6 +39,10 @@ const VERIFY_STEADY_DRIFT: f64 = 0.08;
 const VERIFY_MIN_ANGLE_RAD: f64 = 35.0 * std::f64::consts::PI / 180.0;
 const VERIFY_MAX_DIFF: f64 = 0.18;
 const VERIFY_MIN_ORIENTATIONS: usize = 3;
+const STALE_BA_DROP_WINDOW_NS: u64 = 10_000_000_000;
+const STALE_BA_DROP_MAX_DIFF: f64 = 0.35;
+const STALE_BA_DROP_MIN_ANGLE_RAD: f64 = 20.0 * std::f64::consts::PI / 180.0;
+const STALE_BA_DROP_MIN_ORIENTATIONS: usize = 3;
 
 /// Maximum distinct dropped orientations remembered within one wrong-lock refusal window.
 const WRONG_LOCK_MAX_REFUSED: usize = 4;
@@ -645,6 +649,9 @@ struct Applied {
 #[derive(Debug, Clone)]
 pub struct Tracker {
     overlap: bool,
+    /// True while another controller shares this hand's radio slot (including a dozing spare on a
+    /// FreeTouch dongle), so online accelerometer bias verification holds off.
+    slot_ambiguous: bool,
     pub(crate) parked_pose: Option<Isometry3<f64>>,
     pub(crate) parked_body: Option<Body>,
     pub params: Params,
@@ -725,6 +732,10 @@ pub struct Tracker {
     wrong_lock: Option<WrongLock>,
     /// Repeated tilt-gate refusals against a verified reference (see `TiltRefusal`).
     tilt_refusals: [Option<TiltRefusal>; WRONG_LOCK_MAX_REFUSED],
+    /// Physically plausible `(t, g_hat, ba)` drops against `bias_ref` across varied orientations:
+    /// a wrong lock's leaked gravity rotates with `g_hat`, whereas a stale/poisoned `bias_ref`
+    /// produces the same consistent `ba` across distinct tilts.
+    stale_ba_drops: Vec<(u64, Vector3<f64>, Vector3<f64>)>,
     /// Accelerometer bias (`ba`) that triggered the most recent wrong-lock drop, for diagnostics.
     last_wrong_lock_ba: Option<Vector3<f64>>,
     /// The LED constellation's ring aliases, tested at acquisition.
@@ -892,6 +903,7 @@ impl Tracker {
         let aliases = vision::ring_aliases(&body.leds);
         Tracker {
             overlap: false,
+            slot_ambiguous: false,
             parked_pose: None,
             parked_body: None,
             params,
@@ -915,6 +927,7 @@ impl Tracker {
             bias_verifier: BiasVerifier::default(),
             wrong_lock: None,
             tilt_refusals: [None; WRONG_LOCK_MAX_REFUSED],
+            stale_ba_drops: Vec::new(),
             last_wrong_lock_ba: None,
             aliases,
             refuted: None,
@@ -1059,11 +1072,21 @@ impl Tracker {
 
     pub(crate) fn set_overlap(&mut self, overlap: bool) {
         self.overlap = overlap;
+        if overlap {
+            self.bias_verifier.clear();
+        }
         if !overlap {
             self.parked_pose = None;
             self.parked_body = None;
         }
         self.relax_overlap_peer_requirement();
+    }
+
+    pub(crate) fn set_slot_ambiguous(&mut self, ambiguous: bool) {
+        self.slot_ambiguous = ambiguous;
+        if ambiguous {
+            self.bias_verifier.clear();
+        }
     }
 
     pub(crate) fn imu_gap_limit(&self) -> u64 {
@@ -1385,6 +1408,7 @@ impl Tracker {
         self.stale_ref_windows = 0;
         self.cold_bias_tolerance = false;
         self.tilt_refusals = [None; WRONG_LOCK_MAX_REFUSED];
+        self.stale_ba_drops.clear();
         let sd = sd_accel.max(1e-3);
         match &mut self.saved_bias {
             Some(f) => {
@@ -1576,6 +1600,7 @@ impl Tracker {
         }
         self.stale_ref_windows = 0;
         self.tilt_refusals = [None; WRONG_LOCK_MAX_REFUSED];
+        self.stale_ba_drops.clear();
         self.cold_bias_tolerance = true;
         let sd = self.cold_ba_sd();
         if let Some(sb) = &mut self.saved_bias {
@@ -1609,6 +1634,7 @@ impl Tracker {
             }
             self.stale_ref_windows = 0;
             self.tilt_refusals = [None; WRONG_LOCK_MAX_REFUSED];
+            self.stale_ba_drops.clear();
         }
     }
 
@@ -1637,6 +1663,27 @@ impl Tracker {
         let ba_norm = f.x.ba.norm();
         self.last_wrong_lock_ba = Some(f.x.ba);
         self.stats.wrong_locks += 1;
+        if self.bias_ref.is_some() && ba_norm <= self.params.max_accel_bias_cold {
+            let g_hat = f.x.q.inverse() * Vector3::y();
+            self.stale_ba_drops.retain(|(prev_t, _, prev_ba)| {
+                t.saturating_sub(*prev_t) <= STALE_BA_DROP_WINDOW_NS
+                    && (*prev_ba - f.x.ba).norm() <= STALE_BA_DROP_MAX_DIFF
+            });
+            if self
+                .stale_ba_drops
+                .iter()
+                .all(|(_, prev_g, _)| g_hat.angle(prev_g) >= STALE_BA_DROP_MIN_ANGLE_RAD)
+                && self.stale_ba_drops.len() < 4
+            {
+                self.stale_ba_drops.push((t, g_hat, f.x.ba));
+            }
+            if self.stale_ba_drops.len() >= STALE_BA_DROP_MIN_ORIENTATIONS {
+                self.wrong_lock = None;
+                self.forget_track();
+                self.enable_cold_bias_tolerance();
+                return;
+            }
+        }
         let prev = self.wrong_lock.filter(|wl| !wl.alt_sustained);
         let since = prev.map_or(t, |wl| wl.since);
         let cold_drops = prev.map_or(0, |wl| wl.cold_drops)
@@ -2173,7 +2220,11 @@ impl Tracker {
                             });
                         }
                     }
-                    if self.tracking() && self.track_confirmed {
+                    if self.tracking()
+                        && self.track_confirmed
+                        && !self.overlap
+                        && !self.slot_ambiguous
+                    {
                         if let Some(&(t_now, f_now)) = self.history.back() {
                             if let Some(verified) = self.bias_verifier.observe(
                                 t_now,
@@ -2184,6 +2235,7 @@ impl Tracker {
                                 self.bias_ref_invalidated = false;
                                 self.stale_ref_windows = 0;
                                 self.cold_bias_tolerance = false;
+                                self.stale_ba_drops.clear();
                             }
                         }
                     }
@@ -7614,6 +7666,126 @@ mod tests {
         assert!(tr.accel_bias_invalidated());
         assert!(tr.cold_bias_tolerance);
         assert_eq!(tr.stale_ref_windows, 0);
+    }
+
+    /// While `overlap` or `slot_ambiguous` is set, online accelerometer bias verification clears
+    /// any partial checkpoints and will not promote a mismatched calibration offset into
+    /// `bias_ref`.
+    #[test]
+    fn overlap_and_slot_ambiguous_block_bias_verifier() {
+        let w = world(5);
+        let mut tr = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        let mut cov = Cov::zeros();
+        for i in 0..3 {
+            cov[(BA + i, BA + i)] = 0.03 * 0.03;
+        }
+        let mut t = 1_000_000_000u64;
+        let q0 = UnitQuaternion::identity();
+        let ba = Vector3::new(0.1, 1.5, -0.2);
+        for _ in 0..8 {
+            let f = Filter {
+                x: Nominal {
+                    q: q0,
+                    p: Vector3::zeros(),
+                    v: Vector3::zeros(),
+                    bg: Vector3::zeros(),
+                    ba,
+                },
+                cov,
+            };
+            let _ = tr.bias_verifier.observe(t, &f, 10.0);
+            t += 100_000_000;
+        }
+        assert!(!tr.bias_verifier.checkpoints.is_empty());
+
+        tr.set_slot_ambiguous(true);
+        assert!(tr.bias_verifier.checkpoints.is_empty());
+        assert!(tr.bias_verifier.steady_anchor.is_none());
+
+        // Re-seed one checkpoint, then verify `set_overlap(true)` clears it too.
+        let f0 = Filter {
+            x: Nominal {
+                q: q0,
+                p: Vector3::zeros(),
+                v: Vector3::zeros(),
+                bg: Vector3::zeros(),
+                ba,
+            },
+            cov,
+        };
+        for _ in 0..8 {
+            let _ = tr.bias_verifier.observe(t, &f0, 10.0);
+            t += 100_000_000;
+        }
+        assert!(!tr.bias_verifier.checkpoints.is_empty());
+        tr.set_overlap(true);
+        assert!(tr.bias_verifier.checkpoints.is_empty());
+        assert!(tr.bias_verifier.steady_anchor.is_none());
+    }
+
+    /// A poisoned verified accelerometer bias (e.g. from a mismatched calibration on a shared
+    /// slot) drops valid locks with the same physically plausible `ba` across varied orientations:
+    /// three distinct orientations invalidate `bias_ref` immediately, whereas repeated drops at
+    /// the same orientation or with rotating wrong-lock `ba` do not.
+    #[test]
+    fn consistent_plausible_ba_across_three_orientations_invalidates_stale_bias_ref() {
+        let w = world(5);
+        let mut tr = Tracker::new(1, w.body.clone(), Params::default(), w.cams.len());
+        let poisoned = Vector3::new(0.30, 1.52, -0.28);
+        tr.seed_verified_accel(poisoned, crate::track::biases::SEED_SD_ACCEL);
+
+        let drop_at = |tr: &mut Tracker, t: u64, q: UnitQuaternion<f64>, ba: Vector3<f64>| {
+            tr.history.clear();
+            tr.history.push_back((
+                t,
+                Filter {
+                    x: Nominal {
+                        q,
+                        p: Vector3::new(0.0, 1.0, 0.0),
+                        v: Vector3::zeros(),
+                        bg: Vector3::zeros(),
+                        ba,
+                    },
+                    cov: Cov::zeros(),
+                },
+            ));
+            tr.drop_wrong_lock();
+        };
+
+        let real_ba = Vector3::new(0.18, 0.48, -0.25);
+        let q0 = UnitQuaternion::identity();
+        let q1 = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), 35f64.to_radians());
+        let q2 = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 35f64.to_radians());
+
+        // Repeated drops at the same orientation do not invalidate `bias_ref`.
+        drop_at(&mut tr, 1_000_000_000, q0, real_ba);
+        drop_at(&mut tr, 1_300_000_000, q0, real_ba);
+        drop_at(&mut tr, 1_600_000_000, q0, real_ba);
+        assert_eq!(tr.verified_accel_bias(), Some(poisoned));
+        assert!(!tr.accel_bias_invalidated());
+
+        // Rotating `ba` (a wrong lock leaking gravity) does not accumulate across orientations.
+        drop_at(&mut tr, 2_000_000_000, q1, Vector3::new(-0.9, 0.4, 0.8));
+        assert_eq!(tr.verified_accel_bias(), Some(poisoned));
+
+        // Three distinct orientations with consistent plausible `ba` invalidate `bias_ref` at once.
+        drop_at(&mut tr, 2_500_000_000, q0, real_ba);
+        drop_at(
+            &mut tr,
+            3_000_000_000,
+            q1,
+            real_ba + Vector3::new(0.05, -0.04, 0.03),
+        );
+        assert_eq!(tr.verified_accel_bias(), Some(poisoned));
+        drop_at(
+            &mut tr,
+            3_500_000_000,
+            q2,
+            real_ba + Vector3::new(-0.03, 0.05, -0.04),
+        );
+        assert_eq!(tr.verified_accel_bias(), None);
+        assert!(tr.accel_bias_invalidated());
+        assert!(tr.cold_bias_tolerance);
     }
 
     /// A stale verified accelerometer bias perpendicular to gravity can trip `steady_up_with_raw`'s

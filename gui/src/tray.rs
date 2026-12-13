@@ -262,7 +262,7 @@ impl Health {
             Self::Ready => "Ready",
             Self::Warning => "Needs attention",
             Self::Stopped => "Daemon stopped",
-            Self::Unknown => "Status unknown",
+            Self::Unknown => "Not responding",
         }
     }
 
@@ -607,7 +607,7 @@ mod linux {
                     });
                 }),
                 ksni::MenuItem::Separator,
-                item("Quit (cv1touchd keeps running)", true, |t| {
+                item("Quit tray (tracking keeps running)", true, |t| {
                     t.quit.store(true, Ordering::Relaxed)
                 }),
             ]);
@@ -1149,7 +1149,7 @@ mod tests {
         );
         assert_eq!(
             report.summary,
-            "Status unknown · 2 sensors · L 85% R asleep"
+            "Not responding · 2 sensors · L 85% R asleep"
         );
         state.status(
             &Err(crate::client::StatusError {

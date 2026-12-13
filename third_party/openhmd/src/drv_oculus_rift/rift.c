@@ -483,11 +483,13 @@ static bool update_touch_calibration(rift_hmd_t *hmd, rift_touch_controller_t *t
 		return true;
 	}
 	if (ret < 0) {
-		state->retry_delay = state->retry_delay ? OHMD_MIN(state->retry_delay * 2, 60) : 1;
+		const unsigned int prev_delay = state->retry_delay;
+		const unsigned int max_delay = (overlap || overlap_read) ? 2 : 60;
+		state->retry_delay = prev_delay ? OHMD_MIN(prev_delay * 2, max_delay) : 1;
 		state->retry_time = completed + second * state->retry_delay;
 		/* A missed answer on wake-up is normal. Warn on the second failure,
 		 * then only when the failure changes. Keep the backoff even when quiet. */
-		if (state->retry_delay > 1 && (state->retry_delay == 2 || state->error != ret || state->reported_source != state->source ||
+		if (prev_delay > 0 && (prev_delay == 1 || state->error != ret || state->reported_source != state->source ||
 		    state->reported_failure.field != state->failure.field || state->reported_failure.reason != state->failure.reason)) {
 			LOGW("%s controller %s calibration: %s: %s; retrying in %u s. If this keeps happening, run cv1touch report and attach the file it writes to your bug report.",
 				touch->base.id == 1 ? "Right" : "Left", state->source ? state->source : "radio",
@@ -2561,6 +2563,15 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_video_state(ohmd_device *de
 		return -1;
 	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
 	return hmd->tracker_ctx ? rift_tracker_get_video_state(hmd->tracker_ctx) : OHMD_CV1TOUCH_VIDEO_ACTIVE;
+}
+
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_radio_address(ohmd_device *device, uint8_t out[5])
+{
+	if (device == NULL || device->getf != getf || out == NULL)
+		return -1;
+	rift_hmd_t *hmd = rift_device_priv_get(device)->hmd;
+	memcpy(out, hmd->radio_address, 5);
+	return 0;
 }
 
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_release_sensor(ohmd_device *device, const char *serial)

@@ -212,17 +212,21 @@ fn is_on(v: &bool) -> bool {
 /// The largest tilt accepted, degrees, either way.
 pub const MAX_TILT_DEG: f64 = 45.0;
 
+/// Default exposure offset for a FreeTouch dongle, ns (2.6 ms). Measured from fast-motion
+/// cross-sensor alignment: the dongle's poll clock and controller IMU samples share one USB
+/// serial link, so the offset is smaller than the Rift headset's 4.0 ms default.
+pub const DEFAULT_DONGLE_EXPOSURE_OFFSET_NS: i64 = 2_600_000;
+
 impl Settings {
     /// The tilt, degrees (0 when none).
     pub fn tilt_deg(&self) -> f64 {
         self.tilt_deg.unwrap_or(0.0)
     }
 
-    /// The dongle's exposure offset, ns. The default is the headset's, since FreeTouch polls the
-    /// sensors in the headset's layout; a default, not a measurement.
+    /// The dongle's exposure offset, ns (`DEFAULT_DONGLE_EXPOSURE_OFFSET_NS` when unset).
     pub fn dongle_exposure_offset_ns(&self) -> i64 {
         self.dongle_exposure_offset_ns
-            .unwrap_or(crate::track::pipeline::DEFAULT_EXPOSURE_OFFSET_NS)
+            .unwrap_or(DEFAULT_DONGLE_EXPOSURE_OFFSET_NS)
     }
 }
 
@@ -459,14 +463,17 @@ mod tests {
         assert_eq!(load(&path), Ok(s));
     }
 
-    /// The dongle's exposure offset is 4 ms unless the file holds one, and written only then.
+    /// The dongle's exposure offset is 2.6 ms unless the file holds one, and written only then.
     #[test]
-    fn the_dongle_exposure_offset_is_kept_and_4_ms_by_default() {
+    fn the_dongle_exposure_offset_is_kept_and_2_6_ms_by_default() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config/settings.json");
         save(&path, &Settings::default()).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("dongle"));
-        assert_eq!(load(&path).unwrap().dongle_exposure_offset_ns(), 4_000_000);
+        assert_eq!(
+            load(&path).unwrap().dongle_exposure_offset_ns(),
+            DEFAULT_DONGLE_EXPOSURE_OFFSET_NS
+        );
         let s = Settings {
             dongle_exposure_offset_ns: Some(3_250_000),
             ..Settings::default()

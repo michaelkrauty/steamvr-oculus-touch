@@ -456,6 +456,9 @@ OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_poll_video_state(ohmd_device *d
 /* The state last requested (an ohmd_cv1touch_video_state), or -1 on invalid arguments. Engine
  * thread only. */
 OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_video_state(ohmd_device *device);
+/* Copies the 5-byte address of the radio the controllers are served by (the headset's or the
+ * external radio's) into out. Returns 0, or -1 on invalid arguments. */
+OHMD_APIENTRYDLL int OHMD_APIENTRY ohmd_cv1touch_get_radio_address(ohmd_device *device, uint8_t out[5]);
 /* Gives the sensor pose->serial names the camera -> world pose it tracks with from now on, as its
  * fixed pose at start did; applied by the sensor's own analysis thread before its next frame.
  * Returns 0, or -1 when no such sensor is open. */
