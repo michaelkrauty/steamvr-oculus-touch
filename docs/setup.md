@@ -52,7 +52,9 @@ Then restart the computer. Both files are needed: a user service cannot exceed t
 
 ## Install
 
-Start SteamVR once so it writes where it is installed, quit it, then run `python3 scripts/install.py` from a clone of the `v0.9.0` tag or an extracted [v0.9.0 source archive](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.9.0). It installs:
+If you use SteamVR, start it once so it writes where it is installed, then quit it. For Monado, see [cv1touch with Monado](monado.md).
+
+Run `python3 scripts/install.py` from a clone of the `v0.10.0` tag or an extracted [v0.10.0 source archive](https://github.com/michaelkrauty/steamvr-oculus-touch/releases/tag/v0.10.0). It installs:
 
 | Location | Contents |
 | --- | --- |
@@ -212,11 +214,13 @@ Quit SteamVR, select the release, and run the installer again:
 
 ```sh
 git fetch origin --tags
-git checkout --detach v0.9.0
+git checkout --detach v0.10.0
 python3 scripts/install.py
 ```
 
 For a source archive, extract the new release into a new folder and run the installer there. Calibration and settings are kept. The installer restarts the service so the new daemon runs (with `--no-service` it tells you how). Always update the daemon and the driver together.
+
+If you use a [FreeTouch dongle](no-headset.md) and installed the udev rule before v0.10.0, [install the updated rule](#device-access) and reconnect the dongle. The rule grants access to its serial port and keeps ModemManager from probing it.
 
 After a SteamVR update, run `cv1touch doctor`. If its `input_profile` check says the profile is out of date, quit SteamVR and run `cv1touch steamvr install`.
 

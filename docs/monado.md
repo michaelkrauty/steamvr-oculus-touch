@@ -10,7 +10,7 @@ On Linux, CV1 Touch controllers also work with [Monado](https://monado.freedeskt
 
 ## Install
 
-Run `python3 scripts/install.py` as described in [setup](setup.md#install). Without SteamVR, it installs the daemon, the command-line tool, the desktop app, the udev rule and the user service, and skips only the SteamVR driver registration. `--no-steamvr` skips it even when SteamVR is installed. Running the installer again after installing SteamVR registers the driver.
+Install the [udev rule](setup.md#device-access), then run `python3 scripts/install.py` as described in [setup](setup.md#install). This installs the daemon, command-line tool, desktop app and user service. If SteamVR is absent, the installer skips driver registration. Use `--no-steamvr` to skip registration even when SteamVR is installed. Running the installer again after installing SteamVR registers the driver.
 
 `cv1touch doctor` reports the OpenXR runtime as `openxr_runtime`. Without SteamVR it is fine when the active OpenXR runtime runs headless sessions, and the SteamVR checks then say SteamVR is not needed.
 
